@@ -84,6 +84,22 @@ placeholder (`true`) under the same condition and `BlockArg`'s answer
 otherwise, so the receiver of the call is evaluated before the arguments as
 written, and a Proc is made exactly when the call is the one that runs.
 
+The arguments may be anything: `blk.call(x + 1)`, `blk.call(item.name)`,
+`blk.call(*xs)`. The lowering wraps a local read ahead of operands that can
+run code in a one-statement `CompStmt` (`Lowerer::lower_operand_before`:
+`x.to_s(x = 2)` must see the old `x`), and the rule looks through that
+wrapper, since the two instructions are ahead of the arguments by
+themselves. What an argument does to the parameter therefore does not change
+which block is called: `blk.call(blk = other)` calls the block the method
+was given, and an argument that reads `blk` as a value makes the Proc, which
+is then the frame's handler and the one the `yield` goes to. The one
+difference from CRuby is in the order of the test: *`Proc#call` is the
+builtin* is decided here, before the arguments, and by CRuby at the call, so
+an argument that itself redefines `Proc#call` is not seen by this one call.
+(Until #2971 the wrapper hid the receiver from the rule, and every such call
+made the Proc: 1,246 instructions for `blk.call(x + 1)` against 32 for
+`blk.call(x)`.)
+
 *`Proc#call` is the builtin* is `Store::proc_call_redefined`, a flag that
 only ever goes up: `ClassInfoTable::check_proc_call` looks at every method
 defined in or removed from `Proc` or a module in its ancestry, every
@@ -115,7 +131,11 @@ Measured (instructions per call, release, JIT warm): `def f(x, &b) =
 b.call(x)` with a block literal 1,141 → 108 with the instructions above and
 → 35 frameless (`def f(x) = yield(x)` is 32); `def f(x, &b) = yield(x)`
 77 → 33; `b ? yield(x) : 0` 93 → 34; the caller's loop after
-`(1..3).map { }` 213 → 17.
+`(1..3).map { }` 213 → 17. With computed arguments (#2971): `b.call(x + 1)`
+1,246 → 32, `b.call(a[0])` 1,254 → 46, `b.call(*a)` 1,276 → 64
+(`yield(*a)` is 61; a frameless body takes the `*a` of this call as it takes
+a `yield`'s, an Array as it is and an exit for anything else),
+`b.call(i + 1)` in a `while` loop 158 → 17 an iteration.
 
 ## Cost
 

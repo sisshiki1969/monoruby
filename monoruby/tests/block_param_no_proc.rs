@@ -1033,3 +1033,231 @@ fn frameless_method_with_proc_call_redefined_under_it() {
         "##
     ));
 }
+
+/// Methods whose `blk.call(..)` has arguments that run code: the
+/// lowering copies a local receiver ahead of such operands, and the
+/// call is a `yield` all the same (#2971).
+const COMPUTED: &str = r##"
+    def c_op(x, &b) = b.call(x + 1)
+    def c_call(x, &b) = b.call(x.itself, "#{x}")
+    def c_idx(a, &b) = b.call(a[0])
+    def c_splat(a, &b) = b.call(*a)
+    def c_lead(a, &b) = b.call(a[0], *a)
+    def c_paren(x, &b) = (b).call(x + 1)
+    def c_safe(x, &b) = b&.call(x + 1)
+    def c_dot(x, &b) = b.(x + 1)
+    def c_kw(x, &b) = b.call(x + 1, k: x)
+    def c_kwsplat(a, &b) = b.call(*a, **{ k: a.size })
+    def c_nested(a, &b) = a.map { |x| b.call(x + 1) }
+    def c_loop(n, &b)
+      i = 0
+      s = 0
+      while i < n
+        s += b.call(i + 1)
+        i += 1
+      end
+      s
+    end
+    def try
+      yield
+    rescue StandardError => e
+      [e.class, e.message.sub(/0x\h+/, "XX")]
+    end
+"##;
+
+/// Every kind of block, called with computed arguments.
+#[test]
+fn computed_arguments_and_every_kind_of_block() {
+    run_test_with_prelude(
+        r##"
+        pr = proc { |x, y| [x, y] }
+        la = lambda { |x| x * 7 }
+        out = []
+        40.times do |i|
+          out << [
+            c_op(i) { |x| x * 2 },
+            c_op(i, &:succ),
+            c_op(i, &pr),
+            c_op(i, &la),
+            c_op(i, &i.method(:+)),
+            try { c_op(i) },
+            try { c_op(i, &nil) },
+            c_call(i) { |x, y| [x, y] },
+            c_idx([i, 2]) { |x| x },
+            c_idx([[i, 2]]) { |x, y| [x, y] },
+            c_splat([i, 2]) { |x, y| [x, y] },
+            c_splat([[i, 2]]) { |x, y| [x, y] },
+            c_splat([]) { |x, y| [x, y] },
+            c_splat([i, 2], &pr),
+            try { c_splat([i, 2], &la) },
+            c_lead([i, 2]) { |x, *y| [x, y] },
+            c_paren(i) { |x| x * 3 },
+            c_safe(i) { |x| x * 4 },
+            c_safe(i),
+            c_dot(i) { |x| x * 5 },
+            c_kw(i) { |x, k:| [x, k] },
+            c_kw(i) { |x, **o| [x, o] },
+            c_kwsplat([i, 2]) { |x, y, k: 0| [x, y, k] },
+            c_nested([i, 2]) { |x| x * 6 },
+            c_loop(5) { |x| x + i },
+          ]
+        end
+        [out.uniq.size, out[0], out[39]]
+        "##,
+        COMPUTED,
+    );
+}
+
+/// The receiver is decided before the arguments run, as written: an
+/// argument that assigns the parameter, reads it as a value (which makes
+/// the Proc), or reaches it through a `binding` does not change which
+/// block is called.
+#[test]
+fn computed_arguments_that_touch_the_parameter() {
+    run_test_with_prelude(
+        r##"
+        out = []
+        40.times do |i|
+          out << [
+            a_assign(i) { |y| [:given, y.class] },
+            a_nil(i) { |y| [:given, y] },
+            a_arity(i) { |a, y| [a, y] },
+            a_same(i) { |a, y| [a, y] },
+            a_binding(i) { |a, y| [a, y] },
+            a_bset(i) { |y| [:given, y] },
+            a_yield(i) { |y| y.is_a?(Integer) ? y + 100 : y },
+            a_twice(i) { |y| y * 2 },
+            a_nested(i) { |y| y * 2 },
+            a_rescue(i) { |y| y },
+            a_given(i) { |a, y| [a, y] },
+            a_assign(i, &:class),
+            a_twice(i, &:succ),
+          ]
+        end
+        [out.uniq.size, out[0], out[39]]
+        "##,
+        r##"
+        def a_assign(x, &b) = b.call(b = proc { |y| [:other, y] })
+        def a_nil(x, &b) = b.call((b = nil; x + 1))
+        def a_arity(x, &b) = b.call(b.arity, x + 1)
+        def a_same(x, &b) = b.call(b.equal?(b), x.to_s)
+        def a_binding(x, &b) = b.call(binding.local_variable_get(:b).class, x + 1)
+        def a_bset(x, &b) = b.call((binding.local_variable_set(:b, proc { :set }); x + 1))
+        def a_yield(x, &b) = b.call(yield(x + 1))
+        def a_twice(x, &b) = b.call(b.call(x + 1))
+        def a_nested(x, &b) = [1, 2].map { |i| b.call((b = proc { |y| -y }; i + x)) }
+        def a_rescue(x, &b) = b.call(begin; raise "e"; rescue; x + 1; end)
+        def a_given(x, &b) = b.call(block_given?.to_s, x + 1)
+        "##,
+    );
+}
+
+/// `break`, `next` and `return` out of a block called with a computed
+/// argument, and an error raised by the argument or by the block.
+#[test]
+fn computed_arguments_and_jumps() {
+    run_test_with_prelude(
+        r##"
+        def ret = (c_tail(1) { |y| return [:ret, y] }; :no)
+        [
+          (0...40).map { |i| c_tail(i) { |y| break y } },
+          (0...40).map { |i| c_tail(i) { |y| next y * 2 } }.last,
+          (0...40).map { ret }.last,
+          (0...40).map { |i| try { c_op(nil) { } } }.last,
+          (0...40).map { |i| try { c_op(i) { |y| raise "in block #{y}" } } }.last,
+          (0...40).map { |i| try { c_splat(i) { |y| y } } }.last,
+        ]
+        "##,
+        &format!(
+            "{COMPUTED}{}",
+            r##"
+        def c_tail(x, &b) = [b.call(x + 1), :after]
+        "##
+        ),
+    );
+}
+
+/// No Proc is made by a call with computed arguments, and the caller's
+/// frame stays where its compiled loop keeps it.
+#[test]
+fn computed_arguments_make_no_proc() {
+    run_test_with_prelude(
+        r##"
+        GC.disable
+        c0 = procs
+        c1 = procs
+        a = [1, 2]
+        t = 0
+        i = 0
+        while i < 300
+          t += c_op(i) { |x| x + a.size }
+          t += c_idx(a) { |x| x }
+          t += c_splat(a) { |x, y| x + y }
+          t += c_dot(i) { |x| x }
+          t += c_safe(i) { |x| x }
+          t += c_loop(3) { |x| x }
+          i += 1
+        end
+        c2 = procs
+        GC.enable
+        [c2 - c1 - (c1 - c0), t, i, binding.local_variable_get(:t)]
+        "##,
+        &format!(
+            "{COMPUTED}{}",
+            r##"
+        def procs = ObjectSpace.each_object(Proc).count
+        "##
+        ),
+    );
+}
+
+/// `blk.call(*xs)` in a method that runs without a frame: an Array is
+/// spread in place, and an operand that is not one leaves through the
+/// exit, often enough for the site to be compiled for it.
+#[test]
+fn splat_call_in_a_frameless_method() {
+    run_test_with_prelude(
+        r##"
+        def run(vs, n)
+          i = 0
+          s = []
+          while i < n
+            v = vs[i % vs.size]
+            s << c_splat(v) { |x, y| [x, y] }
+            s << c_splat(v) { |x| x }
+            i += 1
+          end
+          [s.size, s.uniq]
+        end
+        o = Object.new
+        def o.to_a = [7, 8]
+        [
+          run([[1, 2], [3], [], [[4, 5]], [6, 7, 8]], 400),
+          run([[1, 2], nil, 3, o, { a: 1 }, 1..2], 600),
+          run([[1, 2]], 400),
+        ]
+        "##,
+        COMPUTED,
+    );
+}
+
+/// `Proc#call` redefined before the call: the computed arguments go to
+/// the method.
+#[test]
+fn computed_arguments_with_proc_call_redefined() {
+    run_test_once(&format!(
+        r##"{COMPUTED}
+        r = (0...40).map {{ |i| [c_op(i) {{ |x| x }}, c_splat([i, 2]) {{ |x, y| [x, y] }}] }}.last
+        class Proc
+          alias_method :__c_call, :call
+          def call(*a) = [:redefined, __c_call(*a)]
+        end
+        r2 = (0...40).map {{ |i| [c_op(i) {{ |x| x }}, c_splat([i, 2]) {{ |x, y| [x, y] }}, c_nested([i]) {{ |x| x }}] }}.last
+        class Proc
+          alias_method :call, :__c_call
+          remove_method :__c_call
+        end
+        [r, r2]
+        "##
+    ));
+}

@@ -620,47 +620,82 @@ impl PolyCache {
 ///
 #[derive(Default)]
 pub(crate) struct MegamorphicSite {
-    /// The cache of the site's generic send, once one was compiled: one
-    /// per call site, so that every compilation of it (a recompile, a copy
-    /// inlined into another caller) probes and fills the same table, and
-    /// the hit counts add up. Heap-leaked: compiled code holds its
-    /// address.
-    cache: Option<std::ptr::NonNull<crate::codegen::runtime::GenericSendCache>>,
+    /// The caches of the site's generic send, once one was compiled: one
+    /// per call site (`None`), so that every compilation of it (a
+    /// recompile, a copy inlined into another caller) probes and fills the
+    /// same table, and the hit counts add up; and one per class of the
+    /// caller's `self` for a site that calls a protected method
+    /// (`Store::generic_send_key`). Heap-leaked: compiled code holds their
+    /// addresses.
+    caches: Vec<(
+        Option<ClassId>,
+        std::ptr::NonNull<crate::codegen::runtime::GenericSendCache>,
+    )>,
     /// The classes the site's class-set guard was last compiled with, in
     /// guard order.
     set_members: Vec<CachedClass>,
 }
 
+impl MegamorphicSite {
+    fn cache(
+        &self,
+        key: Option<ClassId>,
+    ) -> Option<std::ptr::NonNull<crate::codegen::runtime::GenericSendCache>> {
+        self.caches
+            .iter()
+            .find_map(|(k, cache)| (*k == key).then_some(*cache))
+    }
+}
+
 impl Store {
     ///
-    /// The cache of *callid*'s generic send, by address. Allocated on the
-    /// first compile that emits one and never freed.
+    /// Which cache the generic send of *callid* uses in code compiled for
+    /// a `self` of class *caller*: the one of that class when the site has
+    /// called a protected method through a receiver ([`ProtectedTarget`]:
+    /// the class of `self` decides whether it may), the site's shared one
+    /// otherwise.
     ///
-    pub(crate) fn generic_send_cache(&self, callid: CallSiteId) -> u64 {
-        let mut sites = self.megamorphic_sites.borrow_mut();
-        let site = sites.entry(callid).or_default();
-        site.cache
-            .get_or_insert_with(|| {
-                std::ptr::NonNull::from(Box::leak(Box::new(
-                    crate::codegen::runtime::GenericSendCache::default(),
-                )))
-            })
-            .as_ptr() as u64
+    fn generic_send_key(&self, callid: CallSiteId, caller: ClassId) -> Option<ClassId> {
+        self[callid].protected_target().map(|_| caller)
     }
 
     ///
-    /// How often each receiver class went through *callid*'s generic send:
-    /// the entries of its cache with their hit counts. Empty when the site
-    /// never compiled one.
+    /// The cache of *callid*'s generic send in code compiled for a `self`
+    /// of class *caller*, by address. Allocated on the first compile that
+    /// emits one and never freed.
+    ///
+    pub(crate) fn generic_send_cache(&self, callid: CallSiteId, caller: ClassId) -> u64 {
+        let key = self.generic_send_key(callid, caller);
+        let mut sites = self.megamorphic_sites.borrow_mut();
+        let site = sites.entry(callid).or_default();
+        let cache = site.cache(key).unwrap_or_else(|| {
+            let cache = std::ptr::NonNull::from(Box::leak(Box::new(
+                crate::codegen::runtime::GenericSendCache::new(key),
+            )));
+            site.caches.push((key, cache));
+            cache
+        });
+        cache.as_ptr() as u64
+    }
+
+    ///
+    /// How often each receiver class went through *callid*'s generic send
+    /// in code compiled for a `self` of class *caller*: the entries of its
+    /// cache with their hit counts. Empty when the site never compiled one.
     ///
     /// A class is listed under the key the compiled probe uses, which is
     /// the PMC's tag except that every Integer is `Integer` here. The
     /// counts are of the classes the table holds *now*: a class another
     /// one displaced from its entry starts over.
     ///
-    pub(crate) fn generic_send_hits(&self, callid: CallSiteId) -> Vec<(CachedClass, u32)> {
+    pub(crate) fn generic_send_hits(
+        &self,
+        callid: CallSiteId,
+        caller: ClassId,
+    ) -> Vec<(CachedClass, u32)> {
+        let key = self.generic_send_key(callid, caller);
         let sites = self.megamorphic_sites.borrow();
-        let Some(cache) = sites.get(&callid).and_then(|site| site.cache) else {
+        let Some(cache) = sites.get(&callid).and_then(|site| site.cache(key)) else {
             return vec![];
         };
         // SAFETY: the cache is leaked, so the pointer is valid; compiled
@@ -678,8 +713,9 @@ impl Store {
     }
 
     ///
-    /// What the receivers that went through *callid*'s generic send
-    /// resolved its name to: the entries of its cache, each as its class
+    /// What the receivers that went through *callid*'s generic send, in
+    /// code compiled for a `self` of class *caller*, resolved its name to:
+    /// the entries of its cache, each as its class
     /// (the key the compiled probe uses), its target and its hit count.
     /// Empty when the site never compiled one. An entry resolved under an
     /// older class version is listed too: this is a hint of where the
@@ -688,9 +724,11 @@ impl Store {
     pub(crate) fn generic_send_targets(
         &self,
         callid: CallSiteId,
+        caller: ClassId,
     ) -> Vec<(CachedClass, FuncId, u32)> {
+        let key = self.generic_send_key(callid, caller);
         let sites = self.megamorphic_sites.borrow();
-        let Some(cache) = sites.get(&callid).and_then(|site| site.cache) else {
+        let Some(cache) = sites.get(&callid).and_then(|site| site.cache(key)) else {
             return vec![];
         };
         // SAFETY: as in `generic_send_hits`.
@@ -946,11 +984,9 @@ impl CallSiteInfo {
 /// compiled for one class of `self`, resolves the receiver class named
 /// here under its own (`JitContext::jit_visibility_blocks`). A site
 /// keeps the last four, for the method of a superclass that instances of
-/// several subclasses run, or call on, in turns. The cache of a generic
-/// send (`runtime::GenericSendCache`) is one per call site as well,
-/// shared by the units of every class of `self`, so a protected target
-/// has no entry there either: the compiled residual comes to
-/// `find_method` for it too.
+/// several subclasses run, or call on, in turns. The generic send of such
+/// a site has a cache per class of `self` (`Store::generic_send_key`),
+/// where an allowed target gets an entry like any other.
 ///
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ProtectedTarget {

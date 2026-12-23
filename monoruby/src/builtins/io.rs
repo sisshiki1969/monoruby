@@ -1,6 +1,8 @@
+use super::encoding::IoEcopts;
 use super::*;
+use crate::value::rvalue::io::NewlineMode;
+use crate::value::transcode::XmlMode;
 use std::fs::File;
-
 
 //
 // IO class
@@ -655,6 +657,7 @@ fn store_io_encodings(_globals: &mut Globals, mut io: Value, ext: ExtSlot, int: 
         ExtSlot::Nil => (ExtEnc::Nil, None),
     };
     let inner = io.as_io_inner_mut();
+    inner.end_write_conversion();
     inner.set_ext_enc(state, obj);
     inner.set_int_enc(int.filter(|v| !v.is_nil()));
 }
@@ -1343,42 +1346,40 @@ fn class_read_check_binmode(
     check_enc_binmode(globals, ExtSlot::Fixed(e), i, de, true, binmode)
 }
 
-/// An IO keeps its read-conversion options — CRuby's `encs.ecflags` bits
-/// (`encoding::IO_INVALID_REPLACE` / `IO_UNDEF_REPLACE`) and the
-/// `replace:` String of `encs.ecopts` — in the hidden instance variable
-/// `/ecopts` ([`IdentId::_IO_ECOPTS`]) as `[flags, replace]`, rather
-/// than in `IoInner`, whose RValue cell has no byte to spare. It is
-/// absent (or nil) for the default, and read only when a read actually
-/// converts.
-fn io_ecopts(globals: &Globals, io: Value) -> (i64, Option<Value>) {
+/// An IO keeps its conversion options ([`IoEcopts`], CRuby's
+/// `encs.ecflags` and `encs.ecopts`) in the hidden instance variable
+/// `/ecopts` ([`IdentId::_IO_ECOPTS`]) as `[flags, replace, fallback]`,
+/// rather than in `IoInner`, whose RValue cell has no byte to spare. It
+/// is absent (or nil) for the default, and read only when a read or a
+/// write actually converts.
+fn io_ecopts(globals: &Globals, io: Value) -> IoEcopts {
     let Some(ary) = globals
         .store
         .get_ivar(io, IdentId::_IO_ECOPTS)
         .and_then(|v| v.try_array_ty())
     else {
-        return (0, None);
+        return IoEcopts::default();
     };
-    let flags = ary.first().and_then(|v| v.try_fixnum()).unwrap_or(0);
-    let replace = ary.get(1).copied().filter(|v| !v.is_nil());
-    (flags, replace)
+    let object = |i: usize| ary.get(i).copied().filter(|v| !v.is_nil());
+    IoEcopts {
+        flags: ary.first().and_then(|v| v.try_fixnum()).unwrap_or(0),
+        replace: object(1),
+        fallback: object(2),
+    }
 }
 
 /// Store what [`super::encoding::io_read_ecopts`] settled on `io`, the
 /// `replace:` String as a frozen copy (`rb_str_new_frozen`). The default
-/// (no flags, no replacement) adds nothing to a stream that never had
+/// (no flags, no objects) adds nothing to a stream that never had
 /// options.
-fn set_io_ecopts(
-    globals: &mut Globals,
-    io: Value,
-    (flags, replace): (i64, Option<Value>),
-) -> Result<()> {
-    let val = if flags == 0 && replace.is_none() {
+fn set_io_ecopts(globals: &mut Globals, io: Value, ecopts: IoEcopts) -> Result<()> {
+    let val = if ecopts.is_default() {
         if globals.store.get_ivar(io, IdentId::_IO_ECOPTS).is_none() {
             return Ok(());
         }
         Value::nil()
     } else {
-        let replace = match replace {
+        let replace = match ecopts.replace {
             Some(r) if r.is_frozen() => r,
             Some(r) => {
                 let mut copy = Value::string_from_inner(r.as_rstring_inner().clone());
@@ -1387,7 +1388,11 @@ fn set_io_ecopts(
             }
             None => Value::nil(),
         };
-        Value::array2(Value::integer(flags), replace)
+        Value::array_from_vec(vec![
+            Value::integer(ecopts.flags),
+            replace,
+            ecopts.fallback.unwrap_or_default(),
+        ])
     };
     globals.store.set_ivar(io, IdentId::_IO_ECOPTS, val)
 }
@@ -1458,9 +1463,9 @@ fn class_read_ecopts(
     vm: &mut Executor,
     globals: &mut Globals,
     opts: Option<crate::value::Hashmap>,
-) -> Result<(i64, Option<Value>)> {
+) -> Result<IoEcopts> {
     let Some(h) = opts else {
-        return Ok((0, None));
+        return Ok(IoEcopts::default());
     };
     if let Some(oa) = h.get(Value::symbol(IdentId::get_id("open_args")), vm, globals)?
         && let Some(ary) = oa.try_array_ty()
@@ -1675,73 +1680,194 @@ pub(super) fn bytes_for_write(
     if io.as_io_inner().is_duplex_pipe() {
         return Ok(sval.is_rstring().unwrap().to_vec());
     }
+    let ecopts = io_ecopts(globals, io);
     // The `newline:` write decorator applies whatever the encodings do
     // (CRuby converts on output even in binary / ASCII-8BIT mode).
     let newline = io.as_io_inner().newline();
-    let ext = match fixed_ext_encoding(globals, io) {
-        Some(e) => e,
-        None => {
-            return Ok(newline
-                .apply(sval.is_rstring().unwrap().as_bytes())
-                .into_owned());
-        }
-    };
-    // The stream's `invalid:` / `undef:` / `replace:` are the write
-    // converter's too (`make_writeconv` takes `encs.ecflags` / `ecopts`).
-    let kw = match io_ecopts(globals, io) {
-        (0, None) => None,
-        (flags, replace) => Some(writeconv_keywords(vm, globals, flags, replace)?),
-    };
-    let ext_enc = enc_obj_to_enum(globals, ext);
+    let ext = fixed_ext_encoding(globals, io);
+    let ext_enc = ext.and_then(|ext| enc_obj_to_enum(globals, ext));
+    let partner = ext_enc.and_then(super::encoding::asciicompat_encoding_of);
     // Nothing to convert, unless an option asks for the text to be
-    // looked at all the same (`invalid: :replace` scrubs).
-    if kw.is_none() && sval.is_rstring().map(|r| r.encoding()) == ext_enc {
-        return Ok(newline
-            .apply(sval.is_rstring().unwrap().as_bytes())
-            .into_owned());
-    }
-    let encode = IdentId::get_id("encode");
-    // An encoding with an ASCII-compatible partner (UTF-16, ISO-2022-JP,
-    // ...) is written in two steps, `rb_str_encode` to the partner and
-    // then the stream's converter, so an error of the first step names
-    // that conversion alone.
-    let sval = match ext_enc.and_then(super::encoding::asciicompat_encoding_of) {
-        Some(partner) => {
-            let partner = Value::string_from_str(partner);
-            vm.invoke_method_inner(globals, encode, sval, &[partner], None, kw)?
+    // looked at all the same (`invalid: :replace` scrubs), or the text
+    // continues one that is in the middle of an escape sequence.
+    if ecopts.xml().is_none()
+        && (ext.is_none()
+            || ecopts.is_default()
+                && partner.is_none()
+                && Some(sval.as_rstring_inner().encoding()) == ext_enc)
+    {
+        let inner = sval.as_rstring_inner();
+        if ext.is_none()
+            && matches!(newline, NewlineMode::Crlf | NewlineMode::Cr)
+            && !inner.encoding().is_ascii_compatible()
+        {
+            return Err(MonorubyErr::argumenterr(format!(
+                "ASCII incompatible string written for text mode IO without encoding conversion: {}",
+                inner.encoding().name()
+            )));
         }
-        None => sval,
-    };
-    let encoded = vm.invoke_method_inner(globals, encode, sval, &[ext], None, kw)?;
-    let bytes = match encoded.is_rstring() {
-        Some(r) => r.to_vec(),
-        None => encoded.to_s(&globals.store).into_bytes(),
-    };
-    Ok(newline.apply(&bytes).into_owned())
+        return Ok(newline.apply(inner.as_bytes()).into_owned());
+    }
+    write_conversion(vm, globals, io, sval, ext, partner, ecopts)
 }
 
-/// A stream's conversion options ([`io_ecopts`]) as the keywords of the
-/// `String#encode` call [`bytes_for_write`] converts with.
-#[cold]
+/// [`bytes_for_write`] for a write that goes through a converter.
+///
+/// An encoding with an ASCII-compatible partner (UTF-16, ISO-2022-JP,
+/// ...) is written in two steps: `rb_str_encode` to the partner, with
+/// all of the stream's options, and then the stream's converter, so an
+/// error of the first step names that conversion alone. That converter
+/// lives as long as the stream; each write is a one-shot conversion
+/// here, and [`WriteConv`] is what one leaves to the next. A write that
+/// raises leaves it as it was.
+#[inline(never)]
+fn write_conversion(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    mut io: Value,
+    sval: Value,
+    ext: Option<Value>,
+    partner: Option<&'static str>,
+    ecopts: IoEcopts,
+) -> Result<Vec<u8>> {
+    let newline = io.as_io_inner().newline();
+    let xml = ecopts.xml();
+    if sval.as_rstring_inner().is_empty() {
+        return Ok(vec![]);
+    }
+    let mut text = match (ext, partner) {
+        (None, _) => {
+            // Only the decorators, over the bytes as they are.
+            let bytes = sval.as_rstring_inner().as_bytes();
+            newline
+                .apply(&match xml {
+                    Some(mode) => super::encoding::xml_escape_bytes(bytes, mode),
+                    None => bytes.to_vec(),
+                })
+                .into_owned()
+        }
+        (Some(ext), _) => {
+            let to = match partner {
+                Some(partner) => Value::string_from_str(partner),
+                None => ext,
+            };
+            let kw = writeconv_keywords(vm, globals, ecopts, newline)?;
+            let encoded =
+                vm.invoke_method_inner(globals, IdentId::get_id("encode"), sval, &[to], None, kw)?;
+            let mut text = match encoded.is_rstring() {
+                Some(r) => r.to_vec(),
+                None => encoded.to_s(&globals.store).into_bytes(),
+            };
+            // The quotes `String#encode` put around this piece belong
+            // around the whole of what the stream writes.
+            if matches!(xml, Some(XmlMode::Attr)) && text.len() >= 2 {
+                text.pop();
+                text.remove(0);
+            }
+            text
+        }
+    };
+    if xml.is_none() && partner.is_none() {
+        return Ok(text);
+    }
+    let mut conv = io.as_io_inner_mut().write_conversion();
+    if matches!(xml, Some(XmlMode::Attr)) && !conv.quoted && !text.is_empty() {
+        text.insert(0, b'"');
+        conv.quoted = true;
+    }
+    let quote: &[u8] = if conv.quoted { b"\"" } else { b"" };
+    let (Some(partner), Some(dst)) = (partner, ext.and_then(|e| enc_obj_to_enum(globals, e)))
+    else {
+        conv.end = quote.to_vec();
+        io.as_io_inner_mut().set_write_conversion(conv);
+        return Ok(text);
+    };
+    let partner = crate::value::Encoding::try_from_str(partner)?;
+    let last_step = |vm: &mut Executor, globals: &mut Globals, text: Vec<u8>| {
+        let text = Value::string_from_inner(crate::value::RStringInner::from_encoding_scanned(
+            &text, partner,
+        ));
+        super::encoding::encode_from_partner(vm, globals, text, dst, &ecopts)
+    };
+    let mut bytes = std::mem::take(&mut conv.held);
+    bytes.append(&mut text);
+    if dst.name() == "CP50220"
+        && let [.., 0x8e, 0xb6..=0xc4 | 0xca..=0xce] = bytes[..]
+    {
+        conv.held = bytes.split_off(bytes.len() - 2);
+    }
+    let bytes = last_step(vm, globals, bytes)?;
+    let mut end = conv.held.clone();
+    end.extend_from_slice(quote);
+    let end = if end.is_empty() {
+        end
+    } else {
+        last_step(vm, globals, end)?
+    };
+    let bytes = match dst.name() {
+        "ISO-2022-JP" | "ISO-2022-JP-KDDI" | "CP50220" | "CP50221" => {
+            let bytes = conv.continue_escapes(bytes);
+            conv.end = conv.finish_escapes(end);
+            bytes
+        }
+        name => {
+            let bom: &[u8] = match name {
+                "UTF-16" => b"\xfe\xff",
+                "UTF-32" => b"\0\0\xfe\xff",
+                _ => b"",
+            };
+            let bytes = conv.continue_bom(bytes, bom);
+            conv.end = conv.clone().continue_bom(end, bom);
+            bytes
+        }
+    };
+    io.as_io_inner_mut().set_write_conversion(conv);
+    Ok(bytes)
+}
+
+/// A stream's conversion options and its newline decorator as the
+/// keywords of the `String#encode` call [`write_conversion`] converts
+/// with; `None` when it has none.
 fn writeconv_keywords(
     vm: &mut Executor,
     globals: &mut Globals,
-    flags: i64,
-    replace: Option<Value>,
-) -> Result<Hashmap> {
+    ecopts: IoEcopts,
+    newline: NewlineMode,
+) -> Result<Option<Hashmap>> {
     use super::encoding::{IO_INVALID_REPLACE, IO_UNDEF_REPLACE};
-    let mut map = RubyMap::default();
+    let newline = match newline {
+        NewlineMode::Crlf => Some("crlf"),
+        NewlineMode::Cr => Some("cr"),
+        NewlineMode::None | NewlineMode::Universal => None,
+    };
+    if ecopts.is_default() && newline.is_none() {
+        return Ok(None);
+    }
     let sym = |s: &str| Value::symbol_from_str(s);
-    if flags & IO_INVALID_REPLACE != 0 {
-        map.insert(sym("invalid"), sym("replace"), vm, globals)?;
+    let xml = ecopts.xml().map(|mode| match mode {
+        XmlMode::Attr => "attr",
+        _ => "text",
+    });
+    let mut map = RubyMap::default();
+    for (key, value) in [
+        (
+            "invalid",
+            (ecopts.flags & IO_INVALID_REPLACE != 0).then(|| sym("replace")),
+        ),
+        (
+            "undef",
+            (ecopts.flags & IO_UNDEF_REPLACE != 0).then(|| sym("replace")),
+        ),
+        ("replace", ecopts.replace),
+        ("fallback", ecopts.fallback),
+        ("xml", xml.map(sym)),
+        ("newline", newline.map(sym)),
+    ] {
+        if let Some(value) = value {
+            map.insert(sym(key), value, vm, globals)?;
+        }
     }
-    if flags & IO_UNDEF_REPLACE != 0 {
-        map.insert(sym("undef"), sym("replace"), vm, globals)?;
-    }
-    if let Some(r) = replace {
-        map.insert(sym("replace"), r, vm, globals)?;
-    }
-    Ok(Hashmap::new(Value::hash(map)))
+    Ok(Some(Hashmap::new(Value::hash(map))))
 }
 
 /// CRuby's `rb_write_error_str`: what the default `Warning.warn` (and a
@@ -2117,7 +2243,7 @@ fn printf(
         }
     };
     let out = vm.sprintf(globals, &fmt_inner, args)?;
-    let buf = out.as_rstring_inner().as_bytes().to_vec();
+    let buf = bytes_for_write(vm, globals, lfp.self_val(), out)?;
     let mut done = 0;
     blocking_io_region(vm, globals, lfp.self_val(), libc::POLLOUT, |_store| {
         lfp.self_val()
@@ -2138,6 +2264,7 @@ fn printf(
 fn flush(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let mut self_ = lfp.self_val();
     self_.as_io_inner_mut().flush(&globals.store)?;
+    self_.as_io_inner_mut().give_back_read_ahead();
 
     Ok(lfp.self_val())
 }
@@ -2592,6 +2719,18 @@ pub(super) fn ends_with_sep(buf: &[u8], sep: Option<&[u8]>, wide: Option<&WideLi
     }
 }
 
+/// Whether `buf`, a line as [`getline_with`] read it, is short of both
+/// its separator and its limit, which is to say the end of the stream
+/// cut it.
+fn short_line(
+    buf: &[u8],
+    sep: Option<&[u8]>,
+    limit: Option<usize>,
+    wide: Option<&WideLines>,
+) -> bool {
+    limit.is_none_or(|l| buf.len() < l) && !ends_with_sep(buf, sep, wide)
+}
+
 /// [`ends_with_sep`] for a line taken out of characters already
 /// converted (`sep` is in the internal encoding).
 fn pending_line_counts(line: &[u8], sep: Option<&[u8]>, limit: Option<usize>) -> bool {
@@ -2828,102 +2967,179 @@ fn gets_inner(
     let (ext, intl) = io_encodings(globals, self_);
     let complete_utf8 = matches!(ext, crate::value::Encoding::Utf8(_));
     let wide = line_split(globals, &mut sep, src, ext, intl)?;
+    let args = LineArgs {
+        sep: sep.as_deref(),
+        limit,
+        chomp,
+        ext,
+        intl,
+        complete_utf8,
+        wide: wide.as_ref(),
+    };
+    let Some((s, counts)) = read_line(vm, globals, self_, &args)? else {
+        vm.set_last_read_line(Value::nil());
+        return Ok(Value::nil());
+    };
+    if counts {
+        bump_lineno(globals, self_)?;
+    }
+    // `$_` is frame-local: set it on the calling Ruby scope's
+    // LEP (the builtin's own native frame is skipped).
+    vm.set_last_read_line(s);
+    Ok(s)
+}
+
+/// How a stream is read by lines.
+struct LineArgs<'a> {
+    /// The separator, `None` for the rest of the stream and empty for
+    /// paragraphs.
+    sep: Option<&'a [u8]>,
+    limit: Option<usize>,
+    chomp: bool,
+    ext: crate::value::Encoding,
+    intl: Option<crate::value::Encoding>,
+    complete_utf8: bool,
+    wide: Option<&'a WideLines>,
+}
+
+/// The next line of `io`, and whether it counts for `lineno` / `$.`;
+/// `None` at the end of the stream.
+#[inline]
+fn read_line(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    io: Value,
+    args: &LineArgs,
+) -> Result<Option<(Value, bool)>> {
+    let &LineArgs {
+        sep,
+        limit,
+        chomp,
+        ext,
+        intl,
+        complete_utf8,
+        wide,
+    } = args;
+    if let Some(sep) = sep
+        && sep.iter().all(|b| XML_ESCAPE_BYTES.contains(b))
+        && !sep.is_empty()
+        && reads_through_converter(io, ext, intl)
+        && io_ecopts(globals, io).xml().is_some()
+    {
+        return read_line_of_chars(vm, globals, io, sep, limit, chomp);
+    }
     if let Some(i) = intl
         && read_converts(ext, intl)
-        && self_.as_io_inner().char_pending_len() > 0
-        && let Some(s) = gets_pending_line(
-            vm,
-            globals,
-            self_,
-            sep.as_deref(),
-            limit,
-            chomp,
-            (ext, i),
-            complete_utf8,
-            wide.as_ref(),
-        )?
+        && io.as_io_inner().char_pending_len() > 0
+        && let Some(line) = read_pending_line(vm, globals, io, i, args)?
     {
-        return Ok(s);
+        return Ok(Some(line));
     }
-    let line = blocking_io_region(vm, globals, self_, libc::POLLIN, |store| {
+    let line = blocking_io_region(vm, globals, io, libc::POLLIN, |store| {
         getline_with(
-            self_,
-            sep.as_deref(),
+            io,
+            sep,
             limit,
             complete_utf8,
-            wide.as_ref(),
+            wide,
             conv_pair(ext, intl),
             store,
         )
     })?;
-    match line {
+    let at_end = line
+        .as_deref()
+        .is_none_or(|buf| short_line(buf, sep, limit, wide));
+    let mut ended = false;
+    let piece = match line {
         Some(mut buf) => {
-            let ended = limit.is_some() && ends_with_sep(&buf, sep.as_deref(), wide.as_ref());
+            ended = limit.is_some() && ends_with_sep(&buf, sep, wide);
             let tail = if chomp {
-                let converts = read_converts(ext, intl);
-                chomp_line_for(&mut buf, sep.as_deref(), limit, converts, wide.as_ref())
+                chomp_line_for(&mut buf, sep, limit, read_converts(ext, intl), wide)
             } else {
                 vec![]
             };
             // Converted before the line counts: a conversion error
             // leaves `lineno` / `$.` alone, as in CRuby.
-            let s = read_conv(globals, self_, buf, &tail, ext, intl)?;
-            if line_counts(ended, s.as_rstring_inner().len(), limit) {
-                bump_lineno(globals, self_)?;
-            }
-            // `$_` is frame-local: set it on the calling Ruby scope's
-            // LEP (the builtin's own native frame is skipped).
-            vm.set_last_read_line(s);
-            Ok(s)
+            Some(read_conv(vm, globals, io, buf, &tail, ext, intl)?)
         }
-        None => {
-            vm.set_last_read_line(Value::nil());
-            Ok(Value::nil())
-        }
-    }
+        None => None,
+    };
+    let line = xml_piece(globals, io, piece, (ext, intl), at_end, limit)?;
+    Ok(line.map(|s| (s, line_counts(ended, s.as_rstring_inner().len(), limit))))
 }
 
-/// [`gets_with_pending`] for `IO#gets`: the line chomped, tagged with
-/// the internal encoding, counted and set as `$_`. Kept out of line, so
-/// the common read path stays small.
+/// The bytes `xml:` escapes, and those it writes for them. A separator
+/// made of anything else is found in the text as it is read.
+const XML_ESCAPE_BYTES: &[u8] = b"&<>\"'#;0123456789ABCDEFxampltgquos";
+
+/// [`read_line`] on a stream opened with `xml:` by a separator the
+/// escapes can hold or hide: it is looked for in what they are
+/// converted to.
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn gets_pending_line(
+fn read_line_of_chars(
     vm: &mut Executor,
     globals: &mut Globals,
     io: Value,
-    sep: Option<&[u8]>,
+    sep: &[u8],
     limit: Option<usize>,
     chomp: bool,
-    (ext, intl): (crate::value::Encoding, crate::value::Encoding),
-    complete_utf8: bool,
-    wide: Option<&WideLines>,
-) -> Result<Option<Value>> {
+) -> Result<Option<(Value, bool)>> {
+    let mut enc = None;
+    let mut bytes = vec![];
+    while !bytes.ends_with(sep) && limit.is_none_or(|l| bytes.len() < l) {
+        let c = read_char(vm, globals, io)?;
+        if c.is_nil() {
+            break;
+        }
+        bytes.extend_from_slice(c.as_rstring_inner().as_bytes());
+        enc = Some(c.as_rstring_inner().encoding());
+    }
+    let Some(enc) = enc else {
+        return Ok(None);
+    };
+    let counts = pending_line_counts(&bytes, Some(sep), limit);
+    if chomp {
+        chomp_line(&mut bytes, Some(sep), limit);
+    }
+    let mut s = Value::string_from_vec(bytes);
+    s.as_rstring_inner_mut().set_encoding(enc);
+    Ok(Some((s, counts)))
+}
+
+/// [`read_line`] over the characters `ungetc` left converted
+/// ([`gets_with_pending`]): the line chomped and tagged with the internal
+/// encoding `intl`. Kept out of line, so the common read path stays
+/// small.
+#[cold]
+#[inline(never)]
+fn read_pending_line(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    io: Value,
+    intl: crate::value::Encoding,
+    args: &LineArgs,
+) -> Result<Option<(Value, bool)>> {
     let Some(mut line) = gets_with_pending(
         vm,
         globals,
         io,
-        sep,
-        limit,
-        (ext, intl),
-        complete_utf8,
-        wide,
+        args.sep,
+        args.limit,
+        (args.ext, intl),
+        args.complete_utf8,
+        args.wide,
     )?
     else {
         return Ok(None);
     };
-    let counts = pending_line_counts(&line, sep, limit);
-    if chomp {
-        chomp_line(&mut line, sep, limit);
+    let counts = pending_line_counts(&line, args.sep, args.limit);
+    if args.chomp {
+        chomp_line(&mut line, args.sep, args.limit);
     }
     let mut s = Value::string_from_vec(line);
     s.as_rstring_inner_mut().set_encoding(intl);
-    if counts {
-        bump_lineno(globals, io)?;
-    }
-    vm.set_last_read_line(s);
-    Ok(Some(s))
+    Ok(Some((s, counts)))
 }
 
 /// `IO#gets` on a stream converting to an internal encoding, with
@@ -2979,9 +3195,15 @@ fn gets_with_pending(
             return Err(err);
         }
     };
-    if let Some(raw) = raw {
-        let converted = read_conv(globals, io, raw, &[], ext, Some(intl))?;
-        pre.extend_from_slice(converted.as_rstring_inner().as_bytes());
+    let at_end = raw
+        .as_deref()
+        .is_none_or(|raw| short_line(raw, sep, more, wide));
+    let piece = match raw {
+        Some(raw) => Some(read_conv(vm, globals, io, raw, &[], ext, Some(intl))?),
+        None => None,
+    };
+    if let Some(piece) = xml_piece(globals, io, piece, (ext, Some(intl)), at_end, more)? {
+        pre.extend_from_slice(piece.as_rstring_inner().as_bytes());
     }
     Ok(Some(pre))
 }
@@ -3371,7 +3593,7 @@ fn read(
                 // Unsized read: the buffer takes the transcoded content
                 // and its encoding (like the no-buffer return value).
                 let (ext, intl) = io_encodings(globals, lfp.self_val());
-                let tagged = match read_conv_keeping(globals, lfp.self_val(), buf, &[], ext, intl) {
+                let tagged = match read_conv_keeping(vm, globals, lfp.self_val(), buf, &[], ext, intl) {
                     Ok(s) => s,
                     Err(e) => {
                         let (err, done) = *e;
@@ -3384,6 +3606,8 @@ fn read(
                         return Err(err);
                     }
                 };
+                let tagged = xml_piece(globals, lfp.self_val(), Some(tagged), (ext, intl), true, None)?
+                    .unwrap_or(tagged);
                 let tagged = prepend_pending(tagged, &pending);
                 out.replace_with_inner((*tagged.as_rstring_inner()).clone());
             }
@@ -3393,7 +3617,12 @@ fn read(
             if eof_nil {
                 return Ok(Value::nil());
             }
-            let s = tagged_read_string(globals, lfp.self_val(), buf, length.is_some())?;
+            let self_ = lfp.self_val();
+            let mut s = tagged_read_string(vm, globals, self_, buf, length.is_some())?;
+            if length.is_none() {
+                let encs = io_encodings(globals, self_);
+                s = xml_piece(globals, self_, Some(s), encs, true, None)?.unwrap_or(s);
+            }
             Ok(prepend_pending(s, &pending))
         }
     }
@@ -3565,8 +3794,22 @@ fn io_class_read_with(
         .and_then(|o| enc_obj_to_enum(globals, o))
         .filter(|_| !matches!(ext, E::Ascii8));
     let (out, final_enc) = match intl {
+        converts
+            if let to = converts.unwrap_or(ext)
+                && (to != ext || universal)
+                && let Some(mode) = ecopts.xml() =>
+        {
+            let mut out =
+                super::encoding::read_with_xml(vm, globals, &buf, (ext, to), mode, &ecopts)?;
+            if matches!(mode, XmlMode::Attr) {
+                let quote = super::encoding::xml_quote(&globals.store, to);
+                out.splice(0..0, quote.iter().copied());
+                out.extend_from_slice(&quote);
+            }
+            (out, to)
+        }
         Some(i) if i != ext => {
-            let topts = super::encoding::io_transcode_opts(&globals.store, ecopts.0, ecopts.1);
+            let topts = super::encoding::io_transcode_opts(&globals.store, &ecopts);
             match convert_read_bytes(globals, &buf, &[], ext, i, &topts) {
                 Ok(b) => (b, i),
                 Err(e) => return Err(e.0),
@@ -3691,41 +3934,33 @@ fn class_each_line(
     if universal {
         io_val.as_io_inner_mut().set_universal_newline(true);
     }
-    let (converts, wide, conv) = {
-        let (ext, intl) = resolve_encs(globals, ext_obj, int_obj);
-        match line_split(globals, &mut sep, sep_src, ext, intl) {
-            Ok(wide) => (read_converts(ext, intl), wide, conv_pair(ext, intl)),
-            Err(e) => {
-                let _ = io_val.as_io_inner_mut().close(&globals.store);
-                return Err(e);
-            }
+    let (ext, intl) = resolve_encs(globals, ext_obj, int_obj);
+    let wide = match line_split(globals, &mut sep, sep_src, ext, intl) {
+        Ok(wide) => wide,
+        Err(e) => {
+            let _ = io_val.as_io_inner_mut().close(&globals.store);
+            return Err(e);
         }
+    };
+    if read_converts(ext, intl) {
+        // The stream can hold characters it has converted already.
+        let int = int_obj.or_else(|| enc_default_internal_obj(globals));
+        io_val.as_io_inner_mut().set_int_enc(int);
+    }
+    let args = LineArgs {
+        sep: sep.as_deref(),
+        limit,
+        chomp,
+        ext,
+        intl,
+        complete_utf8,
+        wide: wide.as_ref(),
     };
     vm.with_temp_scope(|vm| {
         // Root the transient File IO across the per-line work below.
         vm.temp_push(io_val);
         let result = (|| {
-            while let Some(mut buf) =
-                blocking_io_region(vm, globals, io_val, libc::POLLIN, |store| {
-                    getline_with(
-                        io_val,
-                        sep.as_deref(),
-                        limit,
-                        complete_utf8,
-                        wide.as_ref(),
-                        conv,
-                        store,
-                    )
-                })?
-            {
-                let ended = limit.is_some() && ends_with_sep(&buf, sep.as_deref(), wide.as_ref());
-                let tail = if chomp {
-                    chomp_line_for(&mut buf, sep.as_deref(), limit, converts, wide.as_ref())
-                } else {
-                    vec![]
-                };
-                let line = tag_with_encs(globals, io_val, buf, &tail, ext_obj, int_obj)?;
-                let counts = line_counts(ended, line.as_rstring_inner().len(), limit);
+            while let Some((line, counts)) = read_line(vm, globals, io_val, &args)? {
                 on_line(vm, globals, line, counts)?;
             }
             Ok(())
@@ -3776,7 +4011,7 @@ fn class_getline_args(
     Option<usize>,
     bool,
     (String, Option<Value>, Option<Value>, Option<EncNames>),
-    (i64, Option<Value>),
+    IoEcopts,
     SepSrc,
 )> {
     let opts = arg3.and_then(|v| v.try_hash_ty());
@@ -4713,7 +4948,7 @@ fn ioctl_narg_len(cmd: u64) -> usize {
 /// IOError when the source is closed.
 #[monoruby_builtin]
 fn io_initialize_copy(
-    _vm: &mut Executor,
+    vm: &mut Executor,
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
@@ -4721,6 +4956,21 @@ fn io_initialize_copy(
 ) -> Result<Value> {
     let mut self_ = lfp.self_val();
     let fd = other.as_io_inner().fileno()?;
+    // `rb_io_flush`: what the original has buffered was written before
+    // anything the copy will write, and what it has read ahead is still
+    // to be read, by the copy too. (A stream that cannot seek keeps its
+    // read-ahead.)
+    //
+    // The copy shares the original's descriptor until it has its own;
+    // it lets go of it first, for the original to be the only owner.
+    *self_.as_io_inner_mut() = IoInner::closed(None);
+    let mut orig = other;
+    if orig.as_io_inner().is_writable() {
+        blocking_io_region(vm, globals, other, libc::POLLOUT, |store| {
+            orig.as_io_inner_mut().flush(store)
+        })?;
+    }
+    orig.as_io_inner_mut().give_back_read_ahead();
     // SAFETY: dup(2) of a validated fd.
     let newfd = unsafe { libc::dup(fd) };
     if newfd == -1 {
@@ -4835,6 +5085,7 @@ fn io_reopen_io(globals: &mut Globals, self_: Value, other: Value) -> Result<Val
     };
     // Flush both write sides before re-pointing the descriptor.
     if self_.as_io_inner().is_writable() {
+        self_.as_io_inner_mut().end_write_conversion();
         self_.as_io_inner_mut().flush(&globals.store)?;
     }
     if other.as_io_inner().is_writable() {
@@ -4919,7 +5170,7 @@ struct ReopenMode {
     /// ([`resolve_open_encodings`]).
     encs: (ExtSlot, Option<Value>),
     /// `invalid:` / `undef:` / `replace:` ([`set_io_ecopts`]).
-    ecopts: (i64, Option<Value>),
+    ecopts: IoEcopts,
 }
 
 /// `rb_io_extract_modeenc` as `IO#reopen`'s path form calls it: every
@@ -5145,6 +5396,7 @@ fn io_reopen_path(
     let file = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
     if was_open {
         if self_.as_io_inner().is_writable() {
+            self_.as_io_inner_mut().end_write_conversion();
             self_.as_io_inner_mut().flush(&globals.store)?;
         }
         let fd1 = self_.as_io_inner().fileno()?;
@@ -5256,7 +5508,6 @@ fn io_readlines(
     let self_ = lfp.self_val();
     let complete_utf8 = io_completes_utf8(globals, self_);
     let (ext, intl) = io_encodings(globals, self_);
-    let converts = read_converts(ext, intl);
     let wide = line_split(globals, &mut sep, src, ext, intl)?;
     // The lines go into an Array on the temp stack as they are read. Each
     // read can park the thread, letting another thread collect, or run
@@ -5264,54 +5515,18 @@ fn io_readlines(
     // `Vec` held.
     vm.with_temp_scope(|vm| {
         vm.temp_array_new(None);
-        // Lines out of the characters `ungetc` left converted come first.
-        while let Some(i) = intl
-            && converts
-            && self_.as_io_inner().char_pending_len() > 0
-            && let Some(mut line) = gets_with_pending(
-                vm,
-                globals,
-                self_,
-                sep.as_deref(),
-                limit,
-                (ext, i),
-                complete_utf8,
-                wide.as_ref(),
-            )?
-        {
-            let counts = pending_line_counts(&line, sep.as_deref(), limit);
-            if chomp {
-                chomp_line(&mut line, sep.as_deref(), limit);
-            }
-            let mut s = Value::string_from_vec(line);
-            s.as_rstring_inner_mut().set_encoding(i);
-            vm.temp_array_push(s);
-            if counts {
-                bump_lineno(globals, self_)?;
-            }
-        }
-        while let Some(mut buf) =
-            blocking_io_region(vm, globals, lfp.self_val(), libc::POLLIN, |store| {
-                getline_with(
-                    lfp.self_val(),
-                    sep.as_deref(),
-                    limit,
-                    complete_utf8,
-                    wide.as_ref(),
-                    conv_pair(ext, intl),
-                    store,
-                )
-            })?
-        {
-            let ended = limit.is_some() && ends_with_sep(&buf, sep.as_deref(), wide.as_ref());
-            let tail = if chomp {
-                chomp_line_for(&mut buf, sep.as_deref(), limit, converts, wide.as_ref())
-            } else {
-                vec![]
-            };
-            let line = read_conv(globals, self_, buf, &tail, ext, intl)?;
+        let args = LineArgs {
+            sep: sep.as_deref(),
+            limit,
+            chomp,
+            ext,
+            intl,
+            complete_utf8,
+            wide: wide.as_ref(),
+        };
+        while let Some((line, counts)) = read_line(vm, globals, self_, &args)? {
             vm.temp_array_push(line);
-            if line_counts(ended, line.as_rstring_inner().len(), limit) {
+            if counts {
                 bump_lineno(globals, self_)?;
             }
         }
@@ -5337,19 +5552,21 @@ fn io_binmode(
 ) -> Result<Value> {
     let self_ = lfp.self_val();
     ensure_io_open(self_)?;
-    ascii8bit_binmode(globals, self_);
+    ascii8bit_binmode(globals, self_)?;
     Ok(self_)
 }
 
 /// CRuby's `io_ascii8bit_binmode`: binary mode, external = ASCII-8BIT,
 /// internal = nil. `IO#binmode`, and `IO.copy_stream` on its
 /// destination.
-fn ascii8bit_binmode(globals: &mut Globals, mut io: Value) {
+fn ascii8bit_binmode(globals: &mut Globals, mut io: Value) -> Result<()> {
     let bin = enc_by_name(globals, "ASCII-8BIT")
         .map(ExtSlot::Fixed)
         .unwrap_or(ExtSlot::Nil);
     store_io_encodings(globals, io, bin, None);
     io.as_io_inner_mut().set_binmode();
+    // `encs.ecflags = 0; encs.ecopts = Qnil`.
+    set_io_ecopts(globals, io, IoEcopts::default())
 }
 
 ///
@@ -5712,7 +5929,12 @@ fn io_getc(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    let self_ = lfp.self_val();
+    read_char(vm, globals, lfp.self_val())
+}
+
+/// The next character of `self_`, `nil` at its end.
+fn read_char(vm: &mut Executor, globals: &mut Globals, self_: Value) -> Result<Value> {
+    let mut io = self_;
     let (ext, intl) = io_encodings(globals, self_);
     // A character `ungetc` left converted comes out as it was given.
     let pending = self_.as_io_inner().char_pending_len();
@@ -5722,7 +5944,6 @@ fn io_getc(
             Some(i) if read_converts(ext, intl) => i,
             _ => ext,
         };
-        let mut io = self_;
         let inner = io.as_io_inner_mut();
         let mut buf = inner.take_char_pending(None);
         let rest = buf.split_off(char_width_at(enc, &buf));
@@ -5731,25 +5952,26 @@ fn io_getc(
         s.as_rstring_inner_mut().set_encoding(enc);
         return Ok(s);
     }
-    let mut buf = blocking_io_region(vm, globals, lfp.self_val(), libc::POLLIN, |_store| {
-        read_one_char_enc(lfp.self_val().as_io_inner_mut(), ext)
+    let mut buf = blocking_io_region(vm, globals, self_, libc::POLLIN, |_store| {
+        read_one_char_enc(io.as_io_inner_mut(), ext)
     })?;
     if buf == b"\r" && self_.as_io_inner().universal_newline() {
         // The decorator holds the `"\r"` until the next byte says
         // whether it was a `"\r\n"`; either way it reads as `"\n"`.
         let next = blocking_io_region(vm, globals, self_, libc::POLLIN, |_store| {
-            lfp.self_val().as_io_inner_mut().read_buffered(Some(1))
+            io.as_io_inner_mut().read_buffered(Some(1))
         })?;
         if !next.is_empty() && next != b"\n" {
-            lfp.self_val().as_io_inner_mut().unget(&next)?;
+            io.as_io_inner_mut().unget(&next)?;
         }
         buf = b"\n".to_vec();
     }
-    if buf.is_empty() {
-        Ok(Value::nil())
+    let c = if buf.is_empty() {
+        None
     } else {
-        read_conv(globals, self_, buf, &[], ext, intl)
-    }
+        Some(read_conv(vm, globals, self_, buf, &[], ext, intl)?)
+    };
+    Ok(xml_piece(globals, self_, c, (ext, intl), false, Some(1))?.unwrap_or_default())
 }
 
 ///
@@ -6099,6 +6321,7 @@ fn io_syswrite(
         let s = vm.to_s(globals, arg0)?;
         s.into_bytes()
     };
+    io.give_back_read_ahead();
     let fd = io.fileno()?;
     let written = loop {
         // Signal handlers are installed without SA_RESTART; run the VM
@@ -6283,8 +6506,10 @@ fn io_pwrite(
     // CRuby's `rb_io_pwrite` leaves the write buffer alone: the
     // positional write goes straight to the fd, and buffered bytes land
     // at the stream's own offset when they are flushed.
-    lfp.self_val().as_io_inner().ensure_writable()?;
-    let fd = lfp.self_val().as_io_inner().fileno()?;
+    let mut self_ = lfp.self_val();
+    self_.as_io_inner().ensure_writable()?;
+    self_.as_io_inner_mut().give_back_read_ahead();
+    let fd = self_.as_io_inner().fileno()?;
     // SAFETY: fd is valid, bytes is a valid buffer of `bytes.len()`.
     let n = unsafe {
         libc::pwrite(
@@ -7190,7 +7415,7 @@ fn set_encoding(
     // String; a lone Encoding or nil drops `replace:` and ignores the
     // Hash. The `invalid:` / `undef:` choices already made stay either
     // way — CRuby only ever sets those bits.
-    let (prev, _) = io_ecopts(globals, self_);
+    let prev = io_ecopts(globals, self_).flags;
     let ecopts =
         super::encoding::io_read_ecopts(globals, prev, if takes_opts { opts } else { None })?;
     // A readable text-mode stream cannot decode a non-ASCII-compatible
@@ -7462,8 +7687,11 @@ fn detect_and_consume_bom(
     let binmode = io.as_io_inner().binmode();
     check_enc_binmode(globals, ExtSlot::Fixed(enc), int, enc, true, binmode)?;
     store_io_encodings(globals, io, ExtSlot::Fixed(enc), int);
-    let (flags, _) = io_ecopts(globals, io);
-    set_io_ecopts(globals, io, (flags, None))?;
+    let ecopts = IoEcopts {
+        flags: io_ecopts(globals, io).flags,
+        ..IoEcopts::default()
+    };
+    set_io_ecopts(globals, io, ecopts)?;
     Ok(Some(enc))
 }
 
@@ -7530,20 +7758,6 @@ pub(super) fn tag_with_encs_lossy(
     s
 }
 
-/// [`read_conv`] for the class-level readers, whose encodings come as
-/// optional objects (see [`resolve_encs`]).
-fn tag_with_encs(
-    globals: &mut Globals,
-    io: Value,
-    bytes: Vec<u8>,
-    tail: &[u8],
-    ext_obj: Option<Value>,
-    int_obj: Option<Value>,
-) -> Result<Value> {
-    let (ext, intl) = resolve_encs(globals, ext_obj, int_obj);
-    read_conv(globals, io, bytes, tail, ext, intl)
-}
-
 /// CRuby's read conversion (`readconv`) of what one read took off `io`:
 /// the bytes tagged with the external encoding, or — when an internal
 /// encoding is set and differs — transcoded to it with the stream's
@@ -7559,6 +7773,7 @@ fn tag_with_encs(
 /// converted with the rest when an error has to be located, and pushed
 /// back with it.
 pub(super) fn read_conv(
+    vm: &mut Executor,
     globals: &mut Globals,
     io: Value,
     bytes: Vec<u8>,
@@ -7566,13 +7781,14 @@ pub(super) fn read_conv(
     ext: crate::value::Encoding,
     intl: Option<crate::value::Encoding>,
 ) -> Result<Value> {
-    read_conv_keeping(globals, io, bytes, tail, ext, intl).map_err(|e| e.0)
+    read_conv_keeping(vm, globals, io, bytes, tail, ext, intl).map_err(|e| e.0)
 }
 
 /// [`read_conv`], handing back with an error what was converted ahead of
 /// it, tagged with the internal encoding: `IO#read` into a buffer leaves
 /// that in the buffer (CRuby converts straight into it).
 fn read_conv_keeping(
+    vm: &mut Executor,
     globals: &mut Globals,
     mut io: Value,
     bytes: Vec<u8>,
@@ -7580,15 +7796,21 @@ fn read_conv_keeping(
     ext: crate::value::Encoding,
     intl: Option<crate::value::Encoding>,
 ) -> std::result::Result<Value, Box<(MonorubyErr, Option<Value>)>> {
+    if reads_through_converter(io, ext, intl)
+        && let ecopts = io_ecopts(globals, io)
+        && let Some(mode) = ecopts.xml()
+    {
+        return read_conv_xml(vm, globals, io, bytes, tail, (ext, intl.unwrap_or(ext)), mode, ecopts);
+    }
     let (out, final_enc) = match intl {
         Some(i) if i != ext => {
             let owned;
-            let opts = match io_ecopts(globals, io) {
-                (0, None) => &crate::value::transcode::TranscodeOpts::DEFAULT,
-                (flags, replace) => {
-                    owned = super::encoding::io_transcode_opts(&globals.store, flags, replace);
-                    &owned
-                }
+            let ecopts = io_ecopts(globals, io);
+            let opts = if ecopts.is_default() {
+                &crate::value::transcode::TranscodeOpts::DEFAULT
+            } else {
+                owned = super::encoding::io_transcode_opts(&globals.store, &ecopts);
+                &owned
             };
             match convert_read_bytes(globals, &bytes, tail, ext, i, opts) {
                 Ok(b) => (b, i),
@@ -7610,6 +7832,152 @@ fn read_conv_keeping(
     let mut s = Value::string_from_vec(out);
     s.as_rstring_inner_mut().set_encoding(final_enc);
     Ok(s)
+}
+
+/// Whether what `io` reads goes through CRuby's read converter
+/// (`NEED_READCONV`): it changes the encoding, or the newlines. Only
+/// then are the stream's options looked at.
+fn reads_through_converter(
+    io: Value,
+    ext: crate::value::Encoding,
+    intl: Option<crate::value::Encoding>,
+) -> bool {
+    read_converts(ext, intl) || io.as_io_inner().universal_newline()
+}
+
+/// [`read_conv_keeping`] for a stream opened with `xml:`.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn read_conv_xml(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    mut io: Value,
+    bytes: Vec<u8>,
+    tail: &[u8],
+    (ext, intl): (crate::value::Encoding, crate::value::Encoding),
+    mode: XmlMode,
+    ecopts: IoEcopts,
+) -> std::result::Result<Value, Box<(MonorubyErr, Option<Value>)>> {
+    let tagged = |bytes: Vec<u8>| {
+        let mut s = Value::string_from_vec(bytes);
+        s.as_rstring_inner_mut().set_encoding(intl);
+        s
+    };
+    let err = match super::encoding::read_with_xml(vm, globals, &bytes, (ext, intl), mode, &ecopts)
+    {
+        Ok(out) => return Ok(tagged(out)),
+        Err(err) => err,
+    };
+    // Malformed bytes. A character without a cell in `intl` is no error
+    // here, so the search for the place must not stop at one.
+    let opts = crate::value::transcode::TranscodeOpts {
+        undef_replace: true,
+        ..super::encoding::io_transcode_opts(&globals.store, &ecopts)
+    };
+    let (_, rest, done) = *locate_read_error(
+        globals,
+        err.clone(),
+        &bytes,
+        tail,
+        ext,
+        intl,
+        &opts,
+    );
+    if !rest.is_empty()
+        && let Err(e) = io.as_io_inner_mut().unget(&rest)
+    {
+        return Err(Box::new((e, None)));
+    }
+    let done = if intl.is_ascii_compatible() {
+        super::encoding::xml_escape_bytes(&done, mode)
+    } else {
+        done
+    };
+    Err(Box::new((err, Some(tagged(done)))))
+}
+
+/// What one read of characters answers on a stream opened with `xml:`,
+/// from the piece `piece` it read and converted (`None` at the end of
+/// the stream): the quotes of `:attr` around everything the stream
+/// reads, the closing one with the piece that reaches the end
+/// (`at_end`), and no more than `limit` bytes, in whole characters, the
+/// escapes having made the piece longer than what was read for it. What
+/// is over is left for the next read. Any other stream's piece is
+/// answered as it is.
+///
+/// CRuby writes both quotes again for every read past the end; here
+/// they are read once.
+fn xml_piece(
+    globals: &mut Globals,
+    io: Value,
+    piece: Option<Value>,
+    (ext, intl): (crate::value::Encoding, Option<crate::value::Encoding>),
+    at_end: bool,
+    limit: Option<usize>,
+) -> Result<Option<Value>> {
+    if !reads_through_converter(io, ext, intl) {
+        return Ok(piece);
+    }
+    let ecopts = io_ecopts(globals, io);
+    match ecopts.xml() {
+        None => Ok(piece),
+        Some(mode) => xml_piece_of(
+            globals,
+            io,
+            piece,
+            intl.unwrap_or(ext),
+            at_end,
+            limit,
+            (mode, ecopts),
+        ),
+    }
+}
+
+/// [`xml_piece`] of a stream that has the option.
+#[cold]
+#[inline(never)]
+fn xml_piece_of(
+    globals: &mut Globals,
+    mut io: Value,
+    piece: Option<Value>,
+    enc: crate::value::Encoding,
+    at_end: bool,
+    limit: Option<usize>,
+    (mode, ecopts): (XmlMode, IoEcopts),
+) -> Result<Option<Value>> {
+    use super::encoding::{IO_XML_READ_CLOSED, IO_XML_READ_OPEN};
+    let mut bytes = match piece {
+        Some(s) => s.as_rstring_inner().as_bytes().to_vec(),
+        None => vec![],
+    };
+    if matches!(mode, XmlMode::Attr) {
+        let quote = super::encoding::xml_quote(&globals.store, enc);
+        let mut flags = ecopts.flags;
+        if flags & IO_XML_READ_OPEN == 0 {
+            bytes.splice(0..0, quote.iter().copied());
+            flags |= IO_XML_READ_OPEN;
+        }
+        if (at_end || piece.is_none()) && flags & IO_XML_READ_CLOSED == 0 {
+            bytes.extend_from_slice(&quote);
+            flags |= IO_XML_READ_CLOSED;
+        }
+        if flags != ecopts.flags {
+            set_io_ecopts(globals, io, IoEcopts { flags, ..ecopts })?;
+        }
+    }
+    if bytes.is_empty() && piece.is_none() {
+        return Ok(None);
+    }
+    if let Some(limit) = limit
+        && limit < bytes.len()
+    {
+        let rest = bytes.split_off(char_boundary_from(enc, &bytes, limit));
+        io.as_io_inner_mut().restore_char_pending(&rest);
+    }
+    let mut s = Value::string_from_vec(bytes);
+    s.as_rstring_inner_mut().set_encoding(enc);
+    Ok(Some(s))
 }
 
 /// [`read_conv`] for bytes no single stream can be rewound by (ARGF's
@@ -7696,6 +8064,7 @@ fn locate_read_error(
 /// is set (see [`read_conv`]). `sized` reads (an explicit byte count)
 /// return ASCII-8BIT, matching CRuby.
 fn tagged_read_string(
+    vm: &mut Executor,
     globals: &mut Globals,
     io: Value,
     bytes: Vec<u8>,
@@ -7708,7 +8077,7 @@ fn tagged_read_string(
         return Ok(s);
     }
     let (ext, intl) = io_encodings(globals, io);
-    read_conv(globals, io, bytes, &[], ext, intl)
+    read_conv(vm, globals, io, bytes, &[], ext, intl)
 }
 
 /// The stream's `(external, internal)` encodings, resolved once.
@@ -8424,7 +8793,7 @@ fn copy_stream_body(
         // mode before anything is written (`io_ascii8bit_binmode`). It
         // may allocate, so the endpoints opened above are rooted first.
         if let Some(v) = dst_val {
-            ascii8bit_binmode(globals, v);
+            ascii8bit_binmode(globals, v)?;
         }
 
         // Both ends are descriptors: CRuby's own copy loop on the fds.

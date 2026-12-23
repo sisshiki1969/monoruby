@@ -310,6 +310,11 @@ pub(crate) struct GenericSendWay {
 /// every compilation of that site and heap-leaked, so its address can be
 /// baked into the code on both arches.
 ///
+/// A site that calls a protected method has one per class of the caller's
+/// `self` instead, named in `caller`: whether such a call is allowed is
+/// decided by that class, and code is compiled for one class of `self`, so
+/// only frames of that class probe the table (#2886).
+///
 /// A megamorphic site's receivers mostly resolve to one method (`is_a?`,
 /// `nil?`, `respond_to?`: 96% of the misses of the one-entry cache this
 /// replaced, across ruby-bench), but the admission is per class, so a
@@ -328,15 +333,20 @@ pub(crate) struct GenericSendCache {
     /// it: written by the probe on a hit and by
     /// [`jit_generic_send_check`] on a miss, read by `GenericSend`.
     pub fid: u32,
-    _pad: [u32; 3],
+    /// The class of `self` in the frames that probe this table, or 0 for a
+    /// table that frames of every class share. Only the former may hold a
+    /// protected method.
+    caller: u32,
+    _pad: [u32; 2],
     pub ways: [GenericSendWay; GENERIC_SEND_WAYS],
 }
 
-impl Default for GenericSendCache {
-    fn default() -> Self {
+impl GenericSendCache {
+    pub(crate) fn new(caller: Option<ClassId>) -> Self {
         Self {
             fid: 0,
-            _pad: [0; 3],
+            caller: caller.map_or(0, |class| class.u32()),
+            _pad: [0; 2],
             ways: [GenericSendWay::default(); GENERIC_SEND_WAYS],
         }
     }
@@ -380,30 +390,42 @@ pub(crate) extern "C" fn jit_generic_send_check(
     cache: &mut GenericSendCache,
 ) -> u64 {
     let version = Globals::class_version();
-    // A protected method this caller has called before with this class of
-    // receiver: it has no entry in the table, which callers of every
-    // class share, and the site answers (`ProtectedTarget`).
-    if let Some(fid) = globals[callid].protected_target_for(
-        class_of(recv),
-        class_of(vm.cfp().lfp().self_val()),
-        version,
-    ) && !globals.store[fid].possibly_capture_without_block()
-    {
-        cache.fid = fid.get();
-        return fid.get() as u64;
-    }
+    let caller = class_of(vm.cfp().lfp().self_val());
+    // A protected method this class of caller may call on this class of
+    // receiver, if the site has resolved the pair (`ProtectedTarget`).
+    let protected = globals[callid].protected_target_for(class_of(recv), caller, version);
     // What the compiled probe keys the table with (`get_class`).
     let key = recv.class_for_ic();
-    let (tag, fid) = match generic_send_resolve(vm, globals, callid, recv, key, version) {
-        Some(fid) => (key.u32(), fid),
-        None => {
-            let res = find_method(vm, globals, callid, recv);
-            if res as u32 == 0 {
-                vm.discard_error();
-                return 0;
-            }
-            ((res >> 32) as u32, FuncId::new(res as u32))
+    // Such a target is entered in the table of this class of caller, and
+    // has no entry in one that callers of every class share: there it
+    // comes back here each time. (The class of `self` is compared rather
+    // than assumed: the object may have been given a singleton class since
+    // its frame was entered.)
+    let protected_tag = if cache.caller == caller.u32() {
+        key.u32()
+    } else {
+        0
+    };
+    let (tag, fid) = if let Some(fid) = protected {
+        (protected_tag, fid)
+    } else if let Some(fid) = generic_send_resolve(vm, globals, callid, recv, key, version) {
+        (key.u32(), fid)
+    } else {
+        let res = find_method(vm, globals, callid, recv);
+        if res as u32 == 0 {
+            vm.discard_error();
+            return 0;
         }
+        let fid = FuncId::new(res as u32);
+        let mut tag = (res >> 32) as u32;
+        // The answer depended on the frame: for a protected method it is
+        // the site's to repeat now.
+        if tag == 0
+            && globals[callid].protected_target_for(class_of(recv), caller, version) == Some(fid)
+        {
+            tag = protected_tag;
+        }
+        (tag, fid)
     };
     if globals.store[fid].possibly_capture_without_block() {
         return 0;
@@ -412,9 +434,9 @@ pub(crate) extern "C" fn jit_generic_send_check(
     // `find_method` tags a receiver apart from its probe key in three
     // cases. A heap Integer (`BIGNUM_CLASS`) resolves as every Integer
     // does, so it shares the `Integer` entry. `true` / `false` whose
-    // classes resolve the name differently (#713), and a `super` whose
-    // target depends on the frame (tag 0), have no entry: they come back
-    // here each time.
+    // classes resolve the name differently (#713), and a target that
+    // depends on the frame (tag 0: a `super`, a protected method in a
+    // shared table), have no entry: they come back here each time.
     if tag == key.u32() || tag == BIGNUM_CLASS.u32() {
         let way = &mut cache.ways[key.u32() as usize & (GENERIC_SEND_WAYS - 1)];
         *way = GenericSendWay {
@@ -462,8 +484,6 @@ fn generic_send_resolve(
     let fid = entry.func_id()?;
     // A private or protected target of a receiver-qualified call is
     // refused, or needs the caller's `self`: `find_method_in`'s business.
-    // (An allowed protected call gets no entry in this cache, which the
-    // units of every class of `self` share: `ProtectedTarget`.)
     if !is_func_call && entry.visibility() != Visibility::Public {
         return None;
     }

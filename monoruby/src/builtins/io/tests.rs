@@ -5576,3 +5576,244 @@ fn popen_duplex_writes_unconverted() {
             "##,
     );
 }
+
+/// A stream has one converter for all its writes (#2953): the escape
+/// sequence of an ISO-2022-JP text stays open from one write to the next,
+/// the BOM of UTF-16 is written once, CP50220 waits for the voicing mark
+/// behind a half-width kana, and closing writes what is left.
+#[test]
+fn writes_are_one_conversion() {
+    run_test_once(
+        r##"
+            require "tempfile"
+            a, i, ka, dakuten = "\u3042", "\u3044", "\uff76", "\uff9e"
+            Tempfile.create("x") do |tmp|
+              path = tmp.path
+              w = ->(mode, **kw, &b) {
+                log = []
+                File.open(path, mode, **kw) { |f| b.(f, log) } rescue log << $!.class << $!.message
+                [File.binread(path), log]
+              }
+              %w[ISO-2022-JP CP50220 CP50221 UTF-16 UTF-32 UTF-16LE Shift_JIS UTF-7].map { |e|
+                [
+                  w.("w:#{e}") { |f, log| log << f.write(a) << f.write(i); f << a; f.print("x", i); f.puts(a); f.putc(i); f.printf("%s", a) },
+                  w.("w:#{e}") { |f, log| f.write(a); f.write(""); f.flush; log << File.binread(path) << f.pos; f.write(i) },
+                  w.("w:#{e}") { |f, _| f.write(a, "b", i) },
+                  w.("w:#{e}") { |f, _| f.write("ab"); f.write("c") },
+                  w.("w:#{e}") { |f, _| f.write(ka); f.write(dakuten); f.write(ka); f.write("a"); f.write(ka) },
+                  w.("w:#{e}") { |f, log| f.write(a); (f.write("b\u{1f600}") rescue log << $!.class); f.write(i) },
+                ]
+              } << [
+                w.("w:ISO-2022-JP", undef: :replace) { |f, _| f.write(a); f.write("\u00e9#{a}"); f.write(i) },
+                w.("w:ISO-2022-JP", crlf_newline: true) { |f, _| f.puts(a); f.puts(i) },
+                w.("w") { |f, _| f.set_encoding("ISO-2022-JP"); f.write(a); f.write(i) },
+                w.("w+:ISO-2022-JP:UTF-8") { |f, log| f.write(a); f.write(i); f.rewind; log << f.read },
+                begin; File.write(path, a + i, encoding: "ISO-2022-JP"); File.binread(path); end,
+                begin; r, wr = IO.pipe; wr.set_encoding("ISO-2022-JP"); wr.write(a); wr.write(i); wr.close; r.read.b; end,
+                begin
+                  IO.popen(["cat", "-v"], "w", out: path) { |io| io.set_encoding("ISO-2022-JP"); io.write(a); io.write(i) }
+                  File.binread(path)
+                end,
+              ]
+            end
+            "##,
+    );
+}
+
+/// `xml:` and `fallback:` given to a stream convert what it writes
+/// (#2965). `xml: :attr` quotes the whole output, not each write.
+#[test]
+fn write_xml_and_fallback() {
+    run_test_once(
+        r##"
+            require "tempfile"
+            a = "\u3042"
+            Tempfile.create("x") do |tmp|
+              path = tmp.path
+              w = ->(mode, **kw, &b) {
+                log = []
+                begin
+                  File.open(path, mode, **kw) { |f| b.(f, log) }
+                rescue => e
+                  log << e.class << e.message
+                end
+                [File.binread(path).unpack1("H*"), log]
+              }
+              %i[text attr].map { |x|
+                %w[w w:UTF-8 w:US-ASCII w:ISO-2022-JP w:UTF-16LE wb].map { |m|
+                  [
+                    w.(m, xml: x) { |f, log| log << f.write("<a>&\"'"); f.write(a); f.write("\u{1f600}<") },
+                    w.(m, xml: x) { |f, _| f.puts("<"); f.print(a) },
+                    w.(m, xml: x) { |f, _| },
+                    w.(m, xml: x) { |f, _| f.write("") },
+                    w.(m, xml: x, crlf_newline: true) { |f, _| f.write("<\n") },
+                    # (CRuby loses the opening quote of a UTF-16LE text here.)
+                    m == "w:UTF-16LE" || w.(m, xml: x) { |f, log| (f.write("<\xFF") rescue log << $!.class << $!.message); f.write("b") },
+                    w.(m, xml: x, invalid: :replace) { |f, _| f.write("<\xFF") },
+                    w.(m, xml: x, undef: :replace, replace: "?") { |f, _| f.write("<\u3042") },
+                  ]
+                }
+              } << [
+                { a => "x" }, ->(c) { "<#{c.encoding}>" }, "x".method(:+), { a => 1 }, {}, nil,
+              ].map { |fb|
+                [
+                  w.("w:US-ASCII", fallback: fb) { |f, _| f.write("a"); f.write(a); f.write("b") },
+                  w.("w", external_encoding: "ISO-8859-1", fallback: fb, crlf_newline: true) { |f, _| f.puts(a) },
+                ]
+              } << [
+                w.("w") { |f, _| f.set_encoding("US-ASCII", fallback: { a => "x" }); f.write(a) },
+                w.("w") { |f, log| f.set_encoding("US-ASCII", xml: :text); f.write(a); f.set_encoding("US-ASCII"); f.write("<"); (f.write(a) rescue log << $!.class) },
+                w.("w:UTF-8", xml: :attr) { |f, log| f.write("a"); f.flush; log << File.binread(path).size << f.pos << f.write("<") },
+                begin; File.write(path, "a<#{a}", encoding: "US-ASCII", xml: :attr); File.binread(path); end,
+                w.("wt") { |f, _| f.write("<a".encode("UTF-16LE")) },
+                w.("w", crlf_newline: true) { |f, _| f.write("a\n".encode("UTF-16LE")) },
+              ]
+            end
+            "##,
+    );
+}
+
+/// The standard output ends its conversion when the process exits.
+#[test]
+fn stdout_conversion_ends_at_exit() {
+    run_test_once(
+        r##"
+            1.times.map {
+              r, w = IO.pipe
+              pid = fork {
+                $stdout.reopen(w)
+                r.close
+                $stdout.set_encoding("ISO-2022-JP")
+                print "\u3042"
+                $stdout.write "\u3044"
+              }
+              w.close
+              s = r.read.b
+              Process.wait(pid)
+              s
+            }
+            "##,
+    );
+}
+
+/// `xml:` on a stream that is read converts what the read converter lets
+/// through (#2965).
+#[test]
+fn read_xml() {
+    run_test_once(
+        r##"
+            require "tempfile"
+            Tempfile.create("x") do |tmp|
+              path = tmp.path
+              File.binwrite(path, "a<b\n\"\xE3\x81\x82&\r\nlast>")
+              err = ->(&b) { b.call rescue [$!.class, $!.message] }
+              %i[text attr].map { |x|
+                [["r:UTF-8:EUC-JP", {}], ["r:UTF-8:US-ASCII", {}], ["r:UTF-8", {}], ["r", { universal_newline: true }], ["r:UTF-8:UTF-16LE", {}], ["rb", {}]].map { |m, o|
+                  open = ->(&b) { err.() { File.open(path, m, xml: x, **o, &b) } }
+                  [
+                    open.() { |f| s = f.read; [s.encoding.name, s.b] },
+                    open.() { |f| f.gets.b },
+                    open.() { |f| [f.getc.b, f.getc.b, f.getc.b, f.pos] },
+                    open.() { |f| [f.read(3), f.pos] },
+                    open.() { |f| [f.readchar.b, f.gets("&").b, f.getc.b] },
+                    open.() { |f| [f.gets(";", chomp: true).b, f.gets("t;").b, f.gets("<")&.b] },
+                    err.() { File.read(path, mode: m, xml: x, **o).b },
+                  ]
+                }
+              }
+            end
+            "##,
+    );
+}
+
+/// A file that nobody closed keeps what was written to it (#2977).
+#[test]
+fn unclosed_file_is_flushed_when_collected() {
+    run_test_once(
+        r##"
+            require "tmpdir"
+            Dir.mktmpdir do |dir|
+              make = ->(i) { File.open("#{dir}/#{i}", "w:ISO-2022-JP").write("a\u3042"); nil }
+              20.times { |i| make.(i) }
+              fill = ->(n) { n == 0 ? nil : [fill.(n - 1)] }
+              fill.(50)
+              GC.start
+              100.times { "x" * 100 }
+              GC.start
+              20.times.count { |i| File.binread("#{dir}/#{i}") == "a\e$B$\"\e(B".b } >= 15
+            end
+            "##,
+    );
+}
+
+/// `IO#dup` continues where the original is: what it has written goes
+/// first and what it has read ahead is still to be read (#2979).
+#[test]
+fn dup_of_a_buffered_stream() {
+    run_test_once(
+        r##"
+            require "tempfile"
+            Tempfile.create("x") do |tmp|
+              path = tmp.path
+              t = ->(mode, &b) { File.binwrite(path, "ab\ncd\nef\n"); r = File.open(path, mode, &b); [r, File.binread(path)] }
+              [
+                t.("r") { |f| f.gets; g = f.dup; [g.pos, g.gets, f.pos, f.gets, g.gets, g.close] },
+                t.("r") { |f| f.gets; f.ungetc("Z"); g = f.clone; [g.gets, g.close, f.gets] },
+                t.("r") { |f| f.getbyte; f.ungetbyte(65); g = f.dup; [g.read, g.close, f.read] },
+                t.("w") { |f| f.write("a"); g = f.dup; g.write("b"); g.close; f.write("c") },
+                t.("r+") { |f| f.gets; g = f.dup; g.write("X"); g.close; f.write("Y") },
+                t.("a+") { |f| f.write("X"); g = f.clone; [g.pos, g.close, f.pos] },
+              ]
+            end
+            "##,
+    );
+}
+
+/// A write behind a read goes where the program has read to, not behind
+/// what the stream has read ahead (#2980).
+#[test]
+fn write_behind_a_read() {
+    run_test_once(
+        r##"
+            require "tempfile"
+            Tempfile.create("x") do |tmp|
+              path = tmp.path
+              t = ->(mode = "r+", &b) { File.binwrite(path, "ab\ncd\nef\n"); r = File.open(path, mode, &b); [r, File.binread(path)] }
+              [
+                t.() { |f| f.gets; f.write("X"); f.pos },
+                t.() { |f| f.gets; f << "X"; f.gets },
+                t.() { |f| f.gets; f.print("X"); f.puts("Y") },
+                t.() { |f| f.gets; f.putc("X") },
+                t.() { |f| f.gets; f.printf("X") },
+                t.() { |f| f.getc; f.write_nonblock("X") },
+                t.() { |f| f.getc; f.syswrite("X") },
+                t.() { |f| f.getc; f.ungetc("Q"); f.write("X"); f.pos },
+                t.() { |f| f.getbyte; f.ungetbyte(65); f.ungetbyte(66); f.write("X"); f.pos },
+                t.() { |f| f.read(2); f.write("X"); f.read },
+                t.() { |f| f.gets; f.sync = true; f.write("X") },
+                t.() { |f| f.eof?; f.write("X") },
+                t.() { |f| f.gets; f.write(""); f.pos },
+                t.("a+") { |f| f.gets; f.write("X"); f.pos },
+                t.() { |f| f.gets; f.truncate(4); f.write("X") },
+                t.() { |f| f.write("12345"); f.truncate(3) },
+                t.() { |f| f.gets; f.flush; f.sysseek(0, 1) },
+                t.() { |f| f.gets; f.pwrite("X", 1); f.pos },
+                t.() { |f| f.write("12345"); f.flock(File::LOCK_UN); File.binread(path) },
+                t.() { |f| f.gets; f.flock(File::LOCK_SH); f.sysseek(0, 1) },
+                t.() { |f| f.each_line { |l| f.write("Z") if l == "ab\n" }; nil },
+              ]
+            end
+            "##,
+    );
+    // A socket cannot seek: what it has read ahead stays.
+    run_test_once(
+        r##"
+            require "socket"
+            a, b = UNIXSocket.pair
+            b.write("l1\nl2\nl3\n")
+            r = [a.gets, a.write("X\n"), a.gets, b.gets]
+            b.close
+            r << a.read
+            "##,
+    );
+}
