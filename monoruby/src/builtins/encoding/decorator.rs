@@ -55,12 +55,8 @@ impl Decorators {
         // :replace` and `undef: :replace`: the stream reports each
         // error and the loop writes the converter's replacement,
         // whichever branch of the stream the pair runs through
-        // (#2941). Between two ISO-2022-JP encodings the stream keeps
-        // doing it itself: the loop has one designation to carry from
-        // run to run, and there it would need the reader's and the
-        // writer's.
-        let replaces = (conv.flags().invalid_replace() || conv.flags().undef_replace())
-            && !(jis_wrapper(conv.src()).is_some() && jis_wrapper(dst).is_some());
+        // (#2941).
+        let replaces = conv.flags().invalid_replace() || conv.flags().undef_replace();
         let answers = conv.flags().undef_hex_charref() || replaces;
         if flags == 0 && !answers {
             return None;
@@ -416,10 +412,6 @@ pub(super) fn decorated_stream(
     // or a long text with many replacements would be decoded to its end
     // for each of them.
     const SHORTEST_RUN: usize = if cfg!(test) { 4 } else { 16 };
-    // Two ISO-2022-JP encodings have to be given it all: a run hands on
-    // one designation, and the next would need the reader's and the
-    // writer's.
-    let two_designations = jis_wrapper(src).is_some() && jis_wrapper(dst).is_some();
     let mut run = usize::MAX;
     let mut out: Vec<u8> = vec![];
     let mut src = src;
@@ -550,14 +542,14 @@ pub(super) fn decorated_stream(
         let stateful = jis_wrapper(dst).and_then(|w| {
             (w.write)(
                 &insertion.replace_bytes(w.inner, store),
-                strict.iso_state,
+                strict.iso_state.write,
                 false,
             )
             .ok()
         });
         let insertion = match stateful {
             Some((bytes, state)) => {
-                strict.iso_state = state;
+                strict.iso_state.write = state;
                 bytes
             }
             None => insertion.replace_bytes(dst, store),
@@ -591,9 +583,7 @@ pub(super) fn decorated_stream(
             meta.hold_src = held;
             return (result, pos, out, meta);
         }
-        if !two_designations {
-            run = SHORTEST_RUN.max(2 * next.saturating_sub(pos));
-        }
+        run = SHORTEST_RUN.max(2 * next.saturating_sub(pos));
         pos = next;
     }
 }
