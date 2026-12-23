@@ -382,6 +382,7 @@ mod syntax_suggest;
 mod system_exit_status;
 mod tally_into_iterated_hash;
 mod tally_single_probe;
+mod test_unit;
 mod thread_wake_pipe;
 mod time_interval;
 mod time_timezone;
