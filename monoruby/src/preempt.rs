@@ -29,7 +29,7 @@
 //! (`IDLE` / `RUNNING` / `STOP_REQUESTED`), and both sides decide
 //! through it alone. The timer leaves only by
 //! `compare_exchange(STOP_REQUESTED, IDLE)`, so its "I am exiting" is
-//! one atomic step; [`on_thread_count`] wants a timer by
+//! one atomic step; [`ensure_timer`] wants a timer by
 //! `swap(RUNNING)` and spawns one exactly when the previous state was
 //! `IDLE`. A stop request that races with a new thread is therefore
 //! either withdrawn before the timer looks (the timer finds `RUNNING`
@@ -160,39 +160,55 @@ fn timer_should_exit(shared: &Shared) -> bool {
         .is_ok()
 }
 
+/// Have a timer running, or fail with the reason the kernel gave.
+///
+/// `Thread.new` asks for it *before* it starts the thread: at the
+/// process's thread limit the timer may be the one that no longer fits,
+/// and then the call can still raise ThreadError with nothing started
+/// (#2968). Two threads without a timer would be no way out: one that
+/// waits for the other in a busy loop would never let it run.
+pub(crate) fn ensure_timer() -> std::io::Result<()> {
+    if no_preempt() || stress() {
+        return Ok(());
+    }
+    STATE.with(|st| {
+        let mut st = st.borrow_mut();
+        // `RUNNING` or `STOP_REQUESTED`: the timer is still there and
+        // now keeps going. `IDLE`: it is gone, or has committed to
+        // leaving, so start a new one.
+        if st.shared.run.swap(RUNNING, Ordering::AcqRel) == IDLE {
+            // The old timer, if any, did its last step in
+            // `timer_should_exit` and only returns from here on, so
+            // its handle is dropped rather than joined.
+            drop(st.timer.take());
+            let shared = st.shared.clone();
+            // Like the Ruby thread, the timer must start in a forked
+            // child even if it inherited std's stack handler lock.
+            match native_thread::spawn(STACK_SIZE, move || timer_loop(shared)) {
+                Ok(timer) => st.timer = Some(timer),
+                Err(err) => {
+                    st.shared.run.store(IDLE, Ordering::Release);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
 /// The live (non-dead) thread count changed. The timer runs exactly
 /// while a timeslice switch could be useful (>= 2 live threads), so a
 /// single-threaded program pays nothing: no timer, no nudges, no extra
 /// poll hits.
 pub(crate) fn on_thread_count(live: usize) {
-    if no_preempt() || stress() {
-        return;
+    if live >= 2 {
+        // `Thread.new` has started it already ([`ensure_timer`]), so
+        // this only withdraws a stop request. Should it be gone after
+        // all and not start, the next change of the count tries again.
+        let _ = ensure_timer();
+    } else if !no_preempt() && !stress() {
+        STATE.with(|st| request_stop(&st.borrow().shared));
     }
-    STATE.with(|st| {
-        let mut st = st.borrow_mut();
-        if live >= 2 {
-            // `RUNNING` or `STOP_REQUESTED`: the timer is still there and
-            // now keeps going. `IDLE`: it is gone, or has committed to
-            // leaving, so start a new one.
-            if st.shared.run.swap(RUNNING, Ordering::AcqRel) == IDLE {
-                // The old timer, if any, did its last step in
-                // `timer_should_exit` and only returns from here on, so
-                // its handle is dropped rather than joined.
-                drop(st.timer.take());
-                let shared = st.shared.clone();
-                // Like the Ruby thread, the timer must start in a forked
-                // child even if it inherited std's stack handler lock.
-                let timer = native_thread::spawn(STACK_SIZE, move || timer_loop(shared))
-                    .unwrap_or_else(|err| {
-                        st.shared.run.store(IDLE, Ordering::Release);
-                        panic!("failed to start preemption timer: {err}");
-                    });
-                st.timer = Some(timer);
-            }
-        } else {
-            request_stop(&st.shared);
-        }
-    });
 }
 
 fn timer_loop(shared: Arc<Shared>) {
