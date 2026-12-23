@@ -259,9 +259,12 @@ JIT が `LoadIVarInline` / `StoreIVarHeap` をガード無しで出せるのは�
 
 単相前提でコンパイルしたサイトに 2 つ目のクラスが来ると、クラスガードが
 外れる。ここは素の deopt ではなく `SideExit::RecompileDeoptimize` で、
-ミスカウンタが尽きた時に**多相形（クラス集合ガードまたは PIC）へ
-一度だけ**作り直す（`RecompileReason::BecamePolymorphic`）。作り直した
-サイトにはレシーバクラスガードが無いので再発しない（単調・一回限り）。
+ミスカウンタが尽きた時に**多相形（クラス集合ガードまたは PIC）へ**
+作り直す（`RecompileReason::BecamePolymorphic`）。PIC は PMC に空きがある
+あいだ、最終アームのミスで再び作り直してアームを増やす。PMC は増える一方で
+4 クラスで埋まり、そこから先は generic send が捌くので、作り直しは有限回で
+止まる（単調）。加えてコンパイル単位ごとに 4 回の上限がある
+（[`polymorphic_call.md`](polymorphic_call.md) §4）。
 
 対になるのが**メガモルフィックゲート**: クラスガードチェーンを全部外した
 レシーバはインタプリタで実行され、スタブのウォームアップサンプラが 2 回
