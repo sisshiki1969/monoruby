@@ -154,6 +154,42 @@ fn marshal_writes_the_offset_as_a_rational() {
         "#,
         DESC,
     );
+    // What else a dump may hold as `:offset`: a Float is the Rational it
+    // is, a Rational may be a whole number, and nil, a String and a day
+    // or more are ignored (the time is then in UTC).
+    run_test_with_prelude(
+        r#"
+        head = "\x04\bIu:\tTime\r,\xC1\x1A\x80\x00\x00\x00\x00\a:\voffset".b
+        tail = ":\tzone0".b
+        ["0", "\"\x06+", "f\b1.5", "f\x061", Marshal.dump(-90000)[2..], Marshal.dump(86400)[2..],
+         Marshal.dump(86399)[2..], "U:\rRational[\ai\ai\x06", Marshal.dump(Rational(-7, 2))[2..],
+         Marshal.dump(Rational(86400, 1))[2..]].map { |off| desc(Marshal.load(head + off.b + tail)) }
+        "#,
+        DESC,
+    );
+}
+
+#[test]
+fn a_fraction_wider_than_machine_integers() {
+    // The second of the clock and the instant are worked out in machine
+    // integers when the fractions fit them, and in big ones here.
+    run_test_with_prelude(
+        r#"
+        big = Rational(1, 10**30)
+        [
+          desc(Time.at(big, in: Rational(1, 2))),
+          desc(Time.at(1 - big, in: Rational(1, 2))),
+          desc(Time.at(Rational(1, 2) - big, in: Rational(1, 2))),
+          desc(Time.at(0, in: Rational(1, 2)) + (Rational(1, 2) - big)),
+          desc(Time.at(0, in: Rational(1, 2)) + Rational(1, 2) - big + big),
+          desc(Time.new(2000, 1, 1, 0, 0, big, Rational(1, 2))),
+          desc(Time.new(2000, 1, 1, 0, 0, Rational(3, 4) + big, Rational(-1, 2))),
+          Time.at(big, in: Rational(1, 3)).xmlschema(32),
+          Time.at(1 - big, in: Rational(1, 3)).xmlschema(32),
+        ]
+        "#,
+        DESC,
+    );
 }
 
 #[test]

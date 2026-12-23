@@ -952,34 +952,36 @@ pub(crate) fn time_add_nanos(mut time: Value, ns: i64) {
 /// recorded (seconds east of UTC: an Integer, or a Rational for a
 /// fractional one). The payload fixes the *instant*, and this only
 /// changes the zone it is read in — moving the wall clock, not the
-/// moment. Anything else in `:offset` is ignored, as CRuby ignores it.
+/// moment. A Float is read as the Rational it is; anything else in
+/// `:offset`, and an offset of a day or more, is ignored as CRuby
+/// ignores it, which leaves the time in UTC.
 ///
 /// The fraction of a second the dump carries is restored after this, so
 /// the caller ends with [`time_marshal_settle`].
 pub(crate) fn time_reinterpret_offset(mut time: Value, offset: Value) {
     let (secs, exact) = if let Some(secs) = offset.try_fixnum() {
-        (secs, None)
-    } else if let Some(r) = offset.try_rational()
-        && let Some(e) = r
-            .num()
-            .to_i64()
-            .zip(r.den().to_i64())
-            .and_then(|(num, den)| ExactOffset::new(num, den))
-    {
-        (e.shown() as i64, Some(e))
+        (secs as f64, None)
+    } else if let Some(r) = offset.try_rational() {
+        let parts = r.num().to_i64().zip(r.den().to_i64());
+        (
+            r.to_f().round(),
+            parts.and_then(|(num, den)| ExactOffset::new(num, den)),
+        )
+    } else if let Some(f) = offset.try_float() {
+        (f.round(), exact_from_f64(f))
     } else {
         return;
     };
-    let (instant, cycles) = time.as_time().instant();
-    let fixed = i32::try_from(secs)
-        .ok()
-        .and_then(FixedOffset::east_opt)
-        .unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
     // A dump records the offset, not the zone it came from, so the
     // rebuilt time is at a plain offset — CRuby's loaded time answers
     // `#dst?` false however its `:zone` string reads.
-    *time.as_time_mut() =
-        TimeInner::Local(instant.with_timezone(&fixed), Zone::Fixed { exact }, cycles);
+    if secs.abs() < 86_400.0
+        && let Some(fixed) = FixedOffset::east_opt(secs as i32)
+    {
+        let (instant, cycles) = time.as_time().instant();
+        *time.as_time_mut() =
+            TimeInner::Local(instant.with_timezone(&fixed), Zone::Fixed { exact }, cycles);
+    }
 }
 
 /// Marshal support: the last step of loading a time, once its offset
@@ -1566,10 +1568,8 @@ fn settle_exact_offset(globals: &Globals, time: Value) {
 #[cold]
 fn hold_at_wall_offset(globals: &Globals, mut time: Value, e: ExactOffset) {
     // Within a day by `ExactOffset::new`.
-    let Some(wall) = FixedOffset::east_opt(e.wall_offset(globals, time)) else {
-        return;
-    };
-    if let TimeInner::Local(dt, ..) = time.as_time_mut()
+    if let Some(wall) = FixedOffset::east_opt(e.wall_offset(globals, time))
+        && let TimeInner::Local(dt, ..) = time.as_time_mut()
         && *dt.offset() != wall
     {
         *dt = dt.with_timezone(&wall);
@@ -1633,16 +1633,13 @@ fn instant_from_wall(
         }
     };
     // The clock still reads `wall`: held at an offset of `-whole`, which
-    // is `wall_offset` of the fraction just worked out.
-    let held = whole
-        .and_then(|whole| FixedOffset::east_opt(-whole))
-        .and_then(|fixed| {
-            fixed
-                .from_local_datetime(&wall.with_nanosecond(nsec)?)
-                .single()
-        })
-        .ok_or_else(|| MonorubyErr::argumenterr("argument out of range"))?;
-    if let TimeInner::Local(dt, ..) = time.as_time_mut() {
+    // is `wall_offset` of the fraction just worked out (so within a day,
+    // by `ExactOffset::new`).
+    if let Some(fixed) = whole.and_then(|whole| FixedOffset::east_opt(-whole))
+        && let Some(local) = wall.with_nanosecond(nsec)
+        && let Some(held) = fixed.from_local_datetime(&local).single()
+        && let TimeInner::Local(dt, ..) = time.as_time_mut()
+    {
         *dt = held;
     }
     Ok(())
@@ -5026,25 +5023,6 @@ fn hash(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
     (num / &g).hash(&mut hasher);
     (den / &g).hash(&mut hasher);
     Ok(Value::from_hash_digest(hasher.finish()))
-}
-
-impl std::fmt::Display for TimeInner {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        // The year goes through `year_digits` for the same reason
-        // `%Y` does: chrono spells a five-digit one `+10000`.
-        let year = year_digits(self.year());
-        match self {
-            TimeInner::Local(t, ..) => {
-                write!(
-                    f,
-                    "{year}-{} {}",
-                    t.format("%m-%d %H:%M:%S"),
-                    offset_hhmm(self.shown_offset(), false)
-                )
-            }
-            TimeInner::Utc(t, ..) => write!(f, "{year}-{}", t.format("%m-%d %H:%M:%S UTC")),
-        }
-    }
 }
 
 impl TimeInner {
