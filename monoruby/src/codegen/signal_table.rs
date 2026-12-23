@@ -12,7 +12,7 @@
 //! default core-dump path is the right response, not a Ruby `rescue`.
 
 use crate::{MonorubyErr, Value};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Process-global bitmap of pending Unix signals — bit `n` corresponds
 /// to signal `n + 1` (SIGINT = 2 ⇒ bit 1). Written by [`signal_handler`],
@@ -44,6 +44,153 @@ pub(crate) extern "C" fn signal_handler(signo: i32) {
         PENDING_SIGNALS.fetch_or(1 << (signo - 1) as u32, Ordering::Relaxed);
     }
     crate::poll_flag::set_signal_from_handler();
+    // After the bit, so that whoever the byte wakes finds it.
+    wake_from_handler();
+}
+
+/// The pipe through which a signal ends a wait of the main thread: the
+/// handler writes a byte to it, and every wait main parks in polls its
+/// read end ([`wake_fd`], `scheduler::native::park`).
+///
+/// `EINTR` alone cannot do this. A wait is "look at the pending bitmap,
+/// then block in the kernel", and a signal that arrives between the two
+/// has had its handler run by the time the syscall starts: nothing
+/// interrupts the syscall, and the wait lasts until whatever else ends it
+/// (#2816: a forked child inside `sleep 5` slept through `SIGTERM` and
+/// exited 0). A byte in a pipe is still there when the poll starts,
+/// however late. It also reaches main when the kernel ran the handler on
+/// another kernel thread, where no syscall of main's is interrupted at
+/// all.
+///
+/// Both descriptors in one word, `read << 32 | write`, so that the
+/// handler reads a consistent pair with one load; [`NO_WAKE_PIPE`] until
+/// the first wait asks for it. Process-global like the bitmap, and never
+/// closed while the process lives (the handler may be about to write to
+/// it); the child of a `fork` replaces it ([`reset_wake_pipe_in_child`]).
+static WAKE_PIPE: AtomicU64 = AtomicU64::new(NO_WAKE_PIPE);
+
+const NO_WAKE_PIPE: u64 = u64::MAX;
+
+fn wake_pipe_fds(word: u64) -> (i32, i32) {
+    ((word >> 32) as u32 as i32, word as u32 as i32)
+}
+
+/// A pipe with both ends non-blocking (the handler must never stall on a
+/// full pipe, and a drain must stop at an empty one) and close-on-exec,
+/// packed as [`WAKE_PIPE`] holds it. `None` when the process is out of
+/// descriptors: waits then fall back on `EINTR` alone.
+fn new_wake_pipe() -> Option<u64> {
+    let mut fds = [0i32; 2];
+    // SAFETY: plain pipe(2) into a two-element array; the flags are set
+    // on our own freshly created descriptors.
+    unsafe {
+        if libc::pipe(fds.as_mut_ptr()) != 0 {
+            return None;
+        }
+        for fd in fds {
+            libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK);
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+    }
+    Some(((fds[0] as u32 as u64) << 32) | fds[1] as u32 as u64)
+}
+
+fn close_wake_pipe(word: u64) {
+    let (read, write) = wake_pipe_fds(word);
+    // SAFETY: closing the two ends of a pipe this module created and no
+    // longer publishes.
+    unsafe {
+        libc::close(read);
+        libc::close(write);
+    }
+}
+
+/// The descriptor a wait of the main thread adds to its poll set: it is
+/// readable from the moment a signal's handler has run until
+/// [`drain_wake`]. Created by the first call.
+///
+/// The order that loses no signal: [`drain_wake`], *then* look at the
+/// pending bitmap, then poll. A signal before the look is found by it; a
+/// signal after it leaves a byte the poll returns on.
+pub(crate) fn wake_fd() -> Option<i32> {
+    let word = WAKE_PIPE.load(Ordering::Acquire);
+    if word != NO_WAKE_PIPE {
+        return Some(wake_pipe_fds(word).0);
+    }
+    let new = new_wake_pipe()?;
+    // No lock (a lock would be one more thing a forked child can inherit
+    // held): the loser of a race between two interpreters of one process
+    // closes its own pipe.
+    match WAKE_PIPE.compare_exchange(NO_WAKE_PIPE, new, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => Some(wake_pipe_fds(new).0),
+        Err(current) => {
+            close_wake_pipe(new);
+            Some(wake_pipe_fds(current).0)
+        }
+    }
+}
+
+/// Empty the wake pipe. A byte that arrives during or after the drain
+/// stays for the next poll, which is what it is for.
+pub(crate) fn drain_wake() {
+    let word = WAKE_PIPE.load(Ordering::Acquire);
+    if word == NO_WAKE_PIPE {
+        return;
+    }
+    let (read, _) = wake_pipe_fds(word);
+    let mut buf = [0u8; 64];
+    // SAFETY: reading our own non-blocking pipe read end into a local.
+    while unsafe { libc::read(read, buf.as_mut_ptr() as _, buf.len()) } > 0 {}
+}
+
+/// In the child of a `fork`: the pipe is shared with the parent (fork
+/// copies the descriptor table), so a signal to either process would wake
+/// both and a drain in one would swallow the other's byte. A fresh one;
+/// the bitmap, which the child's first wait looks at before it polls,
+/// covers a signal that was handled before the replacement.
+pub(crate) fn reset_wake_pipe_in_child() {
+    let old = WAKE_PIPE.load(Ordering::Acquire);
+    if old == NO_WAKE_PIPE {
+        return;
+    }
+    WAKE_PIPE.store(new_wake_pipe().unwrap_or(NO_WAKE_PIPE), Ordering::Release);
+    // The child has one thread, and its handler runs on it: none is
+    // between its load of the old word and its write.
+    close_wake_pipe(old);
+}
+
+/// This thread's `errno`.
+fn errno_location() -> *mut libc::c_int {
+    // SAFETY: both return the calling thread's errno slot.
+    unsafe {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        return libc::__errno_location();
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        return libc::__error();
+    }
+}
+
+/// The handler's half of the wake pipe: one byte, if there is a pipe.
+/// Async-signal-safe (`write(2)` on a non-blocking descriptor; a full
+/// pipe already says what the byte would), and `errno` is left as the
+/// interrupted code had it — the handler may have cut in between a
+/// failing syscall and the code that reads its `errno`.
+fn wake_from_handler() {
+    let word = WAKE_PIPE.load(Ordering::Acquire);
+    if word == NO_WAKE_PIPE {
+        return;
+    }
+    let (_, write) = wake_pipe_fds(word);
+    let byte = 1u8;
+    let errno = errno_location();
+    // SAFETY: `errno` is this thread's slot; the write is one byte from
+    // a live local to a descriptor that stays open for the life of the
+    // process.
+    unsafe {
+        let saved = *errno;
+        libc::write(write, &byte as *const u8 as _, 1);
+        *errno = saved;
+    }
 }
 
 /// Atomically drain the pending-signal bitmap.

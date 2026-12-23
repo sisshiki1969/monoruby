@@ -178,8 +178,10 @@ Ruby 側(thread.rb、`class Thread`):
 - `Process::Waiter`(`Process.detach` 用。native `Thread.new` はブロック必須なので
   `allocate` ベースで生成)
 
-`Kernel#sleep` は他に生存スレッドがいるときだけ park(GVL を手放す)になる
-(無引数 sleep は `#wakeup` まで park)。単独スレッド時は従来の nanosleep ループ。
+`Kernel#sleep` は単独スレッドでも park(GVL を手放す)で待つ
+(無引数 sleep は `#wakeup` まで park。単独スレッドならシグナルの例外が来るまで)。
+以前の単独スレッド用 nanosleep ループは、保留シグナルの確認と nanosleep の間に
+届いたシグナルを逃していた(#2816、`doc/signal.md` §7.1)。
 
 ## 5. 同期プリミティブ(純 Ruby)+ プリエンプション下での正しさ
 
@@ -574,12 +576,20 @@ Ruby `Thread` 1 つにカーネルスレッド 1 つを割り当てる。
 park(cur, state, fds, deadline, deadly): // GVL を持って呼ぶ
   state / park_indefinite / resume_exec を記録; main なら main_exec を publish
   deadly で fds も deadline も無い park なら deadlock 検査(12.4)
+  main でシグナル保留なら poll せず EINTR 扱い
   release(GVL)
-  poll([wake_fd] + fds, timeout)
+  poll([wake_fd] + (main なら signal の wake fd) + fds, deadline)
   acquire(GVL)                          // ここから書き手は居ない
+  signal の wake パイプが読めたら drain
   wake パイプを drain; woken = (state が Runnable に変えられていた)
-  EINTR なら execute_gc(main の trap ハンドラ配送)
+  EINTR か、main でシグナル保留なら execute_gc(main の trap ハンドラ配送)
 ```
+
+main の poll はシグナルハンドラが書く wake パイプも見る(`doc/signal.md` §7.1)。
+「保留を見る → poll に入る」の間に届いたシグナルは `EINTR` を起こさないので、
+パイプの byte が poll を終わらせる。`Kernel#sleep` / `IO.select` / `IO#wait*` は
+単独スレッドでもこの park で待つ。deadline は Linux では `ppoll`(ナノ秒精度)、
+他では `poll` + 1 ms 未満の端数だけ `nanosleep`(`poll_until`)。
 
 書き手(`wakeup` / `interrupt` / `finalize_common` / deadline)は必ず GVL を
 持っているので、park 側が GVL を取り直した時点でパイプに新しい byte は来ない。

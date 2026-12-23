@@ -1388,7 +1388,13 @@ and the options blob are per prism version.
    the kernel delivers them to main's kernel thread, whose park or
    GVL-less region returns `EINTR`, and a non-main holder that sees the
    pending signal at its poll point hands the GVL over at once
-   (§12.8). `Thread.ignore_deadlock` switches the deadlock detector off.
+   (§12.8). `EINTR` does not come for a signal that arrives between a
+   wait's look at the pending bitmap and its syscall, so the handler
+   also writes a byte to a wake pipe that main's park polls
+   (`signal_table::wake_fd`, `doc/signal.md` §7.1); `sleep`,
+   `IO.select` and `IO#wait*` wait in that park on a lone thread too.
+   A wait added for the main thread goes through the park, not a
+   `nanosleep` / `poll` of its own. `Thread.ignore_deadlock` switches the deadlock detector off.
    JIT code is written only under the GVL; an acquire by
    another thread than the last holder serializes the instruction stream
    (`Gvl::on_acquired`'s `cpuid`, skipped on a same-thread reacquire,

@@ -311,6 +311,7 @@ mod self_ivar_base;
 mod set;
 mod set_subclass_compat_exception_messages;
 mod setivar_wb;
+mod signal_at_exit;
 mod signal_handling;
 mod signal_trap;
 mod singleton_class_facts;
