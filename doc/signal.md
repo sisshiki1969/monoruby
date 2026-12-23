@@ -69,11 +69,13 @@ pub(crate) extern "C" fn signal_handler(signo: i32) {
         PENDING_SIGNALS.fetch_or(1 << (signo - 1) as u32, Ordering::Relaxed);
     }
     crate::poll_flag::set_signal_from_handler(); // SIGNAL レーンを fetch_or
+    wake_from_handler();                         // wake パイプに 1 byte(§7.1)
 }
 ```
 
-**async-signal-safe な理由**: 本体は lock-free な relaxed アトミック演算 2 つだけ。
-ロックなし・確保なし・TLS なし・libc 呼び出しなし。poll ワードのアドレスは
+**async-signal-safe な理由**: 本体は lock-free な relaxed アトミック演算 2 つと、
+non-blocking な fd への `write(2)` 1 回(`errno` は保存して戻す)だけ。
+ロックなし・確保なし・TLS なし。poll ワードのアドレスは
 `poll_flag.rs` のプロセスグローバルなレジストリ(`AtomicUsize`、最後に登録した
 `Codegen` が勝つ — `sigaction` のプロセスワイド性と対応)から取得する。
 
@@ -237,10 +239,46 @@ pub(crate) extern "C" fn signal_handler(signo: i32) {
 
 ### その他の EINTR→poll 経路(いずれも `SA_RESTART` なし)
 
-`Process.waitpid`、`Kernel#sleep`(nanosleep 前に保留シグナルを drain)、`IO#write`/flush、
-スレッドの park(`scheduler/native.rs` の `park` / fd 待ち)、`native_pool`(素の EINTR は再試行)。
+`Process.waitpid`、`IO#write`/flush、`native_pool`(素の EINTR は再試行)。
 **自分宛の `Process.kill`** は、単一スレッドではシグナルが `kill(2)` 復帰前に配送されビットが
 既に立っているので、`kill` 呼び出し内で `execute_gc` を**インライン**で回して配送する(CRuby 同様)。
+
+### 7.1 wake パイプ — EINTR が来ない隙間(#2816)
+
+「保留ビットマップを見る → カーネルで待つ」という待ちは、`EINTR` だけでは守れない。
+**見た後・syscall に入る前**に届いたシグナルは、syscall が始まる時点でハンドラが
+走り終えているので何も中断せず、待ちは他の理由で終わるまで続く。fork した子が
+`sleep 5` の中で `SIGTERM` を逃して 5 秒後に status 0 で終わる、というのがこれだった
+(隙間を 2 ms に広げると 300 回中 173 回)。カーネルが別のカーネルスレッドでハンドラを
+走らせた場合も、main の syscall は中断されない。
+
+そこでハンドラは **wake パイプ**(`signal_table::WAKE_PIPE`、プロセスグローバル、両端
+non-blocking + close-on-exec、最初の待ちで作る)に 1 byte 書き、main スレッドの park
+(`scheduler/native.rs` の `park`)は自分の wake パイプ・待つ fd と一緒にその読み端も
+`poll` する。パイプの byte は poll が始まる時点でも残っているので、どれだけ早く
+書かれていても poll は即座に返る。
+
+- **失わない順序**: 「`drain_wake` → ビットマップを見る → poll」。見る前のシグナルは
+  ビットマップで、見た後のシグナルは byte で拾う。park は poll の後で drain し、
+  保留があれば `EINTR` のときと同じ経路(待ちの中で `execute_gc`)に入る。
+  通常の poll 地点で変換されたシグナルの byte は残るが、次の park が 1 回空振りする
+  だけ(呼び出し側は条件を見直してもう一度 park する)。
+- **待ちはすべて park**: `Kernel#sleep`、`IO.select`、`IO#wait*`、would-block の
+  fd 待ちは、他スレッドの有無にかかわらず park を通る(以前は単独スレッドのとき
+  自前の `nanosleep` / `select(2)` / `poll(2)` で待っており、それぞれ同じ隙間があった)。
+  park のタイムアウトは Linux では `ppoll`(ナノ秒)、他では `poll`(ミリ秒)+
+  最後の 1 ms 未満だけ `nanosleep`。
+- **fork**: 子は親とパイプを共有してしまうので、作り直す
+  (`reset_wake_pipe_in_child`、スレッドの wake パイプと同じ場所)。
+- **残っている隙間**: fd の poll を経ない待ち — 単独スレッドでの `read(2)` / `write(2)`
+  そのもの(`blocking_io_region` の `f()`)、`waitpid`、`flock`、FIFO の `open`、
+  `getaddrinfo`、拡張の blocking 呼び出し(`without_gvl`)— は今も `EINTR` 頼みで、
+  同じ隙間に落ちたシグナルは syscall が自分で戻るまで変換されない。
+- **終了時の変換**: main スレッドの終わり(スクリプト本体・`fork { }` のブロックが
+  正常に終わった時点)で保留シグナルが残っていれば、終了シーケンスの前に poll 地点を
+  1 回通す(`Globals::deliver_signals_at_exit`。CRuby の `rb_ec_cleanup` 冒頭の
+  `RUBY_VM_CHECK_INTS` に相当)。poll 地点のない native メソッドの中で届いたシグナルが、
+  status 0 の終了に化けない。
 
 ---
 

@@ -466,7 +466,7 @@ that slot is never written while the object is elided — `V` slots are not
 written — so it is excluded from the overwrite check. An endpoint that is
 a local (`a..b` with locals, the common shape) is not pinned; the object is
 materialized before any survivable instruction that writes the local
-(`written_slot`).
+(`written_slots`).
 
 Materialization is `CreateRange` (`runtime::create_range`: `Value::range`
 with no compare) in the body, in an argument fill, and at a side exit

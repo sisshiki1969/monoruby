@@ -516,7 +516,10 @@ fn to_s(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
                 .outer_lfp()
                 .is_none_or(|outer| globals.refined_symbol_proc_set(outer).is_none())
         {
-            s.push_str(&format!("(&:{})", sym));
+            // The symbol as `#inspect` has it (`"(&%+"PRIsVALUE")"`):
+            // `:"a b".to_proc` is `(&:"a b")`.
+            let sym = crate::value::inspect_symbol(sym, globals.store.inspect_escape());
+            s.push_str(&format!("(&{})", sym));
         }
     } else if func_id == METHOD_TO_PROC_BODY_FUNCID {
         // A `Method#to_proc` proc has no block of its own to locate

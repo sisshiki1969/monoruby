@@ -49,6 +49,32 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(cid, "members", members, 0);
     globals.define_builtin_func(cid, "deconstruct", deconstruct, 0);
     super::struct_class::define_to_h_and_deconstruct_keys(globals, cid);
+    let init_copy_fid = globals.define_builtin(
+        cid,
+        builtin_sig("initialize_copy", INITIALIZE_COPY_SIG).private(),
+    );
+    globals.store.set_data_initialize_copy(init_copy_fid);
+}
+
+///
+/// ### Data#initialize_copy
+///
+/// - initialize_copy(orig) -> self
+///
+/// Struct's, and the copy is frozen: `dup`, and `clone(freeze: false)`
+/// too, answer a frozen Data.
+#[monoruby_builtin]
+fn initialize_copy(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    orig: Value,
+) -> Result<Value> {
+    let mut self_val = lfp.self_val();
+    super::struct_class::struct_init_copy(globals, self_val, orig)?;
+    self_val.set_frozen();
+    Ok(self_val)
 }
 
 /// Whether `class_id` is a `Data` subclass — i.e. its instances are the

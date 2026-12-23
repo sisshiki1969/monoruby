@@ -572,6 +572,65 @@ fn prof_thread_label(thread: &Thread) -> String {
     }
 }
 
+/// `poll(2)` on `pfds` until `deadline` (forever without one). The
+/// timeout of `poll` counts whole milliseconds, which is too coarse for
+/// `sleep 0.0001`: truncated, the wait would return at once and the
+/// caller spin for the rest; rounded up, it would sleep ten times too
+/// long. Linux has `ppoll` and its nanoseconds. Elsewhere the last
+/// fraction of a millisecond is a `nanosleep` after a look at the
+/// descriptors — a wake-up during it waits for it to end, which is
+/// under a millisecond away.
+fn poll_until(pfds: &mut [libc::pollfd], deadline: Option<Instant>) -> libc::c_int {
+    let Some(deadline) = deadline else {
+        // SAFETY: `pfds` is a valid array of pollfd for the duration of
+        // the call.
+        return unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, -1) };
+    };
+    let left = deadline.saturating_duration_since(Instant::now());
+    let left_ts = libc::timespec {
+        tv_sec: left.as_secs().min(libc::time_t::MAX as u64) as libc::time_t,
+        tv_nsec: left.subsec_nanos() as libc::c_long,
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: as above; a valid timespec, and no signal mask to swap.
+    return unsafe {
+        libc::ppoll(
+            pfds.as_mut_ptr(),
+            pfds.len() as _,
+            &left_ts,
+            std::ptr::null(),
+        )
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let ms = left.as_millis().min(i32::MAX as u128) as i32;
+        // SAFETY: as above.
+        let ret = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, ms) };
+        if ret != 0 || ms != 0 || left.is_zero() {
+            return ret;
+        }
+        // Nothing ready and less than a millisecond to go.
+        // SAFETY: plain nanosleep on a valid timespec; `EINTR` is the
+        // caller's, as from the poll.
+        unsafe { libc::nanosleep(&left_ts, std::ptr::null_mut()) }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run by a parking main thread between its look at the pending
+    /// signals and its poll: the window a signal used to be lost in.
+    /// A test sends the signal from here.
+    pub(crate) static BEFORE_POLL: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn before_poll_hook(is_main: bool) {
+    if is_main && let Some(hook) = BEFORE_POLL.with(|h| h.get()) {
+        hook();
+    }
+}
+
 /// Park the current thread `cur` — which holds the GVL — until it is
 /// woken, one of `fds` is ready, or `deadline` passes. Returns whether a
 /// waker moved it out of `state` (as opposed to a timeout or a signal);
@@ -609,7 +668,22 @@ fn park(
         inner.resume_exec = None;
         return Err(err);
     }
+    // Main converts the signals, so main's poll also watches the pipe
+    // their handler writes to (`signal_table::wake_fd`). An `EINTR` only
+    // comes from a signal that arrives *during* the poll: one that
+    // arrives after the look at the bitmap below and before the syscall
+    // has had its handler run already, and one the kernel handled on
+    // another kernel thread interrupts nothing of main's. Either would
+    // leave main in the poll until something else ended it — `sleep 5`
+    // slept on through a `SIGTERM` (#2816). The byte in the pipe ends
+    // the poll however early it was written.
+    let signal_fd = if is_main {
+        crate::codegen::signal_table::wake_fd()
+    } else {
+        None
+    };
     let mut pfds: Vec<libc::pollfd> = std::iter::once((wake_fd, libc::POLLIN))
+        .chain(signal_fd.map(|fd| (fd, libc::POLLIN)))
         .chain(fds.iter().copied())
         .map(|(fd, events)| libc::pollfd {
             fd,
@@ -617,27 +691,20 @@ fn park(
             revents: 0,
         })
         .collect();
-    let timeout_ms: i32 = match deadline {
-        Some(dl) => dl
-            .saturating_duration_since(Instant::now())
-            .as_millis()
-            .min(i32::MAX as u128) as i32,
-        None => -1,
-    };
     // Main with a signal already pending does not park on it: the signal
-    // reached main's kernel thread while it was not parked (inside a
-    // GVL-less region whose callee retried the `EINTR`, as an extension
-    // waiting for its unblock function does), so no `EINTR` is coming to
-    // end this poll, and a trap handler another thread waits on would
+    // reached main while it was not parked, so nothing is coming to end
+    // this poll (its byte in the wake pipe may have been drained by an
+    // earlier park), and a trap handler another thread waits on would
     // never run. Take the `EINTR` path below at once.
     let err = if is_main && crate::codegen::signal_table::has_pending_signals() {
         Some(std::io::Error::from_raw_os_error(libc::EINTR))
     } else {
         release();
+        #[cfg(test)]
+        before_poll_hook(is_main);
         #[cfg(feature = "prof")]
         let wait = crate::prof::wait_begin();
-        // SAFETY: pfds is a valid array of pollfd for the duration of the call.
-        let ret = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, timeout_ms) };
+        let ret = poll_until(&mut pfds, deadline);
         let err = (ret < 0).then(std::io::Error::last_os_error);
         #[cfg(feature = "prof")]
         crate::prof::wait_end(
@@ -649,7 +716,21 @@ fn park(
             },
         );
         acquire(cur);
-        err
+        // A signal's byte ended the poll: it has done its work. Drained
+        // *before* the bitmap is looked at below — a signal from here
+        // on leaves a byte for the next poll.
+        if signal_fd.is_some() && pfds[1].revents != 0 {
+            crate::codegen::signal_table::drain_wake();
+        }
+        // The poll ended on something other than `EINTR`, with a signal
+        // for main to convert: the wake pipe, or a timeout or a ready
+        // descriptor that the signal raced. It is delivered from here,
+        // inside the wait, as after an `EINTR`.
+        if err.is_none() && is_main && crate::codegen::signal_table::has_pending_signals() {
+            Some(std::io::Error::from_raw_os_error(libc::EINTR))
+        } else {
+            err
+        }
     };
     // Under the GVL again: no waker can write to the pipe now, so a
     // drain leaves it empty for the next park.
@@ -1071,6 +1152,8 @@ pub(super) fn fork_child_reset_threads(cur: Option<Thread>) {
         // A new process, so a new kernel thread id.
         inner.native_tid = Some(super::current_kernel_tid());
     }
+    // So is the pipe a signal wakes main through.
+    crate::codegen::signal_table::reset_wake_pipe_in_child();
     // The GVL itself was reset through the guard `crate::fork::prepare`
     // took (`GvlForkGuard::reset_child`), before this runs.
     // A non-main thread that forked is now the main thread, and must
@@ -1081,6 +1164,136 @@ pub(super) fn fork_child_reset_threads(cur: Option<Thread>) {
             let mut set: libc::sigset_t = std::mem::zeroed();
             libc::sigfillset(&mut set);
             libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::run_test_no_result_check;
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    /// The process the test runs in: the hook fires in its forked child.
+    static PARENT: AtomicI32 = AtomicI32::new(0);
+
+    /// [`BEFORE_POLL`] in the forked child: `SIGTERM` to itself, once.
+    /// The child has one kernel thread that takes the signal, so the
+    /// handler has run by the time `kill` returns — after the park's look
+    /// at the pending signals, before its poll.
+    fn term_self_in_the_child() {
+        // SAFETY: getpid and a signal to ourselves.
+        unsafe {
+            if libc::getpid() != PARENT.load(Ordering::Relaxed) {
+                BEFORE_POLL.with(|h| h.set(None));
+                libc::kill(libc::getpid(), libc::SIGTERM);
+            }
+        }
+    }
+
+    /// Run `child` as the block of a forked child whose first park of
+    /// the main thread is hit by a `SIGTERM` in the window, and answer
+    /// what the parent's `$?` says: the signal that killed the child,
+    /// or its exit status + 1000.
+    fn child_signalled_in_the_window(child: &str) -> i64 {
+        // SAFETY: getpid has no preconditions.
+        PARENT.store(unsafe { libc::getpid() }, Ordering::Relaxed);
+        BEFORE_POLL.with(|h| h.set(Some(term_self_in_the_child)));
+        let started = Instant::now();
+        let res = run_test_no_result_check(&format!(
+            r#"
+            pid = fork do
+              {child}
+            end
+            Process.wait(pid)
+            $?.signaled? ? $?.termsig : $?.exitstatus + 1000
+            "#
+        ));
+        BEFORE_POLL.with(|h| h.set(None));
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the wait went on after the signal: {:?}",
+            started.elapsed()
+        );
+        res.try_fixnum().expect("an Integer")
+    }
+
+    /// #2816: a signal that arrives between a wait's look at the pending
+    /// signals and its poll ends the wait. Its handler has run by the
+    /// time the syscall starts, so no `EINTR` comes; the byte the
+    /// handler left in the wake pipe does. Each of these used to wait out
+    /// its 30 seconds and exit 0.
+    #[test]
+    fn a_signal_just_before_the_poll_ends_the_wait() {
+        for child in [
+            "sleep 30",
+            "sleep",
+            "sleep 30.0",
+            "IO.select(nil, nil, nil, 30)",
+            "r, w = IO.pipe; IO.select([r], nil, nil, 30)",
+            "r, w = IO.pipe; r.wait_readable(30)",
+            "r, w = IO.pipe; r.wait(30)",
+            // An fd left non-blocking: the read's would-block parks.
+            "r, w = IO.pipe; r.read_nonblock(1, exception: false); r.read(1)",
+            // Main parked in a join, another thread alive.
+            "Thread.new { sleep 30 }.join",
+            "m = Mutex.new; m.synchronize { m.sleep(30) }",
+            "q = Queue.new; Thread.new { sleep 30 }; q.pop(timeout: 30)",
+        ] {
+            assert_eq!(
+                child_signalled_in_the_window(child),
+                libc::SIGTERM as i64,
+                "{child}"
+            );
+        }
+    }
+
+    /// A trap handler for that signal runs inside the wait, which then
+    /// goes on for the rest of its time.
+    #[test]
+    fn a_trapped_signal_just_before_the_poll_runs_its_handler_in_the_wait() {
+        let status = child_signalled_in_the_window(
+            r#"
+            at = nil
+            t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            trap("TERM") { at = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 }
+            slept = sleep 1
+            exit!(at && at < 0.5 && slept >= 1 ? 7 : 8)
+            "#,
+        );
+        assert_eq!(status, 1007);
+    }
+
+    /// `poll_until` waits out a sub-millisecond deadline (it used to be
+    /// truncated to a zero timeout, and the caller spun) and comes back
+    /// at once on a ready descriptor, whatever the deadline.
+    #[test]
+    fn poll_until_counts_less_than_a_millisecond() {
+        let parker = Parker::new();
+        let mut pfds = [libc::pollfd {
+            fd: parker.fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        for wait in [Duration::from_micros(300), Duration::from_micros(2500)] {
+            let started = Instant::now();
+            let deadline = started + wait;
+            while Instant::now() < deadline {
+                assert_eq!(poll_until(&mut pfds, Some(deadline)), 0);
+            }
+            assert!(started.elapsed() >= wait);
+        }
+        assert_eq!(poll_until(&mut pfds, Some(Instant::now())), 0);
+        parker.unpark();
+        for deadline in [
+            None,
+            Some(Instant::now()),
+            Some(Instant::now() + Duration::from_micros(300)),
+            Some(Instant::now() + Duration::from_secs(30)),
+        ] {
+            let started = Instant::now();
+            assert_eq!(poll_until(&mut pfds, deadline), 1);
+            assert!(started.elapsed() < Duration::from_secs(10));
         }
     }
 }

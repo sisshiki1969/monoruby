@@ -8684,6 +8684,160 @@ fn tr_with_an_empty_replacement_refuses_a_broken_receiver() {
 }
 
 #[test]
+fn empty_receiver_reads_each_set_in_its_own_encoding() {
+    // #2803: against an empty receiver no set is incompatible; each is
+    // still parsed, in its own encoding.
+    run_test_once(
+        r##"
+        res = []
+        sets = ["aあ", "あ", "^あ", "あ-ん", "あ".encode("EUC-JP"), "\xE9".b,
+                "a".encode("UTF-16LE"), "あ".encode("UTF-16LE"), "", "a"]
+        %w[UTF-8 US-ASCII ASCII-8BIT EUC-JP Shift_JIS ISO-8859-1 UTF-16LE UTF-32BE].each do |e|
+          recv = "".dup.force_encoding(e)
+          sets.each do |set|
+            r = %i[squeeze squeeze! count strip lstrip rstrip strip!].map do |m|
+              x = recv.dup.send(m, set)
+              x.is_a?(String) ? [x.encoding.name, x.bytesize, x.class.name] : x
+            end
+            res << r
+          end
+          res << recv.count("あ", "あ".encode("EUC-JP")) << recv.squeeze("a", "あ").encoding.name
+        end
+        # a bad set is still an error, read as its own encoding has it
+        bad = ["z-a", "z-a".encode("UTF-16LE"), "\xA4".dup.force_encoding("EUC-JP"), "\xFF"]
+        ["", "".b, "".encode("EUC-JP"), "".encode("UTF-16LE")].each do |recv|
+          bad.each do |set|
+            %i[squeeze squeeze! count strip].each do |m|
+              res << (recv.dup.send(m, set) rescue [$!.class.name, $!.message])
+            end
+            res << (recv.count("あ".encode("EUC-JP"), set) rescue [$!.class.name, $!.message])
+          end
+        end
+        # the sets are converted and read before a frozen receiver is refused
+        res << ("".freeze.squeeze!("あ".encode("EUC-JP")) rescue $!.class.name)
+        res << ("".freeze.squeeze!("z-a") rescue $!.class.name)
+        res << ("".squeeze(1) rescue $!.class.name) << ("".count(nil) rescue $!.class.name)
+        o = Object.new
+        def o.to_str = "あ".encode("EUC-JP")
+        res << "".count(o) << "".squeeze(o) << "".strip(o)
+        # a receiver that holds a character of its own still refuses
+        res << ("あ".encode("EUC-JP").count("あ") rescue $!.class.name)
+        res << ("あ".encode("EUC-JP").squeeze("あ") rescue $!.class.name)
+        res << ("あ".encode("EUC-JP").strip("あ") rescue $!.class.name)
+        res
+        "##,
+    );
+}
+
+#[test]
+fn lines_of_an_empty_receiver_do_not_look_at_the_separator() {
+    // #2814: `rb_str_enumerate_lines` leaves an empty receiver before
+    // the separator is converted, checked or transcoded.
+    run_test_once(
+        r##"
+        res = []
+        seps = [1, :a, true, "", "\n", "a", "あ", "a".encode("UTF-16LE"), "\xE9".b, Object.new]
+        %w[UTF-8 US-ASCII ASCII-8BIT EUC-JP UTF-16LE UTF-32BE UTF-16 UTF-32 UTF-7 ISO-2022-JP CP50221].each do |e|
+          s = "".dup.force_encoding(e)
+          a = []
+          res << s.lines << s.lines(chomp: true) << s.each_line.to_a << s.each_line { |l| a << l }.equal?(s) << a
+          seps.each do |sep|
+            res << s.lines(sep) << s.lines(sep, chomp: true) << s.each_line(sep).to_a
+          end
+          # nil makes the receiver one line, empty or not
+          res << s.lines(nil).map { |l| [l.encoding.name, l.bytesize] }
+          res << s.each_line(nil).to_a.size
+        end
+        begin
+          old = $/
+          $/ = nil
+          res << "".lines << "".dup.force_encoding("UTF-7").lines.size
+        ensure
+          $/ = old
+        end
+        # a receiver that holds something still converts its separator
+        res << ("a".lines(1) rescue $!.class.name) << ("a".lines(:a) rescue $!.class.name)
+        res << "a".dup.force_encoding("UTF-7").lines(nil).map { |l| [l.encoding.name, l.unpack1("H*")] }
+        res << "a".encode("UTF-16").lines(nil).map { |l| [l.encoding.name, l.unpack1("H*")] }
+        res
+        "##,
+    );
+}
+
+#[test]
+fn encode_an_empty_string_of_a_bom_encoding_and_ascii_into_one() {
+    // #2814: no bytes, no BOM to miss. #2827: 7-bit text of US-ASCII or
+    // BINARY goes into the BOM-writing UTF-16 / UTF-32.
+    run_test_once(
+        r##"
+        res = []
+        d = ->(s) { [s.encoding.name, s.unpack1("H*"), s.class.name] }
+        %w[UTF-16 UTF-32].each do |e|
+          s = "".dup.force_encoding(e)
+          %w[UTF-8 UTF-16LE UTF-32BE UTF-16 UTF-32 EUC-JP ASCII-8BIT US-ASCII Shift_JIS ISO-2022-JP].each do |to|
+            res << d[s.encode(to)] << d[s.dup.encode!(to)]
+            res << d[s.encode(to, invalid: :replace)] << d[s.encode(to, crlf_newline: true)]
+            res << d[s.b.encode(to, e)]
+          end
+          res << (s.encode("UTF-7") rescue $!.class.name)
+          # one that holds something still needs its BOM
+          res << ("a".b.force_encoding(e).encode("UTF-8") rescue $!.class.name)
+          res << d["a".encode(e).encode("UTF-8")]
+          [Encoding::US_ASCII, Encoding::BINARY, Encoding::ISO_8859_1, Encoding::EUC_JP, Encoding::UTF_8].each do |from|
+            ["", "a", "a\nb", "ab" * 20].each do |t|
+              src = t.dup.force_encoding(from)
+              res << d[src.encode(e)] << d[src.dup.encode!(e)]
+              res << d[src.encode(e, crlf_newline: true)] << d[src.b.encode(e, from)]
+              res << d[src.encode(e, universal_newline: true)]
+            end
+          end
+          res << ("\xE9".b.encode(e) rescue $!.class.name)
+          res << ("a\xE9".dup.force_encoding("US-ASCII").encode(e) rescue $!.class.name)
+          res << d[Class.new(String).new("a").force_encoding("US-ASCII").encode(e)][0, 2]
+        end
+        res
+        "##,
+    );
+}
+
+#[test]
+fn inspect_prints_the_characters_of_the_print_class() {
+    // #2804: `rb_enc_isprint` is the encoding's `Print` class: the space
+    // separators, the format characters and the private use area print;
+    // controls, line / paragraph separators and unassigned ones do not.
+    // #2833: a Symbol holding one that does not print is quoted, as a
+    // Hash label and in a Symbol proc too (U+0085 apart, which only
+    // `String#inspect` escapes).
+    run_test_once(
+        r##"
+        res = []
+        cps = [0x7F, 0x80, 0x85, 0x9F, 0xA0, 0xAD, 0x0378, 0x0600, 0x0605, 0x061C, 0x06DD, 0x070F,
+               0x1680, 0x180E, 0x2000, 0x200A, 0x200B, 0x200F, 0x2028, 0x2029, 0x202A, 0x202F,
+               0x205F, 0x2060, 0x2064, 0x2065, 0x2066, 0x206F, 0x2FFC, 0x3000, 0x3042, 0xE000,
+               0xF8FF, 0xFDD0, 0xFEFF, 0xFFF9, 0xFFFB, 0xFFFC, 0xFFFE, 0xFFFF, 0x1C89, 0x10D40,
+               0x110BD, 0x1D173, 0x1F600, 0x1FFFE, 0x2FFFF, 0xE0001, 0xE0020, 0xE01EF, 0xF0000,
+               0xFFFFD, 0x10FFFD, 0x10FFFF]
+        cps.each do |cp|
+          s = [cp].pack("U")
+          res << [cp, s.inspect.unpack1("H*"), s.to_sym.inspect.unpack1("H*"), [s].inspect.unpack1("H*")]
+          res << "a#{s}b".inspect.unpack1("H*")
+          res << { s.to_sym => 1, "a#{s}": 2 }.inspect.unpack1("H*")
+          res << "@#{s}".to_sym.inspect.unpack1("H*") << "#{s}?".to_sym.inspect.unpack1("H*")
+          res << s.to_sym.to_proc.inspect.sub(/0x\h+/, "").unpack1("H*")
+        end
+        res << :"a b".to_proc.inspect.sub(/0x\h+/, "") << :+.to_proc.inspect.sub(/0x\h+/, "")
+        # the other Unicode encodings ask the same table
+        [0x3000, 0x200B, 0xE000, 0x2028, 0x0378].each do |cp|
+          s = [cp].pack("U")
+          res << s.encode("UTF-16LE").inspect << s.encode("UTF-32BE").inspect
+        end
+        res << (Integer("\u3000") rescue $!.message.unpack1("H*"))
+        res
+        "##,
+    );
+}
+
+#[test]
 fn sub_gsub_replacement_whose_to_s_answers_no_string() {
     // #2730: `rb_obj_as_string` renders the object itself, not what its
     // `to_s` answered.

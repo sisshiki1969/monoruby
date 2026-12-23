@@ -178,7 +178,7 @@ kinds are:
 |---|---|
 | waiting for the GVL | `Gvl::acquire`'s slow path and `Gvl::yield_now`, while another thread holds it |
 | blocking call without the GVL | `scheduler::without_gvl`: a syscall that blocks in the kernel (`flock`, `waitpid`, `getaddrinfo`) or a blocking extension call, which may also be computing |
-| sleep / Queue / Mutex / ConditionVariable | parked (`scheduler::park`) in `sleep`, `Thread.stop`, `Queue#pop`, `Mutex#lock`, `ConditionVariable#wait`; and the `nanosleep` of `sleep` when no other thread exists |
+| sleep / Queue / Mutex / ConditionVariable | parked (`scheduler::park`) in `sleep`, `Thread.stop`, `Queue#pop`, `Mutex#lock`, `ConditionVariable#wait` (`sleep` parks whether or not another thread exists) |
 | Thread#join / #value | parked in a join |
 | waiting for IO | parked until an fd is ready (`IO#read`, `IO.select`, `accept`); and, when no other thread exists, an IO operation on an fd that was not ready when it started (the operation itself blocks: the wait includes it) |
 

@@ -178,8 +178,10 @@ Ruby 側(thread.rb、`class Thread`):
 - `Process::Waiter`(`Process.detach` 用。native `Thread.new` はブロック必須なので
   `allocate` ベースで生成)
 
-`Kernel#sleep` は他に生存スレッドがいるときだけ park(GVL を手放す)になる
-(無引数 sleep は `#wakeup` まで park)。単独スレッド時は従来の nanosleep ループ。
+`Kernel#sleep` は単独スレッドでも park(GVL を手放す)で待つ
+(無引数 sleep は `#wakeup` まで park。単独スレッドならシグナルの例外が来るまで)。
+以前の単独スレッド用 nanosleep ループは、保留シグナルの確認と nanosleep の間に
+届いたシグナルを逃していた(#2816、`doc/signal.md` §7.1)。
 
 ## 5. 同期プリミティブ(純 Ruby)+ プリエンプション下での正しさ
 
@@ -413,7 +415,7 @@ poll ワードは **GC・シグナルと同じ 1 つの `u32`** で、8bit×4 �
   (`invoke_method` / `invoke_block`)は caller 側にルート化されていないヒープ Value を
   ローカルに握るので、caller 側で poll してはならない(汎用 `invoke_block` の caller-side
   poll が `File.open {}` を壊した実績あり)。この callee-entry poll のおかげで、
-  Rust 側のイテレーションビルトイン(`Kernel#loop` / `Array#each` 等)もブロック本体が
+  Rust 側のイテレーションビルトイン(`Range#each` 等)もブロック本体が
   poll-free でも 1 反復ごとにプリエンプト・シグナル応答可能になる(ビルトインごとの
   監査は不要)。
 - **ループバックエッジ**(`vm_loop_start`):同じく poll。
@@ -429,10 +431,12 @@ poll ワードは **GC・シグナルと同じ 1 つの `u32`** で、8bit×4 �
 3. 保留シグナルを drain(エラーを立てて `None` を返しうる)。
 4. GC レーンが立っているときだけ実際に GC(純プリエンプト tick は GC レーンに触れないので
    スキップ = 偽の full GC を起こさない)。
-5. `stress_renudge()` — stress モードでは切替の**前に**レーンを再武装し、切替先スレッドも
+5. 収集で死んだオブジェクトのファイナライザを実行(`run_pending_finalizers`)。
+6. `stress_renudge()` — stress モードでは切替の**前に**レーンを再武装し、切替先スレッドも
    poll するようにする。
-6. `if preempt && scheduler::preempt_ok() { scheduler::pass(vm, globals)? }`。
+7. `if preempt && scheduler::preempt_ok() { scheduler::pass(vm, globals)? }`。
    `pass` の `Err`(kill/raise がこのスレッドに配送された)は `set_error` + `None` で浮上。
+8. 1〜7 の間に poll したフレームの前提が崩れていれば `POLL_DEOPT` を返す(§12.9)。
 
 `preempt_ok()` = `main.is_some() && has_other_live_threads()`。
 
@@ -525,7 +529,7 @@ park 中の main への trap ハンドラ配送(§12.8)。)
 
 ## 11. テスト
 
-- `builtins/thread.rs` の `#[cfg(test)]`: CRuby 4.0.2 との差分テスト
+- `builtins/thread.rs` の `#[cfg(test)]`: CRuby との差分テスト
   (インターリーブ順序、status ポーリング、kill/raise 意味論、同期プリミティブ、
   thread+IO の各パターン、IO.select エッジ、fiber-local / thread-variable、
   `native_offload_flock_and_fifo`(flock / FIFO open が呼び出したスレッドだけを
@@ -574,12 +578,20 @@ Ruby `Thread` 1 つにカーネルスレッド 1 つを割り当てる。
 park(cur, state, fds, deadline, deadly): // GVL を持って呼ぶ
   state / park_indefinite / resume_exec を記録; main なら main_exec を publish
   deadly で fds も deadline も無い park なら deadlock 検査(12.4)
+  main でシグナル保留なら poll せず EINTR 扱い
   release(GVL)
-  poll([wake_fd] + fds, timeout)
+  poll([wake_fd] + (main なら signal の wake fd) + fds, deadline)
   acquire(GVL)                          // ここから書き手は居ない
+  signal の wake パイプが読めたら drain
   wake パイプを drain; woken = (state が Runnable に変えられていた)
-  EINTR なら execute_gc(main の trap ハンドラ配送)
+  EINTR か、main でシグナル保留なら execute_gc(main の trap ハンドラ配送)
 ```
+
+main の poll はシグナルハンドラが書く wake パイプも見る(`doc/signal.md` §7.1)。
+「保留を見る → poll に入る」の間に届いたシグナルは `EINTR` を起こさないので、
+パイプの byte が poll を終わらせる。`Kernel#sleep` / `IO.select` / `IO#wait*` は
+単独スレッドでもこの park で待つ。deadline は Linux では `ppoll`(ナノ秒精度)、
+他では `poll` + 1 ms 未満の端数だけ `nanosleep`(`poll_until`)。
 
 書き手(`wakeup` / `interrupt` / `finalize_common` / deadline)は必ず GVL を
 持っているので、park 側が GVL を取り直した時点でパイプに新しい byte は来ない。

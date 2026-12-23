@@ -42,6 +42,7 @@ pub(crate) use regexp::{
 pub(crate) use string::pack::*;
 pub(crate) use string::transcode;
 pub(crate) use string::transcode_bytes_with_opts;
+pub(crate) use string::unicode_prints;
 pub(crate) use string::{
     CESU_8, CESU8_MAX_LEN, CodepointErr, IllFormed, Iso2022JpStop, MbcPiece, PreciseLen,
     SJIS_DOCOMO, SJIS_KDDI, SJIS_SOFTBANK, UTF8_DOCOMO, UTF8_KDDI, UTF8_MAC, UTF8_SOFTBANK,

@@ -28,7 +28,6 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 
 pub mod pack;
-mod printable;
 pub(crate) mod transcode;
 
 /// The widest an EUC-JP character gets (onigenc's `mbmaxlen`).
@@ -3791,6 +3790,27 @@ fn utf8_escape(s: &mut String, ch: char) {
     }
 }
 
+/// Whether `#inspect` copies a character outside ASCII as it is:
+/// `rb_enc_isprint`, which is Onigmo's `Print` class of the encoding —
+/// for Unicode every assigned character but the controls, the
+/// surrogates and the line / paragraph separators, so the space
+/// separators, the format characters and the private use area print
+/// (#2804). Read from the regexp engine's tables, where CRuby reads it,
+/// so it is of the Unicode version `/[[:print:]]/` is.
+#[inline]
+pub(crate) fn unicode_prints(ch: char) -> bool {
+    let ty = naraku_regex::OnigmoEncoding::UTF8.as_type();
+    // SAFETY: `as_type` points at the engine's static `OnigEncodingType`
+    // for UTF-8, which lives for the whole process; its `is_code_ctype`
+    // reads only its arguments and the encoding's own static tables.
+    let Some(is_code_ctype) = (unsafe { (*ty).is_code_ctype }) else {
+        return false;
+    };
+    // SAFETY: as above.
+    let prints = unsafe { is_code_ctype(ch as u32, naraku_regex::ONIGENC_CTYPE_PRINT, ty) };
+    prints != 0
+}
+
 /// Render a single character for `String#inspect`. `next_ch` is the
 /// following character (or `'\0'` if there is none); used to escape
 /// `#` when followed by `$`, `@`, or `{`. `is_utf8` switches the
@@ -3820,7 +3840,7 @@ fn utf8_inspect_with_next(s: &mut String, ch: char, next_ch: char, is_utf8: bool
                 }
             }
         }
-    } else if printable::is_printable(ch) {
+    } else if unicode_prints(ch) {
         s.push(ch);
     } else {
         let cp = ch as u32;
@@ -6332,6 +6352,23 @@ fn ensure_shared_root(parent: &mut Value, grow: bool) -> (Value, *const u8) {
 // The byte-level transcoder.
 //
 
+/// `text` in the endianness-less dummy UTF-16 / UTF-32 (`wide` is the
+/// big-endian encoding it is written in): CRuby's encoder emits a BOM
+/// followed by the big-endian form. The BOM goes out ahead of the
+/// first character, so a conversion that emits none writes no BOM
+/// either: `"".encode("UTF-16")` is empty (#1986).
+fn encode_dummy_wide(text: &str, wide: crate::value::Encoding) -> Vec<u8> {
+    if text.is_empty() {
+        return vec![];
+    }
+    let mut out: Vec<u8> = match wide {
+        crate::value::Encoding::Utf16Be => vec![0xFE, 0xFF],
+        _ => vec![0x00, 0x00, 0xFE, 0xFF],
+    };
+    out.extend(encode_utf16_32(text, wide));
+    out
+}
+
 pub(crate) fn transcode_bytes_with_opts(
     src_bytes: &[u8],
     src_enc: crate::value::Encoding,
@@ -7007,6 +7044,12 @@ pub(crate) fn transcode_bytes_with_opts(
     // is ill-formed (#1576). `dst_enc` may be the dummy as well — the
     // encode half below writes its own BOM.
     if dummy_wide_target(src_enc).is_some() {
+        // No bytes, no character to place: there is no BOM to miss in
+        // an empty source, and CRuby's converter is never asked for
+        // one (#2814).
+        if src_bytes.is_empty() {
+            return Ok(vec![]);
+        }
         let Some((wide, rest)) = dummy_wide_source(src_enc, src_bytes) else {
             return Err(invalid_byte_sequence(store, src_enc, dst_enc, src_bytes));
         };
@@ -7127,6 +7170,19 @@ pub(crate) fn transcode_bytes_with_opts(
             return Ok(encode_utf16_32(&opts.apply_newline(s), dst_enc));
         }
         return Ok(encode_utf16_32(s, dst_enc));
+    }
+    // …and into the endianness-less UTF-16 / UTF-32, behind the BOM
+    // their encoder writes. US-ASCII and BINARY have no codec to take
+    // the general route below with: `"a".b.encode("UTF-16")`.
+    if all_ascii
+        && src_enc.is_ascii_compatible()
+        && let Some(wide) = dummy_wide_target(dst_enc)
+    {
+        let s = std::str::from_utf8(src_bytes).expect("bytes < 0x80 are valid UTF-8");
+        if opts.has_newline() {
+            return Ok(encode_dummy_wide(&opts.apply_newline(s), wide));
+        }
+        return Ok(encode_dummy_wide(s, wide));
     }
     // BINARY → ascii-compat with non-ASCII bytes is "undef":
     // there's no Unicode for "byte 0x82 in BINARY". A codec-less
@@ -7397,18 +7453,7 @@ pub(crate) fn transcode_bytes_with_opts(
     // The endianness-less dummy UTF-16 / UTF-32: CRuby's encoder emits a
     // BOM followed by the big-endian form.
     if let Some(wide) = dummy_wide_target(dst_enc) {
-        // The BOM goes out ahead of the first character, so a
-        // conversion that emits none writes no BOM either:
-        // `"".encode("UTF-16")` is empty (#1986).
-        if decoded.is_empty() {
-            return Ok(vec![]);
-        }
-        let mut out: Vec<u8> = match wide {
-            E::Utf16Be => vec![0xFE, 0xFF],
-            _ => vec![0x00, 0x00, 0xFE, 0xFF],
-        };
-        out.extend(encode_utf16_32(&decoded, wide));
-        return Ok(out);
+        return Ok(encode_dummy_wide(&decoded, wide));
     }
     // UsAscii destination: only ASCII characters are representable.
     // Non-ASCII content raises UndefinedConversionError unless

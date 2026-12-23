@@ -2492,7 +2492,11 @@ pub(crate) fn inspect_symbol(id: IdentId, escape: bool) -> String {
         .symbol_encoding()
         .is_some_and(|e| !e.is_ascii_compatible());
     let escaped_nonascii = escape && !ident_name.is_ascii();
-    if !ascii_incompat_enc && !escaped_nonascii && is_simple_symbol(&ident_name) {
+    if !ascii_incompat_enc
+        && !escaped_nonascii
+        && is_simple_symbol(&ident_name)
+        && symbol_prints(id, &ident_name)
+    {
         let mut res = String::from(":");
         match &ident_name {
             IdentName::Utf8(name) => res.push_str(name),
@@ -2611,7 +2615,7 @@ pub(crate) fn symbol_hash_label(id: IdentId, escape: bool) -> String {
         // Under `escape` mode (non-UTF-8 `default_external`) a name
         // with non-ASCII can't be a bare label — it must be quoted so
         // the caller's `\u` pass can escape it.
-        if is_label_symbol(s) && !(escape && !s.is_ascii()) {
+        if is_label_symbol(s) && !(escape && !s.is_ascii()) && symbol_prints(id, &name) {
             return s.to_string();
         }
     }
@@ -2683,6 +2687,30 @@ fn is_label_symbol(s: &str) -> bool {
         return false;
     }
     is_plain_identifier(body)
+}
+
+/// `sym_printable`: whether every character of a symbol's name prints
+/// (`rb_enc_isprint`). `rb_str_symname_p` asks it on top of the name's
+/// shape, so a name that is an identifier — any character outside ASCII
+/// is an identifier character — is still quoted and escaped when one of
+/// them is a control, a line separator or unassigned: `:"\u0080"`,
+/// `:"\u2028"` (#2833). Asked of UTF-8 names only.
+fn symbol_prints(id: IdentId, name: &IdentName) -> bool {
+    let Some(s) = name.as_str() else {
+        return true;
+    };
+    if s.is_ascii()
+        || id
+            .symbol_encoding()
+            .is_some_and(|e| !matches!(e, Encoding::Utf8(_)))
+    {
+        return true;
+    }
+    // U+0085 is in Onigmo's `Print` table, so a name holding it stays
+    // bare in CRuby; `rb_str_inspect` escapes it by a rule of its own,
+    // and the regexp engine's `[[:print:]]`, asked here, leaves it out.
+    s.chars()
+        .all(|c| c.is_ascii() || c == '\u{85}' || crate::value::rvalue::unicode_prints(c))
 }
 
 /// Test whether a symbol name can be rendered without surrounding quotes.
@@ -2955,6 +2983,11 @@ impl Value {
     pub(crate) fn set_struct_slot(&mut self, index: usize, value: Value) {
         self.as_struct_mut().set(index, value);
         self.write_barrier(value);
+    }
+
+    /// Every member back to `nil`, as in an allocated Struct / Data.
+    pub(crate) fn clear_struct_slots(&mut self) {
+        self.as_struct_mut().fill_nil();
     }
 
     ///

@@ -1,47 +1,27 @@
-# Inline asm function
+# Inline asm functions
 
-- To avoid the overhead of method calls in performance-critical code paths, we can inline certain method calls directly into the generated machine code using inline assembly functions.
-- This is particularly useful for small, frequently called methods where the overhead of a function call would be significant compared to the method's execution time.
-- In inline asm functions, we have direct access to the JIT context, allowing us to manipulate the abstract state and generate machine code as needed.
-- We can do 'trial inlining' by attempting to inline a method call and reverting to the original state if inlining is not possible.
+- A builtin that is small and called often costs more to call than to run. An *inline generator* registered with such a builtin emits its body straight into the caller's compiled code instead.
+- A generator works on the JIT's abstract state: it can read what is known about the operands, fold the call to a constant, or emit code.
+- Inlining is a *trial*: a generator that finds it cannot handle the call site returns `false`, and everything it did to the state and the IR is rolled back. The site then compiles as an ordinary call.
 
-## output
-
-- accumulator(r15): result: Value
+## Registering a generator
 
 ```rust
-impl<'a> JitContext<'a> {
-    fn inline_asm(
-        &mut self,
-        state: &mut AbstractState,
-        ir: &mut AsmIr,
-        f: impl Fn(
-            &mut AbstractState,
-            &mut AsmIr,
-            &JitContext,
-            &Store,
-            CallSiteId,
-            ClassId,
-            BytecodePtr,
-        ) -> bool,
-        callid: CallSiteId,
-        recv_class: ClassId,
-        pc: BytecodePtr,
-    ) -> bool {
-        let state_save = state.clone();
-        let ir_save = ir.save();
-        if f(state, ir, self, &self.store, callid, recv_class, pc) {
-            true
-        } else {
-            *state = state_save;
-            ir.restore(ir_save);
-            false
-        }
-    }
-}
+globals.define_builtin(
+    ARRAY_CLASS,
+    builtin_sig("<<", SHL_SIG).inline(inline_gen2!(array_shl)),
+);
 ```
 
-the signature of inline asm function is as follows:
+There are three kinds (`InlineFuncInfo` in `executor/inline.rs`, the types in `globals.rs`):
+
+| type | for | fired from |
+|---|---|---|
+| `InlineGen` | ordinary methods, and `[]` / `[]=` | `compile_method_call`, `fire_index_inline`, `fire_binary_inline` |
+| `InlineGenBinary` | numeric binary operators and comparisons | `fire_binary_inline` (no class-version guard, under the basic-op license), and `compile_method_call` for explicit sends such as `1.+(2)` |
+| `InlineGenUnary` | numeric unary operators | `fire_unary_inline`, and `compile_method_call` |
+
+## The signature of `InlineGen`
 
 ```rust
 fn(
@@ -49,29 +29,50 @@ fn(
     &mut AsmIr,
     &JitContext,
     &Store,
-    &CallSiteInfo,
-    ClassId,
-    BytecodePtr,
+    CallSiteId,
+    Option<CachedClass>,   // the receiver's class
+    Option<CachedClass>,   // the first argument's class
 ) -> bool
 ```
 
-## inline asm function example
+By the time a generator runs, the call site has been resolved to its method, under a class-version guard or, for the operators fired directly, under the basic-op license (`doc/bop_redefinition.md`). A class is `None` where the site could not prove it (a dispatch arm that covers several classes, the class-set guard). A generator whose code depends on the class must then return `false`; one that only looks at the receiver's `Value` representation can ignore it.
 
-- We must return `true` if inlining succeeded, otherwise `false`.
-- We must take arguments directly from the caller's stack using callsite information (`CallSiteId`).
-- An 'inlinable' method call should have 'simple' call site, which means no keyword arguments, no splat arguments, and no block argument.
-- use `AsmIr::inline()` to embed a machine code directly.
-- use `AbstractState::def_rax2acc()` for moving the result (in `rax`) to the accumulator.
+The rollback is in `JitContext::inline_asm` (`codegen/jitgen/compile/method_call.rs`):
 
 ```rust
-fn kernel_nil(
+let state_save = state.clone();
+let ir_save = ir.save();
+if f(state, ir, self, &self.store, callid, recv_class, arg_class) {
+    true
+} else {
+    *state = state_save;
+    ir.restore(ir_save);
+    self.clear_cond_flags();
+    false
+}
+```
+
+## Writing a generator
+
+- Return `true` if inlining succeeded, otherwise `false`.
+- Take the operands from the caller's slots through the call site (`&store[callid]`: `recv`, `args`, `pos_num`, `dst`).
+- Check the shape of the site first. `is_simple()` means no keyword, splat or block argument.
+- Prefer the typed `AsmIr` methods (`guard_frozen`, `array_len_fixnum`, `is_nil_to_bool`, …): they are lowered once for both architectures (`doc/lir.md`).
+- Where machine code is needed, `AsmIr::inline()` takes a closure `|gen, store, labels, base| { .. }` that emits it. Call a `Codegen::emit_*` method there, defined for each architecture under `codegen/arch/<arch>/compile/`. `inline_keeping_ivar_base()` is the form for code that does not disturb the cached `self` ivar table.
+- Around a call into Rust, save the live FP registers (`state.get_using_fpr(..)`, `ir.fpr_save` / `ir.fpr_restore`).
+- Store the result with `AbstractState::def_reg2acc(ir, GP, dst)` (`def_rax2acc` for `rax`), or `def_C` when it is a constant. JIT code has no accumulator register; the names are historical. `dst` is `None` when the result is unused.
+
+## Example: `nil?`
+
+```rust
+pub(super) fn kernel_nil(
     state: &mut AbstractState,
     ir: &mut AsmIr,
-    _: &JitContext,
+    ctx: &JitContext,
     store: &Store,
     callid: CallSiteId,
-    _: ClassId,
-    _: BytecodePtr,
+    _: Option<CachedClass>,
+    _: Option<CachedClass>,
 ) -> bool {
     let callsite = &store[callid];
     if !callsite.is_simple() {
@@ -80,29 +81,28 @@ fn kernel_nil(
     let CallSiteInfo { recv, dst, .. } = *callsite;
     if state.is_nil(recv) {
         if let Some(dst) = dst {
-            state.def_C(dst, Value::bool(true));
+            state.def_C(dst, Immediate::bool(true));
         }
     } else if state.is_not_nil(recv) {
         if let Some(dst) = dst {
-            state.def_C(dst, Value::bool(false));
+            state.def_C(dst, Immediate::bool(false));
         }
+    } else if let Some(dst) = ctx.wants_cond_flags(dst) {
+        state.flush_gp(ir);
+        state.load(ir, recv, GP::Rdi);
+        ir.cmp_imm_flags(GP::Rdi, crate::value::NIL_VALUE as i32);
+        state.def_C(dst, Immediate::nil());
+        ctx.set_cond_flags(dst, jitgen::CondFlags::Int(crate::ast::CmpKind::Eq));
     } else {
         state.load(ir, recv, GP::Rdi);
-        ir.inline(|r#gen, _, _| {
-            monoasm! { &mut r#gen.jit,
-                movq rax, (FALSE_VALUE);
-                movq rsi, (TRUE_VALUE);
-                cmpq rdi, (NIL_VALUE);
-                cmoveqq rax, rsi;
-            }
-        });
+        ir.is_nil_to_bool(GP::Rax, GP::Rdi);
         state.def_rax2acc(ir, dst);
     }
     true
 }
 ```
 
-- Here, we check if the call site is simple. If not, we return `false` to indicate inlining failed.
-- We then check the abstract state of the receiver. If we can determine it's definitely `nil` or definitely not `nil`, we set the destination accordingly.
-- If we cannot determine the state of the receiver, we generate machine code to perform the check at runtime.
-- Finally, we move the result from `rax` to the accumulator and return `true` to indicate successful inlining.
+- If the site is not simple, return `false`: an ordinary call is compiled.
+- If the state already knows whether the receiver is `nil`, the answer is a constant and no code is emitted.
+- If only the following conditional branch reads the answer (`if x.nil?`), leave it in the condition flags.
+- Otherwise compare at run time and define `dst` from `rax`.
