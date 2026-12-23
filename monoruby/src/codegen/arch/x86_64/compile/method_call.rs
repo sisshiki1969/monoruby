@@ -156,6 +156,7 @@ impl Codegen {
         callid: CallSiteId,
         simple: Option<(SlotId, usize)>,
         proc: Option<SlotId>,
+        splat: Option<SlotId>,
         error: &DestLabel,
     ) -> CodePtr {
         let symbol = self.jit.label();
@@ -325,6 +326,66 @@ impl Codegen {
                 }
                 self.jit.select_page(0);
             }
+            // `yield(*vs)` to a block taking exactly `vs.size` values
+            // and nothing else: copied from the Array's buffer. One
+            // parameter or several, such a block spreads nothing (a lone
+            // value goes to a lone parameter). An Array that ends with a
+            // `ruby2_keywords` Hash, any other length, any other block:
+            // the helper.
+            None if let Some(arg) = splat => {
+                let generic = self.jit.label();
+                let cont = self.jit.label();
+                let copy = self.jit.label();
+                let copy_loop = self.jit.label();
+                monoasm! { &mut self.jit,
+                    movzxb rax, [r15 + ((FUNCDATA_META + META_KIND) as i32)];
+                    testq rax, 0b1_0000;
+                    jz   generic;
+                    movq rsi, [r14 - (conv(arg))];
+                    testq rsi, 0b111;
+                    jnz  generic;
+                    cmpb [rsi + (RVALUE_OFFSET_TY)], (ObjTy::ARRAY.get());
+                    jne  generic;
+                    movq rax, [rsi + (RVALUE_OFFSET_ARY_CAPA)];
+                    lea  rcx, [rsi + (RVALUE_OFFSET_INLINE)];
+                    cmpq rax, (ARRAY_INLINE_CAPA);
+                    cmovgtq rax, [rsi + (RVALUE_OFFSET_HEAP_LEN)];
+                    cmovgtq rcx, [rsi + (RVALUE_OFFSET_HEAP_PTR)];
+                    movzxw rsi, [r15 + (FUNCDATA_MIN)];
+                    cmpq rax, rsi;
+                    jne  generic;
+                    testq rax, rax;
+                    jz   cont;
+                    movq rsi, [rcx + rax * 8 - 8];
+                    testq rsi, 0b111;
+                    jnz  copy;
+                    cmpb [rsi + (RVALUE_OFFSET_TY)], (ObjTy::HASH.get());
+                    jne  copy;
+                    testb [rsi + ((RVALUE_OFFSET_TY + 1) as i32)], (HASH_R2K_BIT as i32);
+                    jnz  generic;
+                copy:
+                    lea  rdx, [rsp - (RSP_LOCAL_FRAME + LFP_ARG0)];
+                copy_loop:
+                    movq rsi, [rcx];
+                    movq [rdx], rsi;
+                    addq rcx, 8;
+                    subq rdx, 8;
+                    subq rax, 1;
+                    jnz  copy_loop;
+                }
+                self.jit.bind_label(cont.clone());
+                self.jit.select_page(1);
+                self.jit.bind_label(generic);
+                monoasm! { &mut self.jit,
+                    movl r8, (callid.get()); // CallSiteId
+                }
+                self.generic_handle_arguments(runtime::jit_handle_arguments_no_block);
+                self.handle_error(error);
+                monoasm! { &mut self.jit,
+                    jmp  cont;
+                }
+                self.jit.select_page(0);
+            }
             _ => {
                 monoasm! { &mut self.jit,
                     movl r8, (callid.get()); // CallSiteId
@@ -390,61 +451,117 @@ impl Codegen {
         &mut self,
         callid: CallSiteId,
         fid: FuncId,
-        req_num: usize,
-        imm_scalar: bool,
+        fill: &LoneArgFill,
         offset: usize,
     ) {
         let slow = self.jit.label();
         let done = self.jit.label();
         let ask = self.jit.label();
         let scalar = self.jit.label();
+        let spread = self.jit.label();
+        let slot = |i: usize| RSP_LOCAL_FRAME + LFP_ARG0 + (8 * i) as i32;
         // Where an immediate goes: straight to the scalar fill, or to the
         // question like any other value that is not an Array.
-        let packed = if imm_scalar {
+        let packed = if fill.imm_scalar {
             self.jit.label()
         } else {
             ask.clone()
         };
+        if fill.splat {
+            // rdi: the operand of `*splat`. Not an Array: the runtime.
+            let lone = self.jit.label();
+            let plain = self.jit.label();
+            monoasm! { &mut self.jit,
+                testq rdi, (0b111);
+                jne  slow;
+                cmpb [rdi + (RVALUE_OFFSET_TY)], (ObjTy::ARRAY.get());
+                jne  slow;
+                movq rax, [rdi + (RVALUE_OFFSET_ARY_CAPA)];
+                lea  rcx, [rdi + (RVALUE_OFFSET_INLINE)];
+                cmpq rax, (ARRAY_INLINE_CAPA);
+                cmovgtq rax, [rdi + (RVALUE_OFFSET_HEAP_LEN)];
+                cmovgtq rcx, [rdi + (RVALUE_OFFSET_HEAP_PTR)];
+                testq rax, rax;
+                jz   spread;
+                // A last element that is a `ruby2_keywords` Hash is
+                // keywords in flight: the runtime decides what it becomes.
+                movq rdx, [rcx + rax * 8 - 8];
+                testq rdx, (0b111);
+                jne  plain;
+                cmpb [rdx + (RVALUE_OFFSET_TY)], (ObjTy::HASH.get());
+                jne  plain;
+                testb [rdx + ((RVALUE_OFFSET_TY + 1) as i32)], (HASH_R2K_BIT as i32);
+                jnz  slow;
+            plain:
+                cmpq rax, 1;
+                jeq  lone;
+            }
+            if fill.array_req.is_some() {
+                monoasm! { &mut self.jit,
+                    jmp  spread;
+                }
+            } else {
+                monoasm! { &mut self.jit,
+                    jmp  slow;
+                }
+            }
+            monoasm! { &mut self.jit,
+            lone:
+                movq rdi, [rcx];
+            }
+        }
         monoasm! { &mut self.jit,
             testq rdi, (0b111);
             jne  packed;
             cmpb [rdi + (RVALUE_OFFSET_TY)], (ObjTy::ARRAY.get());
             jne  ask;
-            // len -> rax, data ptr -> rcx (inline vs heap storage select)
-            movq rax, [rdi + (RVALUE_OFFSET_ARY_CAPA)];
-            lea  rcx, [rdi + (RVALUE_OFFSET_INLINE)];
-            cmpq rax, (ARRAY_INLINE_CAPA);
-            cmovgtq rax, [rdi + (RVALUE_OFFSET_HEAP_LEN)];
-            cmovgtq rcx, [rdi + (RVALUE_OFFSET_HEAP_PTR)];
         }
-        for i in 0..req_num {
-            let fill_nil = self.jit.label();
-            let store = self.jit.label();
+        if let Some(req_num) = fill.array_req {
             monoasm! { &mut self.jit,
-                cmpq rax, (i as i32);
-                jle  fill_nil;
-                movq rdx, [rcx + ((8 * i) as i32)];
-                jmp  store;
-            fill_nil:
-                movq rdx, (NIL_VALUE);
-            store:
-                movq [rsp - (RSP_LOCAL_FRAME + LFP_ARG0 + (8 * i) as i32)], rdx;
+                // len -> rax, data ptr -> rcx (inline vs heap storage select)
+                movq rax, [rdi + (RVALUE_OFFSET_ARY_CAPA)];
+                lea  rcx, [rdi + (RVALUE_OFFSET_INLINE)];
+                cmpq rax, (ARRAY_INLINE_CAPA);
+                cmovgtq rax, [rdi + (RVALUE_OFFSET_HEAP_LEN)];
+                cmovgtq rcx, [rdi + (RVALUE_OFFSET_HEAP_PTR)];
+            spread:
+            }
+            for i in 0..req_num {
+                let fill_nil = self.jit.label();
+                let store = self.jit.label();
+                monoasm! { &mut self.jit,
+                    cmpq rax, (i as i32);
+                    jle  fill_nil;
+                    movq rdx, [rcx + ((8 * i) as i32)];
+                    jmp  store;
+                fill_nil:
+                    movq rdx, (NIL_VALUE);
+                store:
+                    movq [rsp - (slot(i))], rdx;
+                }
+            }
+            monoasm! { &mut self.jit,
+                movq rax, (NIL_VALUE);
+                jmp  done;
+            }
+        } else {
+            // An Array into optional / rest / post parameters: every
+            // distribution is the runtime's.
+            monoasm! { &mut self.jit,
+            spread:
+                jmp  slow;
             }
         }
-        monoasm! { &mut self.jit,
-            movq rax, (NIL_VALUE);
-            jmp  done;
-        }
-        if imm_scalar {
+        if fill.imm_scalar {
             monoasm! { &mut self.jit,
             packed:
-                movq [rsp - (RSP_LOCAL_FRAME + LFP_ARG0)], rdi;
+                movq [rsp - (slot(fill.value))], rdi;
                 jmp  scalar;
             }
         }
         monoasm! { &mut self.jit,
         ask:
-            movq [rsp - (RSP_LOCAL_FRAME + LFP_ARG0)], rdi;
+            movq [rsp - (slot(fill.value))], rdi;
             movq rsi, rdi;
             movq rdi, r12;
             subq rsp, (offset);
@@ -455,9 +572,26 @@ impl Codegen {
             jz   slow;
         scalar:
         }
-        for i in 1..req_num {
+        for i in &fill.nil {
             monoasm! { &mut self.jit,
-                movq [rsp - (RSP_LOCAL_FRAME + LFP_ARG0 + (8 * i) as i32)], (NIL_VALUE);
+                movq [rsp - (slot(*i))], (NIL_VALUE);
+            }
+        }
+        for i in &fill.unset {
+            monoasm! { &mut self.jit,
+                movq [rsp - (slot(*i))], 0;
+            }
+        }
+        if let Some(rest) = fill.rest {
+            // An empty Array, with the stack pointer below the frame
+            // being built in case the allocation goes to the runtime.
+            monoasm! { &mut self.jit,
+                subq rsp, (offset);
+            }
+            self.emit_create_array(SlotId(0), 0);
+            monoasm! { &mut self.jit,
+                addq rsp, (offset);
+                movq [rsp - (slot(rest))], rax;
             }
         }
         monoasm! { &mut self.jit,
