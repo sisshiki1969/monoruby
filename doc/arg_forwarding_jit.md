@@ -75,8 +75,8 @@ kw Hash は次を**除き** Ruby から決して観測されない:
 | 段 | 条件 | 生成 AsmInst | コスト |
 |---|---|---|---|
 | A | D1 source-routed（§3.4 が発火） | `SetArgumentsForwarded { deferred_src: Some(..) }` | ガード・フォールバック無し、確保ゼロ |
-| B | eager（`g` は required(+opt) のみ、末尾単一 splat） | `SetArgumentsForwarded { deferred_src: None }` | 長さガード + miss 時フォールバック |
-| C | `g` が opt/post/rest 持ち、単一 splat が任意位置（`super` 含む） | `SetArgumentsForwardedHelper` | 専用ヘルパ（汎用再解釈をスキップ） |
+| B | eager（末尾単一 splat、`g` に post 引数が無い。opt / `*rest` / サイトが渡さないキーワード引数は可） | `SetArgumentsForwarded { deferred_src: None }` | 長さガード（`g` が受け取れる範囲）+ miss 時フォールバック |
+| C | `g` が post 持ち、単一 splat が末尾以外（`super` 含む）、またはサイト自身がキーワード引数を持つ（`def m(*a, k: 1)` の `super`） | `SetArgumentsForwardedHelper` | 専用ヘルパ（汎用再解釈をスキップ） |
 | D | 上記外（named kw を持つ callee など） | `SetArguments` | 従来の汎用パス |
 
 ### 3.0 前提: forwarding callee は常に specialize
@@ -111,13 +111,49 @@ Array を温存するため deopt は自明に安全（インタプリタは実 
 使うだけ）。
 
 なお非 forwarding の素の末尾 splat（`g(x.., *ary)`）にも同じ lowering を
-適用するアームがある（`item_check(*node)` 形の再帰が該当）。
+適用するアームがある（`item_check(*node)` 形の再帰や、委譲メソッドの
+`o.m(*args)` が該当）。
+
+#### 実行時にしか長さが決まらない束縛（#2737）
+
+`g` が required のみなら受け取れる長さは 1 通りで、上の「即値との長さ
+ガード + unroll コピー」になる。それ以外 — optional 引数、`*rest`、サイトが
+何も渡さないキーワード引数、素の `**kwrest` — を持つ `g` でも、post 引数が
+無ければ配置は `FuncInfo::splat_layout(lead_num)`（`SplatLayout`）で決まり、
+同じ lowering の中で束縛する（x86-64: `bind_splat_of_any_length`、aarch64:
+`a64_bind_splat_of_any_length`）:
+
+1. ガード: `min <= len`、`*rest` が無ければ `len <= max`
+   （`min = req - lead`、`max = req + opt - lead`）、末尾要素が
+   `ruby2_keywords` フラグつき Hash でないこと。ここまで callee フレームの
+   先頭引数より先には何も書かない。
+2. 先頭 `min(len, max)` 要素を required / optional スロットへコピーし、届かな
+   かった optional スロットには `None`（0）を書く（デフォルト式は callee の
+   プロローグが実行する）。
+3. `*rest` があれば残りを `runtime::splat_rest_array(ptr, len)` で Array に
+   する（呼び出しの間 `rsp` / `sp` を callee フレームの下まで下げる。要素は
+   オペランドの Array 経由で生きている）。可変長ネイティブ
+   （`native_rest_optional`）の空の rest は `None`。
+4. キーワード引数スロットは未束縛（0）、`**kwrest` スロットは nil。
+
+ガードミスの行き先は、そのサイトがインライン束縛なしで通っていた束縛器:
+forwarding サイト（`g(...)`、zsuper）は `jit_forwarded_set_arguments`
+（rest 持ち callee には `ruby2_keywords` Hash をフラグつきのまま渡す）、素の
+`g(x.., *ary)` は `jit_generic_set_arguments`。
+
+forwarding サイトがキーワードを持ちうるのは `**kwrest`（`kwrest_guard` が
+nil を確認する）だけとは限らない。`def m(*a, k: 1) = super` の zsuper は
+`k:` を通常のキーワード引数として渡すので、インライン束縛には載せず段 C へ
+送る（#2817: required のみの callee で長さが一致するとキーワードが消えて
+いた）。
 
 ### 3.2 Increment 1.5 — opt/post/rest を持つ `g`（runtime ヘルパ方式）
 
-rest 付き `g`（`def g(a,*r)` 等）は `*rest` 配列の新規確保が CRuby セマン
-ティクス上不可避で、手書きアロケーション asm は GC / ライトバリア絡みで
-破壊リスクが高い。よって**専用 runtime ヘルパ**方式:
+post 引数を持つ `g`（`def g(a,*r,z)` 等）や、splat が末尾でない転送
+（`def m(a,*r,z)` の暗黙 `super`）は**専用 runtime ヘルパ**方式（末尾 splat で
+post の無い形は §3.1 のインライン束縛が受け持ち、`*rest` の Array だけを
+`runtime::splat_rest_array` に作らせる。ヘルパはそのガードミスの受け皿でも
+ある）:
 
 - `runtime::jit_forwarded_set_arguments`（`jit_generic_set_arguments` と同
   シグネチャ）。forwarding 形状（単一 splat、`lead = sp`）が静的に既知なの
