@@ -1127,6 +1127,49 @@ fn attr_accessor_through_symbol_proc_under_refinements() {
 }
 
 #[test]
+fn struct_setter_through_the_method_invoker() {
+    // The same for the setter of a Struct member, whose wrapper calls
+    // into Rust too (#2764): `inject(:v=)` reaches it through the
+    // invoker, and the NoMethodError of the next step walked a cfp
+    // chain that started at the wrapper's return address.
+    run_test(
+        r#"
+        s = Struct.new(:v)
+        o = s.new(1)
+        r = begin
+          [o, "x", 1].inject(:v=)
+        rescue NoMethodError => e
+          e.class
+        end
+        [r, o.v, [s.new(1), "y"].inject(:v=), o.public_send(:v=, 2), o.method(:v=).call(3), o.v]
+        "#,
+    );
+}
+
+#[test]
+fn struct_setter_through_a_generic_send() {
+    // A call site that has seen too many receiver classes resolves its
+    // target at run time. On aarch64 that call sequence reads the saved
+    // cfp back from the callee frame as the invoker does, and the loop's
+    // safepoint poll then read the frame chain from wherever the setter's
+    // wrapper had left it (#2764: under gc-stress every poll collects).
+    run_test(
+        r#"
+        def f(h)
+          o = Struct.new(:v).new(1)
+          o.v = h
+          i = 0
+          i += 1 while i < 3
+          o.v
+        end
+        r = nil
+        200.times { |k| r = f({ k => 1 }) }
+        r
+        "#,
+    );
+}
+
+#[test]
 fn safe_navigation_with_an_explicit_index_call() {
     // `h&.[](k)` is a method call with safe navigation, not an index
     // expression: a nil receiver answers nil instead of raising

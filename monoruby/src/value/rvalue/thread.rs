@@ -421,9 +421,20 @@ impl ThreadInner {
 
     /// Mark this thread dead without unwinding it — used in a fork child,
     /// where the parent's other threads do not exist.
+    ///
+    /// Its executor is emptied, in place (a fiber it was running may
+    /// still point at it). The frames the thread was suspended in are on
+    /// the stack of a kernel thread the child does not have, and libc
+    /// hands that stack to the next thread the child starts: a
+    /// collection that walked the old frame chain from there on would
+    /// read what the new thread has written over it (#2765).
     pub(crate) fn mark_dead_for_fork(&mut self) {
         self.state = ThreadState::Dead;
         self.killed = true;
+        self.resume_exec = None;
+        if let Some(handle) = &mut self.handle {
+            **handle = Executor::default();
+        }
     }
 
     pub(crate) fn proc(&self) -> Option<&Proc> {

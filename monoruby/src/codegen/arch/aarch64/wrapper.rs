@@ -514,10 +514,16 @@ impl Codegen {
     }
 
     /// Struct member writer: route through set_struct_slot_with_check.
+    ///
+    /// The helper is a Rust call, so `sp` first steps past the callee
+    /// frame, as in `a64_gen_attr_reader` (which has the reason).
     pub(in crate::codegen) fn a64_gen_struct_writer(&mut self, slot_index: u16) {
         monoasm_arm64!(&mut self.jit,
             stp x29, x30, [sp, #(-16)]!;
             mov x29, sp;
+        );
+        self.a64_reserve_callee_frame();
+        monoasm_arm64!(&mut self.jit,
             mov x0, x(EXEC.0);
             mov x1, x(GLOBALS.0);
             ldur x2, [x(LFP.0), #(-(LFP_SELF as i32))];  // self

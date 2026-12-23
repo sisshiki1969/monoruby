@@ -384,7 +384,11 @@ impl Codegen {
     /// frozen check + error-flag plumbing in Rust. The helper itself
     /// figures out inline vs. heap from the receiver's `SmallVec`,
     /// so the wrapper-level codegen is identical for both cases.
+    ///
+    /// The helper is a Rust call, so the callee frame is reserved first,
+    /// as in `gen_attr_reader` (which has the reason).
     fn gen_struct_writer(&mut self, slot_index: u16, _inline: bool) {
+        self.attr_wrapper_prologue();
         monoasm!( &mut self.jit,
             movq rdi, rbx;
             movq rsi, r12;
@@ -392,9 +396,8 @@ impl Codegen {
             movq rcx, [r14 - (LFP_ARG0)];
             movq r8, (slot_index as u32);
             movq rax, (crate::builtins::struct_class::set_struct_slot_with_check);
-            subq rsp, 8;
             call rax;
-            addq rsp, 8;
+            leave;
             ret;
         );
     }
