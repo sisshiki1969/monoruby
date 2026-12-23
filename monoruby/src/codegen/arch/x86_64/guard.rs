@@ -548,7 +548,8 @@ impl Codegen {
     /// Unbox a Float or a fixnum Value as f64.
     ///
     /// As [`Self::float_to_f64`], but a fixnum is converted instead of
-    /// leaving. Anything else goes to *deopt*.
+    /// leaving. Anything else goes to *deopt* — with *exact*, also a
+    /// fixnum outside `[-2**53, 2**53)`, which the conversion would round.
     ///
     /// ### in
     ///
@@ -562,7 +563,7 @@ impl Codegen {
     ///
     /// - rax, rdi
     ///
-    pub(super) fn numeric_to_f64(&mut self, reg: GP, dst: u64, deopt: &DestLabel) {
+    pub(super) fn numeric_to_f64(&mut self, reg: GP, dst: u64, deopt: &DestLabel, exact: bool) {
         let integer = self.jit.label();
         let exit = self.jit.label();
         monoasm!( &mut self.jit,
@@ -573,6 +574,17 @@ impl Codegen {
         monoasm!( &mut self.jit,
             jmp exit;
         integer:
+        );
+        if exact {
+            // As `guard_fixnum_f64_exact`.
+            monoasm!( &mut self.jit,
+                movq rax, (1u64 << 54);
+                addq rax, R(reg as _);
+                shrq rax, 55;
+                jnz  deopt;
+            );
+        }
+        monoasm!( &mut self.jit,
             movq rax, R(reg as _);
             sarq rax, 1;
             // The zero idiom breaks the dependency on `dst`'s old value.

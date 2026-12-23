@@ -1033,13 +1033,14 @@ impl Codegen {
                 src,
                 dst,
                 deopt,
+                exact,
                 base,
             } => {
                 let (work, spill_off) = match PhysMap::new(base).resolve(dst) {
                     FPRegLoc::Xmm(p) => (p, None),
                     FPRegLoc::Spill(off) => (0u64, Some(off)),
                 };
-                self.numeric_to_f64(src, work, &deopt);
+                self.numeric_to_f64(src, work, &deopt, exact);
                 if let Some(off) = spill_off {
                     monoasm!( &mut self.jit,
                         vmovq [rbp - (off)], xmm(work);
