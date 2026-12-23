@@ -793,6 +793,11 @@ reproducible build. It performs two jobs:
      2,463-line file: 90 ms against 38 ms). It wins even over a
      `cparse.so` monoruby built itself; `Racc_No_Extensions = false`
      before racc is required selects the extension.
+     `stdlib/power_assert.rb` raises a LoadError as well, for another
+     reason: the gem needs `RubyVM::InstructionSequence` and a
+     `:c_return` event for every operator, and its own answer on a Ruby
+     without them is that LoadError, which test-unit rescues (`assert { }`
+     then fails without the diagram).
 
      Two of the `.so` stand-ins fluentd boots on take the same shape (the
      gem's own Ruby half comes from the installed gem, only the extension
