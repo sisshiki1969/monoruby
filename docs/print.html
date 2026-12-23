@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-5ef81e9c.js";
+            window.path_to_searchindex_js = "searchindex-f5239491.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -12347,6 +12347,20 @@ Ruby で、<code>first</code> / <code>last</code> / <code>fetch</code> / <code>t
 <code>sort_by</code> はブロックの値を集めるループだけが Ruby で、並べ替えは native の
 <code>__sort_by_keys(keys, vals)</code> が行う（Integer のキーが 16 個以下なら組の
 挿入ソートで、何も確保しない）。要素はブロックに渡した時点のものを取る。
+キーが等しい要素の並びは CRuby のものにする（#2747）。CRuby の <code>sort_by</code> は
+キーによってソートが二つあり、<code>sort_by_key_kind</code>（<code>executor/op/sort.rs</code>）が
+同じ分け方をする: キーがすべて Fixnum か Float なら CRuby 自前の intro sort
+（<code>rb_uniform_intro_sort_2</code>）で、<code>uniform_intro_sort</code> がそれを比較の一回ずつ
+まで移植したもの（すでに昇順なら何もしない、3 点の中央値と Hoare の分割で
+右側から、16 要素以下は挿入ソート、深さ <code>2 * log2(n)</code> を超えたらヒープ
+ソート）。等しいキーが元の順で残るのは 16 要素までで、NaN のキーが出す
+エラーの文面も最初に比べた組で決まるので、同じ順に比べる。キーは
+<code>(i64, Value)</code> / <code>(f64, Value)</code> の組にして比べ、Fixnum と Float が混ざるか
+NaN があるときだけ <code>NumKey</code> の比較（失敗しうる）を通す。キーが厳密に降順
+なら等しいものが無く答えは一つなので、反転で済ませる。キーがすべて String
+なら CRuby は glibc の <code>qsort_r</code>（マージソート、安定）で、安定ソートの
+結果は一つなので標準ライブラリの <code>sort_by</code> を使う。それ以外のキーは Ruby の
+<code>&lt;=&gt;</code> を呼ぶ <code>merge_sort</code>（#2014）。
 <code>sort_by!</code> は CRuby と同じ <code>replace(sort_by { .. })</code> で、ブロックが全要素を
 見終えるまでレシーバは元のまま、凍結は前後で確かめ、<code>each</code> を持つ
 サブクラスではその <code>each</code> を通る。</p>
@@ -12428,9 +12442,12 @@ Rational を別々に溜める）。(2) 最初の Float からは double 上の
 Rust の <code>Vec&lt;Value&gt;</code> では GC に見えない — 実際にあったバグで、呼び出し側
 は nil 埋めの <code>Array</code> を temp スタックに置いてバッファにする。全 Fixnum /
 全 String / 全（非 NaN）Float のスライスは <code>homogeneous_ord</code> で
-<strong>Rust の中だけで</strong>ソートし、クラスごとに別の <code>sort_unstable_by*</code> を呼ぶ
-（キー抽出が単相化して inline される）。Ruby の sort は安定でないので
-unstable で良い。許可は <code>BASIC_OP_DEFS</code> + <code>cmp_redefined</code>。<code>cmpint</code> は
+<strong>Rust の中だけで</strong>ソートし、クラスごとに別の呼び出しにする（キー抽出が
+単相化して inline される）。CRuby の <code>sort</code> は glibc のマージソートで
+等しい要素を元の順に残し、それは String（等しくても別のオブジェクト）と
+Float（<code>0.0</code> と <code>-0.0</code>）で見えるので、この二つは安定な <code>sort_by</code>、等しい
+二つが同じ値である Fixnum だけ <code>sort_unstable_by_key</code>（#2983）。許可は
+<code>BASIC_OP_DEFS</code> + <code>cmp_redefined</code>。<code>cmpint</code> は
 <code>rb_cmpint</code> に従い、Bignum は符号を直接読み、非 Integer は <code>&lt;=&gt; 0</code> でなく
 <code>&gt; 0</code> と <code>&lt; 0</code> を尋ねる。<code>min(n)</code> / <code>max(n)</code> は部分選択ではなく rooted な
 コピーの 1 回ソートを使う。<code>sort!</code> は、Ruby を走らせる場合（ブロック、
