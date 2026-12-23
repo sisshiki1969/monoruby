@@ -56,7 +56,7 @@ pub(crate) struct Scheduler {
     flushing_reports: bool,
     /// The kernel threads, by Ruby thread object id, joined
     /// once their thread is dead (`native::terminate_all`).
-    native_joins: Vec<(u64, std::thread::JoinHandle<()>)>,
+    native_joins: Vec<(u64, crate::native_thread::JoinHandle)>,
     /// The threads `terminate_all` is killing, for as long as it waits
     /// for them (`Terminating`). A thread leaves `threads` the moment
     /// it is finalized, and a program rarely holds the object of a

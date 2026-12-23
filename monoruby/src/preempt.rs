@@ -53,10 +53,14 @@
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::native_thread;
 use crate::poll_flag::PREEMPT_LANE;
 
 /// Timeslice; the same order of magnitude as CRuby's thread quantum.
 const TICK: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Keep the 2 MiB default stack the timer had through `std::thread`.
+const STACK_SIZE: usize = 2 * 1024 * 1024;
 
 /// [`Shared::run`]: no timer thread exists (or the one that existed has
 /// committed to exiting and touches nothing more).
@@ -79,7 +83,7 @@ struct Shared {
 
 pub(crate) struct State {
     shared: Arc<Shared>,
-    timer: Option<std::thread::JoinHandle<()>>,
+    timer: Option<native_thread::JoinHandle>,
 }
 
 impl State {
@@ -176,7 +180,14 @@ pub(crate) fn on_thread_count(live: usize) {
                 // its handle is dropped rather than joined.
                 drop(st.timer.take());
                 let shared = st.shared.clone();
-                st.timer = Some(std::thread::spawn(move || timer_loop(shared)));
+                // Like the Ruby thread, the timer must start in a forked
+                // child even if it inherited std's stack handler lock.
+                let timer = native_thread::spawn(STACK_SIZE, move || timer_loop(shared))
+                    .unwrap_or_else(|err| {
+                        st.shared.run.store(IDLE, Ordering::Release);
+                        panic!("failed to start preemption timer: {err}");
+                    });
+                st.timer = Some(timer);
             }
         } else {
             request_stop(&st.shared);
@@ -232,14 +243,13 @@ pub(crate) fn prepare_fork() -> ForkState {
 impl ForkState {
     /// Give a freshly forked child its own timer state.
     ///
-    /// The timer thread does not exist here, so its `JoinHandle` is
-    /// dropped rather than joined (joining would wait forever), and the
-    /// `Shared` it and the parent share is replaced by a fresh one with
-    /// the same poll-word address. The old one stays allocated — the
-    /// absent timer's `Arc` clone still counts in this address space —
-    /// which is the price of never touching its lock again. A child that
-    /// goes on to run two Ruby threads starts a timer of its own
-    /// through [`on_thread_count`], against the new `Shared`.
+    /// The parent's timer does not exist here. Even dropping its handle
+    /// would call `pthread_detach` on a potentially reclaimed thread
+    /// descriptor (#2423). Abandon the handle and replace `Shared` with a
+    /// fresh one holding the same poll-word address. A live timer's
+    /// `Arc` clone keeps the old allocation alive in the child. When the
+    /// child runs two Ruby threads, [`on_thread_count`] starts a timer
+    /// of its own against the new `Shared`.
     pub(crate) fn reset_child(self) {
         let _ = STATE.try_with(|st| {
             let mut st = st.borrow_mut();
@@ -247,7 +257,7 @@ impl ForkState {
                 run: AtomicU8::new(IDLE),
                 flag_addr: Mutex::new(self.flag_addr),
             });
-            st.timer = None;
+            std::mem::forget(st.timer.take());
         });
     }
 }
@@ -267,12 +277,13 @@ mod tests {
     /// Install a stand-in for a timer thread that has not returned yet:
     /// a thread parked until the returned sender is dropped. Its
     /// `JoinHandle` is not finished, which is what made #2475 possible.
-    fn fake_timer(run: u8) -> (std::thread::ThreadId, std::sync::mpsc::Sender<()>) {
+    fn fake_timer(run: u8) -> (libc::pthread_t, std::sync::mpsc::Sender<()>) {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
-        let handle = std::thread::spawn(move || {
+        let handle = native_thread::spawn(STACK_SIZE, move || {
             let _ = rx.recv();
-        });
-        let id = handle.thread().id();
+        })
+        .unwrap();
+        let id = handle.id();
         STATE.with(|st| {
             let mut st = st.borrow_mut();
             st.shared.run.store(run, Ordering::Release);
@@ -281,8 +292,8 @@ mod tests {
         (id, tx)
     }
 
-    fn timer_id() -> Option<std::thread::ThreadId> {
-        STATE.with(|st| st.borrow().timer.as_ref().map(|t| t.thread().id()))
+    fn timer_id() -> Option<libc::pthread_t> {
+        STATE.with(|st| st.borrow().timer.as_ref().map(|t| t.id()))
     }
 
     fn run_state() -> u8 {
