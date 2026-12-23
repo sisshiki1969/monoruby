@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-833bbb54.js";
+            window.path_to_searchindex_js = "searchindex-69cb3dd7.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -11483,7 +11483,7 @@ frozen 検査（<code>FrozenError</code>）の後 <code>Array::set_index</code> 
 </thead>
 <tbody>
 <tr><td><code>size</code> / <code>length</code></td><td><code>array_size</code></td><td>型付き LIR <code>ArrayLenFixnum</code>（アーキ固有クロージャ無し）</td></tr>
-<tr><td><code>clone</code> / <code>dup</code></td><td><code>array_clone</code> / <code>array_dup_inline</code></td><td><code>array_clone_extern</code> / <code>array_dup_extern</code> への直接 call</td></tr>
+<tr><td><code>clone</code> / <code>dup</code></td><td><code>array_clone</code> / <code>array_dup_inline</code></td><td><code>array_clone_extern</code> / <code>array_dup_extern</code> への直接 call。どちらも、レシーバのクラスのコピーフック（<code>initialize_copy</code> / <code>initialize_dup</code> / <code>initialize_clone</code>）が既定のもの（<code>Store::uses_default_copy_hooks</code>。<code>Array#initialize_copy</code> 自身は既定に数える）のときだけ発火し、その解決結果をコンパイル単位の依存として記録する（<code>JitContext::assume_default_copy_hooks</code>）。<code>clone</code> はさらに <code>freeze:</code> 付きの呼び出しと特異クラスを持つレシーバでは発火しない。発火しない場合はネイティブ側が <code>Kernel#clone</code> / <code>#dup</code>（<code>kernel::clone_generic</code> / <code>dup_generic</code>）に渡し、フックが呼ばれる</td></tr>
 <tr><td><code>&lt;&lt;</code></td><td><code>array_shl</code></td><td><code>guard_frozen</code> + <code>emit_array_shl</code></td></tr>
 <tr><td><code>[]</code> / <code>slice</code></td><td><code>array_index</code></td><td><code>AsmInst::ArrayIndex</code></td></tr>
 <tr><td><code>[]=</code></td><td><code>array_index_assign</code> / <code>array_slice_assign</code></td><td><code>AsmInst::ArrayIndexAssign</code> / <code>emit_array_slice_assign</code></td></tr>
