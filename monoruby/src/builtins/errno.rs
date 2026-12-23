@@ -371,13 +371,7 @@ pub(super) fn init(globals: &mut Globals) {
     let mut classes = Vec::with_capacity(ERRNO_TABLE.len() + 1);
     classes.push((noerror.id(), 0));
     let noerror = noerror.as_val();
-    for (name, num) in ERRNO_TABLE {
-        if *num == 0 {
-            if *name != "NOERROR" {
-                globals.set_constant_by_str(errno_id, name, noerror);
-            }
-            continue;
-        }
+    for (name, num) in ERRNO_TABLE.iter().filter(|(_, num)| *num != 0) {
         let cls = globals.define_class(name, syscall_err_module, errno_id);
         globals.set_constant_by_str(cls.id(), "Errno", Value::integer(*num as i64));
         classes.push((cls.id(), *num as i32));
@@ -394,7 +388,8 @@ pub(super) fn init(globals: &mut Globals) {
             .unwrap_or_else(|| panic!("Errno alias target {canonical} not defined"));
         globals.set_constant_by_str(errno_id, alias, target);
     }
-    for name in ERRNO_ELSEWHERE {
+    let absent = ERRNO_TABLE.iter().filter(|(_, num)| *num == 0);
+    for name in absent.map(|(name, _)| name).chain(ERRNO_ELSEWHERE) {
         if globals
             .store
             .get_constant_noautoload(errno_id, IdentId::get_id(name))
