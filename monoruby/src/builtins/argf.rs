@@ -814,7 +814,7 @@ fn finish_read(
         out.ensure_string_mutable(vm, globals)?;
         match result.and_then(|r| r.is_rstring_inner().map(|s| (*s).clone())) {
             Some(inner) => {
-                *out.as_rstring_inner_mut() = inner;
+                out.replace_with_inner(inner);
                 Ok(out)
             }
             None => {

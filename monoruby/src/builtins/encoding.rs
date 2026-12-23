@@ -1443,7 +1443,8 @@ pub(super) fn encode(
     // is not a no-op: `"a\n".encode(crlf_newline: true)` converts.
     let dst_enc = dst_enc_opt.unwrap_or(self_enc);
     if keys.is_none() && converts_nothing(self_val, self_enc, src_enc, dst_enc) {
-        let copy = self_val.as_rstring_inner().copy_under(dst_enc);
+        let mut copy = crate::value::rvalue::string_copy_inner(self_val);
+        copy.retag_under(dst_enc);
         return Ok(of_receivers_class(
             globals,
             self_val,
@@ -1562,8 +1563,7 @@ pub(super) fn encode_(
     // where they are, and are re-tagged when the encoding changes.
     if keys.is_none() && converts_nothing(self_val, self_enc, src_enc, dst_enc) {
         if dst_enc != self_enc {
-            let copy = self_val.as_rstring_inner().copy_under(dst_enc);
-            self_val.replace_with_inner(copy);
+            self_val.as_rstring_inner_mut().retag_under(dst_enc);
         }
         return Ok(self_val);
     }

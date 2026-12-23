@@ -330,6 +330,7 @@ mod string_index_offset_checks;
 mod string_line_split_streaming;
 mod string_literal_inline;
 mod string_search_fast_path;
+mod string_shared_copy;
 mod string_leaf_calls;
 mod string_short_fast_paths;
 mod string_snapshot_encoding;
