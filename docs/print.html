@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-9f7e8764.js";
+            window.path_to_searchindex_js = "searchindex-eb8cae31.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -7061,7 +7061,12 @@ ConditionVariable は park permit とロックで書いてある(§5)。</li>
 <li>Ruby のフレームは <code>Executor::stack_limit</code> で止まるが、Rust の再帰(入れ子のデータを辿る
 <code>Marshal.dump</code> / <code>Array#hash</code> / <code>join</code>、ソースを辿るパーサとバイトコード生成)は
 <code>machine_stack::check()</code> で止まる(<code>src/machine_stack.rs</code>)。スレッドのスタックなら底から
-256 KiB、Fiber のスタックなら 128 KiB を残して <code>SystemStackError</code> を返す。<code>Executor</code> を
+256 KiB、Fiber のスタックなら 128 KiB を残して <code>SystemStackError</code> を返す。
+CRuby が再帰せずに辿るもの(<code>Array#flatten</code>)と、深さの上限を引数で外せるもの
+(<code>JSON.parse</code> の <code>max_nesting: false</code>)は、こちらでも自前のスタックで辿り、マシンスタックの
+深さに縛られない。<code>Marshal</code> は CRuby と同じく再帰するので、1 段あたりのフレームを
+小さく保ってある(<code>builtins/marshal.rs</code>: エラーを <code>Box</code> で返し、型ごとの処理を
+<code>#[inline(never)]</code> の関数に分ける)。<code>Executor</code> を
 持たないコードからも呼べるよう、どのスタックにいるかは sp だけで決める: スレッドの
 スタックの範囲はスレッドローカルに持ち、それ以外は Fiber のスタックで、マッピングを
 <code>FIBER_STACK_SIZE</code> の倍数に揃えてあるので sp を切り下げれば底になる。検査を入れられない
