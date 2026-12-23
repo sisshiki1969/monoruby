@@ -976,3 +976,50 @@ fn process_setpriority_invalid_which_raises() {
     // setpriority failure arm.
     run_test_error(r#"Process.setpriority(99, 0, 0)"#);
 }
+
+/// #2591: the methods of `Process::UID`, `Process::GID` and
+/// `Process::Sys`. Only calls that leave the ids as they are, so the
+/// answers do not depend on who runs the test.
+#[test]
+fn process_uid_gid_sys_methods() {
+    run_test_once(
+        r##"
+        u, g, s = Process::UID, Process::GID, Process::Sys
+        er = ->(&blk) { begin; blk.call; rescue Exception => e; [e.class, e.message]; end }
+        r = [u, g, s].map { |m| [m.methods(false).sort, m.private_instance_methods(false).sort] }
+        [[u, Process.uid, Process.euid], [g, Process.gid, Process.egid]].each do |m, rid, eid|
+          r << [m.re_exchangeable?, m.sid_available?, m.from_name(7)]
+          r << er.call { m.from_name("no_such_name_zz") } << er.call { m.from_name(:root) }
+          r << er.call { m.from_name(nil) } << er.call { m.from_name("ro\0ot") }
+          r << er.call { m.from_name(2**40) } << er.call { m.from_name(-2**31 - 1) }
+          r << (m.change_privilege(rid) == rid) << (m.grant_privilege(eid) == eid)
+          r << ((m.eid = eid) == eid) << (m.re_exchange == rid)
+          r << [m.rid == rid, m.eid == eid]
+          r << er.call { m.change_privilege("no_such_name_zz") } << er.call { m.grant_privilege(nil) }
+          # Real, effective and saved id are the same: nothing to switch to.
+          r << er.call { m.switch } << er.call { m.switch { 1 } }
+        end
+        r << u.from_name("root")
+        r << s.setuid(Process.uid) << s.setgid(Process.gid) << s.seteuid(Process.euid) << s.setegid(Process.egid)
+        r << s.setreuid(Process.uid, Process.euid) << s.setregid(-1, -1)
+        r << er.call { s.setuid("no_such_name_zz") } << er.call { s.setgid(nil) } << er.call { s.setreuid(1) }
+        r
+        "##,
+    );
+}
+
+/// The same for what only Linux has (setresuid(2)) and lacks (CRuby
+/// defines `setruid`, `setrgid` and `issetugid` there as unimplemented).
+#[cfg(target_os = "linux")]
+#[test]
+fn process_sys_setres_and_unimplemented() {
+    run_test_once(
+        r##"
+        s = Process::Sys
+        er = ->(&blk) { begin; blk.call; rescue Exception => e; [e.class, e.message]; end }
+        r = [s.setresuid(-1, Process.euid, -1), s.setresgid(Process.gid, Process.egid, Process.egid)]
+        r << er.call { s.setresuid(1, 2) } << er.call { s.setresgid(nil, -1, -1) }
+        r << er.call { s.setruid(0) } << er.call { s.setrgid(0) } << er.call { s.issetugid }
+        "##,
+    );
+}
