@@ -274,7 +274,12 @@ impl Executor {
             Ok(id) => id,
             Err(original_err) => {
                 // Fall back to method_missing, matching CRuby behavior.
-                self.method_missing_style = missing;
+                let set = if at_site {
+                    self.site_refinements(globals)
+                } else {
+                    RefinementSetId::EMPTY
+                };
+                self.set_method_missing_call(missing, method, set);
                 match self.find_method(globals, receiver, IdentId::METHOD_MISSING, true) {
                     Ok(mm_func_id) => {
                         // On the stack for the usual few arguments: this is
@@ -430,6 +435,7 @@ impl Executor {
                 bh,
                 kw_args,
                 original_err,
+                set,
             ),
         }
     }
@@ -449,6 +455,7 @@ impl Executor {
         bh: Option<BlockHandler>,
         kw_args: Option<Hashmap>,
         original_err: MonorubyErr,
+        set: RefinementSetId,
     ) -> Result<Value> {
         self.invoke_method_missing_styled(
             globals,
@@ -459,6 +466,7 @@ impl Executor {
             kw_args,
             original_err,
             MethodMissingStyle::Plain,
+            set,
         )
     }
 
@@ -477,8 +485,9 @@ impl Executor {
         kw_args: Option<Hashmap>,
         original_err: MonorubyErr,
         style: MethodMissingStyle,
+        set: RefinementSetId,
     ) -> Result<Value> {
-        self.method_missing_style = style;
+        self.set_method_missing_call(style, method, set);
         match self.find_method(globals, receiver, IdentId::METHOD_MISSING, true) {
             Ok(mm_func_id) => {
                 // On the stack for the usual few arguments: this is
@@ -517,7 +526,17 @@ impl Executor {
         match self.find_method_at_site(globals, lhs, IdentId::_EQ, is_func_call) {
             Ok(func_id) => self.invoke_func_inner(globals, func_id, lhs, &[rhs], None, None),
             Err(err) => {
-                self.invoke_method_missing_for(globals, lhs, IdentId::_EQ, &[rhs], None, None, err)
+                let set = self.site_refinements(globals);
+                self.invoke_method_missing_for(
+                    globals,
+                    lhs,
+                    IdentId::_EQ,
+                    &[rhs],
+                    None,
+                    None,
+                    err,
+                    set,
+                )
             }
         }
     }
@@ -531,7 +550,7 @@ impl Executor {
     ) -> Option<Value> {
         // Extract all needed fields from callsite before we mutably borrow self/globals.
         let cs = &globals.store[callsite];
-        self.method_missing_style = if cs.name.is_none() {
+        let style = if cs.name.is_none() {
             MethodMissingStyle::Super
         } else if cs.vcall {
             MethodMissingStyle::VCall
@@ -540,7 +559,9 @@ impl Executor {
         } else {
             MethodMissingStyle::Plain
         };
-        let style = self.method_missing_style;
+        // The frame that wrote the call is the running one: this is
+        // entered without a frame of its own.
+        let set = self.site_refinements(globals);
         let cs_name = cs.name;
         let bh = cs.block_handler(lfp);
 
@@ -571,7 +592,7 @@ impl Executor {
         let bh = bh.map(|bh| bh.undelegate());
         // Building the arguments may have run Ruby code (a splat's
         // `to_a`), and a failed call in there leaves its own style.
-        self.method_missing_style = style;
+        self.set_method_missing_call(style, method_name, set);
         let res = self.invoke_method(
             globals,
             IdentId::METHOD_MISSING,
@@ -776,15 +797,19 @@ impl Executor {
         match self.find_method_at_site(globals, receiver, IdentId::TO_S, true) {
             Ok(func_id) => self.invoke_func_inner(globals, func_id, receiver, &[], None, None),
             // An ordinary call: a `method_missing` may answer it.
-            Err(err) => self.invoke_method_missing_for(
-                globals,
-                receiver,
-                IdentId::TO_S,
-                &[],
-                None,
-                None,
-                err,
-            ),
+            Err(err) => {
+                let set = self.site_refinements(globals);
+                self.invoke_method_missing_for(
+                    globals,
+                    receiver,
+                    IdentId::TO_S,
+                    &[],
+                    None,
+                    None,
+                    err,
+                    set,
+                )
+            }
         }
     }
 
@@ -800,9 +825,16 @@ impl Executor {
         // and a `method_missing` that answers `to_s` counts.
         let s = match self.find_method(globals, v, IdentId::TO_S, true) {
             Ok(func_id) => self.invoke_func_inner(globals, func_id, v, &[], None, None)?,
-            Err(err) => {
-                self.invoke_method_missing_for(globals, v, IdentId::TO_S, &[], None, None, err)?
-            }
+            Err(err) => self.invoke_method_missing_for(
+                globals,
+                v,
+                IdentId::TO_S,
+                &[],
+                None,
+                None,
+                err,
+                RefinementSetId::EMPTY,
+            )?,
         };
         if s.is_rstring_inner().is_some() {
             return Ok(s);
@@ -959,7 +991,7 @@ impl Executor {
             let mut mm_args = Vec::with_capacity(args.len() + 1);
             mm_args.push(Value::symbol(symbol));
             mm_args.extend_from_slice(args);
-            self.reset_method_missing_vcall();
+            self.reset_method_missing_vcall_in(symbol, set);
             return self.invoke_method_inner(
                 globals,
                 IdentId::METHOD_MISSING,

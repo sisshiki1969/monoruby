@@ -6035,7 +6035,7 @@ fn public_send(
         let mut mm_args = Vec::with_capacity(args.len());
         mm_args.push(Value::symbol(method));
         mm_args.extend_from_slice(&args[1..]);
-        vm.reset_method_missing_vcall();
+        vm.reset_method_missing_vcall_in(method, set);
         return vm.invoke_method_inner(
             globals,
             IdentId::METHOD_MISSING,
@@ -6116,6 +6116,7 @@ pub(crate) fn send(
             kw,
             err,
             crate::executor::MethodMissingStyle::FCall,
+            set,
         ),
     }
 }
