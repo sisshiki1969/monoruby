@@ -618,8 +618,8 @@ fn getlocal(
         // Otherwise `getlocal(arg)` takes the same offset shapes as
         // `Time.new`'s `utc_offset` slot: Integer / Rational / Float
         // seconds, or `"+HH:MM"` / `"+HH:MM:SS"` String / `#to_int`.
-        let fixed = match parse_utc_offset(vm, globals, arg0) {
-            Ok(fixed) => fixed,
+        let (fixed, exact) = match parse_utc_offset(vm, globals, arg0) {
+            Ok(parsed) => parsed,
             // A String that is not an offset is a *zone name*, which the
             // receiver's class resolves to a timezone object through its
             // `.find_timezone` hook, exactly as `Time.new` does. Only a
@@ -639,7 +639,7 @@ fn getlocal(
             }
         };
         let utc = offset_arg_is_utc(arg0);
-        time_in_offset(utc_dt, cycles, fixed, utc)
+        time_in_offset(utc_dt, cycles, fixed, exact, utc)
     } else {
         // No argument means the *system* zone. A receiver already in it
         // keeps the zone it captured — CRuby does not re-localize one,
@@ -653,7 +653,9 @@ fn getlocal(
             }
         }
     };
-    derived_time(globals, lfp.self_val(), new)
+    let derived = derived_time(globals, lfp.self_val(), new)?;
+    settle_exact_offset(globals, derived);
+    Ok(derived)
 }
 
 ///
@@ -882,11 +884,13 @@ pub(crate) fn time_is_utc(t: &TimeInner) -> bool {
     matches!(t, TimeInner::Utc(..))
 }
 
-/// Marshal support: the UTC offset in seconds (0 for a UTC time).
-pub(crate) fn time_utc_offset(t: &TimeInner) -> i32 {
+/// Marshal support: the UTC offset a dump records as `:offset`, in
+/// seconds: `#utc_offset`, so a Rational for a fractional one.
+pub(crate) fn time_marshal_offset(t: &TimeInner) -> Value {
     match t {
-        TimeInner::Local(dt, ..) => dt.offset().local_minus_utc(),
-        TimeInner::Utc(..) => 0,
+        TimeInner::Local(_, Zone::Fixed { exact: Some(e) }, _) => Value::rational(e.num, e.den),
+        TimeInner::Local(dt, ..) => Value::integer(dt.offset().local_minus_utc() as i64),
+        TimeInner::Utc(..) => Value::integer(0),
     }
 }
 
@@ -945,21 +949,45 @@ pub(crate) fn time_add_nanos(mut time: Value, ns: i64) {
 }
 
 /// Marshal support: show a just-loaded time at the offset its dump
-/// recorded (seconds east of UTC). The payload fixes the *instant*, and
-/// this only changes the zone it is read in — moving the wall clock, not
-/// the moment.
-pub(crate) fn time_reinterpret_offset(mut time: Value, offset_secs: i32) {
-    let (instant, cycles) = time.as_time().instant();
-    let fixed =
-        FixedOffset::east_opt(offset_secs).unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
+/// recorded (seconds east of UTC: an Integer, or a Rational for a
+/// fractional one). The payload fixes the *instant*, and this only
+/// changes the zone it is read in — moving the wall clock, not the
+/// moment. A Float is read as the Rational it is; anything else in
+/// `:offset`, and an offset of a day or more, is ignored as CRuby
+/// ignores it, which leaves the time in UTC.
+///
+/// The fraction of a second the dump carries is restored after this, so
+/// the caller ends with [`time_marshal_settle`].
+pub(crate) fn time_reinterpret_offset(mut time: Value, offset: Value) {
+    let (secs, exact) = if let Some(secs) = offset.try_fixnum() {
+        (secs as f64, None)
+    } else if let Some(r) = offset.try_rational() {
+        let parts = r.num().to_i64().zip(r.den().to_i64());
+        (
+            r.to_f().round(),
+            parts.and_then(|(num, den)| ExactOffset::new(num, den)),
+        )
+    } else if let Some(f) = offset.try_float() {
+        (f.round(), exact_from_f64(f))
+    } else {
+        return;
+    };
     // A dump records the offset, not the zone it came from, so the
     // rebuilt time is at a plain offset — CRuby's loaded time answers
     // `#dst?` false however its `:zone` string reads.
-    *time.as_time_mut() = TimeInner::Local(
-        instant.with_timezone(&fixed),
-        Zone::Fixed { exact: None },
-        cycles,
-    );
+    if secs.abs() < 86_400.0
+        && let Some(fixed) = FixedOffset::east_opt(secs as i32)
+    {
+        let (instant, cycles) = time.as_time().instant();
+        *time.as_time_mut() =
+            TimeInner::Local(instant.with_timezone(&fixed), Zone::Fixed { exact }, cycles);
+    }
+}
+
+/// Marshal support: the last step of loading a time, once its offset
+/// and its fraction of a second are both restored.
+pub(crate) fn time_marshal_settle(globals: &Globals, time: Value) {
+    settle_exact_offset(globals, time);
 }
 
 ///
@@ -996,8 +1024,23 @@ fn iso8601(
     };
     let self_ = lfp.self_val();
     let t = self_.as_time();
+    // The offset's hours and minutes, cut off rather than rounded
+    // (CRuby reads `utc_offset` as a C `long`, so `+09:18:59` is
+    // `+09:18` and `Rational(-1, 2)` is `+00:00`; chrono's `%:z` rounds
+    // to the minute).
+    let exact = match t {
+        TimeInner::Local(_, Zone::Fixed { exact }, _) => *exact,
+        _ => None,
+    };
     let suffix = match t {
-        TimeInner::Local(t, ..) => t.format("%:z").to_string(),
+        TimeInner::Local(dt, ..) => {
+            let secs = match exact {
+                Some(e) => (e.num / e.den) as i32,
+                None => dt.offset().local_minus_utc(),
+            };
+            let (sign, abs) = (if secs < 0 { '-' } else { '+' }, secs.unsigned_abs());
+            format!("{sign}{:02}:{:02}", abs / 3600, abs / 60 % 60)
+        }
         TimeInner::Utc(..) => "Z".to_string(),
     };
     let (year, mon, mday, h, mi, s) = (
@@ -1018,7 +1061,16 @@ fn iso8601(
         year_str, mon, mday, h, mi, s
     );
     if digits > 0 {
-        let (fnum, fden) = exact_subsec_parts(globals, self_);
+        let (mut fnum, mut fden) = exact_subsec_parts(globals, self_);
+        // At a fractional offset the fraction shown is the wall clock's:
+        // the instant's plus the offset's, as CRuby's `xmlschema` reads
+        // it (while `#subsec` and `%N` are the instant's).
+        if let Some(e) = exact {
+            let den = num::BigInt::from(e.den);
+            fnum =
+                (fnum * &den + num::BigInt::from(e.num.rem_euclid(e.den)) * &fden) % (&fden * &den);
+            fden *= den;
+        }
         out.push('.');
         out.push_str(&format_subsec_exact(&fnum, &fden, digits as usize));
     }
@@ -1156,6 +1208,7 @@ fn floor_(
         .store
         .set_ivar(derived, IdentId::get_id(SUBSEC_IVAR), Value::nil())?;
     store_exact_subsec(globals, derived, fnum, fden)?;
+    settle_exact_offset(globals, derived);
     Ok(derived)
 }
 
@@ -1182,6 +1235,7 @@ fn ceil_(
         .store
         .set_ivar(derived, IdentId::get_id(SUBSEC_IVAR), Value::nil())?;
     store_exact_subsec(globals, derived, fnum, fden)?;
+    settle_exact_offset(globals, derived);
     Ok(derived)
 }
 
@@ -1208,6 +1262,7 @@ fn round_(
         .store
         .set_ivar(derived, IdentId::get_id(SUBSEC_IVAR), Value::nil())?;
     store_exact_subsec(globals, derived, fnum, fden)?;
+    settle_exact_offset(globals, derived);
     Ok(derived)
 }
 
@@ -1327,12 +1382,14 @@ fn time_build(
             if let Some(t) = time_at_with_timezone(vm, globals, now, 0, off, cls)? {
                 return Ok(t);
             }
-            let fixed = parse_utc_offset(vm, globals, off)?;
-            time_in_offset(now, 0, fixed, offset_arg_is_utc(off))
+            let (fixed, exact) = parse_utc_offset(vm, globals, off)?;
+            time_in_offset(now, 0, fixed, exact, offset_arg_is_utc(off))
         } else {
             localize(now, 0)
         };
-        return Ok(Value::new_time_with_class(time_info, cls));
+        let now = Value::new_time_with_class(time_info, cls);
+        settle_exact_offset(globals, now);
+        return Ok(now);
     }
     // `Time.new("2020-12-25 00:56:17 +09:00")` — a single String
     // argument is parsed as a date-time (bare `"2021"` is a year), with a
@@ -1356,6 +1413,7 @@ fn time_build(
             let num: num::BigInt = digits.parse().unwrap();
             store_exact_subsec(globals, time, num, den)?;
         }
+        exact_offset_from_wall(globals, time)?;
         return Ok(time);
     }
     // Build via the shared `from_args` path. `Time.new`'s 7th arg is
@@ -1382,13 +1440,13 @@ fn time_build(
             store_exact_subsec(globals, t, fnum, fden)?;
             return Ok(t);
         } else {
-            match parse_utc_offset_exact(vm, globals, off_arg) {
+            match parse_utc_offset(vm, globals, off_arg) {
                 Ok((offset, exact)) => {
                     let dt = offset
                         .from_local_datetime(&naive)
                         .single()
                         .ok_or_else(|| MonorubyErr::argumenterr("argument out of range."))?;
-                    time_in_offset_exact(
+                    time_in_offset(
                         dt.with_timezone(&Utc),
                         cycles,
                         offset,
@@ -1416,6 +1474,7 @@ fn time_build(
     };
     let built = Value::new_time_with_class(time_info, cls);
     store_exact_subsec(globals, built, fnum, fden)?;
+    exact_offset_from_wall(globals, built)?;
     Ok(built)
 }
 
@@ -1438,13 +1497,6 @@ fn from_args_skip_last(
     from_fields(vm, globals, fields, None)
 }
 
-/// Parse a `utc_offset` argument. Accepts:
-/// - Integer / Rational / `to_int`-respondent → seconds east of UTC;
-/// - `"+HH:MM"` / `"-HH:MM"` / `"+HH:MM:SS"` / `"-HH:MM:SS"` strings
-///   (also `to_str`-respondent).
-/// Validates ASCII-only and per-field ranges so monoruby surfaces the
-/// same `ArgumentError` shape as CRuby for the `localtime("xxx")`
-/// edge cases.
 /// Whether a `utc_offset` argument designates *UTC* rather than a mere
 /// zero offset. CRuby's `utc_offset_arg` marks a Time as UTC for the
 /// strings `"UTC"` and `"Z"` and for a **negative** zero offset
@@ -1471,28 +1523,17 @@ fn offset_str_is_utc(s: &str) -> bool {
 }
 
 /// A `TimeInner` for the instant `dt` shown in `fixed`, or as UTC when
-/// the offset argument designated UTC (see [`offset_arg_is_utc`]).
-fn time_in_offset(dt: DateTime<Utc>, cycles: Cycles, fixed: FixedOffset, utc: bool) -> TimeInner {
-    time_in_offset_exact(dt, cycles, fixed, None, utc)
-}
-
-/// [`time_in_offset`], remembering the exact offset when it had a
-/// fractional part.
+/// the offset argument designated UTC (see [`offset_arg_is_utc`]), with
+/// the exact offset when it had a fractional part.
 ///
-/// Only remembered, not applied to the instant. chrono's `FixedOffset`
-/// is whole seconds, and the `DateTime` is built so its *local* side is
-/// the wall clock that was asked for — which is what every field reader,
-/// `#to_s` and `strftime` render from, and what CRuby shows. Shifting
-/// the instant by the rounding would fix `#to_f` and break all of those
-/// instead, because chrono derives one from the other through the one
-/// offset it can hold.
-///
-/// So the instant still carries the rounding: `Time.new(.., Rational(1,2))`
-/// is half a second out where CRuby is exact. Closing that means holding
-/// the instant itself exactly rather than as a nanosecond `DateTime`,
-/// which is the representation question #1416 is about; `#utc_offset`
-/// answering `(1/2)` rather than `1` does not have to wait for it.
-fn time_in_offset_exact(
+/// Only remembered here: `fixed` is the offset rounded to the second,
+/// and the caller follows up with one of the two functions below once
+/// the time's exact fraction of a second is stored, since the clock a
+/// fractional offset shows depends on it. A time made from an instant
+/// (`#getlocal`, `Time.at(.., in:)`, arithmetic) takes
+/// [`settle_exact_offset`]; one made from a wall clock (`Time.new`)
+/// takes [`exact_offset_from_wall`].
+fn time_in_offset(
     dt: DateTime<Utc>,
     cycles: Cycles,
     fixed: FixedOffset,
@@ -1506,20 +1547,121 @@ fn time_in_offset_exact(
     }
 }
 
-fn parse_utc_offset(vm: &mut Executor, globals: &mut Globals, v: Value) -> Result<FixedOffset> {
-    Ok(parse_utc_offset_exact(vm, globals, v)?.0)
+/// Show a time at a fractional offset on the clock CRuby reads it on.
+/// To be called on a time whose instant and exact fraction of a second
+/// (`/subsec`) are in place; any other time is left as it is.
+///
+/// CRuby's wall clock is the instant plus the *exact* offset, cut to the
+/// second, while `#subsec`, `#nsec` and `%N` stay those of the instant:
+/// noon at `Rational(7201, 2)` is `13:00:00`, and seven tenths past noon
+/// is `13:00:01.7`. chrono reads the clock off one whole-second offset,
+/// so the `DateTime` is held at the offset that gives this clock
+/// ([`ExactOffset::wall_offset`]): the instant and everything read from
+/// it stay as they are, and so does every reader of a field.
+#[inline]
+fn settle_exact_offset(globals: &Globals, time: Value) {
+    if let TimeInner::Local(_, Zone::Fixed { exact: Some(e) }, _) = time.as_time() {
+        hold_at_wall_offset(globals, time, *e);
+    }
 }
 
-/// `parse_utc_offset`, keeping the exact fraction when the offset is not
-/// a whole number of seconds.
+#[cold]
+fn hold_at_wall_offset(globals: &Globals, mut time: Value, e: ExactOffset) {
+    // Within a day by `ExactOffset::new`.
+    if let Some(wall) = FixedOffset::east_opt(e.wall_offset(globals, time))
+        && let TimeInner::Local(dt, ..) = time.as_time_mut()
+        && *dt.offset() != wall
+    {
+        *dt = dt.with_timezone(&wall);
+    }
+}
+
+/// The other direction, for `Time.new`: the time was built so that its
+/// clock is the one asked for, at the offset rounded to the second, and
+/// the fraction of the wall-clock second is in `/subsec`. The instant is
+/// that wall clock less the exact offset: `Time.new(2000, 1, 1, 0, 0, 0,
+/// 0.75)` is a quarter of a second past 23:59:59 UTC, and its `#subsec`
+/// is that quarter. Any other time is left as it is.
+#[inline]
+fn exact_offset_from_wall(globals: &mut Globals, time: Value) -> Result<()> {
+    match time.as_time() {
+        TimeInner::Local(dt, Zone::Fixed { exact: Some(e) }, _) => {
+            let wall = dt.naive_local().with_nanosecond(0).unwrap();
+            instant_from_wall(globals, time, wall, *e)
+        }
+        _ => Ok(()),
+    }
+}
+
+#[cold]
+fn instant_from_wall(
+    globals: &mut Globals,
+    mut time: Value,
+    wall: NaiveDateTime,
+    e: ExactOffset,
+) -> Result<()> {
+    use num::Integer;
+    // The fraction of the second less the offset, split at the second:
+    // `whole` seconds from the wall clock to the instant's own second,
+    // and the instant's fraction of it, which is stored. In machine
+    // integers when they hold it, as [`ExactOffset::wall_offset`].
+    let small = exact_subsec_small(globals, time).and_then(|(fnum, fden)| {
+        let (off_num, off_den) = (e.num as i128, e.den as i128);
+        let den = fden.checked_mul(off_den)?;
+        let num = fnum
+            .checked_mul(off_den)?
+            .checked_sub(off_num.checked_mul(fden)?)?;
+        let sub_num = num.rem_euclid(den);
+        let nsec = sub_num.checked_mul(NANOS_I128)? / den;
+        Some((num.div_euclid(den), nsec as u32, sub_num, den))
+    });
+    let (whole, nsec) = match small {
+        Some((whole, nsec, sub_num, den)) => {
+            store_exact_subsec_small(globals, time, sub_num, den)?;
+            (i32::try_from(whole).ok(), nsec)
+        }
+        None => {
+            let (fnum, fden) = exact_subsec_parts(globals, time);
+            let den = &fden * num::BigInt::from(e.den);
+            let num = fnum * num::BigInt::from(e.den) - num::BigInt::from(e.num) * &fden;
+            let (whole, sub_num) = num.div_mod_floor(&den);
+            let nsec = (&sub_num * num::BigInt::from(1_000_000_000i64) / &den)
+                .to_u32()
+                .unwrap_or(0);
+            store_exact_subsec(globals, time, sub_num, den)?;
+            (whole.to_i32(), nsec)
+        }
+    };
+    // The clock still reads `wall`: held at an offset of `-whole`, which
+    // is `wall_offset` of the fraction just worked out (so within a day,
+    // by `ExactOffset::new`).
+    if let Some(fixed) = whole.and_then(|whole| FixedOffset::east_opt(-whole))
+        && let Some(local) = wall.with_nanosecond(nsec)
+        && let Some(held) = fixed.from_local_datetime(&local).single()
+        && let TimeInner::Local(dt, ..) = time.as_time_mut()
+    {
+        *dt = held;
+    }
+    Ok(())
+}
+
+/// Parse a `utc_offset` argument, keeping the exact fraction when the
+/// offset is not a whole number of seconds. Accepts:
+/// - Integer / Rational / Float / `to_int`-respondent → seconds east of UTC;
+/// - `"+HH:MM"` / `"-HH:MM"` / `"+HH:MM:SS"` / `"-HH:MM:SS"` strings
+///   (also `to_str`-respondent).
+/// Validates ASCII-only and per-field ranges so monoruby surfaces the
+/// same `ArgumentError` shape as CRuby for the `localtime("xxx")`
+/// edge cases.
 ///
 /// The `FixedOffset` is rounded half-up, because chrono holds whole
 /// seconds and because that is what CRuby *renders*: `%z` and `%::z` of
 /// a `Rational(1,2)` offset are `+0000` and `+00:00:01`. What CRuby does
 /// not do is round the offset itself — `#utc_offset` answers `(1/2)`,
-/// and the instant moves by half a second — so the exact form rides
-/// along in `Zone::Fixed` and corrects both.
-fn parse_utc_offset_exact(
+/// and the clock and the instant are half a second apart — so the exact
+/// form rides along in `Zone::Fixed`, and the time is then held at the
+/// offset its clock needs (see [`time_in_offset`]).
+fn parse_utc_offset(
     vm: &mut Executor,
     globals: &mut Globals,
     v: Value,
@@ -1529,6 +1671,17 @@ fn parse_utc_offset_exact(
     }
     // Integer / Rational / Float / to_int
     if let Some(f) = v.try_float() {
+        // Not a number of seconds at all (CRuby's `rb_flt_rationalize`).
+        if !f.is_finite() {
+            let shown = if f.is_nan() {
+                "NaN"
+            } else if f > 0.0 {
+                "Infinity"
+            } else {
+                "-Infinity"
+            };
+            return Err(super::numeric::float_domain_error(globals, shown));
+        }
         // `Time.new(.., Rational(36645, 10))` is 3664.5, which renders
         // as 3665; the half second it lost is kept below.
         let secs = f.round() as i32;
@@ -1544,8 +1697,7 @@ fn parse_utc_offset_exact(
             .den()
             .to_i64()
             .zip(r.num().to_i64())
-            .filter(|(den, _)| *den > 1)
-            .map(|(den, num)| ExactOffset { num, den });
+            .and_then(|(den, num)| ExactOffset::new(num, den));
         return Ok((fixed, exact));
     }
     // An object that responds to `#to_str` (but is not itself numeric)
@@ -1574,8 +1726,7 @@ fn parse_utc_offset_exact(
     let exact = den
         .to_i64()
         .zip(num.to_i64())
-        .filter(|(d, _)| *d > 1)
-        .map(|(den, num)| ExactOffset { num, den });
+        .and_then(|(den, num)| ExactOffset::new(num, den));
     Ok((fixed, exact))
 }
 
@@ -1589,8 +1740,7 @@ fn exact_from_f64(f: f64) -> Option<ExactOffset> {
         return None;
     }
     let r = num::BigRational::from_float(f)?;
-    let (num, den) = (r.numer().to_i64()?, r.denom().to_i64()?);
-    (den > 1).then_some(ExactOffset { num, den })
+    ExactOffset::new(r.numer().to_i64()?, r.denom().to_i64()?)
 }
 
 /// Reserved instance-variable slot holding a Time's timezone object (the
@@ -2499,23 +2649,27 @@ fn build_time_string(
     let bad = || MonorubyErr::argumenterr("argument out of range");
     let (year, cycles) = split_year(year).ok_or_else(bad)?;
     let naive = validated_naive_datetime(year, mon, day, hh, mi, ss, 0)?;
+    // The exact form of a fractional `in:`; the caller moves the instant
+    // by it ([`exact_offset_from_wall`]) once the fraction of the second
+    // is in place.
+    let mut exact = None;
     let (fixed, utc) = if !off_str.is_empty() {
         (
             Some(parse_utc_offset_string(off_str)?),
             offset_str_is_utc(off_str),
         )
     } else if let Some(off) = in_arg {
-        (
-            Some(parse_utc_offset(vm, globals, off)?),
-            offset_arg_is_utc(off),
-        )
+        let (fixed, e) = parse_utc_offset(vm, globals, off)?;
+        exact = e;
+        (Some(fixed), offset_arg_is_utc(off))
     } else {
         (None, false)
     };
     match fixed {
         Some(fixed) => {
             let dt = fixed.from_local_datetime(&naive).single().ok_or_else(bad)?;
-            Ok(time_in_offset(dt.with_timezone(&Utc), cycles, fixed, utc))
+            let instant = dt.with_timezone(&Utc);
+            Ok(time_in_offset(instant, cycles, fixed, exact, utc))
         }
         None => local_from_naive(naive, cycles, None),
     }
@@ -2559,11 +2713,12 @@ fn time_at(
             if let Some(t) = time_at_with_timezone(vm, globals, dt, cycles, off, cls)? {
                 return Ok(t);
             }
-            let fixed = parse_utc_offset(vm, globals, off)?;
-            let info = time_in_offset(dt, cycles, fixed, offset_arg_is_utc(off));
+            let (fixed, exact) = parse_utc_offset(vm, globals, off)?;
+            let info = time_in_offset(dt, cycles, fixed, exact, offset_arg_is_utc(off));
             let copy = Value::new_time_with_class(info, cls);
             let (n, d) = exact_subsec_parts(globals, secs_val);
             store_exact_subsec(globals, copy, n, d)?;
+            settle_exact_offset(globals, copy);
             return Ok(copy);
         }
         let copy = Value::new_time_with_class(inner, cls);
@@ -2642,14 +2797,15 @@ fn time_at(
             // A timezone object (`#utc_to_local`) rather than a utc_offset.
             t
         } else {
-            let fixed = parse_utc_offset(vm, globals, off)?;
-            let info = time_in_offset(dt, cycles, fixed, offset_arg_is_utc(off));
+            let (fixed, exact) = parse_utc_offset(vm, globals, off)?;
+            let info = time_in_offset(dt, cycles, fixed, exact, offset_arg_is_utc(off));
             Value::new_time_with_class(info, cls)
         }
     } else {
         Value::new_time_with_class(localize(dt, cycles), cls)
     };
     store_exact_subsec(globals, built, frac_num, total_den)?;
+    settle_exact_offset(globals, built);
     Ok(built)
 }
 
@@ -3326,7 +3482,7 @@ fn localtime(
                 .set_ivar(self_val, IdentId::get_id(ZONE_IVAR), arg0)?;
             return Ok(self_val);
         }
-        let target = parse_utc_offset(vm, globals, arg0)?;
+        let (target, exact) = parse_utc_offset(vm, globals, arg0)?;
         if offset_arg_is_utc(arg0) {
             if self_val.as_time().is_utc() {
                 return Ok(self_val);
@@ -3340,7 +3496,8 @@ fn localtime(
         // checks frozenness first), so a system-zone time whose offset
         // happens to match loses its zone name (`#zone` becomes nil).
         self_val.ensure_not_frozen(&globals.store)?;
-        self_val.as_time_mut().shift_to_offset(target);
+        self_val.as_time_mut().shift_to_offset(target, exact);
+        settle_exact_offset(globals, self_val);
         return Ok(self_val);
     }
     // No argument: the *system* zone. Already there → no-op; a UTC or
@@ -3366,37 +3523,31 @@ fn localtime(
     Ok(self_val)
 }
 
-///
-/// ### Time#inspect
-/// - inspect -> String
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Time/i/inspect.html]
-#[monoruby_builtin]
-fn inspect(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let self_ = lfp.self_val();
-    let t = self_.as_time();
+/// The text of `Time#inspect`, which is also how a message that shows a
+/// Time spells it (`can't modify frozen Time: …`).
+pub(crate) fn time_inspect(store: &Store, time: &RValue) -> String {
+    let t = time.as_time();
     // Unlike `to_s`, `inspect` shows the sub-second part: as digits
     // with trailing zeros trimmed (`.123456`, `.1`, `.123456789`) when
     // it is a whole number of nanoseconds, and otherwise — CRuby does
     // this too — as the exact fraction, set off by spaces rather than a
     // decimal point: `00:00:00 1/3 +0000`.
     let nsec = t.nanosecond();
-    let exact = globals
-        .store
-        .get_ivar(self_, IdentId::get_id(SUBSEC_IVAR))
+    let exact = time
+        .get_ivar(store, IdentId::get_id(SUBSEC_IVAR))
         .filter(|v| v.try_rational().is_some());
     let frac = match exact {
-        Some(v) => format!(" {}", v.to_s(&globals.store)),
+        Some(v) => format!(" {}", v.to_s(store)),
         None if nsec == 0 => String::new(),
         None => format!(".{}", format!("{:09}", nsec).trim_end_matches('0')),
     };
-    let body = match t {
+    match t {
         TimeInner::Local(dt, ..) => {
             format!(
                 "{}{} {}",
                 format_args!("{}-{}", year_digits(t.year()), dt.format("%m-%d %H:%M:%S")),
                 frac,
-                offset_hhmm(dt.offset().local_minus_utc(), true)
+                offset_hhmm(t.shown_offset(), true)
             )
         }
         TimeInner::Utc(dt, ..) => format!(
@@ -3405,7 +3556,17 @@ fn inspect(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
             dt.format("%m-%d %H:%M:%S"),
             frac
         ),
-    };
+    }
+}
+
+///
+/// ### Time#inspect
+/// - inspect -> String
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/Time/i/inspect.html]
+#[monoruby_builtin]
+fn inspect(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let body = time_inspect(&globals.store, lfp.self_val().rvalue());
     let mut v = Value::string(body);
     // CRuby returns `Time#inspect` as a US-ASCII string.
     v.as_rstring_inner_mut()
@@ -3936,10 +4097,7 @@ fn format_offset(
     width: Option<usize>,
 ) -> String {
     // Total offset in seconds (signed).
-    let total_secs: i64 = match inner {
-        TimeInner::Utc(..) => 0,
-        TimeInner::Local(t, ..) => t.offset().local_minus_utc() as i64,
-    };
+    let total_secs = inner.shown_offset() as i64;
     // CRuby's `%-z` rule: a UTC-mode time emits the "unknown offset"
     // form `-0000` / `-00:00` / `-00:00:00`. That is `Time.utc(...)`,
     // `Time.new(.., "Z")`, `Time.new(.., "-00:00")` (CRuby makes that
@@ -4031,7 +4189,7 @@ fn to_s(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
         TimeInner::Local(dt, ..) => format!(
             "{} {}",
             dt.format("%m-%d %H:%M:%S"),
-            offset_hhmm(dt.offset().local_minus_utc(), false)
+            offset_hhmm(t.shown_offset(), false)
         ),
         TimeInner::Utc(dt, ..) => dt.format("%m-%d %H:%M:%S UTC").to_string(),
     };
@@ -4312,6 +4470,7 @@ fn shift_by_exact(
                 )?,
             }
         }
+        settle_exact_offset(globals, derived);
         return Ok(derived);
     }
     use num::Integer;
@@ -4343,6 +4502,7 @@ fn shift_by_exact(
         &res_ns * &total_den + rem,
         &billion * &total_den,
     )?;
+    settle_exact_offset(globals, derived);
     Ok(derived)
 }
 
@@ -4532,10 +4692,14 @@ pub enum Zone {
     ///
     /// `exact` is the offset as it was given, when that is not a whole
     /// number of seconds. chrono's `FixedOffset` holds whole seconds
-    /// only, so the `DateTime` alongside carries a rounded copy and
-    /// `#utc_offset` answers from here instead — CRuby keeps the offset
-    /// as an exact Rational and returns it (`Time.new(.., Rational(1,4))`
-    /// answers `(1/4)`, not `0`). `None` is the ordinary case.
+    /// only, so `#utc_offset` answers from here instead — CRuby keeps
+    /// the offset as an exact Rational and returns it (`Time.new(..,
+    /// Rational(1,4))` answers `(1/4)`, not `0`) — and `%z` shows its
+    /// rounding ([`TimeInner::shown_offset`]). The offset of the
+    /// `DateTime` alongside is then neither: it is the whole-second
+    /// offset at which chrono reads the clock CRuby reads
+    /// ([`settle_exact_offset`]), the floor of the exact one or a second
+    /// more, depending on the instant. `None` is the ordinary case.
     Fixed { exact: Option<ExactOffset> },
 }
 
@@ -4556,6 +4720,59 @@ pub struct ExactOffset {
     num: i64,
     /// Denominator, always > 1 (a whole second records no exact form).
     den: i64,
+}
+
+impl ExactOffset {
+    /// `num / den` as an exact offset: `None` for a whole number of
+    /// seconds, which needs none, and for one that is not within 86399
+    /// seconds of UTC. CRuby takes an offset up to (not including) a
+    /// day, but the whole-second offset the wall clock is read at
+    /// ([`Self::wall_offset`]) is at times one second past the exact
+    /// one, and chrono's `FixedOffset` ends before a day. The last
+    /// second before it is left to the rounded offset, as every
+    /// fractional offset was before.
+    ///
+    /// The fraction is a Rational's or a `BigRational`'s own parts: in
+    /// lowest terms, with a positive denominator.
+    fn new(num: i64, den: i64) -> Option<Self> {
+        let fractional = den > 1 && num % den != 0;
+        (fractional && (num as i128).abs() < 86_399 * den as i128).then_some(Self { num, den })
+    }
+
+    /// The offset `%z` and `#inspect` show: the nearest whole second,
+    /// a half going away from zero (`Rational(1, 2)` is `+00:00:01`,
+    /// `Rational(-1, 2)` is `-00:00:01`, `Rational(-1, 3)` is `+00:00:00`).
+    fn shown(self) -> i32 {
+        let (n, d) = (self.num as i128, self.den as i128);
+        let half_up = (2 * n.abs() + d).div_euclid(2 * d);
+        (n.signum() * half_up) as i32
+    }
+
+    /// The whole-second offset to hold a time at, so that the `DateTime`
+    /// shows the wall clock CRuby reads: the second of the instant plus
+    /// the exact offset.
+    ///
+    /// That is the offset's floor, and one more when the two fractions
+    /// add up to a second: half past the second at an offset of half a
+    /// second is the next second on the clock.
+    fn wall_offset(self, globals: &Globals, time: Value) -> i32 {
+        let floor = self.num.div_euclid(self.den) as i32;
+        let (frac, den) = (self.num.rem_euclid(self.den) as i128, self.den as i128);
+        // In machine integers for a fraction of a second that has `i64`
+        // parts (nanoseconds are one), which cannot overflow them.
+        let small = exact_subsec_small(globals, time).and_then(|(sub_num, sub_den)| {
+            let sum = sub_num
+                .checked_mul(den)?
+                .checked_add(frac.checked_mul(sub_den)?)?;
+            Some(sum >= sub_den.checked_mul(den)?)
+        });
+        let carry = small.unwrap_or_else(|| {
+            let (sub_num, sub_den) = exact_subsec_parts(globals, time);
+            let den = num::BigInt::from(den);
+            sub_num * &den + num::BigInt::from(frac) * &sub_den >= sub_den * den
+        });
+        floor + carry as i32
+    }
 }
 
 /// Localize a UTC instant in the system zone, capturing the offset, the
@@ -4808,25 +5025,6 @@ fn hash(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
     Ok(Value::from_hash_digest(hasher.finish()))
 }
 
-impl std::fmt::Display for TimeInner {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        // The year goes through `year_digits` for the same reason
-        // `%Y` does: chrono spells a five-digit one `+10000`.
-        let year = year_digits(self.year());
-        match self {
-            TimeInner::Local(t, ..) => {
-                write!(
-                    f,
-                    "{year}-{} {}",
-                    t.format("%m-%d %H:%M:%S"),
-                    offset_hhmm(t.offset().local_minus_utc(), false)
-                )
-            }
-            TimeInner::Utc(t, ..) => write!(f, "{year}-{}", t.format("%m-%d %H:%M:%S UTC")),
-        }
-    }
-}
-
 impl TimeInner {
     fn utc(&mut self) {
         *self = match self {
@@ -4847,18 +5045,25 @@ impl TimeInner {
 
     /// Move to a fixed-offset zone, recomputing the local clock fields.
     /// Used by `Time#localtime(offset)`.
-    fn shift_to_offset(&mut self, offset: FixedOffset) {
+    fn shift_to_offset(&mut self, offset: FixedOffset, exact: Option<ExactOffset>) {
         *self = match self {
-            TimeInner::Local(t, _, cycles) => TimeInner::Local(
-                t.with_timezone(&offset),
-                Zone::Fixed { exact: None },
-                *cycles,
-            ),
-            TimeInner::Utc(t, cycles) => TimeInner::Local(
-                t.with_timezone(&offset),
-                Zone::Fixed { exact: None },
-                *cycles,
-            ),
+            TimeInner::Local(t, _, cycles) => {
+                TimeInner::Local(t.with_timezone(&offset), Zone::Fixed { exact }, *cycles)
+            }
+            TimeInner::Utc(t, cycles) => {
+                TimeInner::Local(t.with_timezone(&offset), Zone::Fixed { exact }, *cycles)
+            }
+        }
+    }
+
+    /// The offset from UTC as `%z`, `#to_s` and `#inspect` show it, in
+    /// whole seconds. For a fractional offset that is its rounding, not
+    /// the offset the `DateTime` is held at ([`ExactOffset::wall_offset`]).
+    fn shown_offset(&self) -> i32 {
+        match self {
+            TimeInner::Local(_, Zone::Fixed { exact: Some(e) }, _) => e.shown(),
+            TimeInner::Local(t, ..) => t.offset().local_minus_utc(),
+            TimeInner::Utc(..) => 0,
         }
     }
 

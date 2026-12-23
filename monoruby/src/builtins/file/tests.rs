@@ -2292,3 +2292,23 @@ fn file_size_counts_pending_writes() {
         "##,
     );
 }
+
+// `NUM2MODET`: the argument goes through `NUM2UINT`.
+#[test]
+fn umask_argument_range() {
+    run_test_once(
+        r##"
+            old = File.umask
+            begin
+              [022, 1.9, 2**32, -2**31 - 1, 2**64, 1e30, nil, "x"].map do |v|
+                File.umask(v)
+                File.umask
+              rescue Exception => e
+                [e.class, e.message]
+              end
+            ensure
+              File.umask(old)
+            end
+            "##,
+    );
+}

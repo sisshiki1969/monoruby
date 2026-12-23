@@ -577,3 +577,232 @@ fn ffi_struct_layout_api() {
         "#,
     );
 }
+
+// #2950: C's `bool` is one byte, in a struct, in memory and in a call.
+#[test]
+#[cfg(target_os = "linux")]
+fn ffi_bool_is_one_byte() {
+    run_test_once(
+        r#"
+        require "rubygems"
+        require "ffi"
+        err = ->(&b) { begin; b.call; rescue Exception => e; [e.class, e.message]; end }
+        st = Class.new(FFI::Struct) { layout :a, :bool, :b, :bool, :c, :int, :d, [:bool, 3], :e, :bool }
+        pk = Class.new(FFI::Struct) { packed; layout :a, :bool, :c, :int, :d, :double, :e, :uint16 }
+        r = [FFI::Type::BOOL.size, FFI::Type::BOOL.alignment, FFI.type_size(:bool)]
+        r << st.size << st.offsets << pk.size << pk.offsets
+        s = st.new
+        s[:b] = true
+        s[:c] = -1
+        s[:d][1] = true
+        s[:e] = true
+        r << s[:a] << s[:b] << s[:c] << s[:d].to_a << s[:e] << s.to_ptr.get_bytes(0, st.size)
+        [true, false, nil, 0, 1, 256, "x"].each { |v| s[:a] = v; r << s[:a] << s.to_ptr.get_bytes(0, 2) }
+        # A packed struct: fields that are not aligned for their type.
+        x = pk.new
+        x[:a] = true
+        x[:c] = -2
+        x[:d] = 1.5
+        x[:e] = 65535
+        r << x.values << x.to_ptr.get_bytes(0, pk.size)
+        m = FFI::MemoryPointer.new(:bool, 4)
+        r << m.size
+        m.put_bytes(0, "\x01\x00\x00\x01".b)
+        r << m.get(:bool, 0) << m.get(:bool, 1) << m.get(:bool, 3) << m.respond_to?(:get_bool)
+        [true, false, nil, 0, "x"].each { |v| m.put(:bool, 0, v); r << m.get_bytes(0, 4) }
+        got = ret = nil
+        f = FFI::Function.new(:bool, [:bool, :int, :bool]) { |*a| got = a; ret }
+        [true, false, nil, 0, 1].each { |v| ret = v; r << f.call(true, 5, false) << got }
+        [1, 0, nil, "x"].each { |v| r << err.() { f.call(v, 5, true) } }
+        g = FFI::Function.new(:int, [:int]) { |i| i }
+        b = FFI::Function.new(:bool, [:int], FFI::Pointer.new(g.address))
+        [0, 1, 255, 256, 257].each { |v| r << b.call(v) }
+        r
+        "#,
+    );
+}
+
+// #2951: a number goes into a C type through the converter ffi_c.so uses
+// for the type (`NUM2INT`, `NUM2ULL`, `NUM2DBL`, …), wherever it is stored:
+// a field, memory, an argument, the result of a callback.
+#[test]
+#[cfg(target_os = "linux")]
+fn ffi_number_conversions() {
+    run_test_once(
+        r#"
+        require "rubygems"
+        require "ffi"
+        types = %i[int8 uint8 int16 uint16 int32 uint32 int64 uint64 long ulong float double]
+        st = Class.new(FFI::Struct) { layout(*types.flat_map { |x| [x, x] }, :arr, [:int, 2], :arrf, [:float, 2]) }
+        to_i = Class.new { def to_int = 7; def to_ptr = FFI::Pointer.new(5) }.new
+        to_f = Class.new { def to_f = 2.5 }.new
+        # The class of an object without a name varies.
+        err = ->(&b) { begin; b.call; rescue Exception => e; [e.class, e.message.gsub(/#<Class:.*?>/, "C")]; end }
+        vals = [1.9, -1.9, 0, -1, 128, 256, 2**16, 2**31 - 1, 2**31, -2**31, -2**31 - 1, 2**32 - 1, 2**32,
+                2**62, 2**63 - 1, 2**63, -2**63, -2**63 - 1, 2**64 - 1, 2**64, -2**64, 2**200, nil, "x", :a,
+                true, false, [], to_i, to_f, 3.5r, 1i, 1.23456789e30, -1e30, 0.0 / 0, 1.0 / 0, FFI::Pointer.new(3)]
+        r = []
+        m = FFI::MemoryPointer.new(:char, 16)
+        s = st.new
+        types.each do |ty|
+          v = nil
+          f = FFI::Function.new(ty, [ty]) { |x| x }
+          g = FFI::Function.new(ty, []) { v }
+          vals.each do |x|
+            v = x
+            r << [ty, vals.index(x), err.() { s[ty] = v; s[ty] }.to_s]
+            r << err.() { m.clear; m.__send__("put_#{ty}", 0, v); m.__send__("get_#{ty}", 0) }.to_s
+            r << err.() { f.call(v) }.to_s << err.() { g.call }.to_s
+          end
+        end
+        [1.5, 2**40, nil, "x"].each { |v| %i[arr arrf].each { |a| r << err.() { s[a][0] = v; s[a][0] } } }
+        r << m.put_array_of_int(0, [1.5, 2]).equal?(m) << m.get_array_of_int(0, 2) << err.() { m.put_array_of_int(0, [2**40]) }
+        # Compiled stores check the range as well.
+        r << err.() { i = 0; while i < 500; m.put_int32(0, i < 480 ? i : 2**31); i += 1; end } << m.get_int32(0)
+        r << err.() { i = 0; while i < 500; m.put_uint8(0, i < 480 ? -i : 2**32); i += 1; end } << m.get_uint8(0)
+        r << err.() { i = 0; while i < 500; m.put_uint32(0, i < 480 ? 2**32 - 1 : -2**31 - 1); i += 1; end } << m.get_uint32(0)
+        # Attached functions and variadic arguments.
+        lib = Module.new do
+          extend FFI::Library
+          ffi_lib FFI::Library::LIBC
+          attach_function :labs, [:long], :long
+          attach_function :abs, [:int], :int
+          attach_function :strlen, [:string], :size_t
+          attach_function :snprintf, [:pointer, :size_t, :string, :varargs], :int
+        end
+        [nil, 1.9, -7, 2**40, 2**64, "x", FFI::Pointer.new(3)].each { |v| r << err.() { lib.abs(v) } << err.() { lib.labs(v) } }
+        [1, :a, nil.to_s, "abc"].each { |v| r << err.() { lib.strlen(v) } }
+        [1.9, 2**40, nil].each { |v| r << err.() { lib.snprintf(m, 16, "%d", :int, v); m.read_string } }
+        r << err.() { lib.snprintf(m, 16, "%.1f", :float, 1); m.read_string }
+        r
+        "#,
+    );
+}
+
+// What is stored where a pointer goes: a Pointer, nil, an address, or an
+// object with `to_ptr`.
+#[test]
+#[cfg(target_os = "linux")]
+fn ffi_pointer_values_in_memory() {
+    run_test_once(
+        r#"
+        require "rubygems"
+        require "ffi"
+        err = ->(&b) { begin; b.call; rescue Exception => e; [e.class, e.message]; end }
+        st = Class.new(FFI::Struct) { layout :p, :pointer }
+        s = st.new
+        m = FFI::MemoryPointer.new(:char, 16)
+        obj = Class.new { def to_ptr = FFI::Pointer.new(5) }.new
+        r = [m.put_pointer(0, nil).equal?(m)]
+        [nil, FFI::Pointer.new(3), 2**40, 2**63, obj, 1.9, "x", true, :a].each do |v|
+          r << err.() { s[:p] = v; s[:p].address } << err.() { m.clear; m.put_pointer(0, v); m.get_pointer(0).address }
+        end
+        r
+        "#,
+    );
+}
+
+// #2951: `Pointer#order` and `Struct#order` answer the same memory with its
+// integers in the other byte order.
+#[test]
+#[cfg(target_os = "linux")]
+fn ffi_byte_order() {
+    run_test_once(
+        r#"
+        require "rubygems"
+        require "ffi"
+        err = ->(&b) { begin; b.call; rescue Exception => e; [e.class, e.message]; end }
+        m = FFI::MemoryPointer.new(:char, 64)
+        b = m.order(:big)
+        r = [m.order, b.order, b.class, b.equal?(m), b.address == m.address, b.size]
+        r << m.order(:little).equal?(m) << m.order(:network).order << m.order("big").equal?(m) << m.order(nil).equal?(m)
+        r << err.() { m.order(:native) } << err.() { m.order(:foo) } << err.() { m.order(:big, :little) }
+        %i[int8 uint8 int16 uint16 int32 uint32 int64 uint64 long ulong float double float32 float64
+           short ushort int uint long_long ulong_long char uchar].each do |ty|
+          m.clear
+          b.__send__("put_#{ty}", 0, 5)
+          r << ty << m.get_bytes(0, 8) << b.__send__("get_#{ty}", 0) << m.__send__("get_#{ty}", 0)
+          m.clear
+          b.__send__("put_array_of_#{ty}", 0, [1, 2])
+          r << m.get_bytes(0, 16) << b.__send__("get_array_of_#{ty}", 0, 2)
+        end
+        %i[int short long uint ulong_long].each { |ty| m.clear; b.__send__("write_#{ty}", -3); r << m.get_bytes(0, 8) << b.__send__("read_#{ty}") }
+        m.clear
+        b.put_pointer(0, FFI::Pointer.new(0x1234))
+        r << m.get_bytes(0, 8) << b.get_pointer(0).address
+        b.put(:int, 0, 7)
+        r << m.get_bytes(0, 4) << b.get(:int, 0) << (b + 0).get_int(0) << (b + 4).order << b.slice(0, 8).order
+        r << err.() { b.put_int(0, 2**40) } << err.() { b.put_int(0, nil) }
+        bf = FFI::Buffer.new(:char, 16)
+        x = bf.order(:big)
+        x.put_int(0, 1)
+        r << bf.order << x.order << x.class << bf.get_bytes(0, 4)
+
+        inner = Class.new(FFI::Struct) { layout :x, :int }
+        st = Class.new(FFI::Struct) do
+          layout :a, :int, :b, :ushort, :c, :double, :d, :float, :arr, [:int16, 2], :e, :uint64, :bo, :bool,
+                 :l, :long, :s8, :int8, :i, inner, :ia, [inner, 2]
+        end
+        s = st.new
+        s[:a] = 0
+        bs = s.order(:big)
+        r << s.order << bs.order << bs.instance_of?(st) << bs.equal?(s) << s.order(:little).equal?(s)
+        r << (bs.pointer.address == s.pointer.address) << bs.pointer.order << err.() { s.order(:foo) }
+        { a: 1, b: 2, c: 1.5, d: 2.5, e: 2**40, l: -2, s8: 3, bo: true }.each do |k, v|
+          s.pointer.clear
+          bs[k] = v
+          r << k << bs[k] << s[k] << s.pointer.get_bytes(st.offset_of(k), 8)
+        end
+        bs[:arr][0] = 1
+        r << bs[:arr].to_a << s[:arr].to_a << bs[:arr].to_ptr.order
+        bs[:i][:x] = 1
+        r << bs[:i][:x] << s[:i][:x] << bs[:i].order << bs[:i].pointer.order
+        bs[:ia][1][:x] = 1
+        r << bs[:ia][1][:x] << s[:ia][1][:x]
+        y = inner.new(b)
+        y[:x] = 9
+        r << y.order << m.get_bytes(0, 4) << inner.layout[:x].get(b) << inner.layout[:x].get(m)
+        inner.layout[:x].put(b, 10)
+        r << m.get_bytes(0, 4)
+        d = bs.dup
+        r << d.order << d[:i][:x]
+        r
+        "#,
+    );
+}
+
+// The same conversions in Fiddle, whose type code for `bool` is 11.
+#[test]
+fn fiddle_number_and_bool_conversions() {
+    run_test_once(
+        r#"
+        require "fiddle"
+        require "fiddle/import"
+        err = ->(&b) { begin; b.call; rescue Exception => e; [e.class, e.message]; end }
+        cl = Class.new(Fiddle::Closure) { attr_accessor :ret, :got; def call(*a) = (@got = a; ret ? ret[0] : a[0]) }
+        bool = Fiddle::TYPE_BOOL
+        int = Fiddle::TYPE_INT
+        r = [bool, Fiddle::SIZEOF_BOOL, Fiddle::ALIGN_BOOL]
+        c = cl.new(bool, [bool, int, bool])
+        f = Fiddle::Function.new(c, [bool, int, bool], bool)
+        [[true, 3, false], [1, 2, 0], [nil, 2, 256]].each do |a|
+          [true, false, nil, 0, 256].each { |v| c.ret = [v]; r << f.call(*a) << c.got }
+        end
+        [1.9, -1.9, -1, 256, 2**31, -2**31 - 1, 2**32, 2**63, -2**63 - 1, 2**64 - 1, 2**64, nil, :a, true, 3.5r, 1e30].each do |v|
+          %w[CHAR UCHAR SHORT USHORT INT UINT LONG ULONG LONG_LONG ULONG_LONG FLOAT DOUBLE].each do |n|
+            ty = Fiddle.const_get("TYPE_#{n}")
+            r << err.() { Fiddle::Function.new(cl.new(ty, [ty]), [ty], ty).call(v) }
+          end
+        end
+        m = Module.new { extend Fiddle::Importer }
+        st = m.struct(["bool a", "bool b", "int c", "bool d[3]"])
+        s = st.malloc(Fiddle::RUBY_FREE)
+        s.a = 0
+        s.b = 1
+        s.c = 7
+        s.d = [1, 0, 1]
+        r << st.size << s.a << s.b << s.c << s.d << s.to_ptr[0, st.size].unpack("C*").values_at(0, 1, 4, 8, 9, 10)
+        r
+        "#,
+    );
+}

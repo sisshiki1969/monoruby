@@ -1,6 +1,63 @@
 use super::*;
 use num::{BigInt, FromPrimitive, ToPrimitive};
 
+/// The C integer types CRuby has a converter for ([`Value::num2cint`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CInt {
+    Int,
+    UInt,
+    Long,
+    ULong,
+    LongLong,
+    ULongLong,
+}
+
+impl CInt {
+    /// The values the converter takes.
+    fn window(self) -> std::ops::Range<i128> {
+        match self {
+            CInt::Int => -(1 << 31)..1 << 31,
+            CInt::UInt => -(1 << 31)..1 << 32,
+            CInt::Long | CInt::LongLong => -(1 << 63)..1 << 63,
+            CInt::ULong | CInt::ULongLong => -(1 << 63)..1 << 64,
+        }
+    }
+
+    /// The low 64 bits of `i`, or the RangeError CRuby raises for it: `int`
+    /// and `unsigned int` are read through `long` and `unsigned long`, so
+    /// what does not fit those is reported by them.
+    fn check(self, i: i128) -> Result<i64> {
+        if self.window().contains(&i) {
+            return Ok(i as i64);
+        }
+        let (wide, narrow, name) = match self {
+            CInt::Int => (CInt::Long, Some("int"), "long"),
+            CInt::UInt => (CInt::ULong, Some("unsigned int"), "unsigned long"),
+            CInt::Long => (self, None, "long"),
+            CInt::ULong => (self, None, "unsigned long"),
+            CInt::LongLong => (self, None, "long long"),
+            CInt::ULongLong => (self, None, "unsigned long long"),
+        };
+        if let Some(narrow) = narrow
+            && wide.window().contains(&i)
+        {
+            let side = if i > 0 { "big" } else { "small" };
+            return Err(MonorubyErr::rangeerr(format!(
+                "integer {i} too {side} to convert to '{narrow}'"
+            )));
+        }
+        let unsigned = matches!(wide, CInt::ULong | CInt::ULongLong);
+        Err(MonorubyErr::rangeerr(
+            // Negative, and its magnitude fits the word.
+            if unsigned && i < 0 && i > -(1i128 << 64) {
+                format!("bignum out of range of {name}")
+            } else {
+                format!("bignum too big to convert into '{name}'")
+            },
+        ))
+    }
+}
+
 /// CRuby's `rb_check_convert_type_with_id(recv, _, tname, method)`: the
 /// result of the implicit conversion `method`, or `None` when `recv`
 /// does not convert — it does not answer `method` (asked through
@@ -261,6 +318,75 @@ impl Value {
             ));
         }
         self.coerce_to_int_i64(vm, globals)
+    }
+
+    ///
+    /// The converter CRuby's C code reads an argument of the C integer type
+    /// `kind` with (`NUM2INT`, `NUM2ULL`, …), answering the low 64 bits; a
+    /// type narrower than `int` goes through `int` / `unsigned int` and is
+    /// truncated by the caller. An unsigned type takes a negative value down
+    /// to the signed minimum and wraps it.
+    ///
+    #[inline]
+    pub(crate) fn num2cint(
+        &self,
+        vm: &mut Executor,
+        globals: &mut Globals,
+        kind: CInt,
+    ) -> Result<i64> {
+        if let Some(i) = self.try_fixnum()
+            && kind.window().contains(&(i as i128))
+        {
+            return Ok(i);
+        }
+        self.num2cint_slow(vm, globals, kind)
+    }
+
+    #[inline(never)]
+    fn num2cint_slow(&self, vm: &mut Executor, globals: &mut Globals, kind: CInt) -> Result<i64> {
+        // What a Float is cast to, and the type named when it is too large.
+        let (wide, float_name) = match kind {
+            CInt::Int | CInt::Long => (CInt::Long, "integer"),
+            CInt::UInt | CInt::ULong => (CInt::ULong, "integer"),
+            CInt::LongLong => (CInt::LongLong, "long long"),
+            CInt::ULongLong => (CInt::ULongLong, "unsigned long long"),
+        };
+        let int = match self.unpack() {
+            RV::Float(f) => {
+                let window = wide.window();
+                // NaN fails both comparisons.
+                if !(f >= window.start as f64 && f < window.end as f64) {
+                    return Err(MonorubyErr::rangeerr(format!(
+                        "float {} out of range of {float_name}",
+                        crate::executor::format::float_g_image_with(f, 10)
+                    )));
+                }
+                return kind.check(f.trunc() as i128);
+            }
+            RV::Nil if matches!(kind, CInt::Int | CInt::Long) => {
+                return Err(MonorubyErr::typeerr(
+                    "no implicit conversion from nil to integer",
+                ));
+            }
+            // `rb_num2ll` has words of its own for these.
+            RV::Nil if kind == CInt::LongLong => {
+                return Err(MonorubyErr::typeerr("no implicit conversion from nil"));
+            }
+            RV::String(_) if kind == CInt::LongLong => {
+                return Err(MonorubyErr::typeerr("no implicit conversion from string"));
+            }
+            RV::Bool(_) if kind == CInt::LongLong => {
+                return Err(MonorubyErr::typeerr("no implicit conversion from boolean"));
+            }
+            _ => self.coerce_to_int(vm, globals)?,
+        };
+        kind.check(match int.unpack() {
+            RV::Fixnum(i) => i as i128,
+            // Every window and every message below is decided well inside
+            // an i128, so any value beyond one can stand for the rest.
+            RV::BigInt(b) => b.to_i128().unwrap_or(i128::MAX),
+            _ => unreachable!(),
+        })
     }
 
     #[inline(never)]

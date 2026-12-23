@@ -417,6 +417,20 @@ Ruby で、`first` / `last` / `fetch` / `to_a` は「よくある形が Ruby の
 `sort_by` はブロックの値を集めるループだけが Ruby で、並べ替えは native の
 `__sort_by_keys(keys, vals)` が行う（Integer のキーが 16 個以下なら組の
 挿入ソートで、何も確保しない）。要素はブロックに渡した時点のものを取る。
+キーが等しい要素の並びは CRuby のものにする（#2747）。CRuby の `sort_by` は
+キーによってソートが二つあり、`sort_by_key_kind`（`executor/op/sort.rs`）が
+同じ分け方をする: キーがすべて Fixnum か Float なら CRuby 自前の intro sort
+（`rb_uniform_intro_sort_2`）で、`uniform_intro_sort` がそれを比較の一回ずつ
+まで移植したもの（すでに昇順なら何もしない、3 点の中央値と Hoare の分割で
+右側から、16 要素以下は挿入ソート、深さ `2 * log2(n)` を超えたらヒープ
+ソート）。等しいキーが元の順で残るのは 16 要素までで、NaN のキーが出す
+エラーの文面も最初に比べた組で決まるので、同じ順に比べる。キーは
+`(i64, Value)` / `(f64, Value)` の組にして比べ、Fixnum と Float が混ざるか
+NaN があるときだけ `NumKey` の比較（失敗しうる）を通す。キーが厳密に降順
+なら等しいものが無く答えは一つなので、反転で済ませる。キーがすべて String
+なら CRuby は glibc の `qsort_r`（マージソート、安定）で、安定ソートの
+結果は一つなので標準ライブラリの `sort_by` を使う。それ以外のキーは Ruby の
+`<=>` を呼ぶ `merge_sort`（#2014）。
 `sort_by!` は CRuby と同じ `replace(sort_by { .. })` で、ブロックが全要素を
 見終えるまでレシーバは元のまま、凍結は前後で確かめ、`each` を持つ
 サブクラスではその `each` を通る。
@@ -508,9 +522,12 @@ nil で埋めない）。
   Rust の `Vec<Value>` では GC に見えない — 実際にあったバグで、呼び出し側
   は nil 埋めの `Array` を temp スタックに置いてバッファにする。全 Fixnum /
   全 String / 全（非 NaN）Float のスライスは `homogeneous_ord` で
-  **Rust の中だけで**ソートし、クラスごとに別の `sort_unstable_by*` を呼ぶ
-  （キー抽出が単相化して inline される）。Ruby の sort は安定でないので
-  unstable で良い。許可は `BASIC_OP_DEFS` + `cmp_redefined`。`cmpint` は
+  **Rust の中だけで**ソートし、クラスごとに別の呼び出しにする（キー抽出が
+  単相化して inline される）。CRuby の `sort` は glibc のマージソートで
+  等しい要素を元の順に残し、それは String（等しくても別のオブジェクト）と
+  Float（`0.0` と `-0.0`）で見えるので、この二つは安定な `sort_by`、等しい
+  二つが同じ値である Fixnum だけ `sort_unstable_by_key`（#2983）。許可は
+  `BASIC_OP_DEFS` + `cmp_redefined`。`cmpint` は
   `rb_cmpint` に従い、Bignum は符号を直接読み、非 Integer は `<=> 0` でなく
   `> 0` と `< 0` を尋ねる。`min(n)` / `max(n)` は部分選択ではなく rooted な
   コピーの 1 回ソートを使う。`sort!` は、Ruby を走らせる場合（ブロック、

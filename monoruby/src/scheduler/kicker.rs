@@ -411,11 +411,7 @@ mod imp {
                 let mut old: libc::sigset_t = std::mem::zeroed();
                 libc::sigfillset(&mut all);
                 libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut old);
-                let spawned = std::thread::Builder::new()
-                    .name("monoruby-signal".to_string())
-                    .stack_size(STACK_SIZE)
-                    .spawn(move || run(read))
-                    .is_ok();
+                let spawned = crate::native_thread::spawn(STACK_SIZE, move || run(read)).is_ok();
                 libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
                 spawned
             }
@@ -454,6 +450,7 @@ mod imp {
 
     /// The re-kick thread's body. `read` is the read end of [`KICK_PIPE`].
     fn run(read: i32) {
+        super::super::set_current_native_name(b"monoruby-signal");
         loop {
             // Before the poll, as every wait on a signal pipe: a signal
             // handled before the pipe existed, or one whose byte the

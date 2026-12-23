@@ -51,10 +51,8 @@ module Fiddle
     SIZE_T     = ULONG
     SSIZE_T    = LONG
 
-    # CRuby's Fiddle (1.1) doesn't expose TYPE_BOOL but FFI's `:bool`
-    # arg goes through Fiddle. Picked an unused positive value (9) so it
-    # doesn't clash with the canonical signed/unsigned codes above.
-    BOOL       =  9
+    # C's bool, one byte: true / false as an argument and a result.
+    BOOL       = 11
   end
 
   # ---------------------------------------------------------------------------
@@ -125,7 +123,7 @@ module Fiddle
         size = size.to_i
         raise ArgumentError, "negative size: #{size}" if size < 0
 
-        backing = size.zero? ? nil : ::IO::Buffer.new(size)
+        backing = size.zero? ? nil : ::IO::Buffer.__alloc(size)
         address = backing ? backing.__address.to_i : 0
         if backing && address == 0
           raise Fiddle::DLError, "Fiddle::Pointer.malloc(#{size}) failed"
@@ -640,20 +638,18 @@ module Fiddle
       end
     end
 
-    # As closure.c: pointers arrive as Fiddle::Pointer, a bool as true /
-    # false; the result goes back as an Integer address or 0 / 1.
+    # As closure.c: pointers arrive as Fiddle::Pointer, and a pointer
+    # result goes back as an Integer address.
     def __dispatch(*raw)
       argv = raw.each_with_index.map do |v, i|
         case @args[i]
         when Types::VOIDP then Pointer.new(v)
-        when Types::BOOL then v != 0
         else v
         end
       end
       ret = call(*argv)
       case @ctype
       when Types::VOIDP then ret.nil? ? 0 : (ret.is_a?(Integer) ? ret : ret.to_i)
-      when Types::BOOL then ret ? 1 : 0
       else ret
       end
     end

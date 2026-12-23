@@ -384,10 +384,11 @@ pub(super) fn spawn(vm: &mut Executor, globals: &mut Globals, mut thread: Thread
         thread,
         gvl_thread: gvl_thread.clone(),
     };
-    let handle = std::thread::Builder::new()
-        .name(format!("ruby-thread-{:x}", thread.id()))
-        .stack_size(NATIVE_STACK_SIZE)
-        .spawn(move || thread_main(start));
+    let name = format!("ruby-thread-{:x}", thread.id());
+    let handle = crate::native_thread::spawn(NATIVE_STACK_SIZE, move || {
+        super::set_current_native_name(name.as_bytes());
+        thread_main(start);
+    });
     let handle = match handle {
         Ok(h) => h,
         Err(e) => {
@@ -1147,7 +1148,7 @@ pub(super) fn terminate_all(vm: &mut Executor, globals: &mut Globals) {
         if thread_alive_by_id(id) {
             kept.push((id, h));
         } else {
-            let _ = h.join();
+            h.join().expect("failed to join Ruby thread");
         }
     }
     SCHEDULER.with(|s| s.borrow_mut().native_joins = kept);

@@ -103,9 +103,13 @@ pub(super) fn yield_expand_site(callsite: &CallSiteInfo, callee: &FuncInfo) -> b
 /// use for keywords. What `xs` holds then decides nothing but how many
 /// parameters stay `nil` — except a last element that is a
 /// `ruby2_keywords` Hash, which the runtime has to look at.
+///
+/// A block, not a lambda literal given with `&` (`f(&->(a) { .. })`,
+/// compiled as a method-style block): that one counts its arguments.
 pub(super) fn yield_spread_site(callsite: &CallSiteInfo, callee: &FuncInfo) -> bool {
     callsite.pos_num == 1
         && callsite.splat_pos() == [0]
+        && callee.is_block_style()
         && !callee.single_arg_expand()
         && callee.no_keyword()
         && !callee.forbid_keyword()

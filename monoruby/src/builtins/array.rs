@@ -4175,8 +4175,8 @@ fn sort_vals_by_keys(
     let n = keys.len();
     // A few Integer keys, the common case by far: an insertion sort of
     // the pairs, with nothing allocated. It leaves equal keys in the
-    // order they came in, which is what the sort below does at this
-    // length.
+    // order they came in, which is what CRuby's sort does at this
+    // length (`uniform_intro_sort`, whose insertion sort this is).
     if n <= SORT_BY_SMALL
         && vals.len() == n
         && keys.iter().all(|k| k.is_fixnum())
@@ -4205,11 +4205,61 @@ fn sort_vals_by_keys(
         }
         return Ok(());
     }
-    let mut indices: Vec<usize> = (0..n).collect();
     // Keys of one ordered class — the usual `sort_by { |x| x.foo }` —
-    // order without running Ruby, and without the error-capturing
-    // comparator closure.
-    if !crate::executor::op::sort_indices_by_homogeneous_keys(globals, keys, &mut indices) {
+    // order without running Ruby, and by the sort CRuby has for them:
+    // the elements with equal keys come out in its order (#2747).
+    if vals.len() == n {
+        use crate::executor::op::{NumKey, SortByKeys};
+        use std::convert::Infallible;
+        if n < 2 {
+            let one = vals.first().map(|v| ((), *v));
+            return store_sorted_pairs(globals, dst, one.as_slice());
+        }
+        // The `unwrap`s: `sort_by_key_kind` found every key to be of
+        // the kind.
+        match crate::executor::op::sort_by_key_kind(globals, keys) {
+            Some(SortByKeys::Fixnum) => {
+                let mut pairs: Vec<(i64, Value)> = std::iter::zip(keys, vals)
+                    .map(|(k, v)| (k.try_fixnum().unwrap(), *v))
+                    .collect();
+                if !reverse_descending(&mut pairs) {
+                    let Ok(()) = crate::executor::op::uniform_intro_sort(&mut pairs, |a, b| {
+                        Ok::<_, Infallible>(a.cmp(&b))
+                    });
+                }
+                return store_sorted_pairs(globals, dst, &pairs);
+            }
+            Some(SortByKeys::Float) => {
+                let mut pairs: Vec<(f64, Value)> = std::iter::zip(keys, vals)
+                    .map(|(k, v)| (k.try_float().unwrap(), *v))
+                    .collect();
+                if !reverse_descending(&mut pairs) {
+                    let Ok(()) = crate::executor::op::uniform_intro_sort(&mut pairs, |a, b| {
+                        Ok::<_, Infallible>(a.partial_cmp(&b).expect("no NaN among the keys"))
+                    });
+                }
+                return store_sorted_pairs(globals, dst, &pairs);
+            }
+            Some(SortByKeys::Numeric) => {
+                let mut pairs: Vec<(NumKey, Value)> = std::iter::zip(keys, vals)
+                    .map(|(k, v)| (NumKey::new(*k).unwrap(), *v))
+                    .collect();
+                let store = &globals.store;
+                crate::executor::op::uniform_intro_sort(&mut pairs, |a, b| a.cmp(b, store))?;
+                return store_sorted_pairs(globals, dst, &pairs);
+            }
+            Some(SortByKeys::String) => {
+                let mut pairs: Vec<(&RStringInner, Value)> = std::iter::zip(keys, vals)
+                    .map(|(k, v)| (k.is_rstring_inner().unwrap(), *v))
+                    .collect();
+                pairs.sort_by(|a, b| string::string_byte_then_encoding_cmp(a.0, b.0));
+                return store_sorted_pairs(globals, dst, &pairs);
+            }
+            None => {}
+        }
+    }
+    let mut indices: Vec<usize> = (0..n).collect();
+    {
         // Their `<=>` is Ruby, which must not be able to take the keys
         // away from under the sort: it works on a copy that the temp
         // stack keeps alive.
@@ -4233,6 +4283,34 @@ fn sort_vals_by_keys(
     let mut dst = dst.as_array_mut(&globals.store)?;
     dst.truncate(0);
     dst.extend_from_slice(&sorted);
+    Ok(())
+}
+
+/// Reverse *pairs* when their keys are in strictly descending order, and
+/// say whether they were. No two keys are equal then, so there is one
+/// answer, and CRuby's quicksort need not be followed to it: what
+/// `sort_by { |x| -x.foo }` meets on elements already ordered by `foo`.
+fn reverse_descending<K: PartialOrd>(pairs: &mut [(K, Value)]) -> bool {
+    let descending = pairs.windows(2).all(|w| w[0].0 > w[1].0);
+    if descending {
+        pairs.reverse();
+    }
+    descending
+}
+
+/// Make *dst*'s elements the second halves of *pairs*, in their order.
+fn store_sorted_pairs<K>(globals: &Globals, dst: Value, pairs: &[(K, Value)]) -> Result<()> {
+    let mut dst = dst.as_array_mut(&globals.store)?;
+    if dst.len() == pairs.len() {
+        for (d, p) in dst.iter_mut().zip(pairs) {
+            *d = p.1;
+        }
+    } else {
+        dst.truncate(0);
+        for p in pairs {
+            dst.push(p.1);
+        }
+    }
     Ok(())
 }
 

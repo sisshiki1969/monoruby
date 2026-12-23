@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 
 use super::*;
+use crate::value::coerce::CInt;
 use jitgen::{AbstractState, JitContext};
 use libffi::middle::{Arg, Cif, CodePtr, Type};
 use smallvec::SmallVec;
@@ -32,10 +33,10 @@ const TYPE_LONG_LONG:  i64 =  6;
 const TYPE_ULONG_LONG: i64 = -6;
 const TYPE_FLOAT:      i64 =  7;
 const TYPE_DOUBLE:     i64 =  8;
-// CRuby's Fiddle (1.1) doesn't expose TYPE_BOOL; we keep it for FFI's
-// `:bool` arg and treat it like a 32-bit int, matching libffi's `bool` ABI
-// on x86-64. Picked an unused value (9) to avoid clashes.
-const TYPE_BOOL:       i64 =  9;
+// C's `bool`: one byte holding 0 or 1. As an argument or a result of a call
+// it is true / false (any object is taken by its truth, as CRuby's Fiddle
+// does); `___read` / `___write` deal in the byte.
+const TYPE_BOOL:       i64 = 11;
 
 // ---------------------------------------------------------------------------
 // Argument storage (keeps values alive while libffi call is running)
@@ -104,10 +105,10 @@ fn type_code_to_ret_ffi_type(ty: i64) -> Result<Type> {
         TYPE_VOID => Ok(Type::void()),
         TYPE_VOIDP => Ok(Type::pointer()),
         TYPE_CHAR => Ok(Type::i8()),
-        TYPE_UCHAR => Ok(Type::u8()),
+        TYPE_UCHAR | TYPE_BOOL => Ok(Type::u8()),
         TYPE_SHORT => Ok(Type::i16()),
         TYPE_USHORT => Ok(Type::u16()),
-        TYPE_INT | TYPE_BOOL => Ok(Type::i32()),
+        TYPE_INT => Ok(Type::i32()),
         TYPE_UINT => Ok(Type::u32()),
         TYPE_LONG | TYPE_LONG_LONG => Ok(Type::i64()),
         TYPE_ULONG | TYPE_ULONG_LONG => Ok(Type::u64()),
@@ -120,19 +121,10 @@ fn type_code_to_ret_ffi_type(ty: i64) -> Result<Type> {
     }
 }
 
-/// Coerce a Ruby Integer argument to the `i64` a C integer parameter — or a
-/// typed `___write` — is built from.
+/// An address given as an Integer.
 ///
-/// monoruby's Fixnum is an i63, so an `Integer` anywhere in
-/// `[2^62, 2^64)` — `sqlite3_bind_int64(…, 2**62)`, or any `unsigned long`
-/// with its top bits set — arrives as a BigInt even though it fits the C
-/// type exactly. `expect_integer` rejects those, which made perfectly
-/// in-range values fail with "no implicit conversion of Integer into
-/// Integer". Accept both representations and let the caller's `as` cast
-/// narrow to the declared width, matching C's own conversion rules.
-///
-/// `___write` needs exactly the same latitude — `ptr.write_uint64(2**63)`
-/// stores a word the C type holds exactly — so it converts through here too.
+/// monoruby's Fixnum is an i63, so an address in `[2^62, 2^64)` arrives as a
+/// BigInt even though it fits the word; `expect_integer` rejects those.
 fn integer_arg_to_i64(globals: &Globals, val: Value) -> Result<i64> {
     match val.unpack() {
         RV::Fixnum(i) => Ok(i),
@@ -171,14 +163,19 @@ fn value_to_carg(
     // collapses to LONG/ULONG codes in CRuby's convention.
     match ty {
         TYPE_VOID => Ok(CArg::I64(0)), // should not appear as argument
-        TYPE_CHAR => Ok(CArg::I8(integer_arg_to_i64(globals, val)? as i8)),
-        TYPE_UCHAR => Ok(CArg::U8(integer_arg_to_i64(globals, val)? as u8)),
-        TYPE_SHORT => Ok(CArg::I16(integer_arg_to_i64(globals, val)? as i16)),
-        TYPE_USHORT => Ok(CArg::U16(integer_arg_to_i64(globals, val)? as u16)),
-        TYPE_INT | TYPE_BOOL => Ok(CArg::I32(integer_arg_to_i64(globals, val)? as i32)),
-        TYPE_UINT => Ok(CArg::U32(integer_arg_to_i64(globals, val)? as u32)),
-        TYPE_LONG | TYPE_LONG_LONG => Ok(CArg::I64(integer_arg_to_i64(globals, val)?)),
-        TYPE_ULONG | TYPE_ULONG_LONG => Ok(CArg::U64(integer_arg_to_i64(globals, val)? as u64)),
+        TYPE_CHAR => Ok(CArg::I8(val.num2cint(vm, globals, CInt::Int)? as i8)),
+        TYPE_UCHAR => Ok(CArg::U8(val.num2cint(vm, globals, CInt::UInt)? as u8)),
+        TYPE_SHORT => Ok(CArg::I16(val.num2cint(vm, globals, CInt::Int)? as i16)),
+        TYPE_USHORT => Ok(CArg::U16(val.num2cint(vm, globals, CInt::UInt)? as u16)),
+        TYPE_BOOL => Ok(CArg::U8(val.as_bool() as u8)),
+        TYPE_INT => Ok(CArg::I32(val.num2cint(vm, globals, CInt::Int)? as i32)),
+        TYPE_UINT => Ok(CArg::U32(val.num2cint(vm, globals, CInt::UInt)? as u32)),
+        TYPE_LONG => Ok(CArg::I64(val.num2cint(vm, globals, CInt::Long)?)),
+        TYPE_LONG_LONG => Ok(CArg::I64(val.num2cint(vm, globals, CInt::LongLong)?)),
+        TYPE_ULONG => Ok(CArg::U64(val.num2cint(vm, globals, CInt::ULong)? as u64)),
+        TYPE_ULONG_LONG => Ok(CArg::U64(
+            val.num2cint(vm, globals, CInt::ULongLong)? as u64
+        )),
         TYPE_VOIDP => {
             // Accept: nil → NULL, Integer → address, String → raw bytes ptr
             match val.unpack() {
@@ -219,11 +216,11 @@ fn value_to_carg(
             }
         }
         TYPE_FLOAT => {
-            let f = val.coerce_to_f64_no_convert(globals)? as f32;
+            let f = super::thread::num2dbl(vm, globals, val)? as f32;
             Ok(CArg::F32(f))
         }
         TYPE_DOUBLE => {
-            let f = val.coerce_to_f64_no_convert(globals)?;
+            let f = super::thread::num2dbl(vm, globals, val)?;
             Ok(CArg::F64(f))
         }
         _ => Err(MonorubyErr::runtimeerr(format!(
@@ -306,10 +303,10 @@ unsafe fn call_raw(cif: &Cif, func: CodePtr, ffi_args: &[Arg], ret_type_code: i6
             0
         }
         TYPE_CHAR => (unsafe { cif.call::<i8>(func, &ffi_args) }) as i64,
-        TYPE_UCHAR => (unsafe { cif.call::<u8>(func, &ffi_args) }) as i64,
+        TYPE_UCHAR | TYPE_BOOL => (unsafe { cif.call::<u8>(func, &ffi_args) }) as i64,
         TYPE_SHORT => (unsafe { cif.call::<i16>(func, &ffi_args) }) as i64,
         TYPE_USHORT => (unsafe { cif.call::<u16>(func, &ffi_args) }) as i64,
-        TYPE_INT | TYPE_BOOL => (unsafe { cif.call::<i32>(func, &ffi_args) }) as i64,
+        TYPE_INT => (unsafe { cif.call::<i32>(func, &ffi_args) }) as i64,
         TYPE_UINT => (unsafe { cif.call::<u32>(func, &ffi_args) }) as i64,
         TYPE_LONG | TYPE_LONG_LONG => unsafe { cif.call::<i64>(func, &ffi_args) },
         TYPE_VOIDP | TYPE_ULONG | TYPE_ULONG_LONG => {
@@ -341,7 +338,9 @@ unsafe fn bits_to_value(bits: i64, ret_type_code: i64, ret_as_string: bool) -> V
     }
     match ret_type_code {
         TYPE_VOID => Value::nil(),
+        TYPE_BOOL => Value::bool(bits != 0),
         TYPE_FLOAT | TYPE_DOUBLE => Value::float(f64::from_bits(bits as u64)),
+        TYPE_VOIDP | TYPE_ULONG | TYPE_ULONG_LONG => Value::integer_from_u64(bits as u64),
         _ => Value::integer(bits),
     }
 }
@@ -474,10 +473,10 @@ const PREPARED_INLINE_ARGS: usize = 8;
 fn type_code_to_arg_ffi_type(ty: i64) -> Result<Type> {
     Ok(match ty {
         TYPE_CHAR => Type::i8(),
-        TYPE_UCHAR => Type::u8(),
+        TYPE_UCHAR | TYPE_BOOL => Type::u8(),
         TYPE_SHORT => Type::i16(),
         TYPE_USHORT => Type::u16(),
-        TYPE_INT | TYPE_BOOL => Type::i32(),
+        TYPE_INT => Type::i32(),
         TYPE_UINT => Type::u32(),
         TYPE_LONG | TYPE_LONG_LONG => Type::i64(),
         TYPE_VOIDP | TYPE_ULONG | TYPE_ULONG_LONG => Type::u64(),
@@ -688,9 +687,24 @@ fn fiddle_call(
     fiddle_call_inner(vm, globals, ptr, &args, &arg_types, ret_type)
 }
 
+/// What `___read` / `___write` add to the type code of an integer wider than
+/// a byte to have it in the byte order that is not the machine's.
+const TYPE_SWAPPED: i64 = 0x100;
+
+/// Split a `___read` / `___write` type code into the plain code and whether
+/// the bytes are to be swapped. (The unsigned codes are negative.)
+fn split_swapped(code: i64) -> (i64, bool) {
+    if code > TYPE_SWAPPED / 2 {
+        (code - TYPE_SWAPPED, true)
+    } else {
+        (code, false)
+    }
+}
+
 /// ### Fiddle.___read(ptr, type_code) -> Integer | Float
 ///
-/// Read a single typed value from memory at `ptr`.
+/// Read a single typed value from memory at `ptr`, which need not be
+/// aligned for the type (a packed struct).
 #[monoruby_builtin]
 fn fiddle_read(
     _vm: &mut Executor,
@@ -700,33 +714,40 @@ fn fiddle_read(
     arg0: Value,
     arg1: Value,
 ) -> Result<Value> {
+    /// SAFETY: the caller vouches for `size_of::<T>()` readable bytes at `ptr`.
+    unsafe fn load<T>(ptr: usize) -> T {
+        unsafe { (ptr as *const T).read_unaligned() }
+    }
     let ptr = integer_arg_to_i64(globals, arg0)? as usize;
-    let ty = arg1.expect_integer(globals)?;
+    let code = arg1.expect_integer(globals)?;
     if ptr == 0 {
         return Err(MonorubyErr::runtimeerr("Fiddle.___read: NULL pointer"));
     }
+    let (ty, swap) = split_swapped(code);
+    let order16 = |v: u16| if swap { v.swap_bytes() } else { v };
+    let order32 = |v: u32| if swap { v.swap_bytes() } else { v };
+    let order64 = |v: u64| if swap { v.swap_bytes() } else { v };
+    // SAFETY: the caller of this low-level primitive passes an address that
+    // holds a value of the type.
     let result = unsafe {
         match ty {
-            TYPE_CHAR => Value::integer(*(ptr as *const i8) as i64),
-            TYPE_UCHAR => Value::integer(*(ptr as *const u8) as i64),
-            TYPE_SHORT => Value::integer(*(ptr as *const i16) as i64),
-            TYPE_USHORT => Value::integer(*(ptr as *const u16) as i64),
-            TYPE_INT | TYPE_BOOL => Value::integer(*(ptr as *const i32) as i64),
-            TYPE_UINT => Value::integer(*(ptr as *const u32) as i64),
-            TYPE_LONG | TYPE_LONG_LONG => {
-                Value::integer(*(ptr as *const i64))
-            }
+            TYPE_CHAR => Value::integer(load::<i8>(ptr) as i64),
+            TYPE_UCHAR | TYPE_BOOL => Value::integer(load::<u8>(ptr) as i64),
+            TYPE_SHORT => Value::integer(order16(load(ptr)) as i16 as i64),
+            TYPE_USHORT => Value::integer(order16(load(ptr)) as i64),
+            TYPE_INT => Value::integer(order32(load(ptr)) as i32 as i64),
+            TYPE_UINT => Value::integer(order32(load(ptr)) as i64),
+            TYPE_LONG | TYPE_LONG_LONG => Value::integer(order64(load(ptr)) as i64),
+            // Reinterpreting as i64 would report every address / unsigned
+            // value with bit 63 set as a negative Integer.
             TYPE_VOIDP | TYPE_ULONG | TYPE_ULONG_LONG => {
-                // Reinterpreting as i64 would report every address / unsigned
-                // value with bit 63 set as a negative Integer.
-                Value::integer_from_u64(*(ptr as *const u64))
+                Value::integer_from_u64(order64(load(ptr)))
             }
-            TYPE_FLOAT => Value::float(*(ptr as *const f32) as f64),
-            TYPE_DOUBLE => Value::float(*(ptr as *const f64)),
+            TYPE_FLOAT => Value::float(load::<f32>(ptr) as f64),
+            TYPE_DOUBLE => Value::float(load::<f64>(ptr)),
             _ => {
                 return Err(MonorubyErr::runtimeerr(format!(
-                    "Fiddle.___read: unsupported type code {}",
-                    ty
+                    "Fiddle.___read: unsupported type code {code}"
                 )));
             }
         }
@@ -736,11 +757,13 @@ fn fiddle_read(
 
 /// ### Fiddle.___write(ptr, type_code, value) -> Integer
 ///
-/// Write a single typed value to memory at `ptr`.
+/// Write a single typed value to memory at `ptr`, which need not be aligned
+/// for the type. The value is converted as CRuby converts an argument of
+/// the C type (`NUM2INT`, `NUM2DBL`, …) before anything is written.
 /// Returns `ptr` so callers can chain.
 #[monoruby_builtin]
 fn fiddle_write(
-    _vm: &mut Executor,
+    vm: &mut Executor,
     globals: &mut Globals,
     _: Lfp,
     _: BytecodePtr,
@@ -748,33 +771,56 @@ fn fiddle_write(
     arg1: Value,
     val: Value,
 ) -> Result<Value> {
+    /// SAFETY: the caller vouches for `size_of::<T>()` writable bytes at `ptr`.
+    unsafe fn store<T>(ptr: usize, v: T) {
+        unsafe { (ptr as *mut T).write_unaligned(v) }
+    }
     let ptr = integer_arg_to_i64(globals, arg0)? as usize;
-    let ty = arg1.expect_integer(globals)?;
+    let code = arg1.expect_integer(globals)?;
     if ptr == 0 {
         return Err(MonorubyErr::runtimeerr("Fiddle.___write: NULL pointer"));
     }
+    let (ty, swap) = split_swapped(code);
+    let kind = match ty {
+        TYPE_CHAR | TYPE_SHORT | TYPE_INT => CInt::Int,
+        TYPE_UCHAR | TYPE_BOOL | TYPE_USHORT | TYPE_UINT => CInt::UInt,
+        TYPE_LONG => CInt::Long,
+        TYPE_VOIDP | TYPE_ULONG => CInt::ULong,
+        TYPE_LONG_LONG => CInt::LongLong,
+        TYPE_ULONG_LONG => CInt::ULongLong,
+        TYPE_FLOAT | TYPE_DOUBLE => {
+            let f = super::thread::num2dbl(vm, globals, val)?;
+            // SAFETY: as below.
+            unsafe {
+                if ty == TYPE_FLOAT {
+                    store(ptr, f as f32)
+                } else {
+                    store(ptr, f)
+                }
+            }
+            return Ok(arg0);
+        }
+        _ => {
+            return Err(MonorubyErr::runtimeerr(format!(
+                "Fiddle.___write: unsupported type code {code}"
+            )));
+        }
+    };
+    let bits = val.num2cint(vm, globals, kind)?;
+    // SAFETY: the caller of this low-level primitive passes an address with
+    // room for a value of the type.
     unsafe {
         match ty {
-            TYPE_CHAR => *(ptr as *mut i8) = integer_arg_to_i64(globals, val)? as i8,
-            TYPE_UCHAR => *(ptr as *mut u8) = integer_arg_to_i64(globals, val)? as u8,
-            TYPE_SHORT => *(ptr as *mut i16) = integer_arg_to_i64(globals, val)? as i16,
-            TYPE_USHORT => *(ptr as *mut u16) = integer_arg_to_i64(globals, val)? as u16,
-            TYPE_INT | TYPE_BOOL => *(ptr as *mut i32) = integer_arg_to_i64(globals, val)? as i32,
-            TYPE_UINT => *(ptr as *mut u32) = integer_arg_to_i64(globals, val)? as u32,
-            TYPE_LONG | TYPE_LONG_LONG => {
-                *(ptr as *mut i64) = integer_arg_to_i64(globals, val)?;
+            TYPE_CHAR | TYPE_UCHAR | TYPE_BOOL => store(ptr, bits as u8),
+            TYPE_SHORT | TYPE_USHORT => {
+                let v = bits as u16;
+                store(ptr, if swap { v.swap_bytes() } else { v })
             }
-            TYPE_VOIDP | TYPE_ULONG | TYPE_ULONG_LONG => {
-                *(ptr as *mut u64) = integer_arg_to_i64(globals, val)? as u64;
+            TYPE_INT | TYPE_UINT => {
+                let v = bits as u32;
+                store(ptr, if swap { v.swap_bytes() } else { v })
             }
-            TYPE_FLOAT => *(ptr as *mut f32) = val.coerce_to_f64_no_convert(globals)? as f32,
-            TYPE_DOUBLE => *(ptr as *mut f64) = val.coerce_to_f64_no_convert(globals)?,
-            _ => {
-                return Err(MonorubyErr::runtimeerr(format!(
-                    "Fiddle.___write: unsupported type code {}",
-                    ty
-                )));
-            }
+            _ => store(ptr, if swap { bits.swap_bytes() } else { bits }),
         }
     }
     Ok(arg0) // return ptr
@@ -833,10 +879,10 @@ fn fiddle_read_inline(
     };
     let kind = match ty_lit.get() {
         TYPE_CHAR => ReadKind::I8,
-        TYPE_UCHAR => ReadKind::U8,
+        TYPE_UCHAR | TYPE_BOOL => ReadKind::U8,
         TYPE_SHORT => ReadKind::I16,
         TYPE_USHORT => ReadKind::U16,
-        TYPE_INT | TYPE_BOOL => ReadKind::I32,
+        TYPE_INT => ReadKind::I32,
         TYPE_UINT => ReadKind::U32,
         TYPE_LONG | TYPE_LONG_LONG => ReadKind::I64,
         TYPE_VOIDP | TYPE_ULONG | TYPE_ULONG_LONG => ReadKind::U64,
@@ -880,10 +926,8 @@ fn fiddle_read_inline(
 
 #[derive(Clone, Copy)]
 enum WriteKind {
-    Int8,
-    Int16,
-    Int32,
-    Int64,
+    /// Byte width, and whether the C type is signed.
+    Int(u8, bool),
     F64,
 }
 
@@ -906,12 +950,14 @@ fn fiddle_write_inline(
         return false;
     };
     let kind = match ty_lit.get() {
-        TYPE_CHAR | TYPE_UCHAR => WriteKind::Int8,
-        TYPE_SHORT | TYPE_USHORT => WriteKind::Int16,
-        TYPE_INT | TYPE_UINT | TYPE_BOOL => WriteKind::Int32,
-        TYPE_VOIDP | TYPE_LONG | TYPE_ULONG | TYPE_LONG_LONG | TYPE_ULONG_LONG => {
-            WriteKind::Int64
-        }
+        TYPE_CHAR => WriteKind::Int(1, true),
+        TYPE_UCHAR | TYPE_BOOL => WriteKind::Int(1, false),
+        TYPE_SHORT => WriteKind::Int(2, true),
+        TYPE_USHORT => WriteKind::Int(2, false),
+        TYPE_INT => WriteKind::Int(4, true),
+        TYPE_UINT => WriteKind::Int(4, false),
+        TYPE_LONG | TYPE_LONG_LONG => WriteKind::Int(8, true),
+        TYPE_VOIDP | TYPE_ULONG | TYPE_ULONG_LONG => WriteKind::Int(8, false),
         TYPE_DOUBLE => WriteKind::F64,
         _ => return false,
     };
@@ -931,20 +977,18 @@ fn fiddle_write_inline(
                 r#gen.emit_fiddle_write_f64(xsrc, &d, base);
             });
         }
-        _ => {
+        WriteKind::Int(width, signed) => {
+            // A type narrower than 64 bits takes what `NUM2INT` /
+            // `NUM2UINT` do; the builtin raises for the rest. Every fixnum
+            // fits a 64-bit type.
+            let check_range =
+                width < 8 && !super::io_buffer::constant_fits_write_window(state, val_slot, signed);
             state.load_fixnum(ir, args, GP::Rdi);
             state.load_fixnum(ir, val_slot, GP::Rsi);
             let deopt = ir.new_deopt(state);
-            let width = match kind {
-                WriteKind::Int8 => 1,
-                WriteKind::Int16 => 2,
-                WriteKind::Int32 => 4,
-                WriteKind::Int64 => 8,
-                WriteKind::F64 => unreachable!(),
-            };
             ir.inline(move |r#gen, _, labels, _| {
                 let d = r#gen.deopt_label(labels, deopt, DeoptCause::Value(GP::Rdi));
-                r#gen.emit_fiddle_write_int(width, &d);
+                r#gen.emit_fiddle_write_int(width, signed, check_range, &d);
             });
         }
     }
@@ -1296,7 +1340,8 @@ unsafe fn closure_arg_to_value(arg: *const c_void, code: i64) -> Value {
             TYPE_UCHAR => Value::integer(*(arg as *const u8) as i64),
             TYPE_SHORT => Value::integer(*(arg as *const i16) as i64),
             TYPE_USHORT => Value::integer(*(arg as *const u16) as i64),
-            TYPE_INT | TYPE_BOOL => Value::integer(*(arg as *const i32) as i64),
+            TYPE_BOOL => Value::bool(*(arg as *const u8) != 0),
+            TYPE_INT => Value::integer(*(arg as *const i32) as i64),
             TYPE_UINT => Value::integer(*(arg as *const u32) as i64),
             TYPE_LONG | TYPE_LONG_LONG => Value::integer(*(arg as *const i64)),
             TYPE_ULONG | TYPE_ULONG_LONG | TYPE_VOIDP => {
@@ -1594,7 +1639,7 @@ pub(super) fn init(globals: &mut Globals) {
         ("SIZEOF_LONG_LONG", 8),
         ("SIZEOF_FLOAT", 4),
         ("SIZEOF_DOUBLE", 8),
-        ("SIZEOF_BOOL", 4),
+        ("SIZEOF_BOOL", 1),
         ("SIZEOF_INTPTR_T", 8),
         ("SIZEOF_UINTPTR_T", 8),
         ("SIZEOF_PTRDIFF_T", 8),
