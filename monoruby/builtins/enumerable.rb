@@ -789,28 +789,43 @@ module Enumerable
   # One loop for both forms, with the step written out in it: a lambda
   # shared by two loops cost 500 instructions per element and moved this
   # frame to the heap.
+  #
+  # What is a number is asked of the class (`::Float === x`), which calls
+  # nothing, as `enum_sum` reads the type: `is_a?` is the term's own
+  # method, absent from a BasicObject and free to answer anything (#2769).
   def sum(init = 0)
     v = init
-    float = v.is_a?(::Float)
+    float = ::Float === v
     f = float ? v : 0.0
     c = 0.0
     given = block_given?
     __gather_each do |x|
       x = yield(x) if given
       unless float
-        if x.is_a?(::Float) ? (v.is_a?(::Integer) || v.is_a?(::Float) || v.is_a?(::Rational))
-                            : (v.is_a?(::Float) && (x.is_a?(::Integer) || x.is_a?(::Rational)))
-          float = true
-          f = v.to_f
-          c = 0.0
-        else
-          v = v + x
+        # An Integer total adds with the operator (`rb_fix_plus` /
+        # `rb_big_plus` in CRuby, or Integer#+ coercing a term that is no
+        # number), unless a Float starts the compensated sum. Any other
+        # total that does not start it is `rb_funcall(v, '+', 1, x)`, a
+        # function call: a private or protected `+` is called (#2726).
+        # Spelled with a literal Symbol, which the JIT compiles as the
+        # call itself.
+        if ::Integer === v
+          unless ::Float === x
+            v = v + x
+            next
+          end
+        elsif !(::Float === x ? (::Float === v || ::Rational === v)
+                              : (::Float === v && (::Integer === x || ::Rational === x)))
+          v = v.__send__(:+, x)
           next
         end
+        float = true
+        f = v.to_f
+        c = 0.0
       end
-      if x.is_a?(::Float)
+      if ::Float === x
         y = x
-      elsif x.is_a?(::Integer) || x.is_a?(::Rational)
+      elsif ::Integer === x || ::Rational === x
         y = x.to_f
       else
         float = false

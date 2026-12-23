@@ -454,6 +454,10 @@ class Array
   # A Float initial value is the first term of the compensated sum, ahead
   # of the value that ended the exact phase. CRuby 4.0 runs the block a
   # second time for that element; here it runs once (as on ruby master).
+  #
+  # What is a number is asked of the class (`::Float === e`), which calls
+  # nothing, as `rb_ary_sum` reads the type: `is_a?` is the term's own
+  # method, absent from a BasicObject and free to answer anything (#2769).
   def sum(init = (no_init = true; 0))
     # Each arm hands the call on with the arguments it came with, which is
     # the shape the JIT compiles as a call of `__sum` itself.
@@ -461,8 +465,8 @@ class Array
     return init if __size == 0
     i = 0
     v = init
-    float_init = init.is_a?(::Float)
-    if float_init || init.is_a?(::Integer) || init.is_a?(::Rational)
+    float_init = ::Float === init
+    if float_init || ::Integer === init || ::Rational === init
       v = 0 if float_init
       ints = 0
       rats = nil
@@ -471,9 +475,9 @@ class Array
       while i < __size
         e = yield(__aref(i))
         i += 1
-        if e.is_a?(::Integer)
+        if ::Integer === e
           ints += e
-        elsif e.is_a?(::Rational)
+        elsif ::Rational === e
           rats = rats.nil? ? e : rats + e
         else
           exact = false
@@ -483,7 +487,7 @@ class Array
       v = ints + v if ints != 0
       v = rats + v unless rats.nil?
       return float_init ? init + v : v if exact
-      if float_init || e.is_a?(::Float)
+      if float_init || ::Float === e
         f = __num2dbl(v)
         c = 0.0
         x = float_init ? init : e
@@ -514,9 +518,9 @@ class Array
             e = yield(__aref(i))
             i += 1
           end
-          if e.is_a?(::Float)
+          if ::Float === e
             x = e
-          elsif e.is_a?(::Integer) || e.is_a?(::Rational)
+          elsif ::Integer === e || ::Rational === e
             x = __num2dbl(e)
           else
             number = false
@@ -526,10 +530,13 @@ class Array
         return f + c if number
         v = f
       end
-      v = v + e
+      v = v.__send__(:+, e)
     end
+    # `rb_funcall(v, '+', 1, e)`, a function call: a private or protected
+    # `+` is called (#2726). Spelled with a literal Symbol, which the JIT
+    # compiles as the call itself.
     while i < __size
-      v = v + yield(__aref(i))
+      v = v.__send__(:+, yield(__aref(i)))
       i += 1
     end
     v
