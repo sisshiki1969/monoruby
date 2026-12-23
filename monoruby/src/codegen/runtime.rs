@@ -133,6 +133,17 @@ fn block_form_target(
     }
 }
 
+/// `Value::class`, with the heap object's read in line (the call is
+/// ~23 instructions, and [`find_method`] answers a protected call's site
+/// with two of them on every execution).
+#[inline(always)]
+fn class_of(v: Value) -> ClassId {
+    match v.try_rvalue() {
+        Some(rv) => rv.class(),
+        None => v.class(),
+    }
+}
+
 /// Resolve the method for a call-site inline-cache miss.
 ///
 /// Returns the resolved `FuncId` in the **low 32 bits** (0 = not found /
@@ -154,11 +165,27 @@ pub(super) extern "C" fn find_method(
     recv: Value,
 ) -> u64 {
     let name = globals[callid].name;
+    // A protected method called through a receiver: the site comes here
+    // on every execution, and the answer for this class of receiver and
+    // this class of caller is the one made last time.
+    if let Some(fid) = globals[callid].protected_target_for(
+        class_of(recv),
+        class_of(vm.cfp().lfp().self_val()),
+        Globals::class_version(),
+    ) {
+        return fid.get() as u64;
+    }
     let mut cacheable = true;
+    let mut by_caller = false;
     let fid = if let Some(func_name) = name {
         let is_func_call = globals[callid].is_func_call();
-        vm.find_method_at_site(globals, recv, func_name, is_func_call)
-            .map(|fid| block_form_target(vm, globals, callid, recv, fid))
+        let fid;
+        (fid, by_caller) = vm.find_method_at_site_for(globals, recv, func_name, is_func_call);
+        // Such a call was allowed, or refused, for the `self` of this
+        // frame, which is no part of the inline cache's key: the cache
+        // stays empty (#2666, `ProtectedTarget`).
+        cacheable = !by_caller;
+        fid.map(|fid| block_form_target(vm, globals, callid, recv, fid))
     } else {
         find_super(vm, globals, callid).map(|(fid, c)| {
             cacheable = c;
@@ -188,6 +215,32 @@ pub(super) extern "C" fn find_method(
     // under several names). Tag the cache with 0 — never a valid ClassId
     // — so the callsite re-resolves on every execution.
     if !cacheable {
+        // A protected call that was allowed: the site remembers it for
+        // this class of caller, and the PMC gets the receiver class as
+        // it does from a cached site — the JIT asks the visibility of
+        // what it reads there for the `self` it compiles for.
+        // (`true` and `false` are one receiver class to a cache and two
+        // to a method table: they come the long way.)
+        let ic_class = recv.class_for_ic();
+        if by_caller
+            && compiled
+            && let Some(fid) = fid
+            && ic_class != CachedClass::BOOL
+        {
+            let site = &mut globals.store[callid];
+            site.set_protected_target(ProtectedTarget {
+                recv: ic_class,
+                caller: class_of(vm.cfp().lfp().self_val()),
+                version: Globals::class_version(),
+                fid,
+            });
+            let tag = if ic_class == CachedClass::INTEGER && !recv.is_fixnum() {
+                CachedClass::from_class(BIGNUM_CLASS)
+            } else {
+                ic_class
+            };
+            site.pmc.record(tag, None, Some(fid));
+        }
         return fid.map_or(0, |f| f.get()) as u64;
     }
     let cache_class = {
@@ -326,9 +379,21 @@ pub(crate) extern "C" fn jit_generic_send_check(
     recv: Value,
     cache: &mut GenericSendCache,
 ) -> u64 {
+    let version = Globals::class_version();
+    // A protected method this caller has called before with this class of
+    // receiver: it has no entry in the table, which callers of every
+    // class share, and the site answers (`ProtectedTarget`).
+    if let Some(fid) = globals[callid].protected_target_for(
+        class_of(recv),
+        class_of(vm.cfp().lfp().self_val()),
+        version,
+    ) && !globals.store[fid].possibly_capture_without_block()
+    {
+        cache.fid = fid.get();
+        return fid.get() as u64;
+    }
     // What the compiled probe keys the table with (`get_class`).
     let key = recv.class_for_ic();
-    let version = Globals::class_version();
     let (tag, fid) = match generic_send_resolve(vm, globals, callid, recv, key, version) {
         Some(fid) => (key.u32(), fid),
         None => {
@@ -397,6 +462,8 @@ fn generic_send_resolve(
     let fid = entry.func_id()?;
     // A private or protected target of a receiver-qualified call is
     // refused, or needs the caller's `self`: `find_method_in`'s business.
+    // (An allowed protected call gets no entry in this cache, which the
+    // units of every class of `self` share: `ProtectedTarget`.)
     if !is_func_call && entry.visibility() != Visibility::Public {
         return None;
     }
