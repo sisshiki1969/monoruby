@@ -121,20 +121,24 @@ impl Store {
 
     /// A JIT-only call site for the target of `send`. The positionals
     /// after the name are contiguous, and private targets are accessible.
+    /// A trailing splat and a `&blk` of the `send` are the twin's too
+    /// (the name is never the splat: [`CallSiteInfo::send_twin_shape`]).
     fn new_send_twin(&mut self, callid: CallSiteId, name: IdentId) -> CallSiteId {
         let cs = &self[callid];
         let count = cs.pos_num - 1;
+        let splat_pos = cs.splat_pos().iter().map(|p| p - 1).collect();
+        let block_arg = cs.block_arg;
         self.new_callsite(
             Some(name),
             cs.bc_pos,
             count,
             SlotId(0),
             indexmap::IndexMap::default(),
-            vec![],
+            splat_pos,
             vec![],
             vec![],
             cs.block_fid,
-            None,
+            block_arg,
             if count == 0 {
                 cs.recv
             } else {
@@ -190,10 +194,9 @@ impl Store {
     pub(crate) fn open_send_profile(&mut self, callid: CallSiteId) {
         let cs = &mut self.callsite_info[callid.0 as usize];
         if cs.send_direct.is_none()
-            && cs.is_simple()
+            && cs.send_twin_shape()
             && cs.block_fid.is_none()
             && !cs.forwarding
-            && cs.pos_num > 0
             && cs.name.is_some_and(|id| {
                 id == IdentId::get_id("send") || id == IdentId::get_id("__send__")
             })
@@ -1024,6 +1027,22 @@ impl CallSiteInfo {
     ///
     pub fn is_simple(&self) -> bool {
         self.kw_len() == 0 && !self.has_splat() && self.block_arg.is_none()
+    }
+
+    ///
+    /// The arguments of a `send` whose target can be called directly
+    /// through a twin site ([`CallSiteInfo::send_direct`],
+    /// [`Store::note_symbol_send`]): the name in a register of its own,
+    /// then plain positionals and at most one splat, the last
+    /// (`send(name, x, *rest)`), with or without a `&blk`. No keywords.
+    ///
+    pub(crate) fn send_twin_shape(&self) -> bool {
+        !self.kw_may_exists()
+            && match self.splat_pos() {
+                [] => self.pos_num >= 1,
+                [pos] => self.pos_num >= 2 && *pos == self.pos_num - 1,
+                _ => false,
+            }
     }
 
     pub(crate) fn object_send_single_splat(&self) -> bool {
