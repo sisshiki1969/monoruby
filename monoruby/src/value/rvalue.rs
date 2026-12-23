@@ -135,11 +135,10 @@ const FINALIZER_BIT: u16 = 0x8000;
 /// inline `<<` and `setbyte`) already leaves a chilled one to the
 /// builtin, which is where the lock is looked at
 /// (`Value::ensure_string_mutable`), so the lock costs those paths
-/// nothing. `RValue::is_chilled` answers for the String itself.
+/// nothing. `RValue::is_chilled` answers for the String itself, which
+/// is never chilled while locked: who locks it has made sure it can be
+/// modified (`rb_str_modify`), and that ends a chilled String's chill.
 const STR_TMPLOCK: u8 = 0b01;
-/// With `STR_TMPLOCK`: the String was chilled when it was locked, and
-/// still is when it is unlocked.
-const STR_TMPLOCK_CHILLED: u8 = 0b10;
 /// The age counter's share of the flag word: bits 8..14.
 const AGE_MAX: u8 = 0x7f;
 const _: () = {
@@ -1552,21 +1551,15 @@ impl RValue {
     /// Set or clear `STR_TMPLOCK`. `self` must be a String.
     pub(crate) fn set_str_tmplocked(&mut self, on: bool) {
         debug_assert_eq!(self.ty(), ObjTy::STRING);
+        debug_assert!(on != self.is_str_tmplocked());
         let flags = self.header.ty_flags();
-        let rest = flags & !(STR_TMPLOCK | STR_TMPLOCK_CHILLED);
         if on {
-            let chilled = if self.header.is_chilled() {
-                STR_TMPLOCK_CHILLED
-            } else {
-                0
-            };
-            self.header.set_ty_flags(rest | STR_TMPLOCK | chilled);
+            debug_assert!(!self.header.is_chilled());
+            self.header.set_ty_flags(flags | STR_TMPLOCK);
             self.header.set_chilled();
-        } else if flags & STR_TMPLOCK != 0 {
-            self.header.set_ty_flags(rest);
-            if flags & STR_TMPLOCK_CHILLED == 0 {
-                self.header.clear_chilled();
-            }
+        } else {
+            self.header.set_ty_flags(flags & !STR_TMPLOCK);
+            self.header.clear_chilled();
         }
     }
 
@@ -1589,9 +1582,8 @@ impl RValue {
 
     pub(crate) fn is_chilled(&self) -> bool {
         // The bit of a temporarily locked String is the lock's (see
-        // `STR_TMPLOCK`) unless the String was chilled before.
-        self.header.is_chilled()
-            && self.header.ty_flags() & (STR_TMPLOCK | STR_TMPLOCK_CHILLED) != STR_TMPLOCK
+        // `STR_TMPLOCK`).
+        self.header.is_chilled() && !self.is_str_tmplocked()
     }
 
     pub(crate) fn set_chilled(&mut self) {
@@ -1599,13 +1591,9 @@ impl RValue {
     }
 
     pub(crate) fn clear_chilled(&mut self) {
-        let locked = self.is_str_tmplocked();
-        self.header.clear_chilled();
-        if locked {
-            // The lock keeps the bit; the String itself is chilled no more.
-            self.header.set_chilled();
-            let flags = self.header.ty_flags();
-            self.header.set_ty_flags(flags & !STR_TMPLOCK_CHILLED);
+        // The bit of a temporarily locked String is the lock's.
+        if !self.is_str_tmplocked() {
+            self.header.clear_chilled();
         }
     }
 
@@ -3460,15 +3448,13 @@ impl Header {
     /// *ty*, whose header `self` is a copy of. A Hash keeps its
     /// representation bits but not the source's ruby2_keywords flag or
     /// live iteration count; a copy of a temporarily locked String is not
-    /// locked, and chilled only if the String was (see `STR_TMPLOCK`).
+    /// locked, and does not have the lock's chilled bit (see `STR_TMPLOCK`).
     fn sanitize_copied_ty_flags(&mut self, ty: Option<ObjTy>) {
         match ty {
             Some(ObjTy::HASH) => self.set_ty_flags(hash::sanitize_dup_flags(self.ty_flags())),
             Some(ObjTy::STRING) if self.ty_flags() & STR_TMPLOCK != 0 => {
-                if self.ty_flags() & STR_TMPLOCK_CHILLED == 0 {
-                    self.clear_chilled();
-                }
-                self.set_ty_flags(self.ty_flags() & !(STR_TMPLOCK | STR_TMPLOCK_CHILLED));
+                self.clear_chilled();
+                self.set_ty_flags(self.ty_flags() & !STR_TMPLOCK);
             }
             _ => {}
         }

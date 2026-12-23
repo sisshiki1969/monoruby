@@ -202,3 +202,50 @@ fn a_finalizer_run_by_a_collection_is_located() {
         );
     }
 }
+
+/// `rb_inspect`: an `inspect` that answers no String is asked for its
+/// `to_s`. One that raises loses the whole report on CRuby; here the
+/// finalizer is named the plain way.
+#[test]
+fn an_inspect_that_is_no_string_or_raises() {
+    let (_, err) = run(
+        r##"class Cb; def call(id) = raise(ArgumentError, "cb"); def inspect = 42; end
+           ObjectSpace.define_finalizer(Object.new, Cb.new)"##,
+    );
+    assert_eq!(
+        err,
+        "-e: warning: Exception in finalizer 42\n-e:1:in 'Cb#call': cb (ArgumentError)\n"
+    );
+    let (_, err) = run(
+        r##"class Cb; def call(id) = raise(ArgumentError, "cb"); def inspect = raise("no"); end
+           ObjectSpace.define_finalizer(Object.new, Cb.new)"##,
+    );
+    assert_eq!(
+        err,
+        "-e: warning: Exception in finalizer #<Cb:0x>\n-e:1:in 'Cb#call': cb (ArgumentError)\n"
+    );
+}
+
+/// A `return` in a finalizer whose method is still running is no
+/// exception: the warning alone, and the method goes on. (CRuby 4.0.9
+/// crashes on this script.)
+#[test]
+fn a_return_into_a_running_method_is_stopped() {
+    let (out, err) = run(r##"def m
+             leave = proc { return :from_finalizer }
+             100.times { ObjectSpace.define_finalizer(Object.new, leave) }
+             GC.start
+             GC.start
+             :after
+           end
+           p m"##);
+    assert_eq!(out, ":after\n");
+    let lines: Vec<_> = err.lines().collect();
+    assert!(!lines.is_empty());
+    for line in lines {
+        assert!(
+            line.ends_with(": warning: Exception in finalizer #<Proc:0x -e:2>"),
+            "{line}"
+        );
+    }
+}

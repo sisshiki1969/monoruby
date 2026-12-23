@@ -135,8 +135,10 @@ clone が安価で独立していることを固定する。
 既に組み込み関数へ回しているので、ロックの検査はその先の
 `Value::ensure_string_mutable` に置くだけで済み、高速経路には 1 命令も
 足していない。Rust 側の `is_chilled()` は「ロックのためだけに立っている
-ビット」を除いて答える。もとから chilled だった String は
-`STR_TMPLOCK_CHILLED` で覚えておき、解除後も chilled のまま。
+ビット」を除いて答える。ロックする側は先に `rb_str_modify` 相当
+（`ensure_string_mutable`）を済ませるので、chilled な String は警告を出して
+chilled でなくなってからロックされる。ロック中の String が本当に chilled で
+あることはない。
 
 検査の順は CRuby の `str_modifiable` と同じ: chilled の警告、ロック、frozen。
 `ensure_string_mutable` は frozen も chilled も立っていない String をヘッダの

@@ -103,8 +103,10 @@ fn nested_lock_is_refused() {
     );
 }
 
+/// A chilled String warns once, when it is about to be locked
+/// (`rb_str_modify`), and the lock's own mark is no chill.
 #[test]
-fn chilled_string_stays_chilled() {
+fn a_chilled_string_warns_once() {
     run_test_with_prelude(
         r##"
         $w = []
@@ -173,6 +175,29 @@ fn read_buffers_are_checked_first() {
           t { "e\u0301".freeze.unicode_normalize! }, t { "abc".force_encoding("US-ASCII").freeze.unicode_normalize! },
           "e\u0301".unicode_normalize!, "x".frozen?,
         ]
+        "##,
+        PRELUDE,
+    );
+}
+
+/// A chilled output buffer warns before anything is read into it.
+#[test]
+fn a_chilled_read_buffer_warns() {
+    run_test_with_prelude(
+        r##"
+        $w = []
+        def Warning.warn(m, **) = (w = m[/warning: .*frozen in the future/]) && $w << w
+        Warning[:deprecated] = true
+        z = "/dev/zero"
+        a = :sym.to_s
+        File.open(z) { |f| f.readpartial(2, a) }
+        b = :sym.to_s
+        File.open(z) { |f| f.sysread(2, b) }
+        c = :sym.to_s
+        File.open(z) { |f| f.pread(2, 0, c) }
+        a << "x"
+        Warning[:deprecated] = false
+        [a, b, c, $w]
         "##,
         PRELUDE,
     );

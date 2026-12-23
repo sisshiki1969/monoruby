@@ -2197,6 +2197,7 @@
 464097b0dec5ef95d2a454202f882ff3	[1, true, false]	idh = {}.compare_by_identity\n        foo = 'foo'\n        idh[foo] = tru
 4646d58775453b5799c1369ea16d3305	true	Thread.new { 42 }.is_a?(Thread)
 464ddfae07642d52af9135dd7374d9e8	[[2, 3], 0, nil]	def once(s) = (s =~ /#{s}/o)\n        64.times do |n|\n          eval("$_
+464f6b3db14d6dac7fc781bf77cbc9cf	["\\x00\\x00x", "\\x00\\x00", "\\x00\\x00", ["warning: string returned by :sym.to_s will be frozen in the future", "warning: string returned by :sym.to_s will be frozen in the future", "warning: string returned by :sym.to_s will be frozen in the future"]]	def t\n  yield\nrescue Exception => e\n  [e.class, e.message]\nend\ndef locked(str =
 46549ee749d5a577015a441da86d9c82	[:te, :te]	__a = [];__a << (begin; Complex.rectangular(1.0 + 1i, 2); rescue TypeError; :te;
 46590c38d8a9995223435001dd59bc53	[Regexp, "abc", 1]	bytes = "\\x04\\x08\\x49\\x2f\\x08\\x61\\x62\\x63\\x01\\x06\\x3a\\x06\\x45\\x46"\n
 465ff3e1364db1761afb663540910025	C	class C\n          self\n        end\n        

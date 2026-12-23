@@ -1620,23 +1620,23 @@ impl Executor {
         }
         let temp = self.temp_len();
         err.for_each_value(|v| self.temp_push(v));
-        let inspect = match self.invoke_method_inner(
-            globals,
-            IdentId::get_id("inspect"),
-            callable,
-            &[],
-            None,
-            None,
-        ) {
-            Ok(s) if let Some(s) = s.is_rstring() => s.to_str().map(|s| s.to_string()).ok(),
-            _ => None,
-        }
-        .unwrap_or_else(|| callable.inspect(&globals.store));
+        // `rb_inspect`: the `inspect`, and the `to_s` of an answer that is
+        // no String. One that raises names the finalizer the plain way
+        // (CRuby loses the whole report to that exception).
+        let inspect = self
+            .invoke_method_inner(globals, IdentId::INSPECT, callable, &[], None, None)
+            .and_then(|v| match v.is_rstring() {
+                Some(_) => Ok(v),
+                None => self.invoke_method_inner(globals, IdentId::TO_S, v, &[], None, None),
+            })
+            .ok()
+            .and_then(|v| v.is_rstring())
+            .and_then(|s| s.to_str().map(|s| s.to_string()).ok())
+            .unwrap_or_else(|| callable.inspect(&globals.store));
         let msg = format!("warning: Exception in finalizer {inspect}");
-        let located = match self.finalizer_warning_location(globals) {
-            Some(loc) => format!("{loc}: {msg}"),
-            None => msg,
-        };
+        let located = self
+            .finalizer_warning_location(globals)
+            .map_or(msg.clone(), |loc| format!("{loc}: {msg}"));
         let _ = self.ruby_warn(globals, &located);
         // A `return` / `break` out of the finalizer's frame is no
         // exception object.
