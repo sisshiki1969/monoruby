@@ -53,8 +53,10 @@ Fiber はスレッドの中でスタックを切り替える機構。スレッ�
 スレッド root の扱い(§2)と GC(§3.1)で関わる:
 
 - `FiberInner { handle: Box<Executor>, proc: Proc, stack: Option<FiberStack> }`
-- 各 Fiber は **256 KiB の専用マシンスタック**(最下位ページは `mprotect(PROT_NONE)` の
-  ガードページ)と、自分専用の `Executor`(VM コンテキスト: cfp、エラー情報、`$~`/`$_` など)を持つ。
+- 各 Fiber は **1 MiB の専用マシンスタック**(最下位ページは `mprotect(PROT_NONE)` の
+  ガードページ。上から 256 KiB が Ruby のフレーム用 `FIBER_STACK_BUDGET`、残り約 768 KiB が
+  その下で動く Rust のフレーム用。触れたページしか常駐しないので、浅い Fiber が持つのは
+  大きさによらず 4 KB)と、自分専用の `Executor`(VM コンテキスト: cfp、エラー情報、`$~`/`$_` など)を持つ。
 - スタックはグローバルアロケータのバッファではなく、1 本ずつの匿名 `mmap`
   (`value/rvalue/fiber/stack.rs`)。初回の起動時に確保し、**本体が終了したら切り替え元で
   すぐ返す**(`Fiber::switched_back`。CRuby の `fiber_stack_release` と同じ)。中断したまま
