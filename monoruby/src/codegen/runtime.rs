@@ -2997,7 +2997,6 @@ pub(super) extern "C" fn vm_handle_arguments(
     callee_lfp: Lfp,
     callid: CallSiteId,
 ) -> Option<Value> {
-    if cfg!(feature = "gc-log") { argstat(globals, callee_lfp.func_id(), callid); }
     // The block goes in first: the binder reads it to report the arity
     // error of a method whose accepted count depends on the block
     // (`BlockArity`).
@@ -4654,57 +4653,6 @@ mod tests {
             i64::MIN,
         ] {
             assert_eq!(format_i64(&mut buf, n), n.to_string().as_bytes(), "{n}");
-        }
-    }
-}
-
-static ARGSTAT: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> =
-    std::sync::Mutex::new(None);
-
-fn argstat(globals: &Globals, fid: FuncId, callid: CallSiteId) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("MONORUBY_ARGSTAT").is_some()) {
-        return;
-    }
-    let f = &globals.store[fid];
-    let cs = &globals.store[callid];
-    let mut k = String::new();
-    if std::env::var("MONORUBY_ARGSTAT").as_deref() == Ok("names") {
-        k += &format!("{} ", globals.store.func_description(fid));
-    }
-    k += if f.is_iseq().is_some() { "iseq" } else { "native" };
-    if f.is_block_style() { k += " blockstyle"; }
-    if f.meta().is_simple() { k += " SIMPLE"; }
-    if f.max_positional_args() > f.min_positional_args() { k += " opt"; }
-    if f.post_num() > 0 { k += " post"; }
-    if f.is_rest() { k += " rest"; }
-    if !f.kw_names().is_empty() { k += " kw"; }
-    if f.kw_rest().is_some() { k += " kwrest"; }
-    if !f.meta().is_simple() && f.max_positional_args() == f.min_positional_args() && !f.is_rest() && f.no_keyword() { k += " blockparam?"; }
-    k += " <-";
-    if cs.pos_num == f.min_positional_args() { k += " exact"; } else if cs.pos_num > f.min_positional_args() && cs.pos_num <= f.max_positional_args() { k += " inopt"; } else { k += " other"; }
-    if cs.has_splat() { k += " splat"; }
-    if !cs.kw_args().is_empty() { k += " kw"; }
-    if cs.has_hash_splat() { k += " hsplat"; }
-    if cs.block_fid.is_some() { k += " blk"; }
-    if cs.block_arg.is_some() { k += " &arg"; }
-    if cs.forwarding { k += " fwd"; }
-    let mut g = ARGSTAT.lock().unwrap();
-    if g.is_none() {
-        extern "C" fn d() { argstat_dump() }
-        unsafe { libc::atexit(d) };
-    }
-    *g.get_or_insert_with(Default::default).entry(k).or_insert(0) += 1;
-}
-
-pub(crate) fn argstat_dump() {
-    if let Some(m) = ARGSTAT.lock().unwrap().as_ref() {
-        let mut v: Vec<_> = m.iter().collect();
-        v.sort_by(|a, b| b.1.cmp(a.1));
-        let total: u64 = v.iter().map(|x| *x.1).sum();
-        eprintln!("ARGSTAT total {total}");
-        for (k, n) in v.iter().take(40) {
-            eprintln!("{:>9} {:5.1}% {}", n, **n as f64 * 100.0 / total as f64, k);
         }
     }
 }
