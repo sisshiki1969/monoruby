@@ -2322,7 +2322,7 @@ impl AsmIr {
     /// registers and branches to its deopt / error labels, or calls a
     /// runtime helper that runs no Ruby code, reaches no safepoint and
     /// never touches an ivar table (the Array mutators: `ary_shl`,
-    /// `ary_rotate_`, ...): no write of `SELF_IVAR_BASE`, which is
+    /// `ary_concat1`, ...): no write of `SELF_IVAR_BASE`, which is
     /// callee-saved on both arches, so `self`'s ivar buffer stays in the
     /// base register across it (`keeps_self_ivar_base`).
     ///
@@ -4993,8 +4993,8 @@ impl AsmInst {
             Self::I64ToBoth(_, _, x) => vec![*x],
             Self::FprToStack(x, _) => vec![*x],
             // The home fpr rides along so the recursive `max_virt_fpreg_id`
-            // scan sizes the *owner's* spill region for a stage-2 promoted
-            // home (the scan attributes every id in a subtree to each
+            // scan sizes the *owner's* spill region for a home issued
+            // under its call (the scan attributes every id in a subtree to each
             // enclosing frame — over-reservation by design).
             Self::StoreOuterFprHomeF { src, home } => {
                 let mut v = match src {

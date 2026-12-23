@@ -994,7 +994,7 @@ impl<'a> JitContext<'a> {
             }
             TraceIr::StoreDynVar(dst, src) => {
                 state.flush_gp(ir);
-                self.store_dynvar(state, ir, dst, src, bc_pos);
+                self.store_dynvar(state, ir, dst, src);
                 // Stage-B home-aliased reads: the store may have rewritten
                 // any owner slot an alias points at. (`store_dynvar`'s own
                 // `load` of the stored value consulted the aliases first,

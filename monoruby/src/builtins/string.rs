@@ -5599,6 +5599,10 @@ fn sub_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
         lfp.block(),
         true,
     )?;
+    // The Ruby that ran meanwhile — a `to_str`, the block, the Hash's
+    // default — may have frozen the receiver (`str_modifiable` after
+    // the pattern is converted, `rb_check_frozen` after the block).
+    self_.ensure_not_frozen(&globals.store)?;
     self_.replace_with_inner(res);
     let res = if changed { self_ } else { Value::nil() };
     Ok(res)
@@ -5671,40 +5675,103 @@ fn string_pattern_replace(
     replacement: Value,
     all: bool,
 ) -> Option<(RStringInner, bool)> {
+    let rep = replacement.is_rstring_inner()?;
+    if memchr::memchr(b'\\', rep.as_bytes()).is_some() {
+        return None;
+    }
+    string_pattern_splice(vm, self_val, pattern, rep, all)
+}
+
+/// `sub` / `gsub` with a String pattern and a Hash that runs no Ruby
+/// between two matches — CRuby's `FAST_MAP`: the hash's `default` is
+/// still the builtin and it has no default proc. Every match of a
+/// String pattern is the pattern's own bytes, so every lookup is the
+/// same one; when what it yields is a String or nil (a miss answers the
+/// stored default), the walk is [`string_pattern_splice`]'s with that
+/// String put in as it is, backslashes included. `None`: the value
+/// would need its `to_s`, or one of [`string_pattern_splice`]'s own
+/// reasons; nothing observable has happened by then.
+fn string_pattern_replace_plain_hash(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    self_val: Value,
+    pattern: Value,
+    hash_val: Value,
+    all: bool,
+) -> Result<Option<(RStringInner, bool)>> {
+    let hash = Hashmap::new(hash_val);
+    if hash.defalut_proc().is_some()
+        || !super::hash::hash_default_is_builtin(&globals.store, hash_val.class())
+    {
+        return Ok(None);
+    }
+    // The key CRuby cuts from the receiver: the match's bytes in the
+    // receiver's encoding. A String key probes without running Ruby.
+    let key = Value::string_from_inner(RStringInner::from_encoding(
+        pattern.as_rstring_inner().as_bytes(),
+        self_val.as_rstring_inner().encoding(),
+    ));
+    let value = match hash.get(key, vm, globals)? {
+        Some(value) => value,
+        None => hash.defalut_value().unwrap_or_default(),
+    };
+    let empty;
+    let rep = if value.is_nil() {
+        empty = RStringInner::from_str_scanned("");
+        &empty
+    } else if let Some(rep) = value.is_rstring_inner() {
+        rep
+    } else {
+        return Ok(None);
+    };
+    Ok(string_pattern_splice(vm, self_val, pattern, rep, all))
+}
+
+/// The walk of [`string_pattern_replace`]: every match of `pattern`
+/// (the first only unless `all`) replaced by `rep`'s bytes as they are.
+fn string_pattern_splice(
+    vm: &mut Executor,
+    self_val: Value,
+    pattern: Value,
+    rep: &RStringInner,
+    all: bool,
+) -> Option<(RStringInner, bool)> {
     let recv = self_val.is_rstring_inner()?;
     let pat = pattern.is_rstring_inner()?;
-    let rep = replacement.is_rstring_inner()?;
     let enc = recv.encoding();
     // A 7-bit piece merges into an ASCII-compatible receiver and keeps
     // its encoding; a UTF-16 / UTF-32 receiver takes only its own.
     let mergeable =
         |s: &RStringInner| s.encoding() == enc || (enc.is_ascii_compatible() && s.is_ascii_only());
-    if !pat.is_valid_encoding() || !mergeable(&pat) || !mergeable(&rep) {
+    // An empty pattern goes with any receiver (`rb_enc_check`).
+    if !pat.is_valid_encoding() || !(pat.is_empty() || mergeable(&pat)) || !mergeable(&rep) {
         return None;
     }
     let needle = pat.as_bytes();
     let rep_bytes = rep.as_bytes();
-    if memchr::memchr(b'\\', rep_bytes).is_some() {
-        return None;
-    }
-    // Where no character has an interior — an ASCII-only or valid-UTF-8
-    // receiver included, since a UTF-8 lead byte never equals a
-    // continuation byte — a byte search is the aligned search, and the
-    // shared `Finder` walk is kept.
-    let aligned_by_construction = recv.is_ascii_only()
-        || !enc_has_interior(enc)
-        || (enc.is_utf8_compatible() && recv.is_valid_encoding());
-    if needle.is_empty() && aligned_by_construction {
-        // The regex path already places an empty match at every
-        // character of these; only a walked encoding needs the walk
-        // below to place it, since its surrogate image is byte-wise.
-        return None;
-    }
     let hay = recv.as_bytes();
     let mut out: SmallVec<[u8; STRING_INLINE_CAP]> = SmallVec::with_capacity(hay.len());
     let mut last = 0usize;
     let mut last_hit = None;
-    if aligned_by_construction {
+    if needle.is_empty() {
+        // `rb_str_index` finds the empty pattern wherever the search
+        // starts, and `str_gsub` starts the next one a step further on
+        // ([`enc_fast_mbclen`]), which in a broken receiver is not
+        // always a character head (#2736).
+        let mut hit = 0usize;
+        loop {
+            out.extend_from_slice(&hay[last..hit]);
+            out.extend_from_slice(rep_bytes);
+            last = hit;
+            last_hit = Some(hit);
+            if !all || hit >= hay.len() {
+                break;
+            }
+            hit += enc_fast_mbclen(enc, hay, hit);
+        }
+    } else if aligned_by_construction(&recv) {
+        // A byte search is the aligned search, and the shared `Finder`
+        // walk is kept.
         if all {
             for hit in memchr::memmem::find_iter(hay, needle) {
                 out.extend_from_slice(&hay[last..hit]);
@@ -5728,15 +5795,7 @@ fn string_pattern_replace(
             if !all {
                 break;
             }
-            if !needle.is_empty() {
-                from = last;
-            } else if hit >= hay.len() {
-                // An empty pattern matches at every character head and
-                // once at the end; the walk steps a character on.
-                break;
-            } else {
-                from = hit + crate::value::rvalue::char_width_at(enc, hay, hit);
-            }
+            from = last;
         }
     }
     out.extend_from_slice(&hay[last..]);
@@ -5753,116 +5812,261 @@ fn string_pattern_replace(
     }
 }
 
-/// `gsub` with a String pattern and a block: the literal search of
-/// [`string_pattern_replace`], which is the search CRuby makes
-/// (`rb_pat_search0` keeps a String pattern a String and looks for it
-/// with `rb_str_index`), instead of compiling the escaped pattern into
-/// a Regexp and running the regex engine once per match. A match starts
-/// on a character head, so the `A` inside Shift_JIS `"\x83A"` is not
-/// one, and a receiver that is broken in its encoding is searched
-/// rather than refused.
-///
-/// `None`: the regex path takes the pair — a pattern that is no String,
-/// is broken, or is in an encoding that does not merge into the
-/// receiver's, and the empty pattern over the receivers where the regex
-/// path already places an empty match at every character.
+/// CRuby's `rb_enc_fast_mbclen` (Onigmo's `onigenc_mbclen`), the step
+/// `str_gsub` takes over the receiver after an empty match: a whole
+/// character, one byte where no character starts, and all that is left
+/// of a sequence the end of the String cut short. So the bytes of
+/// `"\xE3\x81"` are stepped one by one when another character follows
+/// them and together when nothing does (#2736). `pos` is inside `bytes`.
+fn enc_fast_mbclen(enc: Encoding, bytes: &[u8], pos: usize) -> usize {
+    let rest = bytes.len() - pos;
+    match crate::value::precise_mbclen(enc, bytes, pos) {
+        PreciseLen::Char(n) => n.min(rest),
+        PreciseLen::NeedMore => rest,
+        PreciseLen::Invalid => 1,
+    }
+}
+
+/// What `sub` / `gsub` put in place of a match of a String pattern when
+/// they were given no replacement String.
+#[derive(Clone, Copy)]
+enum MatchAnswer {
+    /// What the block answers. It is handed the pattern object itself
+    /// (`match0 = pat` in CRuby's `str_gsub` and `rb_str_sub_bang`), not
+    /// a String cut from the receiver (#2731).
+    Block(BlockHandler),
+    /// `hash[matched]`, the key cut from the receiver.
+    Hash(Value),
+}
+
+impl MatchAnswer {
+    /// The String that replaces a match: `rb_obj_as_string` of what the
+    /// block (`data`, when the caller has resolved it) or the lookup of
+    /// `key()` answered. The `to_s` is Ruby as the block is, so the
+    /// caller checks the receiver (`str_mod_check`) after this, as
+    /// CRuby does.
+    fn get(
+        self,
+        vm: &mut Executor,
+        globals: &mut Globals,
+        data: Option<&ProcData>,
+        pattern: Value,
+        key: impl FnOnce() -> Value,
+    ) -> Result<Value> {
+        let answer = match (self, data) {
+            (MatchAnswer::Block(_), Some(data)) => vm.invoke_block(globals, data, &[pattern])?,
+            (MatchAnswer::Block(bh), None) => vm.invoke_block_once(globals, bh, &[pattern])?,
+            (MatchAnswer::Hash(hash), _) => hash_replacement_value(vm, globals, hash, key())?,
+        };
+        vm.obj_as_string(globals, answer)
+    }
+}
+
+/// Whether a byte search over `recv` cannot land inside a character:
+/// no character has an interior — an ASCII-only or valid-UTF-8 receiver
+/// included, since a UTF-8 lead byte never equals a continuation byte.
+fn aligned_by_construction(recv: &RStringInner) -> bool {
+    let enc = recv.encoding();
+    recv.is_ascii_only()
+        || !enc_has_interior(enc)
+        || (enc.is_utf8_compatible() && recv.is_valid_encoding())
+}
+
+/// One search of CRuby's `rb_pat_search0` for a String pattern
+/// (`rb_str_index`): the first match of `needle` in `hay` at or after
+/// `from` that starts on a character head — in Shift_JIS the second
+/// byte of `"\x83A"` is no `A`. The empty pattern is found where the
+/// search starts. `finder` is the prebuilt byte search for a receiver
+/// that is [`aligned_by_construction`].
+fn string_pattern_search(
+    hay: &RStringInner,
+    needle: &RStringInner,
+    finder: Option<&memchr::memmem::Finder>,
+    from: usize,
+) -> Option<usize> {
+    if needle.is_empty() {
+        return (from <= hay.len()).then_some(from);
+    }
+    match finder {
+        Some(finder) => finder.find(hay.as_bytes().get(from..)?).map(|at| from + at),
+        None => char_aligned_search_from(hay, needle, from, from),
+    }
+}
+
+/// The copy of the receiver a `sub` / `gsub` that matched nothing
+/// answers with.
+fn unmatched_copy(recv: &RStringInner) -> RStringInner {
+    let (bytes, enc) = (recv.as_bytes(), recv.encoding());
+    let cr = if recv.is_ascii_only() {
+        crate::value::CodeRange::SevenBit
+    } else {
+        enc.classify(bytes)
+    };
+    RStringInner::from_buf_cr(StringBuf::from_slice(bytes), enc, cr)
+}
+
+/// `gsub` with a String pattern and a block or a Hash: the search
+/// CRuby makes (`rb_pat_search0` keeps a String pattern a String and
+/// looks for it with `rb_str_index`), not the escaped pattern compiled
+/// into a Regexp and run through the regex engine. A match starts on a
+/// character head, so the `A` inside Shift_JIS `"\x83A"` is not one,
+/// and a receiver that is broken in its encoding is searched rather
+/// than refused (#2729).
 ///
 /// As `RegexpInner::replace_all_block`: the first match is looked for
 /// in the live receiver, so a miss costs one copy; the walk then runs
 /// over a frozen snapshot, the receiver is checked against it after
-/// every block call (`str_mod_check`), and `$~` is each match in turn
-/// (one MatchData for the whole walk while the block takes none, see
-/// `WalkBackref`). The pattern is searched for as it was when the walk
-/// began, whatever the block does to it.
-fn string_pattern_replace_block(
+/// every answer (`str_mod_check`), `$~` is each match in turn (one
+/// MatchData for the whole walk while the block takes none, see
+/// `WalkBackref`), and the result is built piece by piece, its encoding
+/// settling as the answers come (`EncBuf`).
+///
+/// CRuby keeps no copy of the pattern: every search reads the String as
+/// it is then, and the block is handed that very String, so a block
+/// that changes its argument changes what the rest of the walk looks
+/// for (#2731). The copy the searches here are built on is therefore
+/// compared with the pattern after each answer and taken again when
+/// they differ, with the checks `rb_str_index` makes on every search:
+/// an encoding that no longer goes with the receiver's is
+/// `Encoding::CompatibilityError`, and a pattern that became broken
+/// matches nothing.
+fn string_pattern_replace_all_by(
     vm: &mut Executor,
     globals: &mut Globals,
     self_val: Value,
     pattern: Value,
-    bh: BlockHandler,
-) -> Result<Option<(RStringInner, bool)>> {
-    let Some(pat) = pattern.is_rstring_inner() else {
-        return Ok(None);
+    by: MatchAnswer,
+) -> Result<(RStringInner, bool)> {
+    // The first match is looked for in the live receiver, with nothing
+    // built yet: no Ruby has run.
+    let (enc, aligned, first) = {
+        let recv = self_val.as_rstring_inner();
+        let pat = pattern.as_rstring_inner();
+        check_string_encoding_compat(&recv, &pat, globals)?;
+        let first = string_pattern_search(&recv, &pat, None, 0);
+        (recv.encoding(), aligned_by_construction(&recv), first)
     };
-    let recv = self_val.as_rstring_inner();
-    let enc = recv.encoding();
-    if !pat.is_valid_encoding()
-        || !(pat.encoding() == enc || (enc.is_ascii_compatible() && pat.is_ascii_only()))
-    {
-        return Ok(None);
-    }
-    let aligned_by_construction = recv.is_ascii_only()
-        || !enc_has_interior(enc)
-        || (enc.is_utf8_compatible() && recv.is_valid_encoding());
-    if pat.is_empty() && aligned_by_construction {
-        return Ok(None);
-    }
-    // A copy of its own: the block may change the pattern.
-    let needle = RStringInner::from_encoding(pat.as_bytes(), pat.encoding());
-    let n = needle.len();
-    let finder = aligned_by_construction.then(|| memchr::memmem::Finder::new(needle.as_bytes()));
-    // The next match at or after `from`, a character head.
-    let find = |hay: &RStringInner, from: usize| match &finder {
-        Some(finder) => finder.find(&hay.as_bytes()[from..]).map(|at| from + at),
-        None => char_aligned_search_from(hay, &needle, from, from),
-    };
-
     vm.clear_capture_special_variables();
-    let Some(first) = find(&recv, 0) else {
-        let bytes = recv.as_bytes();
-        let cr = if recv.is_ascii_only() {
-            crate::value::CodeRange::SevenBit
-        } else {
-            enc.classify(bytes)
-        };
-        let copy = RStringInner::from_buf_cr(StringBuf::from_slice(bytes), enc, cr);
-        return Ok(Some((copy, false)));
+    let Some(first) = first else {
+        return Ok((unmatched_copy(&self_val.as_rstring_inner()), false));
     };
     vm.with_temp_scope(|vm| {
         // Frozen and temp-rooted, so its bytes stay where they are
-        // across `invoke_block`.
+        // while Ruby runs.
         let snapshot = string_snapshot(self_val);
         vm.temp_push(snapshot);
         let hay = snapshot.as_rstring_inner();
         let (bytes, seven_bit) = (hay.as_bytes(), hay.is_ascii_only());
         let snap = StrSnapshot::new(self_val, snapshot);
-        let data = vm.get_block_data(globals, bh)?;
+        let data = match by {
+            MatchAnswer::Block(bh) => Some(vm.get_block_data(globals, bh)?),
+            MatchAnswer::Hash(_) => None,
+        };
         let mut buf = EncBuf::with_capacity(enc, bytes.len());
         let backref = WalkBackref::new(vm);
-        let mut copied = 0usize;
-        let mut hit = Some(first);
-        while let Some(start) = hit {
-            let end = start + n;
-            backref.save_span(vm, snapshot, start, end);
-            let matched = string_substring(snapshot, start, end);
-            let result = vm.invoke_block(globals, &data, &[matched])?;
-            snap.check(self_val)?;
-            append_block_result(
-                vm,
-                globals,
-                &mut buf,
-                (&bytes[copied..start], enc, seven_bit),
-                result,
-                false,
-            )?;
-            copied = end;
-            hit = if n != 0 {
-                find(hay, end)
-            } else if start >= bytes.len() {
-                // An empty pattern matches at every character head and
-                // once at the end; the walk steps a character on.
-                None
-            } else {
-                find(
-                    hay,
-                    start + crate::value::rvalue::char_width_at(enc, bytes, start),
-                )
+        // How much of the receiver the result holds, and where the next
+        // search starts: after the match, or a step further on after an
+        // empty one. Nothing matches before `first`.
+        let (mut copied, mut offset) = (0usize, first);
+        'pattern: loop {
+            // The pattern as it is now.
+            let needle = {
+                let pat = pattern.as_rstring_inner();
+                check_string_encoding_compat(hay, &pat, globals)?;
+                if !pat.is_valid_encoding() {
+                    break;
+                }
+                RStringInner::from_encoding(pat.as_bytes(), pat.encoding())
             };
+            let n = needle.len();
+            let finder =
+                (aligned && n != 0).then(|| memchr::memmem::Finder::new(needle.as_bytes()));
+            while let Some(start) = string_pattern_search(hay, &needle, finder.as_ref(), offset) {
+                let end = start + n;
+                backref.save_span(vm, snapshot, start, end);
+                let answer = by.get(vm, globals, data.as_ref(), pattern, || {
+                    string_substring(snapshot, start, end)
+                })?;
+                snap.check(self_val)?;
+                // The answer is a String: nothing below runs Ruby or
+                // allocates on the GC heap, so the borrow of it holds.
+                buf.append_stretch(&globals.store, &bytes[copied..start], enc, seven_bit)?;
+                buf.append_inner(&globals.store, answer.as_rstring_inner())?;
+                (copied, offset) = (end, end);
+                if n == 0 {
+                    // The next search starts a step further on, and the
+                    // bytes stepped over join the result at once, so
+                    // that one they cannot follow is refused before the
+                    // next answer is asked for.
+                    if start >= bytes.len() {
+                        break 'pattern;
+                    }
+                    offset += enc_fast_mbclen(enc, bytes, start);
+                    buf.append_stretch(&globals.store, &bytes[copied..offset], enc, seven_bit)?;
+                    copied = offset;
+                }
+                let pat = pattern.as_rstring_inner();
+                if pat.as_bytes() != needle.as_bytes() || pat.encoding() != needle.encoding() {
+                    continue 'pattern;
+                }
+            }
+            break;
         }
         backref.finish(vm);
         buf.append_stretch(&globals.store, &bytes[copied..], enc, seven_bit)?;
-        Ok(Some((buf.finish(), true)))
+        Ok((buf.finish(), true))
     })
+}
+
+/// `sub` with a String pattern and a block or a Hash: one search of
+/// [`string_pattern_search`] and a splice, as
+/// [`string_pattern_replace_all_by`] is the walk. The block is handed
+/// the pattern object, and the match ends where the pattern's length
+/// put it before the block ran, whatever the block does to the pattern.
+///
+/// As `RegexpInner::replace_one_block`: the splice runs over bytes
+/// copied out before any Ruby ran, and `bang` selects `sub!`'s contract
+/// — the receiver is checked against a snapshot once the answer is a
+/// String (`str_mod_check`), where `sub` answers for the copy whatever
+/// the receiver became.
+fn string_pattern_replace_one_by(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    self_val: Value,
+    pattern: Value,
+    by: MatchAnswer,
+    bang: bool,
+) -> Result<(RStringInner, bool)> {
+    let recv = self_val.as_rstring_inner();
+    let pat = pattern.as_rstring_inner();
+    check_string_encoding_compat(&recv, &pat, globals)?;
+    let Some(start) = string_pattern_search(&recv, &pat, None, 0) else {
+        vm.clear_capture_special_variables();
+        return Ok((unmatched_copy(&recv), false));
+    };
+    let end = start + pat.len();
+    let (enc, seven_bit) = (recv.encoding(), recv.is_ascii_only());
+    let before = recv.as_bytes().to_vec();
+    vm.save_capture_span(self_val, start, end);
+    let answer = vm.with_temp_scope(|vm| {
+        let snap = bang.then(|| take_str_snapshot(vm, self_val));
+        let answer = by.get(vm, globals, None, pattern, || {
+            Value::string_from_inner(RStringInner::from_encoding(&before[start..end], enc))
+        })?;
+        if let Some(snap) = snap {
+            snap.check(self_val)?;
+        }
+        Ok::<_, MonorubyErr>(answer)
+    })?;
+    let res = RStringInner::sub_splice(
+        &globals.store,
+        &before,
+        enc,
+        seven_bit,
+        start..end,
+        answer.as_rstring_inner(),
+    )?;
+    Ok((res, true))
 }
 
 fn sub_main(
@@ -5889,7 +6093,35 @@ fn quoted_pattern(vm: &mut Executor, globals: &mut Globals, pattern: Value) -> R
     }
     let pattern = pattern.coerce_to_pattern_string(vm, globals)?;
     vm.temp_push(pattern);
+    check_string_pattern_valid(pattern)?;
     Ok(pattern)
+}
+
+/// The Hash the replacement argument of `sub` / `gsub` is, or converts
+/// to by `to_hash`: CRuby's `rb_check_hash_type`, which is asked before
+/// the argument's `to_str` and before the pattern is looked at. A Hash
+/// it converted to is pushed on the temp stack (the caller's temp scope
+/// pops it).
+fn replacement_hash(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    arg1: Option<Value>,
+) -> Result<Option<Value>> {
+    let Some(arg1) = arg1 else {
+        return Ok(None);
+    };
+    if arg1.is_rstring().is_some() {
+        return Ok(None);
+    }
+    if arg1.try_hash_ty().is_some() {
+        return Ok(Some(arg1));
+    }
+    let Some(hash) = arg1.check_hash_type(vm, globals)? else {
+        return Ok(None);
+    };
+    let hash = hash.as_val();
+    vm.temp_push(hash);
+    Ok(Some(hash))
 }
 
 fn sub_main_inner(
@@ -5901,6 +6133,7 @@ fn sub_main_inner(
     block: Option<BlockHandler>,
     bang: bool,
 ) -> Result<(RStringInner, bool)> {
+    let hash = replacement_hash(vm, globals, arg1_opt)?;
     // Enable zero-copy $~ haystack snapshots (CoW).
     vm.set_match_haystack(self_val);
     // CRuby's `get_pat_quoted` refuses a pattern that is broken in
@@ -5911,11 +6144,25 @@ fn sub_main_inner(
     check_string_pattern_valid(arg0)?;
     check_pattern_encoding_compat(&self_val.as_rstring_inner(), arg0, globals)?;
     if let Some(arg1) = arg1_opt {
-        if arg1.try_hash_ty().is_some() {
+        if let Some(hash) = hash {
             let pattern = quoted_pattern(vm, globals, arg0)?;
+            if pattern.is_rstring().is_some() {
+                check_string_encoding_compat(
+                    self_val.as_rstring_inner(),
+                    pattern.as_rstring_inner(),
+                    globals,
+                )?;
+                if let Some(res) =
+                    string_pattern_replace_plain_hash(vm, globals, self_val, pattern, hash, false)?
+                {
+                    return Ok(res);
+                }
+                let by = MatchAnswer::Hash(hash);
+                return string_pattern_replace_one_by(vm, globals, self_val, pattern, by, bang);
+            }
             let (subject, view) = pattern_subject(globals, self_val, pattern)?;
             let res = RegexpInner::replace_one_hash(
-                vm, globals, pattern, &subject, self_val, arg1, bang,
+                vm, globals, pattern, &subject, self_val, hash, bang,
             );
             decode_replaced(res, &subject, view)
         } else {
@@ -5953,6 +6200,10 @@ fn sub_main_inner(
             None => Err(MonorubyErr::runtimeerr("Currently, not supported.")),
             Some(bh) => {
                 let pattern = quoted_pattern(vm, globals, arg0)?;
+                if pattern.is_rstring().is_some() {
+                    let by = MatchAnswer::Block(bh);
+                    return string_pattern_replace_one_by(vm, globals, self_val, pattern, by, bang);
+                }
                 let (subject, view) = pattern_subject(globals, self_val, pattern)?;
                 let res = RegexpInner::replace_one_block(
                     vm,
@@ -6298,9 +6549,13 @@ fn gsub_(
         return Ok(Value::nil());
     }
     let (res, changed) = gsub_main(vm, globals, self_, arg0, arg1, lfp.block())?;
+    if !changed {
+        return Ok(Value::nil());
+    }
+    // The Ruby that ran meanwhile may have frozen the receiver.
+    self_.ensure_not_frozen(&globals.store)?;
     self_.replace_with_inner(res);
-    let res = if changed { self_ } else { Value::nil() };
-    Ok(res)
+    Ok(self_)
 }
 
 /// The characters of `bytes` under `enc`, as `(start, len, valid)`.
@@ -6622,6 +6877,7 @@ fn gsub_main_inner(
     arg1_opt: Option<Value>,
     block: Option<BlockHandler>,
 ) -> Result<(RStringInner, bool)> {
+    let hash = replacement_hash(vm, globals, arg1_opt)?;
     check_string_pattern_valid(arg0)?;
     // Enable zero-copy $~ haystack snapshots (CoW).
     vm.set_match_haystack(self_val);
@@ -6629,13 +6885,28 @@ fn gsub_main_inner(
     let self_enc = self_val.as_rstring_inner().encoding();
     let self_mapped = self_val.as_rstring_inner().needs_byte_mapping();
     if let Some(arg1) = arg1_opt {
-        if arg1.try_hash_ty().is_some() {
+        if let Some(hash) = hash {
+            let pattern = quoted_pattern(vm, globals, arg0)?;
+            if pattern.is_rstring().is_some() {
+                check_string_encoding_compat(
+                    self_val.as_rstring_inner(),
+                    pattern.as_rstring_inner(),
+                    globals,
+                )?;
+                if let Some(res) =
+                    string_pattern_replace_plain_hash(vm, globals, self_val, pattern, hash, true)?
+                {
+                    return Ok(res);
+                }
+                let by = MatchAnswer::Hash(hash);
+                return string_pattern_replace_all_by(vm, globals, self_val, pattern, by);
+            }
             // Hash form: a miss runs the hash's `default` (a default
             // proc, or a redefinition), which may mutate the receiver,
             // so pass the live receiver and let `replace_all_hash`
             // decide whether it can match in place or needs a frozen
             // snapshot.
-            let res = RegexpInner::replace_all_hash(vm, globals, arg0, self_val, arg1);
+            let res = RegexpInner::replace_all_hash(vm, globals, arg0, self_val, hash);
             decode_replaced_all(res, self_mapped, self_enc, globals, self_val, arg0)
         } else {
             let (mapped, _) = pattern_mode(globals, self_val, arg0)?;
@@ -6662,8 +6933,10 @@ fn gsub_main_inner(
         match block {
             None => Err(MonorubyErr::runtimeerr("Currently, not supported.")),
             Some(bh) => {
-                if let Some(res) = string_pattern_replace_block(vm, globals, self_val, arg0, bh)? {
-                    return Ok(res);
+                let pattern = quoted_pattern(vm, globals, arg0)?;
+                if pattern.is_rstring().is_some() {
+                    let by = MatchAnswer::Block(bh);
+                    return string_pattern_replace_all_by(vm, globals, self_val, pattern, by);
                 }
                 let res = RegexpInner::replace_all_block(vm, globals, arg0, self_val, bh);
                 decode_replaced_all(res, self_mapped, self_enc, globals, self_val, arg0)

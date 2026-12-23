@@ -3619,6 +3619,10 @@ impl RegexpInner {
             backref.save_region(vm, &subject, &region, snapshot, origin, direct);
             let matched = subject.chunk(Some(snapshot), start..end);
             let result = vm.invoke_block(globals, &data, &[matched])?;
+            // The answer's `to_s` is Ruby as the block is, and runs
+            // before the receiver is checked (`rb_obj_as_string`, then
+            // `str_mod_check`).
+            let result = vm.obj_as_string(globals, result)?;
             snap.check(recv)?;
             append_block_result(
                 vm,
@@ -4589,6 +4593,31 @@ impl Expansion {
     }
 }
 
+/// What `hash_val` yields for the matched text `key`: CRuby's
+/// `rb_hash_aref`, see [`lookup_hash_replacement`].
+pub(crate) fn hash_replacement_value(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    hash_val: Value,
+    key: Value,
+) -> Result<Value> {
+    let hash = Hashmap::new(hash_val);
+    match hash.get(key, vm, globals)? {
+        Some(v) => Ok(v),
+        None => {
+            if crate::builtins::hash::hash_default_is_builtin(&globals.store, hash_val.class()) {
+                if let Some(proc) = hash.defalut_proc() {
+                    vm.invoke_proc(globals, &proc, &[hash_val, key])
+                } else {
+                    Ok(hash.defalut_value().unwrap_or_default())
+                }
+            } else {
+                vm.invoke_method_inner(globals, IdentId::DEFAULT, hash_val, &[key], None, None)
+            }
+        }
+    }
+}
+
 /// The replacement `hash_val` yields for the matched text `key`: CRuby's
 /// `rb_hash_aref` followed by `rb_obj_as_string`. `rb_hash_aref` reads
 /// the map directly — a redefined `Hash#[]`, on a subclass, a singleton
@@ -4602,21 +4631,7 @@ fn lookup_hash_replacement(
     key: Value,
     mapped: bool,
 ) -> Result<RStringInner> {
-    let hash = Hashmap::new(hash_val);
-    let v = match hash.get(key, vm, globals)? {
-        Some(v) => v,
-        None => {
-            if crate::builtins::hash::hash_default_is_builtin(&globals.store, hash_val.class()) {
-                if let Some(proc) = hash.defalut_proc() {
-                    vm.invoke_proc(globals, &proc, &[hash_val, key])?
-                } else {
-                    hash.defalut_value().unwrap_or_default()
-                }
-            } else {
-                vm.invoke_method_inner(globals, IdentId::DEFAULT, hash_val, &[key], None, None)?
-            }
-        }
-    };
+    let v = hash_replacement_value(vm, globals, hash_val, key)?;
     if v.is_nil() {
         Ok(RStringInner::from_str_scanned(""))
     } else {

@@ -9546,3 +9546,201 @@ fn conversion_options_are_checked_wherever_they_are_read() {
         "##,
     );
 }
+
+// #2729: `sub` / `gsub` with a String pattern and a block or a Hash
+// search for the String (`rb_str_index`), as the String-replacement
+// form does: no match inside a Shift_JIS character, a broken receiver
+// is searched rather than refused, and the result's encoding settles
+// from the pieces.
+#[test]
+fn sub_gsub_string_pattern_block_and_hash_search_literally() {
+    run_test(
+        r##"
+        def t; v = yield; v.is_a?(String) ? [v.b, v.encoding.to_s] : v; rescue => e; [e.class, e.message]; end
+        sj = "\x83A\x83A A-".dup.force_encoding("Shift_JIS")
+        res = []
+        [sj, "a\xffb-c-A", "a\xffb\xffc-A".b, "a\xe9b-A".dup.force_encoding("ISO-8859-1"), "a-b-A"].each do |s|
+          ["A", "-", "\xff".b, "b"].each do |pat|
+            [".", "\u30FC", nil, 42].each do |rep|
+              res << t { s.gsub(pat) { rep } } << t { s.sub(pat) { rep } }
+              res << t { s.gsub(pat, pat => rep) } << t { s.sub(pat, pat => rep) }
+              res << t { s.gsub(pat, Hash.new { rep }) } << t { s.sub(pat, Hash.new { rep }) }
+              res << t { x = s.dup; [x.gsub!(pat) { rep }&.b, x.b] } << t { x = s.dup; [x.sub!(pat, pat => rep)&.b, x.b] }
+            end
+          end
+        end
+        res.uniq
+        "##,
+    );
+    // `$~` while the walk runs and after it, and the key a Hash is
+    // asked for: cut from the receiver, in the receiver's encoding.
+    run_test(
+        r##"
+        sj = "\x83A\x83A A-A".dup.force_encoding("Shift_JIS")
+        res = []
+        sj.gsub("A") { res << [$~[0].b, $~.begin(0), $~.pre_match.b, $~.post_match.b, $~[0].encoding.to_s]; "" }
+        res << [$~[0], $~.begin(0), $~.string.b, $~.string.frozen?]
+        sj.sub("A") { res << [$~.begin(0), $`.b]; "" }
+        res << $~.begin(0)
+        "a\xffb-c-".gsub("-", Hash.new { |_, k| res << [k, k.encoding.to_s, $~.begin(0)]; "" })
+        res << $~.begin(0)
+        "a\xffb-c-".sub("-", Hash.new { |_, k| res << [k, k.encoding.to_s, $~.begin(0)]; "" })
+        "abc".b.gsub("b", Hash.new { |_, k| res << k.encoding.to_s; "" })
+        "a-b".gsub("x") { "" }; res << $~
+        "a-b".sub("x", {}); res << $~
+        c = Class.new(Hash) { def [](k) = "never"; def default(k = nil) = "D#{k}" }
+        res << "a-b".gsub("-", c.new) << "a-b".sub("-", c.new) << "a-b".gsub("-", Hash.new("d")) << "a-b".sub("-", {})
+        res << "a-b-c".gsub("-", "-" => "\\0\\\\") << "a-b-c".sub("-", "-" => "\\0")
+        h = {}.compare_by_identity; h["-"] = "x"
+        res << "a-b".gsub("-", h) << "a-b".b.gsub("-", "-" => "x").encoding.to_s
+        res
+        "##,
+    );
+}
+
+// #2731: the block is handed the pattern object itself (`match0 = pat`
+// in `str_gsub`), and every search looks for the pattern as it is then.
+#[test]
+fn sub_gsub_yield_the_string_pattern_itself() {
+    run_test(
+        r##"
+        def t; yield; rescue => e; [e.class, e.message]; end
+        res = []
+        pat = +"-"
+        res << "a-b".gsub(pat) { |m| m.equal?(pat) } << "a-b".sub(pat) { |m| m.equal?(pat) }
+        res << "a-b".b.gsub("-") { |m| m.encoding.to_s } << "a-b".sub("-".b) { |m| m.encoding.to_s }
+        frozen = "-".freeze
+        res << "a-b".gsub(frozen) { |m| [m.equal?(frozen), m.frozen?].to_s }
+        res << t { "a-b".gsub(frozen) { |m| m << "x" } }
+        o = Object.new; conv = +"-"; o.define_singleton_method(:to_str) { conv }
+        res << "a-b-c".gsub(o) { |m| m.equal?(conv) } << "a-b-c".sub(o) { |m| m.equal?(conv) }
+        res << "a-b-c".gsub(o, "-" => "+") << "a-b-c".sub(o, "-" => "+")
+        # The block changes the pattern.
+        res << "a-b-c".gsub(+"-") { |m| m << "x"; m * 2 }
+        pat = +"o"; res << "foo boo".gsub(pat) { pat << "o" if pat.size < 2; "0" }
+        pat = +"oo"; res << "foo boo o".gsub(pat) { pat.replace("o"); "0" }
+        pat = +"o"; res << "foo bo".gsub(pat) { pat.clear; "0" }
+        pat = +""; res << "foo boo".gsub(pat) { pat << "o"; "0" }
+        pat = +"o"; res << "foo boo".gsub(pat) { pat << "\xff"; "0" }
+        pat = +"-"; res << t { "\u3042-\u3044-".gsub(pat) { pat.replace("\x83A".dup.force_encoding("Shift_JIS")); "0" } }
+        pat = +"-"; res << "a-b-c".gsub(pat) { pat.replace("\x83A".dup.force_encoding("Shift_JIS")); "0" }
+        pat = +"-"; res << "\u3042-\u3044-".gsub(pat) { pat.force_encoding("BINARY"); "0" }
+        pat = +"-"; res << ["a-b-c".sub(pat) { |m| m << "bc"; "0" }, pat]
+        pat = +"-"; s = +"a-b-c-bd"; res << [s.gsub!(pat) { |m| m << "b" if m.size < 2; "0" }, s, pat]
+        pat = +"-"; res << "a-b-c-bd".gsub(pat, Hash.new { |_, k| pat << "b" if pat.size < 2; k * 2 })
+        pat = +"-"; res << "a-b-c-bd".sub(pat, Hash.new { |_, k| pat << "bbb"; k * 2 })
+        pat = +"o"; a = []; "foo boo".gsub(pat) { a << [$~[0], $~.begin(0)]; pat << "o" if pat.size < 2; "0" }
+        res << a << [$~[0], $~.begin(0)]
+        res
+        "##,
+    );
+    // A pattern that converts is checked as a String one is.
+    run_test(
+        r##"
+        def t; yield; rescue => e; [e.class, e.message]; end
+        conv = ->(s) { o = Object.new; o.define_singleton_method(:to_str) { s }; o }
+        sj = "\x83A\x83A A".dup.force_encoding("Shift_JIS")
+        [t { "a-b".gsub(conv.("\xff")) { "x" } }, t { "a-b".sub(conv.("\xff"), {}) },
+         t { "\u3042-b".gsub(conv.("\x83A".dup.force_encoding("Shift_JIS"))) { "x" } },
+         t { sj.gsub(conv.("A")) { "." }.b }, t { "a".gsub(nil) { "x" } }, t { "a".sub(1, {}) }]
+        "##,
+    );
+}
+
+// #2736: an empty String pattern steps the receiver the way `str_gsub`
+// does (`rb_enc_fast_mbclen`): a byte that starts no character where
+// it stands is stepped alone, a sequence the end of the String cut
+// short is stepped whole. With thanks to the thread that handed over a
+// first version of this test.
+#[test]
+fn gsub_empty_string_pattern_over_broken_receiver() {
+    run_test(
+        r##"
+        def t; v = yield; v.is_a?(String) ? v.b : v; rescue => e; [e.class, e.message]; end
+        res = []
+        ["a\xE3\x81b", "\xE3\x81", "a\xFFb", "\x81a", "\xE3\x81\xE3\x81\x82", "\xF0\x9F\x98a",
+         "\xF0\x9F\x98", "\xE0\x80", "\xC3\xE3\x81", "\u3042\xE3", "\u3042\u3044", ""].each do |s|
+          res << [s.gsub("", "-").b, s.gsub("") { "-" }.b, s.gsub("", "" => "-").b, s.gsub("", Hash.new { "-" }).b,
+                  s.sub("", "-").b, s.sub("") { "-" }.b, s.dup.gsub!("", "-").b]
+        end
+        { "EUC-JP" => ["a\x8F\xA1b\x8F\xA1", "\x8F", "\xA4a\xA4"], "Shift_JIS" => ["a\x82b\x82", "\x81\x20\x81"],
+          "GB18030" => ["\x81\x30\x81\x30a\x81\x30"], "US-ASCII" => ["a\xFFb"], "BINARY" => ["a\xFFb"],
+          "UTF-16LE" => ["a\x00\xD8", "a\x00b", "\x3D\xD8\x00\xDEa\x00", "\x00\xDCa\x00"],
+          "UTF-32LE" => ["a\x00\x00\x00b", "\x00\x00\x11\x00a\x00\x00\x00"] }.each do |enc, list|
+          d = Encoding.find(enc).ascii_compatible? ? "-" : "-".encode(enc)
+          list.each do |x|
+            e = x.dup.force_encoding(enc)
+            res << [t { e.gsub("", d) }, t { e.gsub("") { d } }, t { e.gsub("", Hash.new(d)) }, t { e.sub("") { d } }]
+          end
+        end
+        pos = []
+        "a\xE3\x81b".gsub("") { pos << $~.begin(0); "" }
+        res << pos
+        # The bytes stepped over join the result before the next answer.
+        n = 0
+        res << t { "a\x00-\x00".dup.force_encoding("UTF-16LE").gsub("") { n += 1; "x" } } << n
+        res
+        "##,
+    );
+}
+
+// The Ruby a `sub!` / `gsub!` runs (the block, the Hash's default, a
+// `to_str`) may freeze the receiver, which is then not modified
+// (`rb_check_frozen` after the block, `str_modifiable` after the
+// pattern's conversion), and the answer's `to_s` runs before the
+// receiver is checked.
+#[test]
+fn sub_bang_gsub_bang_receiver_frozen_or_changed_meanwhile() {
+    run_test(
+        r##"
+        def t; yield; rescue => e; e.class; end
+        res = []
+        ["-", /-/].each do |pat|
+          s = +"a-b-c"; n = 0; res << [t { s.gsub!(pat) { n += 1; s.freeze; "0" } }, n, s]
+          s = +"a-b-c"; n = 0; res << [t { s.sub!(pat) { n += 1; s.freeze; "0" } }, n, s]
+          s = +"a-b-c"; res << [t { s.sub!(pat, Hash.new { s.freeze; "0" }) }, s]
+          s = +"a-b-c"; res << [t { s.gsub!(pat, Hash.new { s.freeze; "0" }) }, s]
+          s = +"a-b-c"; res << [s.gsub(pat) { s.freeze; "0" }, s.sub(pat) { "1" }, s.frozen?]
+          s = +"a-"; o = Object.new; o.define_singleton_method(:to_s) { s.replace("qqq"); "o" }
+          res << t { s.gsub(pat) { o } }
+          s = +"a-"; res << t { s.gsub(pat, "-" => o) }
+          s = +"a-"; res << t { s.sub!(pat) { o } }
+          s = +"a-"; res << [s.sub(pat) { o }, s]
+        end
+        freezing = ->(s, to) { o = Object.new; o.define_singleton_method(:to_str) { s.freeze; to }; o }
+        s = +"a-b-c"; res << [t { s.gsub!(freezing.(s, "-"), "+") }, s]
+        s = +"a-b-c"; res << [t { s.sub!(freezing.(s, "-"), "+") }, s]
+        s = +"a-b-c"; res << [t { s.sub!(freezing.(s, "x"), "+") }, s]
+        s = +"a-b-c"; res << [t { s.gsub!(freezing.(s, "x"), "+") }, s]
+        s = +"a-b-c"; res << [t { s.gsub!(freezing.(s, "-")) { "+" } }, s]
+        res
+        "##,
+    );
+}
+
+// The replacement of `sub` / `gsub` is asked for `to_hash` before
+// `to_str` (`rb_check_hash_type`).
+#[test]
+fn sub_gsub_replacement_converts_by_to_hash() {
+    run_test(
+        r##"
+        def t; yield; rescue => e; [e.class, e.message]; end
+        res = []
+        ["-", /-/].each do |pat|
+          o = Object.new; def o.to_hash = { "-" => "h" }; def o.to_str = "s"
+          res << ["a-b".gsub(pat, o), "a-b".sub(pat, o), "a-b".dup.gsub!(pat, o), "a-b".dup.sub!(pat, o)]
+          o = Object.new; def o.to_hash = 1
+          res << t { "a-b".gsub(pat, o) } << t { "a-b".sub(pat, o) }
+          o = Object.new; def o.to_hash = nil
+          res << t { "a-b".gsub(pat, o) }
+          o = Object.new; def o.to_hash = nil; def o.to_str = "s"
+          res << "a-b".gsub(pat, o)
+          a = []; o = Object.new; o.define_singleton_method(:to_hash) { a << :hash; {} }
+          q = Object.new; q.define_singleton_method(:to_str) { a << :pat; "-" }
+          "a-b".gsub(pat.is_a?(String) ? q : pat, o); "a-b".sub(pat.is_a?(String) ? q : pat, o)
+          res << a
+        end
+        res
+        "##,
+    );
+}
