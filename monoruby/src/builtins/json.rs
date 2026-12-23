@@ -2504,17 +2504,18 @@ impl Generator {
 
         self.buf.push(b'{');
 
-        // No new key while the pairs are walked (`rb_hash_foreach`),
-        // and the pairs stay reachable if a `to_json` deletes one.
-        // They are read from the temp stack, as they are now.
+        // No new key while the pairs are walked (`rb_hash_foreach`). They
+        // are read from the Hash one at a time: a pair that a `to_json`
+        // deletes before it is reached is not written.
         let iterating = hash.iter_incr();
-        let pairs = vm.temp_len();
-        let len = vm.temp_push_pairs(hash);
+        let pair = vm.temp_len();
+        vm.temp_push(Value::nil());
+        vm.temp_push(Value::nil());
         self.open.push(Open::Object(OpenObject {
             obj,
             iterating,
-            pairs,
-            len,
+            pair,
+            bound: hash.entry_count(),
             next: 0,
             depth,
             saved,
@@ -2535,9 +2536,17 @@ impl Generator {
         innermost: usize,
         mut open: OpenObject,
     ) -> Result<()> {
-        while open.next < open.len {
-            let (key, val) = vm.temp_pair(open.pairs, open.next);
+        let hash = open.obj.as_hash();
+        while let Some((key, val)) = hash.walk_next(&mut open.next, &mut open.bound)? {
             open.next += 1;
+            // Its own `to_s` or `to_json` may delete the pair being
+            // written.
+            if !key.is_packed_value() {
+                vm.temp_set(open.pair, key);
+            }
+            if !val.is_packed_value() {
+                vm.temp_set(open.pair + 1, val);
+            }
             self.key(vm, globals, &mut open, key)?;
             self.append_opt(self.config.space_before);
             self.buf.push(b':');
@@ -2555,7 +2564,7 @@ impl Generator {
             self.append_indent(depth);
         }
         self.buf.push(b'}');
-        open.obj.as_hash().iter_decr(open.iterating);
+        hash.iter_decr(open.iterating);
         Self::release(vm, open.saved);
         self.open.pop();
         Ok(())
@@ -2756,11 +2765,11 @@ struct OpenObject {
     /// (`HashRef::iter_incr`'s answer), until it is written or given up
     /// on.
     iterating: bool,
-    /// Where on the temp stack the pairs are, as they were when the Hash
-    /// was opened (`Executor::temp_pair`), and how many.
-    pairs: usize,
-    len: usize,
-    /// The index of the pair to write next.
+    /// The two slots of the temp stack that hold the pair being written.
+    pair: usize,
+    /// How far the walk goes, and the position it is at
+    /// (`HashRef::walk_next`).
+    bound: usize,
     next: usize,
     /// `Generator::depth` inside the Hash.
     depth: i64,

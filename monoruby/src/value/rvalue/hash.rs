@@ -1654,43 +1654,10 @@ impl<'a> HashRef<'a> {
             let mut i = start;
             let mut bound = self.entry_count();
             loop {
-                if i >= bound {
-                    // Asked here rather than after each pair, as the
-                    // walks in Ruby ask it (builtins/hash.rb).
-                    if self.entry_count() == bound {
-                        return Ok(false);
-                    }
-                    bound = match self.walk_bound_or_outgrown(bound) {
-                        Some(bound) => bound,
-                        None => return Err(representation_changed().into()),
-                    };
-                    if i >= bound {
-                        return Ok(false);
-                    }
-                }
-                // One look at the storage per step — which `f` may have
-                // promoted, tombstoned or emptied since the last one.
-                let (k, v) = match self.content() {
-                    ContentRef::Inline(pairs) => match pairs.get(i) {
-                        Some(&pair) => pair,
-                        None => return Ok(false),
-                    },
-                    ContentRef::Map(m) => match m.get_index(i) {
-                        Some((Some(k), v)) => (*k, *v),
-                        Some((None, _)) => {
-                            i += 1;
-                            continue;
-                        }
-                        None => return Ok(false),
-                    },
-                    ContentRef::Ident(m) => match m.get_index(i) {
-                        Some((Some(k), v)) => (k.0, *v),
-                        Some((None, _)) => {
-                            i += 1;
-                            continue;
-                        }
-                        None => return Ok(false),
-                    },
+                let (k, v) = match self.walk_next(&mut i, &mut bound) {
+                    Ok(Some(pair)) => pair,
+                    Ok(None) => return Ok(false),
+                    Err(Outgrown) => return Err(representation_changed().into()),
                 };
                 if !k.is_packed_value() {
                     vm.temp_set(slot, k);
@@ -1704,6 +1671,53 @@ impl<'a> HashRef<'a> {
                 i += 1;
             }
         })
+    }
+
+    /// One step of [`Self::walk`], for it and for a walk that keeps its
+    /// own place: the first live pair from position `i` on, `i` left at
+    /// it, or `None` past the last. `bound` is [`Self::entry_count`] when
+    /// the walk begins, and is moved here. The caller holds an iteration
+    /// reference and roots the pair.
+    #[inline(always)]
+    pub(crate) fn walk_next(
+        &self,
+        i: &mut usize,
+        bound: &mut usize,
+    ) -> std::result::Result<Option<(Value, Value)>, Outgrown> {
+        loop {
+            if *i >= *bound {
+                // Asked here rather than after each pair, as the
+                // walks in Ruby ask it (builtins/hash.rb).
+                if self.entry_count() == *bound {
+                    return Ok(None);
+                }
+                *bound = self.walk_bound_or_outgrown(*bound).ok_or(Outgrown)?;
+                if *i >= *bound {
+                    return Ok(None);
+                }
+            }
+            // One look at the storage per step — which the caller may have
+            // promoted, tombstoned or emptied since the last one.
+            return Ok(match self.content() {
+                ContentRef::Inline(pairs) => pairs.get(*i).copied(),
+                ContentRef::Map(m) => match m.get_index(*i) {
+                    Some((Some(k), v)) => Some((*k, *v)),
+                    Some((None, _)) => {
+                        *i += 1;
+                        continue;
+                    }
+                    None => None,
+                },
+                ContentRef::Ident(m) => match m.get_index(*i) {
+                    Some((Some(k), v)) => Some((k.0, *v)),
+                    Some((None, _)) => {
+                        *i += 1;
+                        continue;
+                    }
+                    None => None,
+                },
+            });
+        }
     }
 
     /// Start a traversal: returns an RAII guard that decrements the
@@ -3220,6 +3234,18 @@ impl Hashmap {
         self.inner().walk(vm, globals, f)
     }
 
+    /// See [`HashRef::walk_next`].
+    #[inline(always)]
+    pub(crate) fn walk_next(
+        &self,
+        i: &mut usize,
+        bound: &mut usize,
+    ) -> Result<Option<(Value, Value)>> {
+        self.inner()
+            .walk_next(i, bound)
+            .map_err(|Outgrown| representation_changed())
+    }
+
     /// See [`HashRef::walk_from`].
     #[inline]
     pub(crate) fn walk_from(
@@ -3587,7 +3613,10 @@ impl Hashmap {
     }
 }
 
-/// A walk found its table outgrown (`HashRef::walk_bound`).
+/// A walk found its table outgrown (`HashRef::walk_bound`):
+/// [`representation_changed`] is the exception for it.
+pub(crate) struct Outgrown;
+
 #[cold]
 #[inline(never)]
 fn representation_changed() -> MonorubyErr {
