@@ -71,6 +71,20 @@ module Enumerable
   # (`doc/escape_analysis.md` §6), so the test of the count costs
   # nothing there.
 
+  # What a block handed to `each` answers
+  # -------------------------------------
+  # `each` may be a method that reads its block's value: an Enumerator
+  # made without a block (`a.find`, `a.delete_if`, `a.map!`,
+  # `a.take_while`) runs that method with the block it is walked with. So
+  # every block below ends with what CRuby's function for it returns
+  # (`collect_i`, `find_all_i`, ... in enum.c), which is nil except for
+  # `each_with_index` / `each_with_object` (the value of the block they
+  # were given), `each_slice` / `each_cons` (that value for an element
+  # that completed a slice, nil for the others) and `to_h` (the Hash).
+  # `[1, 2, 3].find.map { |x| x }` is `[1, 2, 3]` for that reason, and
+  # `a.delete_if.map { true }` deletes nothing (#2837). The trailing `nil`
+  # of a block is not dead code.
+
   # `inject` (a.k.a. `reduce`) accepts five argument shapes:
   #   inject() { |acc, x| ... }            # first element seeds acc
   #   inject(init) { |acc, x| ... }        # `init` seeds acc
