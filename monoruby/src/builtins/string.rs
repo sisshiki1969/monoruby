@@ -8745,9 +8745,13 @@ fn pad_string_inner(
     // An ASCII-only receiver padded with one ASCII byte (the default
     // `" "`, a `"0"`): a character is a byte on both sides, so the
     // result is `width` bytes of padding with the receiver copied in.
+    // Not in an encoding that is not ASCII-compatible, where the one
+    // ASCII-only receiver is the empty one and the pad byte is no
+    // character (#2802).
     if let [pad] = *pad_inner.as_bytes()
         && pad.is_ascii()
         && self_inner.is_ascii_only()
+        && out_enc.is_ascii_compatible()
     {
         if width <= 0 || (width as usize) <= self_bytes.len() {
             return Some(self_inner.clone());
