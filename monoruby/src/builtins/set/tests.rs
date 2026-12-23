@@ -106,6 +106,22 @@ fn set_flatten_bang_recursive() {
     run_test_error("s = Set.new; s << s; s.flatten!");
 }
 
+/// `Set#intersect?` hands a Set to this private native and nothing else
+/// (`builtins/set.rb`); the native reads its argument as a Set's table,
+/// so it refuses anything else itself.
+#[test]
+fn set_intersect_native_refuses_a_non_set() {
+    run_test_error("Set[1, 2].__send__(:__intersect_set?, [1, 2])");
+    run_test_error(
+        r#"
+        class SetLike
+          def is_a?(c) = c == Set || super
+        end
+        Set[1, 2].__send__(:__intersect_set?, SetLike.new)
+        "#,
+    );
+}
+
 #[test]
 fn set_case_equality() {
     run_tests(&[
