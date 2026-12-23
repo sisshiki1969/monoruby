@@ -302,7 +302,24 @@ impl Codegen {
                 });
                 let expected_len = match &layout {
                     Some(l) => l.from_src,
-                    None => store[callee_fid].req_num() - lead_num,
+                    None => store[callee_fid].req_num().saturating_sub(lead_num),
+                };
+                let shape = {
+                    let callee = &store[callee_fid];
+                    let max = callee.reqopt_num() - lead_num;
+                    let kw_pos = callee.kw_reg_pos();
+                    let kw_none: Vec<SlotId> =
+                        (0..callee.kw_names().len()).map(|i| kw_pos + i).collect();
+                    let kw_rest = callee.kw_rest();
+                    method_call::SplatShape {
+                        max,
+                        rest: callee
+                            .rest_pos()
+                            .map(|p| (p as usize, callee.native_rest_optional())),
+                        kw_none,
+                        kw_rest,
+                        forwarding: store[callid].forwarding,
+                    }
                 };
                 // K1: pair the routed caller slots with the callee's kw
                 // register base.
@@ -319,6 +336,7 @@ impl Codegen {
                     kwrest_guard,
                     deferred_src,
                     kw_route,
+                    shape,
                 );
             }
         }

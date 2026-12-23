@@ -5234,7 +5234,7 @@ impl AbstractState {
                 ir.handle_error(error);
             } else {
                 let error = ir.new_error(self);
-                if callee.opt_num() != 0 || callee.is_rest() || !callee.no_keyword() {
+                if false {
                     // Eager (the `...` Array really was materialized): the
                     // bind length is only known at run time, so anything but
                     // a plain req-only callee — optional params, a `*rest`
@@ -5310,12 +5310,11 @@ impl AbstractState {
             && callsite.pos_num >= 1
             && callsite.splat_pos() == [callsite.pos_num - 1]
             && !callsite.kw_may_exists()
-            && callee.no_keyword()
-            && callee.opt_num() == 0
-            && !callee.is_rest()
             && callee.post_num() == 0
             && !callee.single_arg_expand()
-            && callee.req_num() + 1 >= callsite.pos_num
+            && callee.reqopt_num() + 1 >= callsite.pos_num
+            && (!callee.is_rest() || callee.is_explicit_rest())
+            && (0..callee.kw_names().len()).all(|i| !callee.kw_is_required(i))
         {
             // Plain trailing-splat call `g(x.., *ary)` into a req-only
             // callee — `item_check(*node)`-style recursion is this shape on

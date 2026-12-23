@@ -230,7 +230,6 @@ impl<'a> BytecodeGen<'a> {
         // `CallSiteInfo::send_direct`.
         let send_direct_name = if !safe_nav
             && (method == IdentId::get_id("send") || method == IdentId::get_id("__send__"))
-            && !arglist.splat
             && !arglist.forwarding
             && !arglist.delegate_block
             && arglist.kw_args.is_empty()
@@ -270,7 +269,11 @@ impl<'a> BytecodeGen<'a> {
         // past the name, which needs them contiguous from `args + 1` with
         // nothing else in the window.
         if let Some(name) = send_direct_name
-            && callid.is_simple()
+            && (callid.is_simple()
+                || (callid.kw.is_none()
+                    && callid.block_arg.is_none()
+                    && callid.pos_num >= 2
+                    && callid.splat_pos == [callid.pos_num - 1]))
             && !callid.forwarding
             && callid.pos_num >= 1
         {

@@ -877,6 +877,30 @@ extern "C" fn find(
         .ok()
 }
 
+/// What a trailing splat whose length is known at run time only binds
+/// to, past the callee's required parameters.
+pub(crate) struct SplatShape {
+    /// The most elements the callee's fixed parameters take.
+    pub max: usize,
+    /// The rest parameter's position, and whether an empty one is `None`
+    /// (a variadic native).
+    pub rest: Option<(usize, bool)>,
+    /// Keyword parameters, left unbound.
+    pub kw_none: Vec<SlotId>,
+    /// `**kwrest`, nil.
+    pub kw_rest: Option<SlotId>,
+    /// A forwarding site (`g(...)`, zsuper): what the in-line bind leaves
+    /// goes to the forwarding binder.
+    pub forwarding: bool,
+}
+
+impl SplatShape {
+    /// Does the callee take exactly *len* elements and nothing else?
+    fn exact(&self, len: usize) -> bool {
+        self.max == len && self.rest.is_none() && self.kw_none.is_empty() && self.kw_rest.is_none()
+    }
+}
+
 impl Codegen {
     pub(crate) fn object_send_inline(
         &mut self,
@@ -1602,6 +1626,7 @@ impl Codegen {
         kwrest_guard: Option<SlotId>,
         deferred_src: Option<(SlotId, u16)>,
         kw_route: Option<(SlotId, Box<[Option<SlotId>]>)>,
+        shape: SplatShape,
     ) {
         if let Some((src, _len)) = deferred_src {
             let layout = layout.expect("a source-routed forward always carries its layout");
@@ -1742,9 +1767,6 @@ impl Codegen {
             movq rax, [rcx + (RVALUE_OFFSET_HEAP_LEN)];
             movq rsi, [rcx + (RVALUE_OFFSET_HEAP_PTR)];
         got:
-            // speculative length guard (expected_len baked as immediate)
-            cmpq rax, (expected_len);
-            jne  fallback;
         }
         if let Some(kw) = kwrest_guard {
             monoasm! { &mut self.jit,
@@ -1752,6 +1774,144 @@ impl Codegen {
                 cmpq [rbp - (jrbp_local(kw))], (NIL_VALUE);
                 jne  fallback;
             }
+        }
+        if !shape.exact(expected_len) {
+            // The length is known at run time only: a callee with
+            // optional parameters, a rest, or keyword parameters the
+            // site passes nothing to.
+            let plain = self.jit.label();
+            let copied = self.jit.label();
+            let filled = self.jit.label();
+            let fill = self.jit.label();
+            let SplatShape { max, rest, kw_none, kw_rest, forwarding } = shape;
+            if expected_len != 0 {
+                monoasm! { &mut self.jit,
+                    cmpq rax, (expected_len);
+                    jlt  fallback;
+                }
+            }
+            if rest.is_none() {
+                monoasm! { &mut self.jit,
+                    cmpq rax, (max);
+                    jgt  fallback;
+                }
+            }
+            monoasm! { &mut self.jit,
+                testq rax, rax;
+                jz   plain;
+                movq r8, [rsi + rax * 8 - 8];
+                testq r8, 0b111;
+                jnz  plain;
+                cmpb [r8 + (RVALUE_OFFSET_TY)], (ObjTy::HASH.get());
+                jne  plain;
+                testb [r8 + ((RVALUE_OFFSET_TY + 1) as i32)], (HASH_R2K_BIT as i32);
+                jnz  fallback;
+            plain:
+                // rdi: the number of elements that go to fixed slots
+                movq rdi, rax;
+            }
+            if rest.is_some() {
+                monoasm! { &mut self.jit,
+                    movq r8, (max);
+                    cmpq rdi, r8;
+                    cmovgtq rdi, r8;
+                }
+            }
+            monoasm! { &mut self.jit,
+                lea  rdx, [rsp - (RSP_LOCAL_FRAME + LFP_ARG0 + (8 * lead_num) as i32)];
+                movq r8, rdi;
+                testq r8, r8;
+                jz   copied;
+            loop0:
+                movq r9, [rsi];
+                movq [rdx], r9;
+                addq rsi, 8;
+                subq rdx, 8;
+                subq r8, 1;
+                jnz  loop0;
+            copied:
+            }
+            if max != expected_len {
+                monoasm! { &mut self.jit,
+                    movq r8, (max);
+                    subq r8, rdi;
+                    jz   filled;
+                fill:
+                    movq [rdx], 0;
+                    subq rdx, 8;
+                    subq r8, 1;
+                    jnz  fill;
+                filled:
+                }
+            }
+            if let Some((pos, variadic)) = rest {
+                let ofs = RSP_LOCAL_FRAME + LFP_ARG0 + (8 * pos) as i32;
+                let none = self.jit.label();
+                let stored = self.jit.label();
+                monoasm! { &mut self.jit,
+                    subq rax, rdi;
+                }
+                if variadic {
+                    monoasm! { &mut self.jit,
+                        jz   none;
+                    }
+                }
+                monoasm! { &mut self.jit,
+                    movq rdi, rsi;
+                    movq rsi, rax;
+                    subq rsp, (offset);
+                    movq rax, (runtime::splat_rest_array);
+                    call rax;
+                    addq rsp, (offset);
+                    movq [rsp - (ofs)], rax;
+                }
+                if variadic {
+                    monoasm! { &mut self.jit,
+                        jmp  stored;
+                    none:
+                        movq [rsp - (ofs)], 0;
+                    stored:
+                    }
+                }
+            }
+            for slot in kw_none {
+                monoasm! { &mut self.jit,
+                    movq [rsp - (RSP_LOCAL_FRAME + LFP_SELF + (8 * slot.0 as usize) as i32)], 0;
+                }
+            }
+            if let Some(slot) = kw_rest {
+                monoasm! { &mut self.jit,
+                    movq rax, (NIL_VALUE);
+                    movq [rsp - (RSP_LOCAL_FRAME + LFP_SELF + (8 * slot.0 as usize) as i32)], rax;
+                }
+            }
+            monoasm! { &mut self.jit,
+                movq rax, (NIL_VALUE);   // success sentinel for handle_error
+                jmp  exit;
+            }
+            self.jit.select_page(1);
+            monoasm! { &mut self.jit,
+            fallback:
+            }
+            if forwarding {
+                self.jit_set_arguments_forwarded_helper(callid, fid, offset);
+            } else {
+                self.jit_set_arguments(callid, fid, offset);
+            }
+            monoasm! { &mut self.jit,
+                jmp  exit;
+            }
+            self.jit.select_page(0);
+            monoasm! { &mut self.jit,
+            exit:
+            }
+            let _ = (heap, done);
+            return;
+        }
+        monoasm! { &mut self.jit,
+            // speculative length guard (expected_len baked as immediate)
+            cmpq rax, (expected_len);
+            jne  fallback;
         }
         if expected_len != 0 {
             // A last element that is a `ruby2_keywords` Hash is keywords
