@@ -6,6 +6,9 @@ class IO
   SEEK_SET = 0
   SEEK_CUR = 1
   SEEK_END = 2
+  # lseek(2)'s `SEEK_DATA` / `SEEK_HOLE`, which Linux and Darwin number
+  # the other way round.
+  SEEK_DATA, SEEK_HOLE = RUBY_PLATFORM.include?("darwin") ? [4, 3] : [3, 4]
 
   # Mix-ins tagging the exceptions raised by `*_nonblock` when the
   # operation would block. The concrete classes subclass the matching
@@ -29,6 +32,9 @@ class IO
   # (`rescue IO::WaitWritable`, then IO.select writable and retry).
   class EINPROGRESSWaitWritable < Errno::EINPROGRESS
     include IO::WaitWritable
+  end
+  class EINPROGRESSWaitReadable < Errno::EINPROGRESS
+    include IO::WaitReadable
   end
 
   # CRuby's rb_io_s_new: Class#new plus a warning for a block. File

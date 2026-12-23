@@ -695,3 +695,62 @@ fn io_buffer_each_values_survive_gc_in_block() {
             "##,
     );
 }
+
+/// #2590: the byte-order constants are flag bits, and `size_of`,
+/// `get_values`, `set_values`, `read`, `pread`, `pwrite` exist. `length`
+/// is a minimum for the IO methods, and a failed transfer answers
+/// `-errno`.
+#[test]
+fn io_buffer_values_and_io_transfers() {
+    run_test_once(
+        r##"
+            require "tempfile"
+            Warning[:experimental] = false
+            B = IO::Buffer
+            r = [B::BIG_ENDIAN, B::LITTLE_ENDIAN, B::NETWORK_ENDIAN, B::HOST_ENDIAN == B::LITTLE_ENDIAN || B::HOST_ENDIAN == B::BIG_ENDIAN]
+            er = ->(&blk) { begin; blk.call; rescue => e; [e.class, e.message]; end }
+            r << B.size_of(:u32) << B.size_of([:U8, :f64, :S16]) << B.size_of([])
+            r << er.call { B.size_of("u32") } << er.call { B.size_of(:nope) } << er.call { B.size_of([:U8, 1]) }
+            b = B.new(16)
+            r << b.set_values([:U8, :U16, :f32], 1, [1, 513, 1.5]) << b.get_values([:U8, :U16, :f32], 1)
+            r << b.get_string.unpack("C*") << b.get_values([], 100) << b.set_values([], 100, [])
+            r << er.call { b.get_values(:U8, 0) } << er.call { b.get_values([:U8], -1) }
+            r << er.call { b.get_values([:U8, :u64], 9) } << er.call { b.get_values(["U8"], 0) }
+            r << er.call { b.get_values([:U8], "0") } << er.call { b.get_value("U8", 0) }
+            r << er.call { b.set_values(:U8, 0, [1]) } << er.call { b.set_values([:U8], 0, 1) }
+            r << er.call { b.set_values([:U8], 0, [1, 2]) } << er.call { b.set_values([:U8, :nope], 0, [7, 2]) }
+            r << b.get_value(:U8, 0) << er.call { B.for("abc").set_values([:U8], 0, [1]) }
+            r << B.for("abc").get_values([:U8, :U8], 1)
+
+            pipe = ->(s, &blk) { rd, wr = IO.pipe; wr.write(s); wr.close; x = blk.call(rd); rd.close; x }
+            b = B.new(8)
+            r << pipe.call("hello") { |io| [b.read(io), b.get_string] }
+            b.clear
+            r << pipe.call("hello") { |io| [b.read(io, 3, 2), b.get_string] }
+            r << pipe.call("hello world!") { |io| [b.read(io, 2, 6), b.get_string, io.read] }
+            r << pipe.call("") { |io| b.read(io) } << pipe.call("abc") { |io| b.read(io, 0, 8) }
+            r << pipe.call("abc") { |io| er.call { b.read(io, 9) } } << pipe.call("abc") { |io| er.call { b.read(io, nil, 9) } }
+            r << pipe.call("abc") { |io| er.call { b.read(io, -1) } } << pipe.call("abc") { |io| er.call { b.read(io, 1, -1) } }
+            r << pipe.call("abc") { |io| er.call { b.read(io, "1") } } << er.call { b.read(Object.new) }
+            r << pipe.call("abc") { |io| er.call { B.for("xyz").read(io) } }
+            r << er.call { rd, = IO.pipe; rd.close; b.read(rd) } << (wr = IO.pipe[1]; b.read(wr))
+            rd, wr = IO.pipe; r << B.for("abcd").write(wr, 2, 1); wr.close; r << rd.read
+
+            Tempfile.create("mrb_iob") do |f|
+              f.write("0123456789abcdef"); f.flush
+              bb = B.new(6)
+              r << [bb.pread(f, 0), bb.get_string] << [bb.pread(f, 2, 4), bb.get_string]
+              bb.clear
+              r << [bb.pread(f, 10, 2, 3), bb.get_string] << [bb.pread(f, 14), bb.get_string] << bb.pread(f, 100)
+              r << bb.pread(f, -1) << er.call { bb.pread(f, 0, 7) } << er.call { bb.pread(f, nil) } << f.pos
+              bb = B.for("WXYZ??")
+              r << [bb.pwrite(f, 2), File.read(f.path)] << [bb.pwrite(f, 0, 2), File.read(f.path)]
+              r << [bb.pwrite(f, 14, 2, 1), File.read(f.path)] << [bb.pwrite(f, 20, 1, 5), File.read(f.path)]
+              r << bb.pwrite(f, 0, 0, 6) << bb.pwrite(f, -1) << er.call { bb.pwrite(f, 0, 1, 6) } << f.pos
+              r << File.open(f.path) { |ro| bb.pwrite(ro, 0) } << File.open(f.path, "a") { |wo| B.new(4).pread(wo, 0) }
+            end
+            r << B.new(4).pread(IO.pipe[0], 0) << B.for("abcd").pwrite(IO.pipe[1], 0)
+            r
+            "##,
+    );
+}

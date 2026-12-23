@@ -1,5 +1,6 @@
 module File::Constants
   FNM_SYSCASE = 0
+  FNM_SHORTNAME = 0
   FNM_NOESCAPE = 1
   FNM_PATHNAME = 2
   FNM_DOTMATCH = 4
@@ -25,6 +26,8 @@ module File::Constants
   SYNC     = IO::SYNC
   RSYNC    = IO::RSYNC if defined?(IO::RSYNC)
   DIRECT   = IO::DIRECT if defined?(IO::DIRECT)
+  NOATIME  = IO::NOATIME if defined?(IO::NOATIME)
+  TMPFILE  = IO::TMPFILE if defined?(IO::TMPFILE)
   NOFOLLOW = IO::NOFOLLOW
   # No-op outside Windows; defined for source compatibility (CRuby).
   SHARE_DELETE = 0
@@ -40,6 +43,7 @@ end
 class File
   include File::Constants
   FNM_SYSCASE = 0
+  FNM_SHORTNAME = 0
   FNM_NOESCAPE = 1
   FNM_PATHNAME = 2
   FNM_DOTMATCH = 4

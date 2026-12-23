@@ -361,8 +361,17 @@ pub(super) fn init(globals: &mut Globals) {
     // `Errno::EPROTO`), which a class would reject with a TypeError.
     let errno_id = globals.define_toplevel_module("Errno").id();
 
-    let mut classes = Vec::with_capacity(ERRNO_TABLE.len());
-    for (name, num) in ERRNO_TABLE {
+    // `Errno::NOERROR` (errno 0), and under it the names of the errors
+    // this platform does not have: CRuby defines every name of its
+    // `known_errors.def` everywhere, the absent ones as NOERROR. The
+    // table of a platform lists the ones it knows to be absent with 0.
+    let noerror = globals.define_class("NOERROR", syscall_err_module, errno_id);
+    globals.set_constant_by_str(noerror.id(), "Errno", Value::integer(0));
+
+    let mut classes = Vec::with_capacity(ERRNO_TABLE.len() + 1);
+    classes.push((noerror.id(), 0));
+    let noerror = noerror.as_val();
+    for (name, num) in ERRNO_TABLE.iter().filter(|(_, num)| *num != 0) {
         let cls = globals.define_class(name, syscall_err_module, errno_id);
         globals.set_constant_by_str(cls.id(), "Errno", Value::integer(*num as i64));
         classes.push((cls.id(), *num as i32));
@@ -379,7 +388,25 @@ pub(super) fn init(globals: &mut Globals) {
             .unwrap_or_else(|| panic!("Errno alias target {canonical} not defined"));
         globals.set_constant_by_str(errno_id, alias, target);
     }
+    let absent = ERRNO_TABLE.iter().filter(|(_, num)| *num == 0);
+    for name in absent.map(|(name, _)| name).chain(ERRNO_ELSEWHERE) {
+        if globals
+            .store
+            .get_constant_noautoload(errno_id, IdentId::get_id(name))
+            .is_none()
+        {
+            globals.set_constant_by_str(errno_id, name, noerror);
+        }
+    }
 }
+
+/// Error names of `known_errors.def` that one of Linux and Darwin lacks.
+const ERRNO_ELSEWHERE: &[&str] = &[
+    "EAUTH", "EBADARCH", "EBADEXEC", "EBADMACHO", "EBADRPC", "ECAPMODE", "EDEVERR", "EDOOFUS",
+    "EFTYPE", "EIPSEC", "ELAST", "ENEEDAUTH", "ENOATTR", "ENOPOLICY", "ENOTCAPABLE", "EPROCLIM",
+    "EPROCUNAVAIL", "EPROGMISMATCH", "EPROGUNAVAIL", "EPWROFF", "EQFULL", "ERPCMISMATCH",
+    "ESHLIBVERS",
+];
 
 ///
 /// ### SystemCallError.__strerror(errno) (internal)

@@ -91,6 +91,10 @@ pub(super) fn init(globals: &mut Globals) -> Module {
         kernel_class,
         builtin_sig("fail", RAISE_SIG).module_function(),
     );
+    globals.define_builtin(
+        kernel_class,
+        builtin("iterator?", iterator_p, 0).module_function(),
+    );
     let block_given_fid = globals.define_builtin(
         kernel_class,
         builtin("block_given?", block_given, 0)
@@ -1426,6 +1430,21 @@ pub(crate) fn cause_chain_contains(globals: &Globals, start: Value, target: Valu
 #[monoruby_builtin]
 fn block_given(vm: &mut Executor, _globals: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
     Ok(Value::bool(vm.cfp().prev().unwrap().block_given()))
+}
+
+///
+/// ### Kernel.#iterator?
+///
+/// - iterator? -> bool
+///
+/// `block_given?` under its old name, with the deprecation warning
+/// CRuby's `rb_f_iterator_p` gives.
+#[monoruby_builtin]
+fn iterator_p(vm: &mut Executor, globals: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
+    let given = vm.cfp().prev().unwrap().block_given();
+    let msg = "iterator? is deprecated; use block_given? instead";
+    crate::value::warn_deprecated_here(vm, globals, msg, None, None)?;
+    Ok(Value::bool(given))
 }
 
 ///

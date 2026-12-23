@@ -37,8 +37,6 @@ module Fcntl
     O_TRUNC    = 0x0400
     O_EXCL     = 0x0800
     O_NOCTTY   = 0x20000
-
-    F_DUPFD_CLOEXEC = 67
   else
     F_GETLK  = 5
     F_SETLK  = 6
@@ -55,9 +53,10 @@ module Fcntl
     O_EXCL     = 0o200
     O_NOCTTY   = 0o400
 
-    F_DUPFD_CLOEXEC = 1030
+    F_SETPIPE_SZ = 1031
+    F_GETPIPE_SZ = 1032
   end
   O_NDELAY = O_NONBLOCK
 
-  VERSION = "1.2.0"
+  VERSION = "1.3.0"
 end

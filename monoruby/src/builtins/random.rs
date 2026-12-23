@@ -19,6 +19,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(klass, builtin_sig("urandom", URANDOM_SIG).class_method());
     globals.define_builtin(klass, builtin_sig("bytes", RANDOM_BYTES_SIG).class_method());
     globals.define_builtin_class_func(klass, "new_seed", new_seed, 0);
+    globals.define_builtin_class_func(klass, "seed", random_seed, 0);
     globals.define_builtin(
         klass,
         builtin_sig("initialize", RANDOM_INIT_M_SIG).private(),
@@ -406,6 +407,17 @@ fn inst_eq(
     let (ma, _) = load_mt(globals, self_);
     let (mb, _) = load_mt(globals, other);
     Ok(Value::bool(ma == mb))
+}
+
+///
+/// ### Random.seed
+///
+/// - seed -> Integer
+///
+/// The seed of the default generator.
+#[monoruby_builtin]
+fn random_seed(_: &mut Executor, globals: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(globals.random_seed_value())
 }
 
 ///

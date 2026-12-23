@@ -2263,3 +2263,32 @@ fn class_readers_consume_a_bom() {
             "##,
     );
 }
+
+#[test]
+fn file_size_counts_pending_writes() {
+    // #2664: `rb_file_size` flushes a writable file before `fstat`.
+    run_test_once(
+        r##"
+        require "tempfile"
+        path = "/tmp/monoruby_file_size_flush_#{Process.pid}"
+        res = []
+        File.open(path, "w") do |f|
+          f.print("hello")
+          res << f.size
+          f.write("!" * 100_000)
+          res << f.size
+        end
+        File.open(path, "a+") { |f| f.print("x"); res << f.size }
+        File.open(path) { |f| res << f.size }
+        File.delete(path)
+        t = Tempfile.new("size")
+        t.print("abc")
+        res << t.size
+        t.close!
+        f = File.open("/dev/null")
+        f.close
+        res << (f.size rescue $!.class)
+        res
+        "##,
+    );
+}

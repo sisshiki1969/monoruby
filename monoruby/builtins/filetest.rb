@@ -11,4 +11,12 @@ module FileTest
   class << self
     __define_twin :zero?, :empty?
   end
+
+  # The private instance copies a module function has, as the other
+  # functions of FileTest have theirs.
+  def empty?(path)
+    File.zero?(path)
+  end
+  __define_twin :zero?, :empty?
+  private :empty?, :zero?
 end

@@ -213,12 +213,33 @@ pub(super) fn init(globals: &mut Globals) {
         .id();
     globals.define_builtin_module_func(uid_mod, "rid", process_uid, 0);
     globals.define_builtin_module_func(uid_mod, "eid", euid, 0);
+    globals.define_builtin_class_func(uid_mod, "eid=", uid_grant_privilege, 1);
+    globals.define_builtin_module_func(uid_mod, "grant_privilege", uid_grant_privilege, 1);
+    globals.define_builtin_module_func(uid_mod, "change_privilege", uid_change_privilege, 1);
+    globals.define_builtin_module_func(uid_mod, "re_exchange", uid_re_exchange, 0);
+    globals.define_builtin_module_func(uid_mod, "switch", uid_switch, 0);
+    globals.define_builtin_module_func(uid_mod, "from_name", uid_from_name, 1);
     let gid_mod = globals
         .store
         .define_module_with_identid(IdentId::get_id("GID"), klass)
         .id();
     globals.define_builtin_module_func(gid_mod, "rid", process_gid, 0);
     globals.define_builtin_module_func(gid_mod, "eid", process_egid, 0);
+    globals.define_builtin_class_func(gid_mod, "eid=", gid_grant_privilege, 1);
+    globals.define_builtin_module_func(gid_mod, "grant_privilege", gid_grant_privilege, 1);
+    globals.define_builtin_module_func(gid_mod, "change_privilege", gid_change_privilege, 1);
+    globals.define_builtin_module_func(gid_mod, "re_exchange", gid_re_exchange, 0);
+    globals.define_builtin_module_func(gid_mod, "switch", gid_switch, 0);
+    globals.define_builtin_module_func(gid_mod, "from_name", gid_from_name, 1);
+    for id_mod in [uid_mod, gid_mod] {
+        globals.define_builtin_module_func(id_mod, "re_exchangeable?", id_true, 0);
+        globals.define_builtin_module_func(id_mod, "sid_available?", id_true, 0);
+    }
+    // The saved ids are CRuby's `SAVED_USER_ID` / `SAVED_GROUP_ID`: the
+    // effective ids at start, then what the methods above leave there.
+    // SAFETY: geteuid / getegid never fail.
+    IdKind::User.saved().store(unsafe { libc::geteuid() }, Ordering::Relaxed);
+    IdKind::Group.saved().store(unsafe { libc::getegid() }, Ordering::Relaxed);
     let sys_mod = globals
         .store
         .define_module_with_identid(IdentId::get_id("Sys"), klass)
@@ -227,6 +248,21 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_module_func(sys_mod, "geteuid", euid, 0);
     globals.define_builtin_module_func(sys_mod, "getgid", process_gid, 0);
     globals.define_builtin_module_func(sys_mod, "getegid", process_egid, 0);
+    globals.define_builtin_module_func(sys_mod, "setuid", sys_setuid, 1);
+    globals.define_builtin_module_func(sys_mod, "setgid", sys_setgid, 1);
+    globals.define_builtin_module_func(sys_mod, "seteuid", sys_seteuid, 1);
+    globals.define_builtin_module_func(sys_mod, "setegid", sys_setegid, 1);
+    globals.define_builtin_module_func(sys_mod, "setreuid", sys_setreuid, 2);
+    globals.define_builtin_module_func(sys_mod, "setregid", sys_setregid, 2);
+    globals.define_builtin_module_func(sys_mod, "setresuid", sys_setresuid, 3);
+    globals.define_builtin_module_func(sys_mod, "setresgid", sys_setresgid, 3);
+    // As on Linux, where CRuby defines the three as unimplemented.
+    for name in ["setruid", "setrgid", "issetugid"] {
+        globals.define_builtin(
+            sys_mod,
+            builtin(name, sys_unimplemented, 0).rest().module_function(),
+        );
+    }
     // `Process.exit` / `Process.abort` / `Process.exec` share their
     // Kernel implementations; CRuby exposes both names.
     globals.define_builtin(
@@ -2217,9 +2253,23 @@ fn set_proc_title_linux(title: &[u8]) -> std::io::Result<()> {
 /// anything else is a TypeError (CRuby does not coerce here).
 fn resolve_id_arg(_vm: &mut Executor, globals: &mut Globals, v: Value, group: bool) -> Result<u32> {
     if let Some(i) = v.try_fixnum() {
+        // NUM2UINT: a negative id is the C `-1` ("leave it").
+        if !(i32::MIN as i64..=u32::MAX as i64).contains(&i) {
+            let side = if i < 0 { "small" } else { "big" };
+            return Err(MonorubyErr::rangeerr(format!(
+                "integer {i} too {side} to convert to 'unsigned int'"
+            )));
+        }
         return Ok(i as u32);
     }
+    if let Some(f) = v.try_float() {
+        // NUM2UINT truncates a Float.
+        return resolve_id_arg(_vm, globals, Value::integer(f as i64), group);
+    }
     if let Some(name) = v.is_str() {
+        if name.contains('\0') {
+            return Err(MonorubyErr::argumenterr("string contains null byte"));
+        }
         return if group {
             match gid_by_name(name) {
                 Some(gid) => Ok(gid),
@@ -2254,10 +2304,9 @@ macro_rules! id_setter {
             let id = resolve_id_arg(vm, globals, lfp.arg(0), $group)?;
             // SAFETY: identity syscalls take a plain id.
             let rc = unsafe { ($call)(id) };
-            if rc != 0 {
-                let err = std::io::Error::last_os_error();
-                return Err(MonorubyErr::errno_with_msg(&globals.store, &err, $label));
-            }
+            // `rb_sys_fail(0)`: the message names no function.
+            let _ = $label;
+            id_result(globals, rc)?;
             Ok(lfp.arg(0))
         }
     };
@@ -2279,6 +2328,323 @@ id_setter!(
 );
 id_setter!(process_euid_set, false, |u| libc::seteuid(u), "seteuid");
 id_setter!(process_egid_set, true, |g| libc::setegid(g), "setegid");
+
+// ----- Process::UID / Process::GID / Process::Sys (#2591) -----
+//
+// CRuby's process.c for a platform with setresuid(2) (Linux); elsewhere
+// setreuid(2) stands in, which moves the saved id with the effective one.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+/// The C `-1` of the set*id calls: leave this id as it is.
+const KEEP_ID: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+enum IdKind {
+    User,
+    Group,
+}
+
+impl IdKind {
+    fn is_group(self) -> bool {
+        matches!(self, IdKind::Group)
+    }
+
+    fn real(self) -> u32 {
+        // SAFETY: getuid / getgid never fail.
+        unsafe {
+            match self {
+                IdKind::User => libc::getuid(),
+                IdKind::Group => libc::getgid(),
+            }
+        }
+    }
+
+    fn effective(self) -> u32 {
+        // SAFETY: geteuid / getegid never fail.
+        unsafe {
+            match self {
+                IdKind::User => libc::geteuid(),
+                IdKind::Group => libc::getegid(),
+            }
+        }
+    }
+
+    fn saved(self) -> &'static AtomicU32 {
+        static SAVED: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+        &SAVED[self as usize]
+    }
+
+    /// Set while the block of `switch` runs: the other methods refuse.
+    fn switching(self) -> &'static AtomicBool {
+        static SWITCHING: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+        &SWITCHING[self as usize]
+    }
+
+    fn check_switch(self) -> Result<()> {
+        if self.switching().load(Ordering::Relaxed) {
+            let what = if self.is_group() { "GID" } else { "UID" };
+            return Err(MonorubyErr::runtimeerr(format!(
+                "can't handle {what} while evaluating block given to Process::UID.switch method"
+            )));
+        }
+        Ok(())
+    }
+
+    /// setresuid(2) / setresgid(2).
+    fn set(self, globals: &Globals, real: u32, effective: u32, saved: u32) -> Result<()> {
+        // SAFETY: the identity syscalls take plain ids.
+        #[cfg(target_os = "linux")]
+        let rc = unsafe {
+            match self {
+                IdKind::User => libc::setresuid(real, effective, saved),
+                IdKind::Group => libc::setresgid(real, effective, saved),
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let rc = unsafe {
+            let _ = saved;
+            match self {
+                IdKind::User => libc::setreuid(real, effective),
+                IdKind::Group => libc::setregid(real, effective),
+            }
+        };
+        id_result(globals, rc)
+    }
+
+    /// CRuby's `rb_seteuid_core` / `rb_setegid_core`.
+    fn set_effective(self, globals: &Globals, id: u32) -> Result<()> {
+        if self.real() != id {
+            self.set(globals, KEEP_ID, id, id)?;
+            self.saved().store(id, Ordering::Relaxed);
+            Ok(())
+        } else {
+            self.set(globals, KEEP_ID, id, KEEP_ID)
+        }
+    }
+}
+
+fn id_result(globals: &Globals, rc: libc::c_int) -> Result<()> {
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(MonorubyErr::errno_plain(&globals.store, &err));
+    }
+    Ok(())
+}
+
+fn id_change_privilege(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    kind: IdKind,
+    arg: Value,
+) -> Result<Value> {
+    kind.check_switch()?;
+    let id = resolve_id_arg(vm, globals, arg, kind.is_group())?;
+    kind.set(globals, id, id, id)?;
+    kind.saved().store(id, Ordering::Relaxed);
+    Ok(arg)
+}
+
+fn id_grant_privilege(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    kind: IdKind,
+    arg: Value,
+) -> Result<Value> {
+    kind.check_switch()?;
+    let id = resolve_id_arg(vm, globals, arg, kind.is_group())?;
+    kind.set_effective(globals, id)?;
+    Ok(arg)
+}
+
+fn id_re_exchange(globals: &mut Globals, kind: IdKind) -> Result<Value> {
+    kind.check_switch()?;
+    let (real, effective) = (kind.real(), kind.effective());
+    kind.set(globals, effective, real, real)?;
+    kind.saved().store(real, Ordering::Relaxed);
+    Ok(Value::integer(real as i64))
+}
+
+/// `switch`: the effective id goes to the real one (or, when they are
+/// the same, to the saved one), and with a block comes back after it.
+fn id_switch(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    kind: IdKind,
+    block: Option<BlockHandler>,
+) -> Result<Value> {
+    kind.check_switch()?;
+    let (real, effective) = (kind.real(), kind.effective());
+    let saved = kind.saved().load(Ordering::Relaxed);
+    let (to, back, was) = if real != effective {
+        (real, saved, effective)
+    } else if effective != saved {
+        (saved, effective, real)
+    } else {
+        let err = std::io::Error::from_raw_os_error(libc::EPERM);
+        return Err(MonorubyErr::errno_plain(&globals.store, &err));
+    };
+    id_switch_to(vm, globals, kind, (to, back, was), block)
+}
+
+/// The part of `switch` that only a process whose real, effective and
+/// saved ids are not all the same reaches, which the test run is not
+/// (compared with CRuby by hand, as root).
+#[coverage(off)]
+fn id_switch_to(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    kind: IdKind,
+    (to, back, was): (u32, u32, u32),
+    block: Option<BlockHandler>,
+) -> Result<Value> {
+    kind.set(globals, KEEP_ID, to, KEEP_ID)?;
+    let Some(bh) = block else {
+        return Ok(Value::integer(was as i64));
+    };
+    kind.switching().store(true, Ordering::Relaxed);
+    let res = vm.invoke_block_once(globals, bh, &[]);
+    kind.switching().store(false, Ordering::Relaxed);
+    kind.set_effective(globals, back)?;
+    res
+}
+
+macro_rules! id_module {
+    ($kind:expr, $change:ident, $grant:ident, $exchange:ident, $switch:ident, $from_name:ident) => {
+        #[monoruby_builtin]
+        fn $change(
+            vm: &mut Executor,
+            globals: &mut Globals,
+            lfp: Lfp,
+            _: BytecodePtr,
+        ) -> Result<Value> {
+            id_change_privilege(vm, globals, $kind, lfp.arg(0))
+        }
+
+        #[monoruby_builtin]
+        fn $grant(
+            vm: &mut Executor,
+            globals: &mut Globals,
+            lfp: Lfp,
+            _: BytecodePtr,
+        ) -> Result<Value> {
+            id_grant_privilege(vm, globals, $kind, lfp.arg(0))
+        }
+
+        #[monoruby_builtin]
+        fn $exchange(
+            _: &mut Executor,
+            globals: &mut Globals,
+            _: Lfp,
+            _: BytecodePtr,
+        ) -> Result<Value> {
+            id_re_exchange(globals, $kind)
+        }
+
+        #[monoruby_builtin]
+        fn $switch(
+            vm: &mut Executor,
+            globals: &mut Globals,
+            lfp: Lfp,
+            _: BytecodePtr,
+        ) -> Result<Value> {
+            id_switch(vm, globals, $kind, lfp.block())
+        }
+
+        #[monoruby_builtin]
+        fn $from_name(
+            vm: &mut Executor,
+            globals: &mut Globals,
+            lfp: Lfp,
+            _: BytecodePtr,
+        ) -> Result<Value> {
+            let id = resolve_id_arg(vm, globals, lfp.arg(0), $kind.is_group())?;
+            Ok(Value::integer(id as i64))
+        }
+    };
+}
+
+id_module!(
+    IdKind::User,
+    uid_change_privilege,
+    uid_grant_privilege,
+    uid_re_exchange,
+    uid_switch,
+    uid_from_name
+);
+id_module!(
+    IdKind::Group,
+    gid_change_privilege,
+    gid_grant_privilege,
+    gid_re_exchange,
+    gid_switch,
+    gid_from_name
+);
+
+/// `re_exchangeable?` / `sid_available?`: both hold wherever the calls
+/// above exist.
+#[monoruby_builtin]
+fn id_true(_: &mut Executor, _: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(Value::bool(true))
+}
+
+/// A `Process::Sys` setter: the syscall of its name on `$n` ids.
+macro_rules! sys_setter {
+    ($fname:ident, $kind:expr, [$($arg:ident),+], $call:expr) => {
+        #[monoruby_builtin]
+        fn $fname(
+            vm: &mut Executor,
+            globals: &mut Globals,
+            lfp: Lfp,
+            _: BytecodePtr,
+        ) -> Result<Value> {
+            $kind.check_switch()?;
+            let mut n = 0;
+            $(
+                let $arg = resolve_id_arg(vm, globals, lfp.arg(n), $kind.is_group())?;
+                n += 1;
+            )+
+            let _ = n;
+            // SAFETY: the identity syscalls take plain ids.
+            id_result(globals, unsafe { $call })?;
+            Ok(Value::nil())
+        }
+    };
+}
+
+sys_setter!(sys_setuid, IdKind::User, [id], libc::setuid(id));
+sys_setter!(sys_setgid, IdKind::Group, [id], libc::setgid(id));
+sys_setter!(sys_seteuid, IdKind::User, [id], libc::seteuid(id));
+sys_setter!(sys_setegid, IdKind::Group, [id], libc::setegid(id));
+sys_setter!(sys_setreuid, IdKind::User, [r, e], libc::setreuid(r, e));
+sys_setter!(sys_setregid, IdKind::Group, [r, e], libc::setregid(r, e));
+#[cfg(target_os = "linux")]
+sys_setter!(sys_setresuid, IdKind::User, [r, e, s], libc::setresuid(r, e, s));
+#[cfg(target_os = "linux")]
+sys_setter!(sys_setresgid, IdKind::Group, [r, e, s], libc::setresgid(r, e, s));
+
+#[cfg(not(target_os = "linux"))]
+use sys_unimplemented as sys_setresuid;
+#[cfg(not(target_os = "linux"))]
+use sys_unimplemented as sys_setresgid;
+
+/// A function of `Process::Sys` this platform does not have.
+#[monoruby_builtin]
+fn sys_unimplemented(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    let name = globals.store[lfp.func_id()]
+        .name()
+        .map(|id| id.to_string())
+        .unwrap_or_default();
+    Err(MonorubyErr::not_implemented_err(
+        &globals.store,
+        format!("{name}() function is unimplemented on this machine"),
+    ))
+}
 
 // ----- passwd/group database (the String id setters; `Etc` itself is
 // CRuby's ext/etc, `monoruby_capi/ext/etc`) -----

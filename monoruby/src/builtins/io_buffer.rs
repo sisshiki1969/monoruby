@@ -63,18 +63,26 @@ pub(super) fn init(globals: &mut Globals) {
         Value::integer(page_size() as i64),
     );
     globals.set_constant_by_str(IO_BUFFER_CLASS, "DEFAULT_SIZE", Value::integer(65536));
-    // Byte-order probes (CRuby exposes these for get/set_value users).
-    globals.set_constant_by_str(
-        IO_BUFFER_CLASS,
-        "LITTLE_ENDIAN",
-        Value::bool(cfg!(target_endian = "little")),
-    );
-    globals.set_constant_by_str(
-        IO_BUFFER_CLASS,
-        "BIG_ENDIAN",
-        Value::bool(cfg!(target_endian = "big")),
-    );
-    globals.set_constant_by_str(IO_BUFFER_CLASS, "HOST_ENDIAN", Value::bool(true));
+    // Byte orders: flag bits next to the ones above, as in CRuby's
+    // `enum rb_io_buffer_endian` (#2590).
+    const LITTLE_ENDIAN: i64 = 4;
+    const BIG_ENDIAN: i64 = 8;
+    let host = if cfg!(target_endian = "little") {
+        LITTLE_ENDIAN
+    } else {
+        BIG_ENDIAN
+    };
+    for (name, order) in [
+        ("LITTLE_ENDIAN", LITTLE_ENDIAN),
+        ("BIG_ENDIAN", BIG_ENDIAN),
+        ("HOST_ENDIAN", host),
+        ("NETWORK_ENDIAN", BIG_ENDIAN),
+    ] {
+        globals.set_constant_by_str(IO_BUFFER_CLASS, name, Value::integer(order));
+    }
+    globals.define_builtin_class_func(IO_BUFFER_CLASS, "size_of", size_of, 1);
+    globals.define_builtin_func(IO_BUFFER_CLASS, "get_values", get_values, 2);
+    globals.define_builtin_func(IO_BUFFER_CLASS, "set_values", set_values, 3);
 
     globals.define_builtin(
         IO_BUFFER_CLASS,
@@ -177,7 +185,7 @@ fn parse_value_type(name: &str) -> Option<(usize, ValKind, bool)> {
     })
 }
 
-fn value_type_arg(v: Value) -> Result<(usize, ValKind, bool)> {
+fn value_type_arg(globals: &Globals, v: Value) -> Result<(usize, ValKind, bool)> {
     // get/set_value sit on every wasm-style memory access, so resolve the
     // type symbol by interned id — `IdentId::get_name` allocates a String
     // per call, and that alone showed up at several percent of a DOOM run.
@@ -192,13 +200,128 @@ fn value_type_arg(v: Value) -> Result<(usize, ValKind, bool)> {
         ]
         .map(|name| (IdentId::get_id(name), parse_value_type(name).unwrap()))
     });
-    v.try_symbol_or_string()
-        .and_then(|id| {
-            table
-                .iter()
-                .find_map(|(tid, spec)| (*tid == id).then_some(*spec))
-        })
+    let Some(id) = v.try_symbol() else {
+        return Err(MonorubyErr::wrong_argument_type(globals, v, "Symbol"));
+    };
+    table
+        .iter()
+        .find_map(|(tid, spec)| (*tid == id).then_some(*spec))
         .ok_or_else(|| MonorubyErr::argumenterr("Invalid type name!"))
+}
+
+fn beyond_end(offset: usize, size: usize) -> MonorubyErr {
+    MonorubyErr::argumenterr(format!(
+        "Type extends beyond end of buffer! (offset={offset} > size={size})"
+    ))
+}
+
+///
+/// ### IO::Buffer.size_of
+///
+/// - size_of(buffer_type) -> Integer
+/// - size_of([buffer_type, ...]) -> Integer
+///
+#[monoruby_builtin]
+fn size_of(
+    _: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let mut total = 0;
+    match arg0.try_array_ty() {
+        Some(types) => {
+            for ty in types.iter() {
+                total += value_type_arg(globals, *ty)?.0;
+            }
+        }
+        None => total = value_type_arg(globals, arg0)?.0,
+    }
+    Ok(Value::integer(total as i64))
+}
+
+///
+/// ### IO::Buffer#get_values
+///
+/// - get_values(buffer_types, offset) -> Array
+///
+#[monoruby_builtin]
+fn get_values(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+) -> Result<Value> {
+    let Some(types) = arg0.try_array_ty() else {
+        return Err(MonorubyErr::argumenterr(
+            "Argument buffer_types should be an array!",
+        ));
+    };
+    let mut offset = strict_index_arg(vm, globals, arg1, "Offset can't be negative!")?;
+    let buf = lfp.self_val().as_iobuffer();
+    let mut values = Vec::with_capacity(types.len());
+    for ty in types.iter() {
+        let (width, kind, big) = value_type_arg(globals, *ty)?;
+        if offset + width > buf.size {
+            return Err(beyond_end(offset, buf.size));
+        }
+        let bytes = buf.read_bytes()?;
+        values.push(decode_value(&bytes[offset..offset + width], kind, big));
+        offset += width;
+    }
+    Ok(Value::array_from_vec(values))
+}
+
+///
+/// ### IO::Buffer#set_values
+///
+/// - set_values(buffer_types, offset, values) -> Integer (the offset past the last value)
+///
+#[monoruby_builtin]
+fn set_values(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+    arg2: Value,
+) -> Result<Value> {
+    let Some(types) = arg0.try_array_ty() else {
+        return Err(MonorubyErr::argumenterr(
+            "Argument buffer_types should be an array!",
+        ));
+    };
+    let mut offset = strict_index_arg(vm, globals, arg1, "Offset can't be negative!")?;
+    let Some(values) = arg2.try_array_ty() else {
+        return Err(MonorubyErr::argumenterr(
+            "Argument values should be an array!",
+        ));
+    };
+    if types.len() != values.len() {
+        return Err(MonorubyErr::argumenterr(
+            "Argument buffer_types and values should have the same length!",
+        ));
+    }
+    let mut buf = lfp.self_val().as_iobuffer();
+    check_writable(globals, &buf)?;
+    // A value's conversion can run Ruby code that changes either Array.
+    for i in 0..types.len() {
+        let (Some(ty), Some(value)) = (types.get(i), values.get(i)) else {
+            break;
+        };
+        let (width, kind, big) = value_type_arg(globals, *ty)?;
+        if offset + width > buf.size {
+            return Err(beyond_end(offset, buf.size));
+        }
+        let encoded = encode_value(vm, globals, *value, width, kind, big)?;
+        buf.write_at(offset, &encoded[..width])?;
+        offset += width;
+    }
+    Ok(Value::integer(offset as i64))
 }
 
 fn decode_value(bytes: &[u8], kind: ValKind, big: bool) -> Value {
@@ -397,7 +520,7 @@ fn get_value(
     arg0: Value,
     arg1: Value,
 ) -> Result<Value> {
-    let (width, kind, big) = value_type_arg(arg0)?;
+    let (width, kind, big) = value_type_arg(globals, arg0)?;
     let offset = strict_index_arg(vm, globals, arg1, "Offset can't be negative!")?;
     let buf = lfp.self_val().as_iobuffer();
     if offset + width > buf.size {
@@ -427,7 +550,7 @@ fn set_value(
 ) -> Result<Value> {
     let mut buf = lfp.self_val().as_iobuffer();
     check_writable(globals, &buf)?;
-    let (width, kind, big) = value_type_arg(arg0)?;
+    let (width, kind, big) = value_type_arg(globals, arg0)?;
     let offset = strict_index_arg(vm, globals, arg1, "Offset can't be negative!")?;
     if offset + width > buf.size {
         return Err(MonorubyErr::argumenterr(format!(
@@ -680,7 +803,7 @@ fn each_values(
     arg2: Option<Value>,
 ) -> Result<Vec<(usize, Value)>> {
     let buf = self_val.as_iobuffer();
-    let (width, kind, big) = value_type_arg(arg0)?;
+    let (width, kind, big) = value_type_arg(globals, arg0)?;
     let mut offset = match arg1 {
         Some(v) => strict_index_arg(vm, globals, v, "Offset can't be negative!")?,
         None => 0,
