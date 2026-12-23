@@ -1158,7 +1158,8 @@ fn encoding_const_name(enc: crate::value::Encoding) -> &'static str {
 /// supplied — the regular transcoding path runs.
 fn handle_xml_option(
     globals: &mut Globals,
-    self_val: Value,
+    bytes: &[u8],
+    src_enc: crate::value::Encoding,
     opts_val: Option<Value>,
     dst_enc: crate::value::Encoding,
 ) -> Result<Option<Value>> {
@@ -1191,11 +1192,9 @@ fn handle_xml_option(
             v.inspect(&globals.store)
         )));
     };
-    let bytes = self_val.as_rstring_inner().as_bytes().to_vec();
     // The decorator is work of its own, so a converter is opened even
     // for text that would otherwise pass straight through — and its
     // `replace:` is checked with it (#1566).
-    let src_enc = self_val.as_rstring_inner().encoding();
     let opts = parse_transcode_opts(Some(opts_val), &globals.store);
     validate_replacement(&opts, src_enc, dst_enc, Some(mode), &globals.store)?;
     if src_enc != dst_enc && (!has_codec(src_enc) || !has_codec(dst_enc)) {
@@ -1219,6 +1218,12 @@ fn handle_xml_option(
     let plain = TranscodeOpts::default();
     let mut reading = opts.clone();
     reading.undef_replace = false;
+    // The newline decorators run once, on the escaped text below,
+    // whether or not reading the source took a conversion.
+    reading.universal_newline = false;
+    reading.crlf_newline = false;
+    reading.cr_newline = false;
+    reading.lf_newline = false;
     if reading.invalid_replace && reading.replace.is_none() {
         reading.replace = Some(opts.replace_str(dst_enc).to_string());
     }
@@ -1231,7 +1236,7 @@ fn handle_xml_option(
         if matches!(mode, XmlMode::Attr) {
             out.push(b'"');
         }
-        for &b in &bytes {
+        for &b in bytes {
             match b {
                 b'&' => out.extend_from_slice(b"&amp;"),
                 b'<' => out.extend_from_slice(b"&lt;"),
@@ -1243,15 +1248,27 @@ fn handle_xml_option(
         if matches!(mode, XmlMode::Attr) {
             out.push(b'"');
         }
+        // A newline decorator asked for next to `xml:` runs as well:
+        // neither touches what the other writes.
+        if opts.has_newline() {
+            let newline = TranscodeOpts {
+                universal_newline: opts.universal_newline,
+                crlf_newline: opts.crlf_newline,
+                cr_newline: opts.cr_newline,
+                lf_newline: opts.lf_newline,
+                ..TranscodeOpts::default()
+            };
+            out = transcode_bytes_with_opts(&out, dst_enc, dst_enc, &newline, &globals.store)?;
+        }
         return Ok(Some(Value::string_from_inner(
             crate::value::RStringInner::from_encoding_scanned(&out, dst_enc),
         )));
     } else if src_enc == crate::value::Encoding::UTF8 {
-        match std::str::from_utf8(&bytes) {
-            Ok(_) => String::from_utf8_lossy(&bytes),
+        match std::str::from_utf8(bytes) {
+            Ok(_) => String::from_utf8_lossy(bytes),
             Err(_) if reading.invalid_replace => {
                 decoded =
-                    transcode_bytes_with_opts(&bytes, src_enc, src_enc, &reading, &globals.store)?;
+                    transcode_bytes_with_opts(bytes, src_enc, src_enc, &reading, &globals.store)?;
                 String::from_utf8_lossy(&decoded)
             }
             Err(_) => {
@@ -1259,13 +1276,13 @@ fn handle_xml_option(
                     &globals.store,
                     src_enc,
                     dst_enc,
-                    &bytes,
+                    bytes,
                 ));
             }
         }
     } else {
         decoded = transcode_bytes_with_opts(
-            &bytes,
+            bytes,
             src_enc,
             crate::value::Encoding::UTF8,
             &reading,
@@ -1303,6 +1320,9 @@ fn handle_xml_option(
     }
     if matches!(mode, XmlMode::Attr) {
         out.push('"');
+    }
+    if opts.has_newline() {
+        out = opts.apply_newline(&out);
     }
     let encoded = transcode_bytes_with_opts(
         out.as_bytes(),
@@ -1455,11 +1475,13 @@ pub(super) fn encode(
     // before the input is looked at, so a UTF-7 source (or a broken one
     // bound for UTF-7) is `ConverterNotFoundError`, never a complaint
     // about its bytes.
+    let (src_bytes, src_enc) =
+        decorated_source(self_val, src_enc, dst_enc, ecflags, &globals.store);
     refuse_pair_without_converter(src_enc, dst_enc, ecflags, &globals.store)?;
     if keys
         .as_ref()
         .is_some_and(|k| k.get(EconvKey::Xml).is_some())
-        && let Some(v) = handle_xml_option(globals, self_val, opts_val, dst_enc)?
+        && let Some(v) = handle_xml_option(globals, &src_bytes, src_enc, opts_val, dst_enc)?
     {
         return Ok(of_receivers_class(globals, self_val, v));
     }
@@ -1470,7 +1492,6 @@ pub(super) fn encode(
         ),
         None => (TranscodeOpts::default(), None),
     };
-    let src_bytes = self_val.as_rstring_inner().as_bytes().to_vec();
     let bytes = transcode_with_fallback(
         vm, globals, self_val, &src_bytes, src_enc, dst_enc, &opts, fallback,
     )?;
@@ -1478,6 +1499,40 @@ pub(super) fn encode(
         &bytes, dst_enc,
     ));
     Ok(of_receivers_class(globals, self_val, encoded))
+}
+
+/// The bytes `String#encode` converts and the encoding it reads them
+/// in: the receiver's and the source encoding, except under
+/// `str_transcode0`'s rule for a decorator (a newline one or `xml:`)
+/// between two encodings that are both not ASCII-compatible. The
+/// decorators work on ASCII-compatible text, so CRuby first takes the
+/// receiver to UTF-8 (`rb_str_conv_enc`, which hands the bytes back as
+/// they are when it has no converter or meets a byte it cannot read)
+/// and converts from there. That is why the converter it then fails to
+/// find for `utf16le.encode("UTF-7", crlf_newline: true)` is the one
+/// from UTF-8, and why ISO-2022-JP to itself with `crlf_newline:` is a
+/// conversion at all (#2829).
+fn decorated_source(
+    self_val: Value,
+    src_enc: crate::value::Encoding,
+    dst_enc: crate::value::Encoding,
+    ecflags: i64,
+    store: &Store,
+) -> (Vec<u8>, crate::value::Encoding) {
+    let bytes = self_val.as_rstring_inner().as_bytes().to_vec();
+    if ecflags & ECONV_DECORATORS == 0
+        || src_enc.is_ascii_compatible()
+        || dst_enc.is_ascii_compatible()
+    {
+        return (bytes, src_enc);
+    }
+    let utf8 = crate::value::Encoding::UTF8;
+    let bytes =
+        match transcode_bytes_with_opts(&bytes, src_enc, utf8, &TranscodeOpts::default(), store) {
+            Ok(converted) => converted,
+            Err(_) => bytes,
+        };
+    (bytes, utf8)
 }
 
 /// Whether `String#encode` with no option at all has nothing to ask of
@@ -1567,11 +1622,13 @@ pub(super) fn encode_(
         }
         return Ok(self_val);
     }
+    let (src_bytes, src_enc) =
+        decorated_source(self_val, src_enc, dst_enc, ecflags, &globals.store);
     refuse_pair_without_converter(src_enc, dst_enc, ecflags, &globals.store)?;
     if keys
         .as_ref()
         .is_some_and(|k| k.get(EconvKey::Xml).is_some())
-        && let Some(v) = handle_xml_option(globals, self_val, opts_val, dst_enc)?
+        && let Some(v) = handle_xml_option(globals, &src_bytes, src_enc, opts_val, dst_enc)?
     {
         // CRuby's `encode!` just `replace`s self with the encoded
         // form when xml is given.
@@ -1587,7 +1644,6 @@ pub(super) fn encode_(
         ),
         None => (TranscodeOpts::default(), None),
     };
-    let src_bytes = self_val.as_rstring_inner().as_bytes().to_vec();
     let bytes = transcode_with_fallback(
         vm, globals, self_val, &src_bytes, src_enc, dst_enc, &opts, fallback,
     )?;

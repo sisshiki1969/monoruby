@@ -1343,3 +1343,130 @@ fn data_new_takes_up_to_member_count_positionals() {
         "#,
     );
 }
+
+// ----- `keyword_init:` in the subclasses of a `Struct.new` class (#2844) -----
+
+#[test]
+fn struct_keyword_init_is_inherited() {
+    // CRuby's `struct_ivar_get` looks the setting up through the
+    // superclass chain, as it does the members.
+    run_test_with_prelude(
+        r#"
+            t = ->(&b) { begin; b.call.to_a; rescue ArgumentError => e; e.message; end }
+            anon = Class.new(Kw2)
+            [
+              [Kw, Kw2, Kw3, Kf, Kf2, Kn, Kn2, P, P2, K1, anon].map(&:keyword_init?),
+              t.() { Kw2.new(1) }, t.() { Kw3.new(a: 1) }, t.() { Kw3.new(1, 2) },
+              t.() { Kw2.new({a: 1}) }, t.() { Kw2.new(b: 1) }, t.() { Kw2.new },
+              t.() { Kw2[a: 1] }, t.() { Kw2[1] }, t.() { anon.new(1) }, t.() { anon.new(a: 2) },
+              t.() { Kw4.new(a: 1) }, t.() { Kw4.new(1) },
+              t.() { Kn2.new(a: 1) }, t.() { Kn2.new(1) }, t.() { P2.new(a: 1) },
+              [Kw2.members, Kw3.members],
+            ]
+            "#,
+        r#"
+            Kw = Struct.new(:a, keyword_init: true)
+            class Kw2 < Kw; end
+            class Kw3 < Kw2; end
+            class Kw4 < Kw; def initialize(*); super; @z = 1; end; end
+            Kf = Struct.new(:a, keyword_init: false)
+            class Kf2 < Kf; end
+            Kn = Struct.new(:a, keyword_init: nil)
+            class Kn2 < Kn; end
+            P = Struct.new(:a)
+            class P2 < P; end
+            K1 = Struct.new(:a, keyword_init: 1)
+            "#,
+    );
+}
+
+#[test]
+fn struct_keyword_init_false_keeps_keywords_positional() {
+    // `keyword_init: false`: keywords are never the members, only one
+    // more positional Hash (`nil`, the default, takes them as members
+    // when there is no positional argument).
+    run_test_with_prelude(
+        r#"
+            t = ->(&b) { begin; b.call.to_a; rescue ArgumentError => e; e.message; end }
+            [
+              t.() { Kf.new(a: 1) }, t.() { Kf.new(1, b: 2) }, t.() { Kf.new(1, 2, c: 3) },
+              t.() { Kf.new(**{}) }, t.() { Kf.new("x" => 1) }, t.() { Kf.new({a: 1}) },
+              t.() { Kf[a: 1] }, t.() { Kf.new(a: 1, b: 2, c: 3) },
+              t.() { Kf2.new(a: 1) }, t.() { Kf2.new(1, b: 2) },
+              t.() { One.new(1, a: 2) }, t.() { One.new(z: 2) },
+              t.() { Kn.new(a: 1) }, t.() { Kn.new(1, b: 2) },
+            ]
+            "#,
+        r#"
+            Kf = Struct.new(:a, :b, keyword_init: false)
+            class Kf2 < Kf; end
+            One = Struct.new(:a, keyword_init: false)
+            Kn = Struct.new(:a, :b, keyword_init: nil)
+            "#,
+    );
+}
+
+#[test]
+fn struct_class_inspect_says_keyword_init() {
+    // `rb_struct_s_inspect`: the name, and `(keyword_init: true)` for a
+    // class built by keyword. `to_s` and `name` stay plain.
+    run_test_with_prelude(
+        r#"
+            anon = Class.new(Kw2)
+            [
+              [Kw, Kw2, Kf, Kf2, Kn, P, K1, M::S, M::S2, Struct::KwNamed2844].map(&:inspect),
+              [Kw, Kw2, M::S2].map(&:to_s), [Kw, Kw2, M::S2].map(&:name),
+              anon.inspect.sub(/0x\h+/, "XX"), anon.to_s.sub(/0x\h+/, "XX"),
+              Struct.new(:a, keyword_init: true).inspect.sub(/0x\h+/, "XX"),
+              Class.new(P).inspect.sub(/0x\h+/, "XX"),
+              Kw.inspect.encoding.to_s, Kw.inspect.frozen?, "s: #{Kw}", [Kw].inspect,
+              Custom.inspect, Custom.keyword_init?, Named.inspect,
+              [Kw2, Kf2, P].map { |c| c.singleton_methods.sort },
+            ]
+            "#,
+        r#"
+            Kw = Struct.new(:a, keyword_init: true)
+            class Kw2 < Kw; end
+            Kf = Struct.new(:a, keyword_init: false)
+            class Kf2 < Kf; end
+            Kn = Struct.new(:a, keyword_init: nil)
+            P = Struct.new(:a)
+            K1 = Struct.new(:a, keyword_init: 1)
+            module M; S = Struct.new(:a, keyword_init: true); class S2 < S; end; end
+            Struct.new("KwNamed2844", :a, keyword_init: true)
+            class Custom < Kw; def self.inspect = "custom"; end
+            class Named < Kw; def self.to_s = "tos"; def self.name = "nm"; end
+            "#,
+    );
+}
+
+#[test]
+fn struct_keyword_init_subclass_in_compiled_code() {
+    // The JIT fills a struct's slots from positionals without a call to
+    // `initialize`, unless the class is built by keyword: a subclass is.
+    run_test_with_prelude(
+        r#"
+            res = []
+            r = nil
+            300.times { r = mk(Kw2, a: 5).to_a }
+            res << r
+            300.times { r = (mkp(Kw2, 5) rescue $!.message) }
+            res << r
+            300.times { r = mkp(Kf2, {a: 5}).to_a }
+            res << r
+            300.times { r = mkp(P2, 7).to_a }
+            res << r
+            res
+            "#,
+        r#"
+            Kw = Struct.new(:a, keyword_init: true)
+            class Kw2 < Kw; end
+            Kf = Struct.new(:a, keyword_init: false)
+            class Kf2 < Kf; end
+            P = Struct.new(:a)
+            class P2 < P; end
+            def mk(c, **kw) = c.new(**kw)
+            def mkp(c, x) = c.new(x)
+            "#,
+    );
+}

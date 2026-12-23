@@ -897,6 +897,12 @@ pub(crate) enum InlineAlloc {
 }
 
 ///
+/// The longest piece, in bytes, `emit_string_shl` copies with inline moves;
+/// a longer one is handed to `memcpy`. Below this the call costs more than
+/// the few 16-byte moves it replaces.
+pub(crate) const STRING_SHL_INLINE_COPY_MAX: usize = 64;
+
+///
 /// Which `String#<<` argument shapes `emit_string_shl` inlines at a given
 /// call site. Decided by `string_shl_gen` from the abstract state's proof
 /// of the argument class: a proven Integer / String argument emits only its
