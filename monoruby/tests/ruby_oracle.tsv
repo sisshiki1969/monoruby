@@ -4372,6 +4372,7 @@
 996aaccf5c8a4c3d296d04988aa5eb7a	A	class A < Array; end\nA[1, 2, 3].class
 99774fc7703ef1e170fad74040f049f9	[1, 2, 999]	class K\n          def initialize(redef) = @redef = redef\n          def 
 998065fab2e254e368acd5c9264b5767	[[:req, :a], [:opt, :b], [:keyreq, :c], [:key, :d], [:keyrest, :rest], [:block, :blk]]	def m(a, b = 1, c:, d: 2, **rest, &blk); end\n            method(:m)
+99b8fcac1c75f7d13c74c87e76a6592f	{true => 240}	def unmatch(a, b)\n          c = a\n          d = b\n          a !~ b\n    
 99bb34801d29ed3f9e2aa19ad41e3e16	true	proc{ 1 + 1 }.hash.is_a?(Integer)
 99c86d200493ccc2ea42e7d9e6990a3e	true	r, w = IO.pipe\n            begin\n              writers = IO.select(
 99c9a2df91f9cf9273cac10f6bf9fdd4	[[2, 4, 6], 6, 6, 42]	module BopLeak\n              refine(Integer) { def +(o); 42; end }\n

@@ -1863,6 +1863,14 @@ impl AsmIr {
         func: crate::executor::BinaryOpFn,
         is_func_call: bool,
     ) {
+        // This takes no `&mut` state, so it cannot flush the GP register
+        // file itself as `get_using_fpr` does: the caller has to
+        // (`flush_gp`), before it makes its error exit. A generator that
+        // forgot left a local in r8-r11 across the helper (#2610).
+        debug_assert!(
+            state.gp_regfile.is_flushed(),
+            "generic_binop: the GP register file is not flushed before the C call"
+        );
         let using_fpr = state.using_fpr_offset();
         self.push(AsmInst::GenericBinOp {
             lhs,
@@ -1891,6 +1899,11 @@ impl AsmIr {
         func: crate::executor::BinaryOpFn,
         is_func_call: bool,
     ) {
+        // As in `generic_binop`: the slow path is a C call.
+        debug_assert!(
+            state.gp_regfile.is_flushed(),
+            "opt_eq_cmp: the GP register file is not flushed before the C call"
+        );
         let using_fpr = state.using_fpr_offset();
         self.push(AsmInst::OptEqCmp {
             lhs,

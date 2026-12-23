@@ -715,6 +715,9 @@ fn kernel_not_match(
     } = *callsite;
     let is_func_call = callsite.is_func_call();
     state.write_back_recv_and_callargs(ir, callsite);
+    // The helper is a C call: no local may be left in a caller-saved
+    // register across it (#2610).
+    state.flush_gp(ir);
     let error = ir.new_error(state);
     ir.generic_binop(state, recv, args, not_match_values, is_func_call);
     ir.handle_error(error);
