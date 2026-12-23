@@ -353,8 +353,13 @@ module Enumerable
   def filter_map
     return __sized_enum(:filter_map, :__enum_size) unless block_given?
     res = []
-    __gather_each do |x|
-      y = yield(x)
+    # The block is called with the values `each` yields, as `map`'s is.
+    each do |*vs|
+      n = vs.__values_size
+      v = vs.__values_first
+      w = vs.__values_last
+      vs = vs.__values_many
+      y = (n == 1 ? yield(v) : n == 2 ? yield(v, w) : yield(*vs))
       res << y if y
     end
     res
@@ -540,8 +545,13 @@ module Enumerable
   def flat_map
     return __sized_enum(__frame_this_func, :__enum_size) unless block_given?
     res = []
-    __gather_each do |x|
-      r = yield(x)
+    # The block is called with the values `each` yields, as `map`'s is.
+    each do |*vs|
+      n = vs.__values_size
+      v = vs.__values_first
+      w = vs.__values_last
+      vs = vs.__values_many
+      r = (n == 1 ? yield(v) : n == 2 ? yield(v, w) : yield(*vs))
       if r.is_a?(Array)
         res.concat(r)
       elsif (a = __check_ary(r)).nil?

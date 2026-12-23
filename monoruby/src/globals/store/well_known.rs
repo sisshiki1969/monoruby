@@ -142,6 +142,13 @@ pub(super) struct WellKnown {
     /// (`record_enum_direct_sources`); all `None` until the core library
     /// has loaded.
     enum_direct_sources: [Option<FuncId>; 3],
+    /// The builtin `Range#each`, recorded with `enum_direct_sources`:
+    /// Range's own shortcuts past `each` stand only while a Range
+    /// still resolves `each` to it (`range_each_is_builtin`).
+    range_each_fid: Option<FuncId>,
+    /// `range_each_is_builtin` for `Range` itself, under the class
+    /// version it was resolved at.
+    range_each_memo: std::cell::Cell<(u32, bool)>,
     /// String's builtin methods that the Symbol methods of the same name
     /// run on the symbol's name (`builtins::symbol::SymStr`), recorded
     /// with `builtin_to_s`.
@@ -190,6 +197,8 @@ impl WellKnown {
             default_copy_hooks: None,
             builtin_to_s: None,
             enum_direct_sources: [None; 3],
+            range_each_fid: None,
+            range_each_memo: std::cell::Cell::new((u32::MAX, true)),
             symbol_string_methods: None,
             // No class_version is this wide: nothing is memoized yet.
             to_s_builtin_at: std::cell::Cell::new(u64::MAX),
@@ -851,6 +860,52 @@ impl Store {
             self.search_method_by_class_id(class_id, IdentId::get_id(name))
                 .and_then(|e| e.func_id())
         });
+        self.well_known.range_each_fid = self
+            .search_method_by_class_id(RANGE_CLASS, IdentId::EACH)
+            .and_then(|e| e.func_id());
+    }
+
+    ///
+    /// `each` on a Range of class *class_id* is still the builtin
+    /// `Range#each`: not redefined in `Range`, nor overridden in a
+    /// subclass, a singleton class or a module prepended to one of
+    /// them.
+    ///
+    /// CRuby's `Range#to_a`, `#map`, `#first(n)`, `#count { }`, … are
+    /// calls of `each` (most of them Enumerable's), so monoruby's own
+    /// walks of the two endpoints stand for them only while this holds
+    /// (#2694): another `each` may yield anything, and several values at
+    /// a time. While the core library is still loading, its own
+    /// definition is the builtin one.
+    ///
+    /// Memoized per class version for `Range` itself: *version* must be
+    /// the current one.
+    ///
+    pub(crate) fn range_each_is_builtin(&self, class_id: ClassId, version: u32) -> bool {
+        if class_id == RANGE_CLASS {
+            let (memo_version, answer) = self.well_known.range_each_memo.get();
+            if memo_version == version {
+                return answer;
+            }
+        }
+        let found = self
+            .lookup_method(class_id, IdentId::EACH, RefinementSetId::EMPTY, version)
+            .and_then(|e| e.func_id());
+        let answer = self.is_builtin_range_each(found);
+        if class_id == RANGE_CLASS {
+            self.well_known.range_each_memo.set((version, answer));
+        }
+        answer
+    }
+
+    /// Whether *found*, what `each` resolved to on a Range, is the
+    /// builtin `Range#each` (`range_each_is_builtin`, and the JIT's fold
+    /// of it).
+    pub(crate) fn is_builtin_range_each(&self, found: Option<FuncId>) -> bool {
+        match self.well_known.range_each_fid {
+            Some(builtin) => found == Some(builtin),
+            None => true,
+        }
     }
 
     /// The builtin `Array#each` (the first of

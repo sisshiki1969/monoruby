@@ -162,8 +162,14 @@ class Range
     unless b.respond_to?(:succ)
       raise TypeError, "can't iterate from #{b.class}"
     end
+    # `rb_call_super`: Enumerable#reverse_each, the elements of `each`
+    # (several values yielded at once are one of them) backwards.
     arr = []
-    self.each { |x| arr << x }
+    if __builtin_each_q
+      self.each { |x| arr << x }
+    else
+      __gather_each { |x| arr << x }
+    end
     arr.reverse_each(&block)
     self
   end
@@ -174,41 +180,39 @@ class Range
   # shape — a String or Symbol range, an endless one, a Bignum endpoint, a
   # type that only has `succ` — which then walks `Range#each` by way of
   # `Enumerable`. `map` always builds an Array, so `nil` is unambiguous.
+  # The counted loop stands for `each` only while that is the builtin one
+  # (`__builtin_each_q`, which compiled code knows the answer of): a
+  # program's own `Range#each`, or a subclass's, is what CRuby walks.
   def map(&block)
     return __sized_enum(__frame_this_func, :__each_size) unless block
-    res = __builtin_map(&block)
+    res = __builtin_map(&block) if __builtin_each_q
     res.nil? ? super : res
   end
   __define_twin :collect, :map
 
   def flat_map(&block)
     return __sized_enum(__frame_this_func, :__each_size) unless block
-    res = __builtin_flat_map(&block)
+    res = __builtin_flat_map(&block) if __builtin_each_q
     res.nil? ? super : res
   end
   __define_twin :collect_concat, :flat_map
 
+  # Enumerable's in CRuby, and so a walk of `each`. While that is the
+  # builtin one, a Range of Integers is counted through here, and any
+  # other is walked with a block of one parameter.
   def reject
-    return self.to_enum(:reject) unless block_given?
-    i = self.begin
-    raise TypeError,"can't iterate from NilClass" if i.nil?
-    e = self.end
+    return super unless block_given? && __builtin_each_q
     res = []
-    if e.nil?
-      while true
-        unless yield(i)
-          res << i
-        end
-        i = i.succ
+    i = self.begin
+    e = self.end
+    if i.is_a?(::Integer) && e.is_a?(::Integer)
+      e -= 1 if exclude_end?
+      while i <= e
+        res << i unless yield(i)
+        i += 1
       end
     else
-      e = e.succ unless self.exclude_end?
-      while i < e
-        unless yield(i)
-          res << i
-        end
-        i = i.succ
-      end
+      each { |x| res << x unless yield(x) }
     end
     res
   end
@@ -298,14 +302,14 @@ class Range
       # (`rb_str_include_range_p`'s short cut).
       fast = __str_include_char_q(val)
       return fast unless fast.nil?
+      # The rest of it is `rb_str_upto_each`, not `each`.
+      b.upto(e, exclude_end?) { |s| return true if s == val }
+      return false
     end
     # Both endpoints present and non-linear: `range_include` gives up
     # and calls super, `Enumerable#include?`, which walks `each` — and
     # `each` raises TypeError for a begin without `succ`.
-    self.each do |x|
-      return true if x == val
-    end
-    false
+    super(val)
   end
   __define_twin :member?, :include?
 
@@ -400,9 +404,7 @@ class Range
         if self.begin.nil?
           raise RangeError, "cannot get the maximum of beginless range with custom comparison method"
         end
-        m = nil
-        each { |x| m = x }
-        return m
+        return super()
       end
       return __builtin_max if no_n
     end
@@ -458,7 +460,7 @@ class Range
     b = self.begin
     raise RangeError, "cannot get the first element of beginless range" if b.nil?
     return b if no_n
-    __first(n)
+    __first(n, __builtin_each_q)
   end
 
   def last(n = (no_n = true; nil))
@@ -471,7 +473,7 @@ class Range
   private def __last_n(n)
     b = self.begin
     e = self.end
-    unless e.is_a?(::Integer) && (b.nil? || b.is_a?(::Integer)) && instance_of?(::Range)
+    unless e.is_a?(::Integer) && (b.nil? || b.is_a?(::Integer)) && __builtin_each_q
       return to_a.last(n)
     end
     len = nil
@@ -507,12 +509,13 @@ class Range
   # size of an Integer..Float or Integer..Rational Range is left to that
   # walk, which counts to the same number, unless the end is an
   # infinity.) With a block
-  # that walks `each`, which is what is done here for a plain Range, so
-  # that the JIT compiles both blocks into one loop.
+  # that walks `each`, which is what is done here for a Range whose
+  # `each` is the builtin one (it yields one value at a time), so that
+  # the JIT compiles both blocks into one loop.
   def count(item = (no_item = true; nil))
     return super(item) unless no_item
     if block_given?
-      return super() unless instance_of?(::Range)
+      return super() unless __builtin_each_q
       n = 0
       each { |x| n += 1 if yield(x) }
       return n
@@ -532,11 +535,11 @@ class Range
     super()
   end
 
-  # Enumerable's in CRuby. The block form of a plain Range is here for
-  # the same reason as `count`'s.
+  # Enumerable's in CRuby. The block form of a Range with the builtin
+  # `each` is here for the same reason as `count`'s.
   def all?(pattern = (no_pattern = true; nil))
     return super(pattern) unless no_pattern
-    return super() unless block_given? && instance_of?(::Range)
+    return super() unless block_given? && __builtin_each_q
     each { |x| return false unless yield(x) }
     true
   end
@@ -1129,14 +1132,15 @@ class Range
   # producing the proper TypeError / RangeError instead of the bare
   # "not supported" runtime error.
   #
-  # A subclass may have an `each` of its own that yields several values
-  # at once; those go to `Enumerable#to_a`, which packs them into an
-  # Array as CRuby's (`range_to_a` is that `super` after the endless
-  # check). `Range#each` itself yields one value at a time, so the walk
-  # below needs no rest parameter (3.5x the cost per element).
+  # An `each` that is not the builtin one — a subclass's, or `Range#each`
+  # redefined by the program — may yield several values at once; those
+  # go to `Enumerable#to_a`, which packs them into an Array as CRuby's
+  # (`range_to_a` is that `super` after the endless check). `Range#each`
+  # itself yields one value at a time, so the walk below needs no rest
+  # parameter (3.5x the cost per element).
   def to_a
     raise RangeError, "cannot convert endless range to an array" if self.end.nil?
-    return super unless instance_of?(::Range)
+    return super unless __builtin_each_q
     res = []
     each { |x| res << x }
     res
