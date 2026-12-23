@@ -838,6 +838,14 @@ impl Store {
         self.basic_ops.redefined_pair(class_id, name)
     }
 
+    /// Whether `class_id#name` has been replaced by a definition or by
+    /// a refinement of any scope: [`Self::basic_op_redefined_for`]
+    /// without the tracing that turns every operator into a call.
+    pub(crate) fn basic_op_replaced(&self, class_id: ClassId, name: IdentId) -> bool {
+        self.basic_ops.globally_redefined_pair(class_id, name)
+            || self.basic_ops.refined_pair(class_id, name)
+    }
+
     /// What `class_id#name` resolved to when the basic-op table was armed
     /// (after the builtins finished defining themselves, before user code
     /// ran) — the definition monoruby's own Ruby-written core is bound to,
