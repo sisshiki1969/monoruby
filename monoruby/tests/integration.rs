@@ -270,6 +270,7 @@ mod prism_bridge;
 mod prism_parse_warnings;
 mod private_call_fcall;
 mod proc_compose;
+mod protected_call_site;
 mod protected_callee_float_home;
 mod psych;
 mod public_send_visibility;
