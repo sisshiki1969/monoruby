@@ -17,7 +17,9 @@ pub use array::*;
 pub use binding::*;
 pub use complex::ComplexInner;
 pub use converter::Converter;
-pub(crate) use converter::{ConverterError, ConverterFlag, ConverterInner, ConverterOutcome};
+pub(crate) use converter::{
+    ConverterError, ConverterFlag, ConverterInner, ConverterOutcome, DecoratorState,
+};
 pub use enumerator::*;
 pub use exception::ExceptionInner;
 pub use fiber::*;

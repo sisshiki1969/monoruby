@@ -4430,6 +4430,88 @@ pub(crate) fn dummy_wide_without_bom(
     (wide, out)
 }
 
+/// Where the BOM of a dummy `UTF-16` / `UTF-32` source that does not
+/// open with one is, and the byte order it names: the decoder refuses
+/// one code unit after another until it meets a BOM at a code-unit
+/// boundary.
+pub(crate) fn dummy_wide_late_bom(
+    enc: crate::value::Encoding,
+    bytes: &[u8],
+) -> Option<(usize, crate::value::Encoding)> {
+    let width = match dummy_wide_target(enc)? {
+        crate::value::Encoding::Utf16Be => 2,
+        _ => 4,
+    };
+    (0..bytes.len())
+        .step_by(width)
+        .find_map(|at| dummy_wide_source(enc, &bytes[at..]).map(|(wide, _)| (at, wide)))
+}
+
+/// A chunk of a dummy `UTF-16` / `UTF-32` stream that does not open
+/// with a BOM, under `invalid: :replace` (see
+/// [`dummy_wide_without_bom`]): every code unit in front of a BOM is
+/// replaced, and a cut one at the end waits for the rest of it while
+/// more input may come.
+fn dummy_wide_stream_without_bom(
+    src_bytes: &[u8],
+    src_enc: crate::value::Encoding,
+    dst_enc: crate::value::Encoding,
+    max_dst_bytes: Option<usize>,
+    partial_input: bool,
+    opts: &TranscodeOpts,
+    store: &Store,
+) -> (StreamConvertResult, usize, Vec<u8>, ErrMeta) {
+    use crate::value::Encoding as E;
+    let width = if dummy_wide_target(src_enc) == Some(E::Utf16Be) {
+        2
+    } else {
+        4
+    };
+    let bom = dummy_wide_late_bom(src_enc, src_bytes);
+    // What is read as units to refuse: up to the BOM, or all of it
+    // but a cut unit that more input may complete.
+    let refused_end = match bom {
+        Some((at, _)) => at,
+        None if partial_input => src_bytes.len() - src_bytes.len() % width,
+        None => src_bytes.len(),
+    };
+    let (wide, body) = dummy_wide_without_bom(src_enc, &src_bytes[..refused_end]);
+    let wide = bom.map_or(wide, |(_, wide)| wide);
+    let marker: &[u8] = match wide {
+        E::Utf16Be => &[0xDC, 0x00],
+        E::Utf16Le => &[0x00, 0xDC],
+        E::Utf32Le => &[0x00, 0xDC, 0x00, 0x00],
+        _ => &[0x00, 0x00, 0xDC, 0x00],
+    };
+    // `dummy_wide_without_bom` chose its markers for big-endian, no
+    // BOM being in what it was shown.
+    let mut body: Vec<u8> = marker.repeat(body.len() / width);
+    let markers = body.len();
+    if let Some((at, _)) = bom {
+        body.extend_from_slice(&src_bytes[at + width..]);
+    }
+    let (result, consumed, out, meta) = stream_convert(
+        &body,
+        wide,
+        dst_enc,
+        max_dst_bytes,
+        partial_input,
+        opts,
+        store,
+    );
+    // Back to the source: a marker stands for one refused unit (the
+    // last of which may be a cut one), and the BOM goes with the
+    // first byte read behind it.
+    let consumed = if consumed < markers || bom.is_none() {
+        consumed.min(refused_end)
+    } else if consumed == markers && result == StreamConvertResult::DestinationBufferFull {
+        refused_end
+    } else {
+        refused_end + width + (consumed - markers)
+    };
+    (result, consumed, out, meta)
+}
+
 /// Whether `err` is the `Encoding::<class>` a conversion raises.
 pub(crate) fn is_econv_error(store: &Store, err: &MonorubyErr, class: &str) -> bool {
     let crate::MonorubyErrKind::Other(cid) = err.kind() else {
@@ -4840,6 +4922,8 @@ pub(crate) fn incomplete_tail_len(src: crate::value::Encoding, input: &[u8]) -> 
 // reads from an option Hash.
 pub(crate) const ECONV_INVALID_REPLACE: i64 = 0x0000_0002;
 pub(crate) const ECONV_UNDEF_REPLACE: i64 = 0x0000_0020;
+pub(crate) const ECONV_UNDEF_MASK: i64 = 0x0000_00f0;
+pub(crate) const ECONV_UNDEF_HEX_CHARREF: i64 = 0x0000_0030;
 pub(crate) const ECONV_UNIVERSAL_NEWLINE: i64 = 0x0000_0100;
 pub(crate) const ECONV_CRLF_NEWLINE: i64 = 0x0000_1000;
 pub(crate) const ECONV_CR_NEWLINE: i64 = 0x0000_2000;
@@ -4899,6 +4983,13 @@ pub(crate) fn converter_not_found_named(
     dname: &str,
     flags: i64,
 ) -> MonorubyErr {
+    let desc = econv_description(sname, dname, flags);
+    MonorubyErr::converter_not_found_error(store, format!("code converter not found ({desc})"))
+}
+
+/// A converter as `econv_description` words it, for that message and
+/// for `Encoding::Converter#inspect`.
+pub(crate) fn econv_description(sname: &str, dname: &str, flags: i64) -> String {
     let mut desc = match (sname.is_empty(), dname.is_empty()) {
         (true, true) => String::new(),
         (true, false) => dname.to_string(),
@@ -4927,7 +5018,7 @@ pub(crate) fn converter_not_found_named(
     if desc.is_empty() {
         desc.push_str("no-conversion");
     }
-    MonorubyErr::converter_not_found_error(store, format!("code converter not found ({desc})"))
+    desc
 }
 
 /// Refuse a `replace:` string the destination cannot spell (#1566).
@@ -7140,12 +7231,24 @@ pub(crate) fn stream_convert(
                         } else {
                             pivot_prefix_consumed_in(src_bytes, src_enc, w.inner, read, opts, store)
                         };
+                        // What is held for the next call is the rest
+                        // of that character's bytes and no more: the
+                        // characters behind it stay in `src`, and
+                        // holding their output as well wrote them
+                        // twice (#2910).
+                        let (out, left) = if read < stateless.len() {
+                            (w.write)(&stateless[..read], opts.iso_state, false)
+                                .unwrap_or((out, left))
+                        } else {
+                            (out, left)
+                        };
+                        let fits = max.min(out.len());
                         return (
                             StreamConvertResult::DestinationBufferFull,
                             consumed,
-                            out[..max].to_vec(),
+                            out[..fits].to_vec(),
                             ErrMeta {
-                                dst_full_out: out[max..].to_vec(),
+                                dst_full_out: out[fits..].to_vec(),
                                 iso_state_out: left,
                                 ..ErrMeta::default()
                             },
@@ -7198,9 +7301,17 @@ pub(crate) fn stream_convert(
                     if let Some(max) = max_dst_bytes
                         && out.len() > max
                     {
-                        let rest = out.split_off(max);
                         let read = jis_read_through(w.write, &stateless[..at], opts.iso_state, max);
                         let consumed = read.min(src_bytes.len());
+                        // Only the character the cap stopped on is
+                        // held, as above (#2910).
+                        let (mut out, left) = if read < at {
+                            (w.write)(&stateless[..read], opts.iso_state, false)
+                                .unwrap_or((out, left))
+                        } else {
+                            (out, left)
+                        };
+                        let rest = out.split_off(max.min(out.len()));
                         return (
                             StreamConvertResult::DestinationBufferFull,
                             consumed,
@@ -7324,8 +7435,38 @@ pub(crate) fn stream_convert(
     // concrete encoding in; this is the one-shot answer (#1576).
     if dummy_wide_target(src_enc).is_some() {
         let Some((wide, rest)) = dummy_wide_source(src_enc, src_bytes) else {
+            if src_bytes.is_empty() {
+                // Nothing to refuse: an empty source is not a cut
+                // code unit (a caller that asked again after the last
+                // error was told "incomplete input" for ever).
+                let kind = if partial_input {
+                    StreamConvertResult::SourceBufferEmpty
+                } else {
+                    StreamConvertResult::Finished
+                };
+                return (kind, 0, vec![], ErrMeta::default());
+            }
+            if opts.invalid_replace {
+                return dummy_wide_stream_without_bom(
+                    src_bytes,
+                    src_enc,
+                    dst_enc,
+                    max_dst_bytes,
+                    partial_input,
+                    opts,
+                    store,
+                );
+            }
             let (kind, meta) = bad_source_outcome(src_enc, src_bytes, !partial_input);
-            return (kind, 0, vec![], meta);
+            // The refused code unit is read like any other ill-formed
+            // sequence, so the next call looks at the one after it
+            // (it used to be left in front of the source, and a caller
+            // that went on met the same unit for ever: #2909).
+            let through = match kind {
+                StreamConvertResult::InvalidByteSequence => meta.error_bytes.len(),
+                _ => 0,
+            };
+            return (kind, through, vec![], meta);
         };
         let eaten = src_bytes.len() - rest.len();
         let (result, consumed, out, meta) = stream_convert(
@@ -7343,6 +7484,15 @@ pub(crate) fn stream_convert(
     // all and no UTF-16 *encoder*, so the pivot is built and consumed
     // here with the same helpers `String#encode` uses (#1509).
     if is_utf16_or_32(src_enc) {
+        // A unit the chunk ends inside is not malformed until the
+        // input has ended, so `invalid: :replace` leaves it for the
+        // next chunk rather than replacing it now.
+        let held = if opts.invalid_replace && partial_input {
+            incomplete_tail_len(src_enc, src_bytes)
+        } else {
+            0
+        };
+        let src_bytes = &src_bytes[..src_bytes.len() - held.min(src_bytes.len())];
         let (pivot, decode_err) = decode_utf16_32(src_bytes, src_enc);
         if decode_err && !opts.invalid_replace {
             // The units before the bad one still convert: CRuby writes
@@ -7376,7 +7526,16 @@ pub(crate) fn stream_convert(
         // surrogate pair), four per UTF-32 character.
         let wide = matches!(src_enc, E::Utf32Le | E::Utf32Be);
         let unit_len = |c: char| if wide { 4 } else { c.len_utf16() * 2 };
-        let consumed = pivot[..pivot_consumed].chars().map(unit_len).sum();
+        // A replacement stands for as many bytes as were malformed,
+        // which need not be a unit's worth: counting units ran past
+        // the end of the source, and the converter's slice of what is
+        // left panicked (#2909).
+        let consumed = if pivot_consumed == pivot.len() {
+            src_bytes.len()
+        } else {
+            let units: usize = pivot[..pivot_consumed].chars().map(unit_len).sum();
+            units.min(src_bytes.len())
+        };
         let mut meta = meta;
         if meta.dst_full_extra > 0 {
             let end = (pivot_consumed + meta.dst_full_extra).min(pivot.len());

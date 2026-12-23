@@ -1239,6 +1239,7 @@ fn handle_xml_option(
                 b'<' => out.extend_from_slice(b"&lt;"),
                 b'>' => out.extend_from_slice(b"&gt;"),
                 b'"' if matches!(mode, XmlMode::Attr) => out.extend_from_slice(b"&quot;"),
+                b'\'' if matches!(mode, XmlMode::Attr) => out.extend_from_slice(b"&apos;"),
                 _ => out.push(b),
             }
         }
@@ -1318,6 +1319,9 @@ fn handle_xml_option(
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' if matches!(mode, XmlMode::Attr) => out.push_str("&quot;"),
+            // Since 4.0 the attribute escape covers the other quote
+            // too.
+            '\'' if matches!(mode, XmlMode::Attr) => out.push_str("&apos;"),
             // A character the destination cannot represent becomes an
             // upper-case hexadecimal numeric character reference — the
             // whole point of the xml decorator.
@@ -2786,9 +2790,8 @@ fn converter_transcode_opts(store: &Store, conv: &mut ConverterInner) -> Transco
     }
     opts.invalid_replace = conv.invalid_replace();
     opts.undef_replace = conv.undef_replace();
-    // The newline-decorator bits are kept in `flags` for `#convpath`;
-    // wiring them into the transcode itself arrives with the
-    // TranscodeOpts decorator support (PR #1018).
+    // The decorators are not options of the conversion: they run over
+    // what it wrote (`decorator::decorated_stream`).
     opts
 }
 
@@ -3001,6 +3004,26 @@ fn converter_resolve_src_bom(
     src_enc
 }
 
+/// Under `invalid: :replace` the code units in front of a dummy
+/// source's BOM are replaced and the stream goes on behind it, in the
+/// byte order it names — once the conversion has read that far (a
+/// capped destination can stop it among the refused units).
+fn converter_note_late_bom(
+    conv: &mut ConverterInner,
+    src_enc: crate::value::Encoding,
+    input: &[u8],
+    consumed: usize,
+) {
+    if conv.src_bom().is_some() || !conv.invalid_replace() {
+        return;
+    }
+    if let Some((at, enc)) = dummy_wide_late_bom(src_enc, input)
+        && consumed > at
+    {
+        conv.set_src_bom(enc);
+    }
+}
+
 /// The destination's own BOM. The endianness-less dummies write one
 /// ahead of the first character they emit; everything else writes
 /// none (#1576).
@@ -3132,6 +3155,14 @@ fn converter_new(
         if n & ECONV_UNDEF_REPLACE != 0 {
             flags.set_undef_replace();
         }
+        if n & ECONV_UNDEF_MASK == ECONV_UNDEF_HEX_CHARREF {
+            flags.set_undef_hex_charref();
+        }
+    } else if decorators & (ECONV_XML_TEXT | ECONV_XML_ATTR_CONTENT) != 0 {
+        // `xml:` in an option Hash asks for the character reference
+        // too (`econv_opts`); the decorator's own bit in an Integer
+        // mask does not.
+        flags.set_undef_hex_charref();
     }
     // The decorator bits pass through verbatim, whichever way they
     // were asked for.
@@ -3354,7 +3385,13 @@ fn converter_convert(
     // cluster back. Those go the streamed way whatever the flags say
     // (#1576).
     let stateful = converter_is_stateful(src, dst);
-    if (opts.invalid_replace || opts.undef_replace) && !stateful {
+    // The destination's stream: a dummy writes its BOM, once, and then
+    // the big-endian form CRuby writes.
+    let dst_stream = dummy_wide_target(dst).unwrap_or(dst);
+    // Decorators run over the converted text, replacements apart, so
+    // a converter with one always goes the streamed way (#2682).
+    let deco = Decorators::of(&conv, dst_stream);
+    if (opts.invalid_replace || opts.undef_replace) && !stateful && deco.is_none() {
         // Replacement mode cannot error on content — the single-shot
         // transcoder suffices — but a chunk that ends inside a
         // character is still held for the next one to finish, as it
@@ -3397,21 +3434,32 @@ fn converter_convert(
     // error message uses — CRuby reports "from UTF-16", not from
     // whichever end its BOM turned out to name.
     let src_stream = converter_resolve_src_bom(&mut conv, src, &input);
-    // The destination's: a dummy writes its BOM here, once, and then
-    // the big-endian form CRuby writes.
-    let dst_stream = dummy_wide_target(dst).unwrap_or(dst);
     let mut opts = opts;
     opts.iso_state = conv.iso_state();
-    let (result, consumed, out, meta) = stream_convert(
-        &input,
-        src_stream,
-        dst_stream,
-        None,
-        true,
-        &opts,
-        &globals.store,
-    );
+    let (result, consumed, out, meta) = match &deco {
+        Some(deco) => decorated_stream(
+            &mut conv,
+            deco,
+            &input,
+            src_stream,
+            dst_stream,
+            true,
+            false,
+            &opts,
+            &globals.store,
+        ),
+        None => stream_convert(
+            &input,
+            src_stream,
+            dst_stream,
+            None,
+            true,
+            &opts,
+            &globals.store,
+        ),
+    };
     conv.set_iso_state(meta.iso_state_out);
+    converter_note_late_bom(&mut conv, src, &input, consumed);
     let out = if out.is_empty() {
         out
     } else {
@@ -3423,7 +3471,15 @@ fn converter_convert(
         StreamConvertResult::Finished
         | StreamConvertResult::SourceBufferEmpty
         | StreamConvertResult::DestinationBufferFull => {
-            conv.set_pending(input[consumed..].to_vec());
+            // What the decoder still holds of a run it read again is
+            // ahead of what it has not read (a decorated stream only).
+            let mut pending = if deco.is_some() {
+                meta.hold_src.clone()
+            } else {
+                vec![]
+            };
+            pending.extend_from_slice(&input[consumed..]);
+            conv.set_pending(pending);
             store_conversion_outcome(
                 &mut conv,
                 StreamConvertResult::SourceBufferEmpty,
@@ -3475,6 +3531,7 @@ fn converter_finish(
     pending.extend(conv.take_readagain());
     let src_stream = converter_resolve_src_bom(&mut conv, src_enc, &pending);
     let dst_stream = dummy_wide_target(dst).unwrap_or(dst);
+    let deco = Decorators::of(&conv, dst_stream);
     let mut out: Vec<u8> = vec![];
     if !pending.is_empty() {
         conv.set_pending(vec![]);
@@ -3486,9 +3543,21 @@ fn converter_finish(
         // character is incomplete input.
         let mut opts = converter_transcode_opts(&globals.store, &mut conv);
         opts.iso_state = conv.iso_state();
-        let (result, consumed, flushed, meta) = if opts.invalid_replace
-            && !converter_is_stateful(src_stream, dst_stream)
-        {
+        let (result, consumed, flushed, meta) = if let Some(deco) = &deco {
+            // What the decorators end with is written below, behind
+            // the escape that closes an ISO-2022-JP destination.
+            decorated_stream(
+                &mut conv,
+                deco,
+                &pending,
+                src_stream,
+                dst_stream,
+                false,
+                false,
+                &opts,
+                &globals.store,
+            )
+        } else if opts.invalid_replace && !converter_is_stateful(src_stream, dst_stream) {
             // In replacement mode what is still half a character is
             // replaced, not reported (#1592).
             let out =
@@ -3541,9 +3610,19 @@ fn converter_finish(
     // The end of the input is where ISO-2022-JP designates ASCII
     // again, and CRuby writes that escape from `#finish` whether or
     // not anything was held back (#1609).
+    let mut decorators = conv.decorators();
     if jis_wrapper(dst).is_some() && conv.iso_state().is_some() {
-        out.extend_from_slice(b"\x1b(B");
+        match &deco {
+            Some(deco) => deco.designate_ascii(&mut decorators, &mut out),
+            None => out.extend_from_slice(b"\x1b(B"),
+        }
         conv.set_iso_state(None);
+    }
+    // The end of the input is the decorators' too: the closing quote
+    // of `xml: :attr`, the CR a newline decorator was holding (#2682).
+    if let Some(deco) = &deco {
+        deco.close(&mut decorators, &mut out);
+        conv.set_decorators(decorators);
     }
     if !out.is_empty() {
         let mut bom = converter_take_dst_bom(&mut conv, dst);
@@ -3582,11 +3661,15 @@ fn converter_inspect(
     let src = conv.src();
     let dst = conv.dst();
     // The converter's ends are the transcoders' names, since 4.0.9
-    // (`transcoder_spelling`): `WINDOWS-1252 to EUC-JP`.
+    // (`transcoder_spelling`): `WINDOWS-1252 to EUC-JP`. Its
+    // decorators follow: `UTF-8 to EUC-JP with crlf_newline`.
     Ok(Value::string_sprintf(format!(
-        "#<Encoding::Converter: {} to {}>",
-        transcoder_spelling(src.name()),
-        transcoder_spelling(dst.name())
+        "#<Encoding::Converter: {}>",
+        econv_description(
+            &transcoder_spelling(src.name()),
+            &transcoder_spelling(dst.name()),
+            conv.flags().decorators()
+        )
     )))
 }
 
@@ -4025,8 +4108,27 @@ fn converter_primitive_convert(
         return Ok(Value::symbol_from_str(result.symbol_name()));
     }
     conv.set_pending_out(vec![]);
+    // An error a capped destination kept back is this call's answer,
+    // now that everything in front of it has been written (a
+    // decorated converter only: it converts ahead of its output).
+    if let Some((result, meta)) = conv.take_deferred() {
+        let mut new_dst_bytes = dst_initial[..dst_offset].to_vec();
+        new_dst_bytes.extend_from_slice(&held_out);
+        let new_dst = crate::value::RStringInner::from_encoding_scanned(&new_dst_bytes, dst_enc);
+        dst_arg.replace_with_inner(new_dst);
+        store_conversion_outcome(&mut conv, result, &meta, src_enc, dst_enc);
+        return Ok(Value::symbol_from_str(result.symbol_name()));
+    }
     // Whatever it took is off this call's allowance.
     let max_dst_bytes = max_dst_bytes.map(|m| m - held_out.len());
+    let wrote_held = !held_out.is_empty();
+    // Decorators run over the converted text (#2682). Such a
+    // converter reads all it is given and holds back the output a
+    // `dst_bytesize` cap has no room for, where CRuby stops reading a
+    // character or so past what it wrote: the destination and the
+    // answers come out the same, what is left in `src` after a
+    // `:destination_buffer_full` does not.
+    let deco = Decorators::of(&conv, dst_stream);
 
     // A call that brings no source of its own says the input has
     // ended, unless `partial_input:` says more is merely not here
@@ -4043,12 +4145,15 @@ fn converter_primitive_convert(
     let mut conv_opts = converter_transcode_opts(&globals.store, &mut conv);
     conv_opts.iso_state = conv.iso_state();
     let (result, src_consumed, out_bytes, meta) = if already_finished {
-        (
-            StreamConvertResult::Finished,
-            0,
-            Vec::new(),
-            ErrMeta::default(),
-        )
+        // An error ended the input before the decorators were told
+        // of its end: the closing quote, a held CR, are still owed.
+        let mut out = Vec::new();
+        if let Some(deco) = &deco {
+            let mut st = conv.decorators();
+            deco.close(&mut st, &mut out);
+            conv.set_decorators(st);
+        }
+        (StreamConvertResult::Finished, 0, out, ErrMeta::default())
     } else {
         // The destination's BOM takes its bytes out of this call's
         // allowance before anything is converted into it.
@@ -4057,18 +4162,32 @@ fn converter_primitive_convert(
         } else {
             0
         };
-        stream_convert(
-            &src_bytes,
-            src_stream,
-            dst_stream,
-            max_dst_bytes.map(|m| m.saturating_sub(bom_owed)),
-            partial_input,
-            &conv_opts,
-            &globals.store,
-        )
+        match &deco {
+            Some(deco) => decorated_stream(
+                &mut conv,
+                deco,
+                &src_bytes,
+                src_stream,
+                dst_stream,
+                partial_input,
+                !partial_input,
+                &conv_opts,
+                &globals.store,
+            ),
+            None => stream_convert(
+                &src_bytes,
+                src_stream,
+                dst_stream,
+                max_dst_bytes.map(|m| m.saturating_sub(bom_owed)),
+                partial_input,
+                &conv_opts,
+                &globals.store,
+            ),
+        }
     };
     if !already_finished {
         conv.set_iso_state(meta.iso_state_out);
+        converter_note_late_bom(&mut conv, src_enc, &src_bytes, src_consumed);
     }
     // The BOM goes in front of the first output there is, and is
     // itself output: a cap too small to hold it writes what fits and
@@ -4094,6 +4213,54 @@ fn converter_primitive_convert(
             out_bytes[..max].to_vec()
         }
         _ => out_bytes,
+    };
+    // What the conversion answered decides what becomes of `src`; a
+    // decorated converter whose output did not fit answers
+    // `:destination_buffer_full` in its place, and an error among it
+    // waits for the call that has written everything before it.
+    let converted = result;
+    let (result, meta) = if deco.is_some() && !bom_overflow.is_empty() {
+        conv.set_pending_out(bom_overflow.clone());
+        let hold_src = meta.hold_src.clone();
+        if matches!(
+            result,
+            StreamConvertResult::InvalidByteSequence
+                | StreamConvertResult::UndefinedConversion
+                | StreamConvertResult::IncompleteInput
+        ) {
+            let meta = ErrMeta {
+                hold_src: vec![],
+                ..meta
+            };
+            conv.set_deferred(result, meta);
+        }
+        (
+            StreamConvertResult::DestinationBufferFull,
+            ErrMeta {
+                hold_src,
+                ..ErrMeta::default()
+            },
+        )
+    } else {
+        (result, meta)
+    };
+    let converted = if deco.is_some() { converted } else { result };
+    // A transcoder that has something to do at the end of the input
+    // (`universal_newline`, the ISO-2022-JP writers) asks for room in
+    // the destination before it does it: when it then has nothing to
+    // write, the call that filled the destination to the byte
+    // answers `:destination_buffer_full`, and the next one
+    // `:finished`.
+    let result = if !partial_input
+        && matches!(result, StreamConvertResult::Finished)
+        && deco.is_some_and(|d| d.ends_with_a_step())
+        && max_dst_bytes == Some(out_bytes.len())
+        && (wrote_held || !out_bytes.is_empty())
+        && !conv.decorators().close_wrote
+    {
+        StreamConvertResult::DestinationBufferFull
+    } else {
+        result
     };
     // What the call reports, and whether it closes the stream.
     //
@@ -4143,7 +4310,7 @@ fn converter_primitive_convert(
     //     and any tail (`src_bytes[src_consumed..]`) goes into the
     //     per-converter pending buffer for the next call.
     let leave_remaining_in_src = matches!(
-        result,
+        converted,
         StreamConvertResult::InvalidByteSequence
             | StreamConvertResult::UndefinedConversion
             | StreamConvertResult::DestinationBufferFull
@@ -4162,7 +4329,7 @@ fn converter_primitive_convert(
         // been read, so they belong with what this call buffers and
         // not in `src` — CRuby leaves nothing of them there either
         // (#1576).
-        let read_ahead = if matches!(result, StreamConvertResult::DestinationBufferFull) {
+        let read_ahead = if matches!(converted, StreamConvertResult::DestinationBufferFull) {
             (meta.dst_full_extra + mac_held_len(src_stream, &src_bytes[src_consumed..]))
                 .min(src_bytes.len() - src_consumed)
         } else {
@@ -4184,7 +4351,7 @@ fn converter_primitive_convert(
         // those bytes without the caller's intervention.
         let split = if !src_arg.is_nil() {
             src_consumed + read_ahead
-        } else if matches!(result, StreamConvertResult::DestinationBufferFull) {
+        } else if matches!(converted, StreamConvertResult::DestinationBufferFull) {
             src_bytes.len()
         } else {
             src_consumed
@@ -4224,7 +4391,7 @@ fn converter_primitive_convert(
         // nothing is held: the next `#convert` starts afresh rather
         // than gluing them onto its argument.
         let mut pending_after: Vec<u8> = meta.hold_src.clone();
-        if !matches!(result, StreamConvertResult::IncompleteInput) {
+        if !matches!(converted, StreamConvertResult::IncompleteInput) {
             pending_after.extend_from_slice(&src_bytes[src_consumed..]);
         }
         if !src_arg.is_nil() {
@@ -4466,8 +4633,7 @@ fn converter_search_convpath(
         decorators,
     )?;
     validate_converter_pair(src, dst, decorators, &globals.store)?;
-    let crlf = ecflags & ECONV_CRLF_NEWLINE != 0;
-    Ok(build_convpath(globals, src, dst, crlf))
+    Ok(build_convpath(globals, src, dst, decorators))
 }
 
 /// The conversion path CRuby reports: encodings convert directly to /
@@ -4477,7 +4643,7 @@ fn build_convpath(
     globals: &mut Globals,
     src: crate::value::Encoding,
     dst: crate::value::Encoding,
-    crlf: bool,
+    decorators: i64,
 ) -> Value {
     let mut elems: Vec<Value> = vec![];
     // CRuby's own search over its transcoders: most pairs pivot
@@ -4492,18 +4658,30 @@ fn build_convpath(
             encoding_value(globals, pair[1]),
         ));
     }
-    if crlf {
-        // The decorator rewrites LF, so it has to run while the text
-        // is still ASCII-compatible. CRuby puts it *before* the hop
-        // that writes an ASCII-incompatible destination — the escape
-        // sequences of ISO-2022-JP, the code units of UTF-16 — and
-        // after everything otherwise (`rb_econv_decorate_at_last`).
-        let at = if dst.is_ascii_compatible() {
-            elems.len()
-        } else {
-            elems.len() - 1
-        };
-        elems.insert(at, Value::string_from_str("crlf_newline"));
+    // A decorator rewrites ASCII characters, so it has to run while the
+    // text is still ASCII-compatible. CRuby puts it *before* the hop
+    // that writes an ASCII-incompatible destination — the escape
+    // sequences of ISO-2022-JP, the code units of UTF-16 — and after
+    // everything otherwise (`rb_econv_decorate_at_last`), in the order
+    // `decorator_names` lists them.
+    let mut at = if dst.is_ascii_compatible() {
+        elems.len()
+    } else {
+        elems.len() - 1
+    };
+    for (bit, name) in [
+        (ECONV_XML_TEXT, "xml_text_escape"),
+        (ECONV_XML_ATTR_CONTENT, "xml_attr_content_escape"),
+        (ECONV_XML_ATTR_QUOTE, "xml_attr_quote"),
+        (ECONV_CRLF_NEWLINE, "crlf_newline"),
+        (ECONV_CR_NEWLINE, "cr_newline"),
+        (ECONV_LF_NEWLINE, "lf_newline"),
+        (ECONV_UNIVERSAL_NEWLINE, "universal_newline"),
+    ] {
+        if decorators & bit != 0 {
+            elems.insert(at, Value::string_from_str(name));
+            at += 1;
+        }
     }
     Value::array_from_vec(elems)
 }
@@ -4522,8 +4700,7 @@ fn converter_convpath(
     let recv = lfp.self_val();
     let conv = recv.as_converter_inner();
     let (src, dst) = (conv.src(), conv.dst());
-    let crlf = conv.flags().0 & 0x1000 != 0;
-    Ok(build_convpath(globals, src, dst, crlf))
+    Ok(build_convpath(globals, src, dst, conv.flags().decorators()))
 }
 
 ///
@@ -6245,6 +6422,9 @@ fn is_dummy_encoding(name: &str) -> bool {
     // so the two views agree.
     is_cruby_dummy_name(name)
 }
+
+mod decorator;
+use decorator::{Decorators, decorated_stream};
 
 #[cfg(test)]
 mod tests;
