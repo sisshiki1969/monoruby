@@ -1096,7 +1096,7 @@ fn binding(vm: &mut Executor, globals: &mut Globals, _: Lfp, pc: BytecodePtr) ->
     // slots on the captured frame's outer chain — materialize any
     // pending lazy `(...)`-forwarding marker first.
     crate::codegen::runtime::materialize_lazy_forwarding(globals, vm.cfp());
-    Ok(vm.generate_binding(pc).as_val())
+    Ok(vm.generate_binding(globals, pc).as_val())
 }
 
 ///

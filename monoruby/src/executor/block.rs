@@ -377,7 +377,7 @@ impl Executor {
     /// calls are still on the stack. Best-effort: a handler whose call
     /// frame is already gone (or whose coercion fails) is left as-is,
     /// preserving the previous behavior.
-    pub(super) fn materialize_escaped_block_handlers(
+    pub(crate) fn materialize_escaped_block_handlers(
         &mut self,
         globals: &mut Globals,
         outer: Lfp,
@@ -405,7 +405,7 @@ impl Executor {
         }
     }
 
-    pub(crate) fn generate_binding(&mut self, pc: BytecodePtr) -> Binding {
+    pub(crate) fn generate_binding(&mut self, globals: &mut Globals, pc: BytecodePtr) -> Binding {
         // A Binding captures the Ruby scope that asked for it. Reached
         // through a builtin (`send(:binding)`, a Rust-written helper),
         // the immediate caller is that builtin's frame — a Binding
@@ -416,6 +416,14 @@ impl Executor {
         let mut binding = Binding::from_outer(lfp, pc);
         binding.cref = Some(self.current_cref());
         self.rekey_promoted_deferrals();
+        // A Binding outlives the frames it captured, and so do the block
+        // handlers in them: `def m(&b) = binding` leaves `b`'s slot empty
+        // and its block as a proxy relative to `m`'s frame on the stack,
+        // which `local_variable_get(:b)` (or `eval("b")`, `eval("yield")`)
+        // could no longer resolve once `m` had returned (#2889). Make the
+        // Procs now, while the frames are live, as a `lambda` / `proc`
+        // literal does for the frames it captures.
+        self.materialize_escaped_block_handlers(globals, binding.outer_lfp(), pc);
         binding
     }
 
