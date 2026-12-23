@@ -1,5 +1,5 @@
 use super::*;
-use crate::value::transcode::{ECONV_DECORATORS, ErrMeta, StreamConvertResult};
+use crate::value::transcode::{ECONV_DECORATORS, ErrMeta, IsoState, StreamConvertResult};
 
 #[monoruby_object]
 pub struct Converter(Value);
@@ -65,10 +65,10 @@ pub struct ConverterInner {
     /// The destination's own BOM has been written. A dummy writes one,
     /// once, ahead of the first character it emits (#1576).
     dst_bom_written: bool,
-    /// The ISO-2022-JP designation in effect. The escape stays in
+    /// The ISO-2022-JP designations in effect. The escape stays in
     /// effect across `#convert` calls and the closing one is written
     /// from `#finish` (#1609).
-    iso_state: Option<u8>,
+    iso_state: IsoState,
     /// Where the decorators (`xml:`, the newline ones) are in the
     /// text: they are steps of the conversion, and a chunk can end
     /// anywhere in what one of them is doing (#2682).
@@ -198,7 +198,7 @@ impl ConverterInner {
             outcome: None,
             src_bom: None,
             dst_bom_written: false,
-            iso_state: None,
+            iso_state: IsoState::ASCII,
             decorators: DecoratorState::default(),
             deferred: None,
             close_held: false,
@@ -330,11 +330,11 @@ impl ConverterInner {
         self.dst_bom_written = true;
     }
 
-    pub(crate) fn iso_state(&self) -> Option<u8> {
+    pub(crate) fn iso_state(&self) -> IsoState {
         self.iso_state
     }
 
-    pub(crate) fn set_iso_state(&mut self, state: Option<u8>) {
+    pub(crate) fn set_iso_state(&mut self, state: IsoState) {
         self.iso_state = state;
     }
 }

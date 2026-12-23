@@ -4112,8 +4112,13 @@ fn converter_insert_output(
     let plain = TranscodeOpts::default();
     let converted = if let Some(w) = crate::value::transcode::jis_wrapper(dst_stream) {
         // In the stream's state, which it leaves as the text left it.
+        let state = conv.iso_state();
         let opts = TranscodeOpts {
-            iso_state: conv.iso_state(),
+            // Text of its own: the source is read from its start.
+            iso_state: IsoState {
+                read: None,
+                ..state
+            },
             ..TranscodeOpts::default()
         };
         let (result, _, out, meta) =
@@ -4127,7 +4132,15 @@ fn converter_insert_output(
             transcode_bytes_with_opts(&bytes, enc, w.inner, &plain, &globals.store)?;
             return Err(MonorubyErr::argumenterr("too big string"));
         }
-        conv.set_iso_state(meta.iso_state_out);
+        conv.set_iso_state(IsoState {
+            read: state.read,
+            ..meta.iso_state_out
+        });
+        // The decorators follow the designation for themselves, and
+        // what closes it at the end is theirs to write.
+        let mut decorators = conv.decorators();
+        decorators.designated = meta.iso_state_out.write.is_some();
+        conv.set_decorators(decorators);
         out
     } else if enc == dst_stream
         || (bytes.is_ascii() && enc.is_ascii_compatible() && dst_stream.is_ascii_compatible())
@@ -4231,12 +4244,12 @@ fn finish_stream(vm: &mut Executor, globals: &mut Globals, mut conv: Converter) 
     // again, and CRuby writes that escape from `#finish` whether or
     // not anything was held back (#1609).
     let mut decorators = conv.decorators();
-    if jis_wrapper(dst).is_some() && conv.iso_state().is_some() {
+    if conv.iso_state().write.is_some() {
         match &deco {
             Some(deco) => deco.designate_ascii(&mut decorators, &mut out),
             None => out.extend_from_slice(b"\x1b(B"),
         }
-        conv.set_iso_state(None);
+        conv.set_iso_state(IsoState::ASCII);
     }
     // The end of the input is the decorators' too: the closing quote
     // of `xml: :attr`, the CR a newline decorator was holding (#2682).
@@ -4908,7 +4921,7 @@ fn converter_primitive_convert(
     if deco.is_none()
         && !partial_input
         && matches!(result, StreamConvertResult::DestinationBufferFull)
-        && meta.iso_state_out.is_none()
+        && meta.iso_state_out.write.is_none()
         && !meta.dst_full_out.is_empty()
         && [out_bytes.as_slice(), meta.dst_full_out.as_slice()]
             .concat()
@@ -5154,12 +5167,12 @@ fn converter_primitive_convert(
 
     // An ISO-2022-JP writer a cap stopped has its end still to come,
     // and one an error stopped in a designation the escape that ends
-    // it. (Between two of them the state is the reader's.)
+    // it.
     if !already_finished
         && (matches!(result, StreamConvertResult::DestinationBufferFull)
-            || (!matches!(result, StreamConvertResult::Finished) && meta.iso_state_out.is_some()))
+            || (!matches!(result, StreamConvertResult::Finished)
+                && meta.iso_state_out.write.is_some()))
         && jis_wrapper(dst_stream).is_some()
-        && jis_wrapper(src_stream).is_none()
     {
         conv.reopen();
     }

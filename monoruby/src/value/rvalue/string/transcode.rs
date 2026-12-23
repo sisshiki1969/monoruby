@@ -4626,6 +4626,34 @@ fn one_way_cells(table: &[Option<char>; 128], c: char) -> Option<&'static [u8]> 
 /// 4. Encoding pairs `encoding_rs` can't represent (UTF-32 in
 ///    either slot, UsAscii against a non-ASCII destination)
 ///    raise `ConverterNotFoundError`.
+/// The designations in effect between two chunks of a stream: the one a
+/// stateful ISO-2022-JP source was last read in, and the one a stateful
+/// destination was last written in. Both are needed where the two ends
+/// are stateful (ISO-2022-JP into CP50221): the text read is ahead of
+/// the text written wherever a chunk stops between an escape and its
+/// first character (#2954). `None` is ASCII.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct IsoState {
+    pub(crate) read: Option<u8>,
+    pub(crate) write: Option<u8>,
+}
+
+impl IsoState {
+    /// Where every stream starts.
+    pub(crate) const ASCII: Self = Self {
+        read: None,
+        write: None,
+    };
+
+    fn read(read: Option<u8>) -> Self {
+        Self { read, write: None }
+    }
+
+    fn write(write: Option<u8>) -> Self {
+        Self { read: None, write }
+    }
+}
+
 /// Subset of `String#encode`'s options that affect transcoding.
 /// `invalid: :replace` turns ill-formed source bytes into the
 /// `replace` string (instead of raising `InvalidByteSequenceError`).
@@ -4650,12 +4678,12 @@ pub(crate) struct TranscodeOpts {
     /// ordinary pipeline, which would otherwise name the intermediate
     /// (#1609).
     pub report_src: Option<crate::value::Encoding>,
-    /// The ISO-2022-JP designation in effect when this chunk starts,
-    /// and whether its closing escape is owed yet. A converter keeps
+    /// The ISO-2022-JP designations in effect when this chunk starts,
+    /// and whether the closing escape is owed yet. A converter keeps
     /// the escape across `#convert` calls and writes the closing one
     /// from `#finish`; a one-shot conversion is one whole chunk, so it
     /// starts in ASCII and closes (#1609).
-    pub iso_state: Option<u8>,
+    pub(crate) iso_state: IsoState,
     /// Newline decorators: `universal_newline:` normalizes CRLF / CR
     /// to LF on the decode side; `crlf_newline:` / `cr_newline:`
     /// rewrite LF on the encode side, and `lf_newline:` rewrites CRLF
@@ -4675,7 +4703,7 @@ impl TranscodeOpts {
         replace: None,
         replace_enc: None,
         report_src: None,
-        iso_state: None,
+        iso_state: IsoState::ASCII,
         universal_newline: false,
         crlf_newline: false,
         cr_newline: false,
@@ -5618,9 +5646,9 @@ pub(crate) struct ErrMeta {
     /// is set the character is *not* re-converted next call — these
     /// bytes are written instead.
     pub(crate) dst_full_out: Vec<u8>,
-    /// The ISO-2022-JP designation this chunk leaves in effect, for
+    /// The ISO-2022-JP designations this chunk leaves in effect, for
     /// the next one to carry on from (#1609).
-    pub(crate) iso_state_out: Option<u8>,
+    pub(crate) iso_state_out: IsoState,
     /// Source bytes read *before* an error and still held by the
     /// decoder, not written: a `UTF8-MAC` source keeps its last
     /// cluster back for the composition the next chunk may complete,
@@ -7504,7 +7532,7 @@ pub(crate) fn stream_convert(
         // The designation is the only thing that survives a chunk, and
         // `opts` / `meta` carry it in and out (#1609).
         if let Some(w) = jis_wrapper(src_enc) {
-            let (stateless, left) = match (w.read)(src_bytes, opts.iso_state) {
+            let (stateless, left) = match (w.read)(src_bytes, opts.iso_state.read) {
                 Ok(v) => v,
                 // With `invalid: :replace` a malformed run is
                 // substituted here, but an *incomplete* one is
@@ -7522,7 +7550,7 @@ pub(crate) fn stream_convert(
                 }
                 Err(stop) => {
                     let (head, head_left) =
-                        (w.read)(&src_bytes[..stop.at], opts.iso_state).unwrap_or_default();
+                        (w.read)(&src_bytes[..stop.at], opts.iso_state.read).unwrap_or_default();
                     let (kind, consumed, out, mut meta) =
                         stream_convert(&head, w.inner, dst_enc, max_dst_bytes, true, opts, store);
                     // The destination filling up happens first.
@@ -7559,9 +7587,10 @@ pub(crate) fn stream_convert(
                             )
                         };
                         meta.dst_full_extra = read_to.saturating_sub(through);
-                        meta.iso_state_out = (w.read)(&src_bytes[..read_to], opts.iso_state)
-                            .map(|(_, left)| left)
-                            .unwrap_or(opts.iso_state);
+                        meta.iso_state_out.read =
+                            (w.read)(&src_bytes[..read_to], opts.iso_state.read)
+                                .map(|(_, left)| left)
+                                .unwrap_or(opts.iso_state.read);
                         return (kind, through, out, meta);
                     }
                     let kind = if stop.incomplete && partial_input {
@@ -7576,7 +7605,7 @@ pub(crate) fn stream_convert(
                     // The designation the chunk left in effect is
                     // the one its next chunk resumes in — a cell
                     // split across two calls is read as a cell.
-                    meta.iso_state_out = head_left;
+                    meta.iso_state_out.read = head_left;
                     let through = if matches!(kind, StreamConvertResult::InvalidByteSequence) {
                         (stop.at + stop.error.len() + stop.again.len()).min(src_bytes.len())
                     } else {
@@ -7612,7 +7641,7 @@ pub(crate) fn stream_convert(
                     // character and holds it.
                     let mut out: Vec<u8> = Vec::with_capacity(max);
                     let mut pos = 0;
-                    let mut state = opts.iso_state;
+                    let mut state = opts.iso_state.read;
                     while pos < src_bytes.len() {
                         // The shortest prefix the reader accepts is
                         // the next unit: one character, or one
@@ -7635,7 +7664,7 @@ pub(crate) fn stream_convert(
                                     pos,
                                     out,
                                     ErrMeta {
-                                        iso_state_out: state,
+                                        iso_state_out: IsoState::read(state),
                                         ..ErrMeta::default()
                                     },
                                 );
@@ -7651,7 +7680,7 @@ pub(crate) fn stream_convert(
                                 out,
                                 ErrMeta {
                                     dst_full_out: unit[fits..].to_vec(),
-                                    iso_state_out: state,
+                                    iso_state_out: IsoState::read(state),
                                     ..ErrMeta::default()
                                 },
                             );
@@ -7663,7 +7692,7 @@ pub(crate) fn stream_convert(
                         src_bytes.len(),
                         out,
                         ErrMeta {
-                            iso_state_out: state,
+                            iso_state_out: IsoState::read(state),
                             ..ErrMeta::default()
                         },
                     );
@@ -7673,7 +7702,7 @@ pub(crate) fn stream_convert(
                     src_bytes.len(),
                     stateless,
                     ErrMeta {
-                        iso_state_out: left,
+                        iso_state_out: IsoState::read(left),
                         ..ErrMeta::default()
                     },
                 );
@@ -7687,7 +7716,7 @@ pub(crate) fn stream_convert(
                 &reporting_as(opts, src_enc),
                 store,
             );
-            meta.iso_state_out = left;
+            meta.iso_state_out.read = left;
             if matches!(kind, StreamConvertResult::UndefinedConversion) && meta.decode_stage {
                 wrapper_src_undefined(&mut meta, src_enc, dst_enc);
             }
@@ -7738,9 +7767,9 @@ pub(crate) fn stream_convert(
             // the next call reads them itself.
             let read_to = consumed + meta.dst_full_extra;
             if read_to < src_bytes.len() {
-                meta.iso_state_out = (w.read)(&src_bytes[..read_to], opts.iso_state)
+                meta.iso_state_out.read = (w.read)(&src_bytes[..read_to], opts.iso_state.read)
                     .map(|(_, l)| l)
-                    .unwrap_or(opts.iso_state);
+                    .unwrap_or(opts.iso_state.read);
             }
             return (kind, consumed, out, meta);
         }
@@ -7832,7 +7861,7 @@ pub(crate) fn stream_convert(
                 kind,
                 StreamConvertResult::Finished | StreamConvertResult::SourceBufferEmpty
             );
-            return match (w.write)(&stateless, opts.iso_state, ended && !partial_input) {
+            return match (w.write)(&stateless, opts.iso_state.write, ended && !partial_input) {
                 Ok((out, left)) => {
                     // The cap counts ISO-2022-JP bytes and CRuby
                     // fills the destination to the byte — a partial
@@ -7842,7 +7871,7 @@ pub(crate) fn stream_convert(
                     if let Some(max) = max_dst_bytes
                         && out.len() > max
                     {
-                        let read = jis_read_through(w.write, &stateless, opts.iso_state, max);
+                        let read = jis_read_through(w.write, &stateless, opts.iso_state.write, max);
                         // A run that stopped on an error consumed the
                         // malformed bytes too, and those are past the
                         // character the cap stopped on.
@@ -7859,7 +7888,7 @@ pub(crate) fn stream_convert(
                         // holding their output as well wrote them
                         // twice (#2910).
                         let (out, left) = if read < stateless.len() {
-                            (w.write)(&stateless[..read], opts.iso_state, false)
+                            (w.write)(&stateless[..read], opts.iso_state.write, false)
                                 .unwrap_or((out, left))
                         } else {
                             (out, left)
@@ -7871,7 +7900,7 @@ pub(crate) fn stream_convert(
                             out[..fits].to_vec(),
                             ErrMeta {
                                 dst_full_out: out[fits..].to_vec(),
-                                iso_state_out: left,
+                                iso_state_out: IsoState::write(left),
                                 ..ErrMeta::default()
                             },
                         );
@@ -7882,7 +7911,7 @@ pub(crate) fn stream_convert(
                     // and it cannot know that without room to try, so
                     // CRuby asks for one more call. A stream ending
                     // in JIS wrote its `ESC ( B` and is done (#1609).
-                    let closed_empty = (w.write)(&stateless, opts.iso_state, false)
+                    let closed_empty = (w.write)(&stateless, opts.iso_state.write, false)
                         .is_ok_and(|(_, l)| l.is_none());
                     if max_dst_bytes == Some(out.len())
                         && !partial_input
@@ -7894,12 +7923,12 @@ pub(crate) fn stream_convert(
                             consumed,
                             out,
                             ErrMeta {
-                                iso_state_out: left,
+                                iso_state_out: IsoState::write(left),
                                 ..ErrMeta::default()
                             },
                         );
                     }
-                    meta.iso_state_out = left;
+                    meta.iso_state_out.write = left;
                     (kind, consumed, out, meta)
                 }
                 Err(at) => {
@@ -7907,8 +7936,8 @@ pub(crate) fn stream_convert(
                     // and CRuby writes it: the error stops the
                     // conversion, it does not undo what came before
                     // (#1609).
-                    let (mut out, left) =
-                        (w.write)(&stateless[..at], opts.iso_state, false).unwrap_or_default();
+                    let (mut out, left) = (w.write)(&stateless[..at], opts.iso_state.write, false)
+                        .unwrap_or_default();
                     // Reaching here means the *stateless* bytes are
                     // malformed, and those are either `src_bytes`
                     // verbatim or the output of a conversion, which is
@@ -7919,16 +7948,17 @@ pub(crate) fn stream_convert(
                     // is *converted* to it and takes the Ok arm.)
                     debug_assert_eq!(src_enc, w.inner);
                     let (k, mut m) = bad_source_outcome(w.inner, &stateless[at..], !partial_input);
-                    m.iso_state_out = left;
+                    m.iso_state_out.write = left;
                     if let Some(max) = max_dst_bytes
                         && out.len() > max
                     {
-                        let read = jis_read_through(w.write, &stateless[..at], opts.iso_state, max);
+                        let read =
+                            jis_read_through(w.write, &stateless[..at], opts.iso_state.write, max);
                         let consumed = read.min(src_bytes.len());
                         // Only the character the cap stopped on is
                         // held, as above (#2910).
                         let (mut out, left) = if read < at {
-                            (w.write)(&stateless[..read], opts.iso_state, false)
+                            (w.write)(&stateless[..read], opts.iso_state.write, false)
                                 .unwrap_or((out, left))
                         } else {
                             (out, left)
@@ -7940,7 +7970,7 @@ pub(crate) fn stream_convert(
                             out,
                             ErrMeta {
                                 dst_full_out: rest,
-                                iso_state_out: left,
+                                iso_state_out: IsoState::write(left),
                                 ..ErrMeta::default()
                             },
                         );

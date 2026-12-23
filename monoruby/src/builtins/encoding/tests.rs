@@ -5894,6 +5894,101 @@ fn converter_iso2022jp_capped_destination() {
     );
 }
 
+/// Between two stateful encodings the reader and the writer are each in
+/// a designation of their own: wherever a chunk ends, the escapes come
+/// out as they do for the whole text (#2954).
+#[test]
+fn converter_between_stateful_encodings_in_chunks() {
+    run_test_once(
+        r#"
+            encs = %w[ISO-2022-JP CP50221 CP50220 ISO-2022-JP-KDDI]
+            opts = [{}, { invalid: :replace, undef: :replace }, { xml: :attr }]
+            texts = [
+              "a\e$B$\"$$\e(Bb",
+              "\e(J\a\e$B0l\e(Bz",
+              "\e$B$\"\e(Bx\e$B$$\e(B",
+              "\e$B$\"",
+            ]
+            hex = ->(s) { s.unpack1("H*") }
+            encs.product(encs, opts, texts).filter_map { |s, d, o, t|
+              next if s == d
+              splits = (0..t.size).map { |i|
+                c = Encoding::Converter.new(s, d, **o)
+                [c.convert(t[0, i]), c.convert(t[i..]), c.finish].map(&hex)
+              }
+              c = Encoding::Converter.new(s, d, **o)
+              bytes = t.each_char.map { |b| hex.(c.convert(b)) } << hex.(c.finish)
+              capped = [1, 3, 5].map { |cap|
+                c = Encoding::Converter.new(s, d, **o)
+                src = t.dup; out = "".b
+                60.times {
+                  dst = +""
+                  r = c.primitive_convert(src, dst, nil, cap)
+                  out << dst.b
+                  break if r == :finished
+                }
+                hex.(out)
+              }
+              [s, d, o, splits, bytes, capped]
+            }
+            "#,
+    );
+}
+
+/// An error between two stateful encodings leaves both designations as
+/// they were, and a replacement is written in the writer's (#2954).
+#[test]
+fn converter_between_stateful_encodings_errors() {
+    run_test_once(
+        r#"
+            pairs = [%w[ISO-2022-JP CP50221], %w[CP50221 ISO-2022-JP]]
+            text = "a\e$B$\"\xff$$\e(Bb".b
+            pairs.map { |s, d|
+              c = Encoding::Converter.new(s, d)
+              src = text.dup; steps = []
+              10.times {
+                dst = +""
+                r = c.primitive_convert(src, dst)
+                steps << [r, dst.unpack1("H*"), src.unpack1("H*")]
+                break if r == :finished
+              }
+              replaced = [nil, "?", "\u3044"].map { |rep|
+                o = { invalid: :replace }
+                o[:replace] = rep if rep
+                (0..text.size).map { |i|
+                  c = Encoding::Converter.new(s, d, **o)
+                  (c.convert(text.byteslice(0, i)) + c.convert(text.byteslice(i..)) + c.finish).unpack1("H*")
+                }
+              }
+              [steps, replaced]
+            }
+            "#,
+    );
+}
+
+/// `#insert_output` writes in the writer's designation, whatever the
+/// reader is in, and the end of the stream closes it once (#2954).
+#[test]
+fn converter_insert_output_designation() {
+    run_test_once(
+        r#"
+            [["ISO-2022-JP", "CP50221"], ["CP50221", "ISO-2022-JP"], ["EUC-JP", "ISO-2022-JP"]].flat_map { |s, d|
+              [{}, { universal_newline: true }, { xml: :text }].flat_map { |o|
+                ["!", "\u3044"].map { |ins|
+                  text = s == "EUC-JP" ? "\xA4\xA2".b : "\e$B$\"".b
+                  c = Encoding::Converter.new(s, d, **o)
+                  dst = +""
+                  c.primitive_convert(text, dst, nil, nil, partial_input: true)
+                  c.insert_output(ins)
+                  tail = s == "EUC-JP" ? "\xA4\xA4".b : "$$".b
+                  [dst, c.convert(tail), c.finish].map { |x| x.unpack1("H*") }
+                }
+              }
+            }
+            "#,
+    );
+}
+
 /// Corners of the decorated conversion: UTF-32 and IBM037 layouts, an
 /// empty replacement, a CR held in front of a byte that is not ASCII,
 /// what a `UTF8-MAC` source was holding when it met a bad byte, the
