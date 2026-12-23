@@ -62,7 +62,7 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         ARRAY_CLASS,
-        builtin("clone", clone, 0).inline(inline_gen2!(array_clone)),
+        builtin_sig("clone", CLONE_SIG).inline(inline_gen2!(array_clone)),
     );
     globals.define_builtin(
         ARRAY_CLASS,
@@ -256,10 +256,11 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(ARRAY_CLASS, builtin_sig("replace", REPLACE_SIG));
     // A method of its own, as in CRuby, and private as every
     // `initialize_copy` is (an alias would carry `replace`'s visibility).
-    globals.define_builtin(
+    let init_copy_fid = globals.define_builtin(
         ARRAY_CLASS,
         builtin_sig("initialize_copy", REPLACE_SIG).private(),
     );
+    globals.store.set_array_initialize_copy(init_copy_fid);
     init_recv_escape(globals);
 }
 
@@ -544,19 +545,46 @@ fn array_empty(
 ///
 /// ### Array#clone
 ///
-/// - clone -> Array
-/// - dup -> Array
+/// - clone(freeze: nil) -> Array
 ///
-/// [https://docs.ruby-lang.org/ja/latest/method/Array/i/clone.html]
+/// `Kernel#clone` with a fast path for the plain call: no `freeze:`, a
+/// receiver without a singleton class, and the copy hooks the builtin
+/// ones. Everything else is `kernel::clone_generic`.
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/Object/i/clone.html]
 #[monoruby_builtin]
-fn clone(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(array_clone_extern(lfp.self_val(), globals))
+fn clone(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[kw(freeze)] freeze: Option<Value>,
+) -> Result<Value> {
+    let self_val = lfp.self_val();
+    let class_id = self_val.class();
+    if freeze.is_none()
+        && !has_singleton_class(&globals.store, class_id)
+        && globals
+            .store
+            .uses_default_copy_hooks(class_id, Globals::class_version())
+    {
+        return Ok(array_clone_extern(self_val, globals));
+    }
+    kernel::clone_generic(vm, globals, self_val, freeze)
+}
+
+/// Is *class_id* a singleton class? `array_clone_extern` copies the
+/// class field as it is, which is wrong for one: the copy must get a
+/// singleton class of its own (`Store::clone_singleton_class`), or a
+/// method defined on the copy would appear on the original.
+fn has_singleton_class(store: &Store, class_id: ClassId) -> bool {
+    store[class_id].get_module().is_singleton().is_some()
 }
 
 fn array_clone(
     state: &mut AbstractState,
     ir: &mut AsmIr,
-    _: &JitContext,
+    ctx: &JitContext,
     store: &Store,
     callid: CallSiteId,
     class_id: Option<CachedClass>,
@@ -568,7 +596,13 @@ fn array_clone(
         return false;
     };
     let callsite = &store[callid];
-    if !callsite.is_simple() {
+    // The cases `array_clone_extern` does not serve, as in `clone`: a
+    // `freeze:` (which makes the call not simple), a receiver with a
+    // singleton class, a copy hook of the program's.
+    if !callsite.is_simple()
+        || has_singleton_class(store, class_id.id())
+        || !ctx.assume_default_copy_hooks(class_id.id())
+    {
         return false;
     }
     let dst = callsite.dst;
@@ -584,24 +618,64 @@ fn array_clone(
     true
 }
 
+/// `clone` of an Array whose class is not a singleton class and has the
+/// builtin copy hooks: the same class, the frozen state, the instance
+/// variables and the finalizers.
 extern "C" fn array_clone_extern(val: Value, globals: &mut Globals) -> Value {
-    let mut cloned = Value::array_with_class(val.as_array_inner().clone(), val.class());
-    if val.is_frozen() {
-        cloned.set_frozen();
-    }
+    let cloned = if has_ivars(val) {
+        val.clone_value()
+    } else {
+        let mut cloned = Value::array_with_class(val.as_array_inner().clone(), val.class());
+        if val.is_frozen() {
+            cloned.set_frozen();
+        }
+        cloned
+    };
     globals.finalizers.copy(val, cloned);
     cloned
 }
 
+/// Does the Array *val* have instance variables? The fast copies build a
+/// new Array from the elements alone.
+fn has_ivars(val: Value) -> bool {
+    val.rvalue().has_var_table()
+}
+
+///
+/// ### Array#dup
+///
+/// - dup -> Array
+///
+/// `Kernel#dup` with a fast path for a class whose copy hooks are the
+/// builtin ones. Any other is `kernel::dup_generic`'s.
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/Object/i/clone.html]
 #[monoruby_builtin]
-fn dup(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(array_dup_extern(lfp.self_val(), globals))
+fn dup(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let self_val = lfp.self_val();
+    let real_class_id = real_class_id(self_val, &globals.store);
+    if !globals
+        .store
+        .uses_default_copy_hooks(real_class_id, Globals::class_version())
+    {
+        return kernel::dup_generic(vm, globals, self_val);
+    }
+    Ok(array_dup(self_val, real_class_id, globals))
+}
+
+/// The real class of an Array, without the walk for the usual one.
+#[inline(always)]
+fn real_class_id(val: Value, store: &Store) -> ClassId {
+    match val.rvalue().class() {
+        ARRAY_CLASS => ARRAY_CLASS,
+        _ => val.real_class(store).id(),
+    }
 }
 
 fn array_dup_inline(
     state: &mut AbstractState,
     ir: &mut AsmIr,
-    _: &JitContext,
+    ctx: &JitContext,
     store: &Store,
     callid: CallSiteId,
     class_id: Option<CachedClass>,
@@ -613,7 +687,11 @@ fn array_dup_inline(
         return false;
     };
     let callsite = &store[callid];
-    if !callsite.is_simple() {
+    // The copy is of the receiver's *real* class: its singleton class, or
+    // the class standing in for one after an `extend`, is not carried
+    // over, and the hooks that would run on the copy are that class's.
+    let real = store[class_id.id()].get_module().get_real_class().id();
+    if !callsite.is_simple() || !ctx.assume_default_copy_hooks(real) {
         return false;
     }
     let dst = callsite.dst;
@@ -624,13 +702,30 @@ fn array_dup_inline(
         r#gen.emit_array_dup(array_dup_extern as *const () as u64)
     });
     ir.fpr_restore(using_fpr);
-    state.def_reg2acc_class(ir, GP::Rax, dst, class_id.id());
+    state.def_reg2acc_class(ir, GP::Rax, dst, real);
     true
 }
 
 extern "C" fn array_dup_extern(val: Value, globals: &mut Globals) -> Value {
-    let real_class_id = val.real_class(&globals.store).id();
-    let copy = Value::array_with_class(val.as_array_inner().clone(), real_class_id);
+    let real_class_id = real_class_id(val, &globals.store);
+    array_dup(val, real_class_id, globals)
+}
+
+/// `dup` of an Array of real class *real_class_id*, whose copy hooks are
+/// the builtin ones: that class, the instance variables and the
+/// finalizers, but not the frozen state.
+#[inline(always)]
+fn array_dup(val: Value, real_class_id: ClassId, globals: &mut Globals) -> Value {
+    let copy = if has_ivars(val) {
+        let mut copy = val.dup();
+        if copy.class() != real_class_id {
+            copy.change_class_fresh(real_class_id);
+            globals.store.relayout_ivars(copy, val.class());
+        }
+        copy
+    } else {
+        Value::array_with_class(val.as_array_inner().clone(), real_class_id)
+    };
     globals.finalizers.copy(val, copy);
     copy
 }

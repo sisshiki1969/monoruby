@@ -1074,19 +1074,25 @@ fn set_callee_frame_arguments(
     {
         let callsite = &globals.store[callid];
         let callee = &globals.store[callee_fid];
-        if !callsite.kw_may_exists()
-            && callee.no_keyword()
-            && !callee.forbid_keyword()
-            && !callee.ruby2_keywords()
-        {
+        if !callsite.kw_may_exists() && !callee.forbid_keyword() && !callee.ruby2_keywords() {
             let src = caller_lfp.register_ptr(callsite.args) as *const Value;
-            if callsite.has_splat() {
+            let lone_block_arg = callee.single_arg_expand() && callsite.pos_num == 1;
+            if !callee.no_keyword() {
+                // A callee with keyword parameters, handed none: they stay
+                // unbound and `**kwrest` is nil, as on the JIT's simple
+                // path (`set_frame_arguments_simple`). `clone` — which
+                // takes `freeze:` and is seldom given it — lands here.
+                if !callsite.has_splat() && !lone_block_arg {
+                    fill_positional_args2(callee_lfp, callee, src, callsite.pos_num)?;
+                    return handle_keyword_simple(callee, callee_lfp);
+                }
+            } else if callsite.has_splat() {
                 // `f(*a)`, `yield(x, *a)`: the same binding once the
                 // splats are spread, unless a value has to be asked.
                 if bind_splat_args(globals, callee_lfp, callee, callsite, src)? {
                     return Ok(());
                 }
-            } else if !callee.single_arg_expand() || callsite.pos_num != 1 {
+            } else if !lone_block_arg {
                 return fill_positional_args2(callee_lfp, callee, src, callsite.pos_num);
             } else if bind_lone_block_arg(globals, callee_lfp, callee, src)? {
                 // One value to a block that auto-splats a lone argument: an

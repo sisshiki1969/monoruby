@@ -6589,7 +6589,24 @@ fn builtin_enumerator(
 /// [https://docs.ruby-lang.org/ja/latest/method/Object/i/clone.html]
 #[monoruby_builtin]
 fn dup(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let self_val = lfp.self_val();
+    dup_object(vm, globals, lfp.self_val())
+}
+
+/// `Kernel#dup` for a class with a faster `dup` of its own for the plain
+/// receiver (`Hash#dup`): the receivers that are not plain are handed
+/// here. Out of line, so that the fast path does not carry this body.
+#[inline(never)]
+pub(super) fn dup_generic(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    self_val: Value,
+) -> Result<Value> {
+    dup_object(vm, globals, self_val)
+}
+
+/// `Kernel#dup` of *self_val* (CRuby's `rb_obj_dup`).
+#[inline(always)]
+fn dup_object(vm: &mut Executor, globals: &mut Globals, self_val: Value) -> Result<Value> {
     if let Some(module) = self_val.is_class_or_module() {
         if module.id() == BASIC_OBJECT_CLASS {
             return Err(MonorubyErr::typeerr("can't copy the root class"));
@@ -6692,7 +6709,32 @@ fn clone_val(
     _: BytecodePtr,
     #[kw(freeze)] freeze_arg: Option<Value>,
 ) -> Result<Value> {
-    let self_val = lfp.self_val();
+    clone_object(vm, globals, lfp.self_val(), freeze_arg)
+}
+
+/// `Kernel#clone` for a class with a faster `clone` of its own for the
+/// plain call (`Array#clone`, `Hash#clone`): the rest is handed here —
+/// a `freeze:`, a receiver with a singleton class. Out of line, so that
+/// the fast path does not carry this body.
+#[inline(never)]
+pub(super) fn clone_generic(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    self_val: Value,
+    freeze_arg: Option<Value>,
+) -> Result<Value> {
+    clone_object(vm, globals, self_val, freeze_arg)
+}
+
+/// `Kernel#clone` of *self_val* (CRuby's `rb_obj_clone2`), *freeze_arg*
+/// being the `freeze:` keyword.
+#[inline(always)]
+fn clone_object(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    self_val: Value,
+    freeze_arg: Option<Value>,
+) -> Result<Value> {
     // `freeze:` keyword (slot 0): `None` = not passed, `Some(v)` = passed
     // (including `Some(nil)`). Only nil / true / false are accepted.
     if let Some(v) = freeze_arg {
