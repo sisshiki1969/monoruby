@@ -23,7 +23,7 @@
 //!   `**kwrest` and the `&blk` of a method call or a `super(..)` that has
 //!   no other keyword, the first two always together;
 //! - the body has no block or lambda literal, no `for`, no `super` without
-//!   arguments and no class or module body.
+//!   arguments and no `class << obj` body.
 //!
 //! The last rule is what keeps the parameters' slots out of sight: with no
 //! closure over the frame, the only way to one of them by name is a
@@ -260,16 +260,9 @@ impl<'pr> Visit<'pr> for Scan {
         }
     }
 
-    // Their headers are evaluated here and their bodies are not; too rare
-    // in a delegator to tell the two apart.
-    fn visit_class_node(&mut self, _: &prism::ClassNode<'pr>) {
-        self.ok = false;
-    }
-
-    fn visit_module_node(&mut self, _: &prism::ModuleNode<'pr>) {
-        self.ok = false;
-    }
-
+    // Its header is evaluated here and its body is not; too rare in a
+    // delegator to tell the two apart. (`class` and `module` cannot be
+    // written in a method body at all.)
     fn visit_singleton_class_node(&mut self, _: &prism::SingletonClassNode<'pr>) {
         self.ok = false;
     }

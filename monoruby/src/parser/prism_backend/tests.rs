@@ -711,6 +711,10 @@ fn delegators_are_recognized() {
         ("def f(*a, **k) = (k = k.dup; g(*a, **k))", None),
         ("def f(*a, **k) = (a += [1]; g(*a, **k))", None),
         ("def f(*a, **k) = (a ||= []; g(*a, **k))", None),
+        ("def f(*a, **k) = (k &&= {}; g(*a, **k))", None),
+        ("def f(*a, **k) = (def a.h = 1; g(*a, **k))", None),
+        ("def f(*, **) = g(*x, **)", None),
+        ("def f(*a, **k) = g(*a, **)", None),
         ("def f(*a, **k) = (x, a = 1, 2; g(*a, **k))", None),
         ("def f(*a, **k) = \"#{a}\" + g(*a, **k)", None),
         ("def f(*a, **k) = [g(*a, **k), [*a]]", None),
@@ -736,6 +740,9 @@ fn delegators_are_recognized() {
         ("def f(*a, **k)\n  for x in [1]\n    g(*a, **k)\n  end\nend", None),
         ("def f(*a, **k) = (super; g(*a, **k))", None),
         ("def f(*a, **k) = (class << self; end; g(*a, **k))", None),
+        ("def f(*a, **k) = (END { 1 }; g(*a, **k))", None),
+        ("def f(*a, **k, &b) = g(*a, **k) { 1 }", None),
+        ("def f(*a, **k, &b) = g(*a, **k, &:x)", None),
         // A scope of its own does not count.
         ("def f(*a, **k) = (def h(a) = a; g(*a, **k))", Some(1)),
     ] {
