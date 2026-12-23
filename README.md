@@ -1,6 +1,6 @@
 # monoruby
 
-[![Rust](https://github.com/sisshiki1969/monoruby/actions/workflows/rust.yml/badge.svg?branch=master)](https://github.com/sisshiki1969/monoruby/actions/workflows/rust.yml)
+[![Rust](https://github.com/sisshiki1969/monoruby/actions/workflows/master-status.yml/badge.svg)](https://github.com/sisshiki1969/monoruby/actions/workflows/rust.yml?query=branch%3Amaster)
 [![codecov](https://codecov.io/gh/sisshiki1969/monoruby/branch/master/graph/badge.svg?token=vAvpafdKER)](https://codecov.io/gh/sisshiki1969/monoruby)
 [![justforfunnoreally.dev badge](https://img.shields.io/badge/justforfunnoreally-dev-9ff)](https://justforfunnoreally.dev)
 
