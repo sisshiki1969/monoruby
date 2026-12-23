@@ -1016,6 +1016,29 @@ pub(crate) extern "C" fn io_buffer_alloc_func(class_id: ClassId, _: &mut Globals
     v
 }
 
+/// CRuby's `io_buffer_experimental`: the first buffer a process makes
+/// says that the class is experimental. Once, and the once is used up
+/// even while the category is off. CRuby says it in the alloc function;
+/// that has no `Executor` here, so the class methods that make a buffer
+/// say it (a buffer made by an instance method is never the first).
+fn experimental(vm: &mut Executor, globals: &mut Globals) -> Result<()> {
+    if std::mem::replace(&mut globals.io_buffer_warned, true)
+        || !globals.warning_category_enabled(crate::globals::WarningCategory::Experimental)
+    {
+        return Ok(());
+    }
+    let class = globals.store[IO_BUFFER_CLASS].get_module().as_val();
+    vm.invoke_method_inner(
+        globals,
+        IdentId::get_id("__experimental"),
+        class,
+        &[],
+        None,
+        None,
+    )?;
+    Ok(())
+}
+
 fn buffer_err(globals: &mut Globals, name: &str, msg: &str) -> MonorubyErr {
     // IO::Buffer's error classes are defined in startup.rb; raise by
     // constant lookup so `rescue IO::Buffer::LockedError` works.
@@ -1073,6 +1096,7 @@ fn initialize(
     arg0: Option<Value>,
     arg1: Option<Value>,
 ) -> Result<Value> {
+    experimental(vm, globals)?;
     let size = match arg0 {
         None => 65536,
         Some(v) => {
@@ -1151,6 +1175,7 @@ fn buffer_for(
         ));
     };
     let size = rs.as_bytes().len();
+    experimental(vm, globals)?;
     match lfp.block() {
         None => {
             // Without a block the buffer snapshots the string's bytes
@@ -1204,6 +1229,7 @@ fn buffer_string(
     let bh = lfp
         .block()
         .ok_or_else(|| MonorubyErr::localjumperr("no block given"))?;
+    experimental(vm, globals)?;
     let mut string = RString::bytes(vec![0u8; len as usize]);
     let inner = IoBufferInner::string_backed(string, len as usize, BUF_EXTERNAL);
     let buf_val = Value::new_io_buffer(inner);
@@ -1932,6 +1958,7 @@ fn buffer_map(
     arg2: Option<Value>,
     arg3: Option<Value>,
 ) -> Result<Value> {
+    experimental(vm, globals)?;
     let fd = if io_v.try_rvalue().is_some_and(|rv| rv.ty() == ObjTy::IO) {
         io_v.as_io_inner().fileno()?
     } else if globals

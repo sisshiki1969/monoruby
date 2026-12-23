@@ -784,3 +784,44 @@ fn io_buffer_128bit_types() {
             "##,
     );
 }
+
+/// #2949: the first buffer of the process says that the class is
+/// experimental, through `Warning.warn` with the category, and no later
+/// one does.
+#[test]
+fn io_buffer_experimental_warning() {
+    run_test_once(
+        r##"
+            log = []
+            Warning.define_singleton_method(:warn) { |m, category: nil| log << [m[/warning: .*/m], category] }
+            Warning[:experimental] = true
+            a = IO::Buffer.for("abc")
+            b = IO::Buffer.new(4)
+            IO::Buffer.string(2) { }
+            [log, a.size, b.size]
+            "##,
+    );
+    // The once is used up while the category is off.
+    run_test_once(
+        r##"
+            log = []
+            Warning.define_singleton_method(:warn) { |m, category: nil| log << [m, category] }
+            Warning[:experimental] = false
+            IO::Buffer.new(1)
+            Warning[:experimental] = true
+            IO::Buffer.new(1)
+            IO::Buffer.for("a")
+            log
+            "##,
+    );
+    // `map` says it before it looks at its argument, `for` after.
+    run_test_once(
+        r##"
+            log = []
+            Warning.define_singleton_method(:warn) { |m, category: nil| log << category }
+            r = [(IO::Buffer.for(1) rescue $!.class), log.dup, (IO::Buffer.map(1) rescue $!.class), log.dup]
+            IO::Buffer.new(1)
+            r << log
+            "##,
+    );
+}

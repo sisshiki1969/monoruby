@@ -710,6 +710,9 @@ pub struct Globals {
     /// callee `FuncId` (low 32 bits) with the `CallSiteId` in the high
     /// bits for the strict form. See `runtime::warn_unused_block`.
     pub(crate) unused_block_warned: std::collections::HashSet<u64>,
+    /// Whether the first `IO::Buffer` has been made (it says that the
+    /// class is experimental; `builtins/io_buffer.rs` `experimental`).
+    pub(crate) io_buffer_warned: bool,
     /// address of invokers.
     pub(crate) invokers: Invokers,
     /// Stack of the *user* block arities for the `Enumerator`s
@@ -1333,6 +1336,7 @@ impl Globals {
             root_fiber_objs: vec![],
             symbol_names: HashMap::default(),
             unused_block_warned: std::collections::HashSet::default(),
+            io_buffer_warned: false,
             // signo runs 1..=32; index by signo directly (slot 0 unused).
             // Every signal starts at the OS default ("SYSTEM_DEFAULT"),
             // except the default-installed set (SIGINT), whose runtime
