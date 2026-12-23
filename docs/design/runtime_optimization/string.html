@@ -35,7 +35,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-77043657.js";
+            window.path_to_searchindex_js = "../../searchindex-fce8a64e.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2dc4913e.js"></script>
@@ -672,12 +672,18 @@ C 拡張の <code>rb_str_modify</code> はレシーバの <code>cr</code> を捨
 <strong>2 回目の追記から</strong>インラインになる。<strong>共有レシーバは out-of-line の
 <code>str_detach_for_append</code> + 再試行</strong>で fallback ではない（「共有は <code>dup</code> ごとの出来事で、
 高速経路を永久に離れる理由ではない」）。<strong>引数</strong>は共有でも overlay 経由で
-正しく読める。両側の inline / heap 選択、容量検査、1 バイトずつのコピーループ
+正しく読める。両側の inline / heap 選択、容量検査、コピー
 （<code>s &lt;&lt; s</code> は重ならない: 元 <code>[0,len)</code>、先 <code>[len,2len)</code>）、生きているスロット
 （inline なら <code>capa</code>、あふれなら <code>heap_len</code>）への長さ書き戻し。
 <strong>cr の畳み込みはレジスタ内で</strong> <code>RStringInner::extend</code> と同じ: <code>sub 1</code> で
 SevenBit→0、Valid→1、Unknown はラップ、Broken→2 とし、<code>ja</code> 1 つで「整形
 でない」を捕まえ、2 つの <code>or</code> で SevenBit か Valid を決める。</p>
+<p><strong>コピーは断片の長さで方法を選ぶ</strong>: 8 バイト未満は 1 バイトずつ、8〜15 は
+中央で重なる 8 バイト転送 2 回、16〜64 は 16 バイトずつ（x86-64 は
+<code>vmovups</code>、aarch64 は <code>ldp</code> / <code>stp</code>）で最後のブロックを直前と重ねて端数を
+埋める。どのアクセスも断片の <code>[0,len)</code> を出ない。
+<code>STRING_SHL_INLINE_COPY_MAX</code>（64）を超えたら <code>memcpy</code> を呼ぶ。以前は長さに
+よらず 1 バイトずつで、100 バイト以上の追記は <code>concat</code> より遅かった。</p>
 <p>fallback は生成コードの中で <code>string_shl(vm, globals, recv, arg)</code> を
 <strong>deopt 無しで</strong>末尾呼び出しし、builtin の完全な意味論を運ぶ。</p>
 <p>レイアウト定数 <code>STRING_CR_OFFSET</code> / <code>STRING_TY_OFFSET</code> /
