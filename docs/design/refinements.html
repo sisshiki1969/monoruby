@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-cadb4f5b.js";
+            window.path_to_searchindex_js = "../searchindex-509d2d83.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -578,12 +578,14 @@ VM and in JIT-compiled code.</p>
 <li><strong>Per-scope precision in the JIT</strong> — since added. <code>BasicOpTable</code> keeps
 the union it always did (“this pair is no longer unconditionally
 sound”, which is what the runtime guards want) but records the reason
-alongside it, so <code>assume_basic_op</code> can ask two questions: a global
+alongside it, so <code>basic_op_assumable</code> can ask two questions: a global
 redefinition binds everywhere and is never inlined, while a refinement
 is checked against the <em>compiling scope’s</em> set
 (<code>Store::basic_op_refined_in_scope</code>). <code>refine</code>-ing an operator no
 longer costs anything outside the scopes that <code>using</code> it — <code>fib(29)</code>
-0.034 → 0.009, back to baseline. The VM’s asm guard is a global word
+0.034 → 0.009, back to baseline. The VM’s asm guard is now one bit per
+operator (<code>Codegen::bop_flags</code>, which replaced
+<code>remove_vm_bop_optimization</code> and its dispatch-table swap), still global
 with no call-site context and stays coarse; correctness there rests on
 the dispatch it falls through to, which is refinement-aware.</li>
 <li><strong>The inline-generator half</strong>, which is still ungated.</li>

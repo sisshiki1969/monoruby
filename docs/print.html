@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-cadb4f5b.js";
+            window.path_to_searchindex_js = "searchindex-509d2d83.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -1612,7 +1612,7 @@ Native machine code
 </ul>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="jit-compiler"><a href="#jit-compiler" class="header">JIT Compiler</a></h1>
-<p>monoruby executes bytecode in the VM until code gets hot, then compiles it to specialized machine code. This page is an overview; the detailed documents are <a href="#stub-code-for-jited-code-generated-by-compiler"><code>doc/jit.md</code></a> (stub code), <a href="#unified-low-level-ir-lir"><code>doc/lir.md</code></a> (the low-level IR), <a href="#inline-asm-function"><code>doc/inline.md</code></a> (inline builtins), <a href="#jit-の不変条件--何を前提に投機し破れたらどう戻るか"><code>doc/jit_invariants.md</code></a> (what compiled code speculates on) and <a href="#invalidating-compiled-code--and-repairing-it-instead"><code>doc/jit_invalidation.md</code></a> (version guards and salvage).</p>
+<p>monoruby executes bytecode in the VM until code gets hot, then compiles it to specialized machine code. This page is an overview; the detailed documents are <a href="#stub-code-for-jited-code-generated-by-compiler"><code>doc/jit.md</code></a> (stub code), <a href="#unified-low-level-ir-lir"><code>doc/lir.md</code></a> (the low-level IR), <a href="#inline-asm-functions"><code>doc/inline.md</code></a> (inline builtins), <a href="#jit-の不変条件--何を前提に投機し破れたらどう戻るか"><code>doc/jit_invariants.md</code></a> (what compiled code speculates on) and <a href="#invalidating-compiled-code--and-repairing-it-instead"><code>doc/jit_invalidation.md</code></a> (version guards and salvage).</p>
 <h2 id="when-compilation-triggers"><a class="header" href="#when-compilation-triggers">When compilation triggers</a></h2>
 <ul>
 <li><strong>Method JIT</strong> — after ≥ 60 calls (<code>count_start_compile()</code>; 20 under the integration-test harness, 5 in unit tests)</li>
@@ -2350,50 +2350,34 @@ was not pursued. The machinery was reverted; this note is what it
 bought.</li>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div>
-<h1 id="inline-asm-function"><a class="header" href="#inline-asm-function">Inline asm function</a></h1>
+<h1 id="inline-asm-functions"><a class="header" href="#inline-asm-functions">Inline asm functions</a></h1>
 <ul>
-<li>To avoid the overhead of method calls in performance-critical code paths, we can inline certain method calls directly into the generated machine code using inline assembly functions.</li>
-<li>This is particularly useful for small, frequently called methods where the overhead of a function call would be significant compared to the method’s execution time.</li>
-<li>In inline asm functions, we have direct access to the JIT context, allowing us to manipulate the abstract state and generate machine code as needed.</li>
-<li>We can do ‘trial inlining’ by attempting to inline a method call and reverting to the original state if inlining is not possible.</li>
+<li>A builtin that is small and called often costs more to call than to run. An <em>inline generator</em> registered with such a builtin emits its body straight into the caller’s compiled code instead.</li>
+<li>A generator works on the JIT’s abstract state: it can read what is known about the operands, fold the call to a constant, or emit code.</li>
+<li>Inlining is a <em>trial</em>: a generator that finds it cannot handle the call site returns <code>false</code>, and everything it did to the state and the IR is rolled back. The site then compiles as an ordinary call.</li>
 </ul>
-<h2 id="output"><a class="header" href="#output">output</a></h2>
-<ul>
-<li>accumulator(r15): result: Value</li>
-</ul>
+<h2 id="registering-a-generator"><a class="header" href="#registering-a-generator">Registering a generator</a></h2>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
-</span>impl&lt;'a&gt; JitContext&lt;'a&gt; {
-    fn inline_asm(
-        &amp;mut self,
-        state: &amp;mut AbstractState,
-        ir: &amp;mut AsmIr,
-        f: impl Fn(
-            &amp;mut AbstractState,
-            &amp;mut AsmIr,
-            &amp;JitContext,
-            &amp;Store,
-            CallSiteId,
-            ClassId,
-            BytecodePtr,
-        ) -&gt; bool,
-        callid: CallSiteId,
-        recv_class: ClassId,
-        pc: BytecodePtr,
-    ) -&gt; bool {
-        let state_save = state.clone();
-        let ir_save = ir.save();
-        if f(state, ir, self, &amp;self.store, callid, recv_class, pc) {
-            true
-        } else {
-            *state = state_save;
-            ir.restore(ir_save);
-            false
-        }
-    }
-}
+</span>globals.define_builtin(
+    ARRAY_CLASS,
+    builtin_sig("&lt;&lt;", SHL_SIG).inline(inline_gen2!(array_shl)),
+);
 <span class="boring">}</span></code></pre>
-<p>the signature of inline asm function is as follows:</p>
+<p>There are three kinds (<code>InlineFuncInfo</code> in <code>executor/inline.rs</code>, the types in <code>globals.rs</code>):</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>type</th><th>for</th><th>fired from</th></tr>
+</thead>
+<tbody>
+<tr><td><code>InlineGen</code></td><td>ordinary methods, and <code>[]</code> / <code>[]=</code></td><td><code>compile_method_call</code>, <code>fire_index_inline</code>, <code>fire_binary_inline</code></td></tr>
+<tr><td><code>InlineGenBinary</code></td><td>numeric binary operators and comparisons</td><td><code>fire_binary_inline</code> (no class-version guard, under the basic-op license), and <code>compile_method_call</code> for explicit sends such as <code>1.+(2)</code></td></tr>
+<tr><td><code>InlineGenUnary</code></td><td>numeric unary operators</td><td><code>fire_unary_inline</code>, and <code>compile_method_call</code></td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="the-signature-of-inlinegen"><a class="header" href="#the-signature-of-inlinegen">The signature of <code>InlineGen</code></a></h2>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>fn(
@@ -2401,29 +2385,47 @@ bought.</li>
     &amp;mut AsmIr,
     &amp;JitContext,
     &amp;Store,
-    &amp;CallSiteInfo,
-    ClassId,
-    BytecodePtr,
+    CallSiteId,
+    Option&lt;CachedClass&gt;,   // the receiver's class
+    Option&lt;CachedClass&gt;,   // the first argument's class
 ) -&gt; bool
 <span class="boring">}</span></code></pre>
-<h2 id="inline-asm-function-example"><a class="header" href="#inline-asm-function-example">inline asm function example</a></h2>
-<ul>
-<li>We must return <code>true</code> if inlining succeeded, otherwise <code>false</code>.</li>
-<li>We must take arguments directly from the caller’s stack using callsite information (<code>CallSiteId</code>).</li>
-<li>An ‘inlinable’ method call should have ‘simple’ call site, which means no keyword arguments, no splat arguments, and no block argument.</li>
-<li>use <code>AsmIr::inline()</code> to embed a machine code directly.</li>
-<li>use <code>AbstractState::def_rax2acc()</code> for moving the result (in <code>rax</code>) to the accumulator.</li>
-</ul>
+<p>By the time a generator runs, the call site has been resolved to its method, under a class-version guard or, for the operators fired directly, under the basic-op license (<code>doc/bop_redefinition.md</code>). A class is <code>None</code> where the site could not prove it (a dispatch arm that covers several classes, the class-set guard). A generator whose code depends on the class must then return <code>false</code>; one that only looks at the receiver’s <code>Value</code> representation can ignore it.</p>
+<p>The rollback is in <code>JitContext::inline_asm</code> (<code>codegen/jitgen/compile/method_call.rs</code>):</p>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
-</span>fn kernel_nil(
+</span>let state_save = state.clone();
+let ir_save = ir.save();
+if f(state, ir, self, &amp;self.store, callid, recv_class, arg_class) {
+    true
+} else {
+    *state = state_save;
+    ir.restore(ir_save);
+    self.clear_cond_flags();
+    false
+}
+<span class="boring">}</span></code></pre>
+<h2 id="writing-a-generator"><a class="header" href="#writing-a-generator">Writing a generator</a></h2>
+<ul>
+<li>Return <code>true</code> if inlining succeeded, otherwise <code>false</code>.</li>
+<li>Take the operands from the caller’s slots through the call site (<code>&amp;store[callid]</code>: <code>recv</code>, <code>args</code>, <code>pos_num</code>, <code>dst</code>).</li>
+<li>Check the shape of the site first. <code>is_simple()</code> means no keyword, splat or block argument.</li>
+<li>Prefer the typed <code>AsmIr</code> methods (<code>guard_frozen</code>, <code>array_len_fixnum</code>, <code>is_nil_to_bool</code>, …): they are lowered once for both architectures (<code>doc/lir.md</code>).</li>
+<li>Where machine code is needed, <code>AsmIr::inline()</code> takes a closure <code>|gen, store, labels, base| { .. }</code> that emits it. Call a <code>Codegen::emit_*</code> method there, defined for each architecture under <code>codegen/arch/&lt;arch&gt;/compile/</code>. <code>inline_keeping_ivar_base()</code> is the form for code that does not disturb the cached <code>self</code> ivar table.</li>
+<li>Around a call into Rust, save the live FP registers (<code>state.get_using_fpr(..)</code>, <code>ir.fpr_save</code> / <code>ir.fpr_restore</code>).</li>
+<li>Store the result with <code>AbstractState::def_reg2acc(ir, GP, dst)</code> (<code>def_rax2acc</code> for <code>rax</code>), or <code>def_C</code> when it is a constant. JIT code has no accumulator register; the names are historical. <code>dst</code> is <code>None</code> when the result is unused.</li>
+</ul>
+<h2 id="example-nil"><a class="header" href="#example-nil">Example: <code>nil?</code></a></h2>
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>pub(super) fn kernel_nil(
     state: &amp;mut AbstractState,
     ir: &amp;mut AsmIr,
-    _: &amp;JitContext,
+    ctx: &amp;JitContext,
     store: &amp;Store,
     callid: CallSiteId,
-    _: ClassId,
-    _: BytecodePtr,
+    _: Option&lt;CachedClass&gt;,
+    _: Option&lt;CachedClass&gt;,
 ) -&gt; bool {
     let callsite = &amp;store[callid];
     if !callsite.is_simple() {
@@ -2432,32 +2434,31 @@ bought.</li>
     let CallSiteInfo { recv, dst, .. } = *callsite;
     if state.is_nil(recv) {
         if let Some(dst) = dst {
-            state.def_C(dst, Value::bool(true));
+            state.def_C(dst, Immediate::bool(true));
         }
     } else if state.is_not_nil(recv) {
         if let Some(dst) = dst {
-            state.def_C(dst, Value::bool(false));
+            state.def_C(dst, Immediate::bool(false));
         }
+    } else if let Some(dst) = ctx.wants_cond_flags(dst) {
+        state.flush_gp(ir);
+        state.load(ir, recv, GP::Rdi);
+        ir.cmp_imm_flags(GP::Rdi, crate::value::NIL_VALUE as i32);
+        state.def_C(dst, Immediate::nil());
+        ctx.set_cond_flags(dst, jitgen::CondFlags::Int(crate::ast::CmpKind::Eq));
     } else {
         state.load(ir, recv, GP::Rdi);
-        ir.inline(|r#gen, _, _| {
-            monoasm! { &amp;mut r#gen.jit,
-                movq rax, (FALSE_VALUE);
-                movq rsi, (TRUE_VALUE);
-                cmpq rdi, (NIL_VALUE);
-                cmoveqq rax, rsi;
-            }
-        });
+        ir.is_nil_to_bool(GP::Rax, GP::Rdi);
         state.def_rax2acc(ir, dst);
     }
     true
 }
 <span class="boring">}</span></code></pre>
 <ul>
-<li>Here, we check if the call site is simple. If not, we return <code>false</code> to indicate inlining failed.</li>
-<li>We then check the abstract state of the receiver. If we can determine it’s definitely <code>nil</code> or definitely not <code>nil</code>, we set the destination accordingly.</li>
-<li>If we cannot determine the state of the receiver, we generate machine code to perform the check at runtime.</li>
-<li>Finally, we move the result from <code>rax</code> to the accumulator and return <code>true</code> to indicate successful inlining.</li>
+<li>If the site is not simple, return <code>false</code>: an ordinary call is compiled.</li>
+<li>If the state already knows whether the receiver is <code>nil</code>, the answer is a constant and no code is emitted.</li>
+<li>If only the following conditional branch reads the answer (<code>if x.nil?</code>), leave it in the condition flags.</li>
+<li>Otherwise compare at run time and define <code>dst</code> from <code>rax</code>.</li>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="argument-forwarding-def-fa--g-end-の最適化"><a class="header" href="#argument-forwarding-def-fa--g-end-の最適化">Argument Forwarding (<code>def f(a, ...) g(...) end</code>) の最適化</a></h1>
@@ -2812,8 +2813,9 @@ cfp チェーンの走査で必要な範囲を尽くせる。</p>
 forwarding callsite に対しても、</p>
 <ul>
 <li><strong>trivial method fold</strong>（<code>ISeqHint::ConstReturn</code> / <code>SelfReturn</code>）— 呼び出し
-自体が消える。call を消すこと自体が転送の consume なので、<code>ir.set_deferred_rest()</code>
-を立てて caller 側スキップを維持する（さもないと誰も見ない Array を作る）。</li>
+自体が消える。転送された rest は省略されたオブジェクト
+（<code>VirtualSrc::CallerSlots</code>）のままなので、読む相手の call が消えれば
+Array は一度も作られない。</li>
 </ul>
 <p>が効く。<code>recv.new(args)</code> は bytecodegen が付ける <code>initialize</code> twin call
 site（<code>CallSiteInfo::class_new_init</code>）経由で、frameless callee として本体を
@@ -3188,12 +3190,12 @@ BOP eviction, block/method inlining and the GP pool are all symmetric.</p>
 <tr><th>#</th><th>不変条件</th><th>破るイベント</th><th>検知</th><th>復帰</th></tr>
 </thead>
 <tbody>
-<tr><td>I1</td><td>呼び出し先の解決（<code>(recv_class, name, refinements) → FuncId</code>）</td><td><code>def</code> / <code>define_method</code> / <code>attr_*</code> / <code>alias</code> / <code>undef</code> / 可視性変更 / <code>include</code> / <code>prepend</code> / <code>refine</code> / <code>using</code></td><td>クラスバージョンワードの比較</td><td>salvage → 成功なら継続、失敗なら再コンパイル</td></tr>
+<tr><td>I1</td><td>呼び出し先の解決（<code>(recv_class, name, refinements) → FuncId</code>）</td><td><code>def</code> / <code>define_method</code> / <code>attr_*</code> / <code>alias</code> / <code>undef</code> / 可視性変更 / <code>include</code> / <code>prepend</code> / <code>refine</code> / <code>using</code></td><td>クラスバージョンの比較（名前の分かる変更は、その名前を解決した単位だけを失敗させる）</td><td>salvage → 成功なら継続、失敗なら再コンパイル</td></tr>
 <tr><td>I2</td><td>畳み込んだ定数の値</td><td>定数代入・<code>remove_const</code>・<code>include</code>/<code>prepend</code></td><td>定数バージョンワードの比較</td><td>2 段 salvage（名前エポック → 値比較）</td></tr>
 <tr><td>I3</td><td>基本演算が組み込みのまま</td><td><code>Integer#+</code> 等の再定義</td><td><code>CheckBOP</code>（バージョン即値比較）＋ 依存 iseq のエビクション</td><td>コード破棄 + 実行中フレームの chain 変換</td></tr>
 <tr><td>I4</td><td>レシーバ／スロットの型・クラス</td><td>別クラスの値が流れてくる、Fixnum のオーバーフロー、<code>freeze</code></td><td>クラスガード／型ガード／<code>jo</code></td><td>deopt</td></tr>
 <tr><td>I5</td><td>フレームが未キャプチャ</td><td>ブロック・<code>Proc.new</code>・<code>binding</code>・<code>eval</code> によるヒープ昇格</td><td><code>GuardCapture</code>（meta のビット検査）</td><td>deopt</td></tr>
-<tr><td>I6</td><td><code>eval</code> 族がフレームを覗かない</td><td><code>eval</code> / <code>instance_eval</code> / <code>binding</code> の呼び出し</td><td><strong>コンパイル時に拒否</strong>（<code>Effect::EVAL</code>/<code>BINDING</code>）</td><td>そもそも投機しない</td></tr>
+<tr><td>I6</td><td><code>eval</code> 族がフレームを覗かない</td><td><code>eval</code> / <code>instance_eval</code> / <code>binding</code> の呼び出し</td><td>コンパイル時に分かる（<code>Effect::EVAL</code>/<code>BINDING</code>）</td><td>呼び出しの前にアンボックスを解き、直後に I5 のガードを置く</td></tr>
 <tr><td>I7</td><td>呼び出し・行イベントのフックが存在しない</td><td><code>:call</code> / <code>:return</code> / <code>:b_call</code> / <code>:b_return</code> / <code>:c_call</code> / <code>:c_return</code> / <code>:line</code> を求める <code>TracePoint#enable</code>（<code>set_trace_func</code> を含む）</td><td><code>enable</code> / <code>disable</code> が trace mode を切り替える（<code>Store::trace_level</code>）</td><td>全コード破棄 + 実行中フレームの chain 変換、trace mode の間はコンパイルしない</td></tr>
 <tr><td>I8</td><td>呼び出しが単相</td><td>2 つ目のレシーバクラスの到来</td><td>クラスガードのミス</td><td>一度だけ再コンパイル（多相形へ）／以後は素の deopt</td></tr>
 <tr><td>I9</td><td>遅延した実体（float・転送 rest/kwrest・定数）はフレームに無い</td><td>あらゆる側方退出・セーフポイント</td><td>— （破れではなく<strong>義務</strong>）</td><td>write-back で実体化してから戻る</td></tr>
@@ -3202,33 +3204,43 @@ BOP eviction, block/method inlining and the GP pool are all symmetric.</p>
 </table>
 </div>
 <p>I1〜I3 が「グローバルな再定義」、I4〜I5 が「そのフレーム固有の投機」、
-I6〜I7・I10 が「そもそも投機しない／前提を置いている」もの、I9 は復帰の
+I6 はその投機をコンパイル時に畳むもの、I7・I10 が「前提を置いている」もの、I9 は復帰の
 <strong>手続き</strong>そのものである。</p>
 <hr>
 <h2 id="3-個別の不変条件"><a class="header" href="#3-個別の不変条件">3. 個別の不変条件</a></h2>
 <h3 id="31-i1-メソッド解決クラスバージョン"><a class="header" href="#31-i1-メソッド解決クラスバージョン">3.1 I1: メソッド解決（クラスバージョン）</a></h3>
 <p>コンパイル時に <code>(recv_class, name, refinements) → FuncId</code> を解決してコードへ
-焼き込む。この答えを変えうる全イベントが <code>Globals::class_version_inc()</code> で
-グローバルなクラスバージョンを進める（<code>def</code>、<code>define_method</code>、<code>attr_*</code>、
-<code>alias_method</code>、<code>remove_method</code>、<code>undef_method</code>、可視性変更、<code>include</code> /
-<code>prepend</code>、<code>refine</code> / <code>using</code>）。</p>
+焼き込む。この答えを変えうるイベントは 2 種類ある。</p>
+<ul>
+<li><strong>名前の分かる変更</strong>（<code>def</code>、<code>define_method</code>、<code>attr_*</code>、<code>alias_method</code>、
+<code>remove_method</code>、<code>undef_method</code>、可視性変更）は
+<code>Store::method_table_changed(name)</code> を通り、メソッド名の索引（<code>JitDeps</code>、
+<code>globals/store/jit_deps.rs</code>）から<strong>その名前を解決した単位だけ</strong>を失敗させる。
+JIT 用のバージョン <code>jit_class_version</code> は動かない。</li>
+<li><strong>名前で絞れない変更</strong>（<code>include</code> / <code>prepend</code>、<code>refine</code> / <code>using</code>）は
+<code>Globals::class_version_inc()</code> で <code>jit_class_version</code> を進め、全単位の
+ガードを失敗させる。</li>
+</ul>
 <p><strong>検知</strong>: コンパイル単位（ルート本体 + そこへインライン展開された全
 specialize 済み callee）につき<strong>ひとつ</strong>のバージョンワードを持ち、単位内の
-全ガードがグローバルカウンタとそのワードを比較する。ワードは<strong>即値ではなく
-メモリ</strong>でなければならない（即値にすると salvage が無言で効かなくなる。
-aarch64 で実際に起きた）。</p>
-<p><strong>復帰</strong>: カウンタはグローバルなので、無関係な <code>def</code> ひとつでも動く。そこで
+全ガードが <code>jit_class_version</code> とその値を比較する。aarch64 はワードを読み、
+x86-64 は同じ値を各ガードの imm32 に置いて、salvage がワードと一緒に
+書き換える（<code>version_imm_sites</code>）。書き換え先として<strong>登録されていない即値</strong>に
+すると salvage が無言で効かなくなる（aarch64 で実際に起きた）。</p>
+<p><strong>復帰</strong>: ガードが外れても、答えが変わったとは限らない（同名のメソッドが
+無関係なクラスに定義された、無関係な <code>include</code> があった、など）。そこで
 ミスは即再コンパイルではなく <strong>salvage</strong>（修復）を試みる。単位は自分が
 解決したメソッドを <code>inline_cache_map</code> に記録しており、全件を現在の
 バージョンで再解決して答えが変わっていなければワードに現在値を書き込んで
 コードを生かす。ruby/spec <code>core</code> で ~107,000 回の再コンパイルが ~320 回に
 なった。詳細は <a href="#invalidating-compiled-code--and-repairing-it-instead"><code>jit_invalidation.md</code></a> §1〜§3。</p>
-<p><strong>復帰の粒度</strong>: x86-64 のメソッド単位クラスガードだけは salvage 成功時に
-その場で実行を再開する（<code>jit_recompile_method_with_recovery</code> が 1 を返し、
-スタブの <code>jnz recover</code> が戻る）。それ以外は salvage が成功しても当該呼び出しは
+<p><strong>復帰の粒度</strong>: メソッド単位のクラスガードは、両アーキとも salvage 成功時に
+その場で実行を再開する（<code>jit_recompile_method_with_recovery</code>）。それ以外は salvage が成功しても当該呼び出しは
 一度 deopt し、次回から修復済みコードが走る。</p>
 <h3 id="32-i2-定数の畳み込み定数バージョン"><a class="header" href="#32-i2-定数の畳み込み定数バージョン">3.2 I2: 定数の畳み込み（定数バージョン）</a></h3>
 <p>定数を畳み込んだ単位は、クラスバージョンとは別に定数バージョンワードを持つ。
+定数の代入・削除は、その名前を畳み込んだ単位のワードだけを 0 にして失敗させ、
+全単位を失敗させるのは <code>include</code> / <code>prepend</code> だけである。
 ミス時の salvage は 2 段:</p>
 <ol>
 <li><strong>名前エポック</strong> — 各イベントは触った名前のエポックを進める。畳み込んだ
@@ -3334,10 +3346,15 @@ deopt する（<code>runtime::block_param_recv_ready</code>）ので、コンパ
 <h3 id="36-i6-eval-族"><a class="header" href="#36-i6-eval-族">3.6 I6: <code>eval</code> 族</a></h3>
 <p><code>eval</code> / <code>instance_eval</code> / <code>class_eval</code> / <code>module_eval</code> / <code>Binding#eval</code> は
 <code>Effect::EVAL</code>、<code>Kernel#binding</code> は <code>Effect::CAPTURE | Effect::BINDING</code> を
-持つ。<code>possibly_capture_without_block()</code> が真の callee を呼ぶサイトは
-<strong>specialize を拒否</strong>する（<code>CompileError</code> → その呼び出しは通常ディスパッチ）。
-これらはブロックを介さずに任意のフレームを覗ける＝ローカル変数の配置に
-関するあらゆる投機を無効化しうるので、ガードではなく投機の放棄で対処する。</p>
+持つ（<code>possibly_capture_without_block()</code>）。これらはブロックを介さずに
+呼び出し元のフレームを覗ける＝ローカル変数の配置に関する投機を無効化しうる。
+そこで、これらを呼ぶサイトはリテラルブロックを渡す呼び出しと同じ扱いにする:
+呼び出しの前に、アンボックスしたローカルとコンパイル時定数を自フレームと
+レキシカルな祖先のスロットへ戻し、<code>no_capture_guard</code> を落とし、呼び出しの
+直後にキャプチャガード（§3.5）を置く。フレームが昇格していれば、メソッドの
+残りはインタプリタがヒープコピーに対して実行する。呼び出しを含むメソッドの
+コンパイル自体は続く。PIC やインライン化した基本演算のアームなど、この扱いを
+持たない経路は、こうした callee を対象から外す。</p>
 <p>加えて eval/binding は<strong>遅延実体化の強制解決</strong>も引き起こす:
 文字列 <code>eval</code>（<code>globals.rs</code>）と <code>Kernel#binding</code>（<code>builtins/kernel.rs</code>）は
 <code>materialize_lazy_forwarding</code> を呼び、cfp チェーン上の
@@ -3412,7 +3429,7 @@ ruby/spec が ~15,000 本 / ~300MB を吐いてタイムアウトした
 <h3 id="310-i10-gc-がオブジェクトを動かさないこと"><a class="header" href="#310-i10-gc-がオブジェクトを動かさないこと">3.10 I10: GC がオブジェクトを動かさないこと</a></h3>
 <p>JIT コードは畳み込んだ <code>Value</code>（定数、シンボル、<code>ISeqHint::ConstReturn</code> の
 戻り値）を<strong>即値としてコードに埋め込む</strong>。現在の GC は非移動
-（<a href="#monoruby-の-gc--機構と実装"><code>gc.md</code></a>：非移動・単一スレッド・stop-the-world の世代別
+（<a href="#monoruby-の-gc--機構と実装"><code>gc.md</code></a>：非移動・stop-the-world の世代別
 mark &amp; sweep）なので、これは安全である。埋め込んだ <code>Value</code> が回収されない
 ことは、salvage レコードを GC ルートとして走査することで保証している。</p>
 <p>移動 GC（コンパクション）を導入する場合、この暗黙の前提が破れる。焼き込んだ
@@ -3422,7 +3439,7 @@ mark &amp; sweep）なので、これは安全である。埋め込んだ <code>
 <h2 id="4-復帰の機構"><a class="header" href="#4-復帰の機構">4. 復帰の機構</a></h2>
 <p>破れの検知はここまでで、以降は<strong>どう戻るか</strong>である。復帰は 4 つの部品から
 なる。</p>
-<h3 id="41-側方退出side-exitの-4-形態"><a class="header" href="#41-側方退出side-exitの-4-形態">4.1 側方退出（side exit）の 4 形態</a></h3>
+<h3 id="41-側方退出side-exitの形態"><a class="header" href="#41-側方退出side-exitの形態">4.1 側方退出（side exit）の形態</a></h3>
 <p><code>SideExit</code>（<code>jitgen/asmir.rs</code>）:</p>
 <div class="table-wrapper">
 <table>
@@ -3430,13 +3447,16 @@ mark &amp; sweep）なので、これは安全である。埋め込んだ <code>
 <tr><th>形態</th><th>使われ方</th></tr>
 </thead>
 <tbody>
-<tr><td><code>Deoptimize(pc, wb, chain)</code></td><td>素の deopt。インタプリタで <code>pc</code> から再開</td></tr>
-<tr><td><code>RecompileDeoptimize(pc, wb, reason, target, chain)</code></td><td>deopt に加え、カウンタが尽きたら <code>target</code> を再コンパイル（§3.8）</td></tr>
+<tr><td><code>Deoptimize(pc, wb, chain, materialize)</code></td><td>素の deopt。インタプリタで <code>pc</code> から再開</td></tr>
+<tr><td><code>RecompileDeoptimize(pc, wb, reason, target, chain, materialize)</code></td><td>deopt に加え、カウンタが尽きたら <code>target</code> を再コンパイル（§3.8）</td></tr>
 <tr><td><code>Error(pc, wb, chain)</code></td><td>例外送出。write-back 後に <code>entry_raise</code> へ</td></tr>
 <tr><td><code>Evict(..)</code></td><td>歴史的な即時エビクション用。現在どこからも<strong>入らない</strong>が、<code>AsmEvict</code> が chain 変換のための返りアドレス登録キーなのでスロットは残る</td></tr>
+<tr><td><code>Branch(label)</code></td><td>退出ではない。クラス別 dispatch のアームの中で、ガードの失敗先を同じ本体の残余アームに向ける（<code>AsmIr::redirect_deopts</code>）</td></tr>
 </tbody>
 </table>
 </div>
+<p><code>materialize</code> はフレームなしで展開した callee の中の退出でだけ意味を持つ。真なら
+callee のフレームを作ってその途中から再開し、偽なら呼び出し全体をやり直す。</p>
 <p>退出ハンドラはホットパスの外に置かれる（x86-64 はコールドページ page 1、
 aarch64 は本体の後ろへ島として outline する）ので、ホットパスが払うのは
 分岐命令 1 つだけである。</p>
@@ -3451,7 +3471,7 @@ aarch64 は本体の後ろへ島として outline する）ので、ホットパ
 <tr><td><code>fpr</code></td><td>XMM/D レジスタにアンボックスで載っている float（<code>f64_to_val</code> でボックス化）</td></tr>
 <tr><td><code>literal</code></td><td>コンパイル時定数として持っていたスロット</td></tr>
 <tr><td><code>void</code></td><td>未定義スロット（<code>nil</code> で埋める）</td></tr>
-<tr><td><code>gp</code></td><td>GP プール（x86-64 の <code>r8</code>–<code>r11</code>）に載っているスロット</td></tr>
+<tr><td><code>gp</code></td><td>汎用レジスタのプールに載っているスロット。<code>GP_ALLOC_POOL</code> は現在両アーキとも空なので、基本ブロックをまたぐ割り当ては起きない</td></tr>
 <tr><td><code>forward_kwrest</code></td><td>K1: 未実体化の <code>**kwrest</code> Hash（<code>correct_rest_kw</code>）</td></tr>
 <tr><td><code>virtual_obj</code></td><td>エスケープ解析が省略した未確保オブジェクト（<code>doc/escape_analysis.md</code>）: 自フレームの要素スロットからの <code>create_array</code>、呼び出し元のスロット窓からの <code>create_array</code>（<code>VirtualSrc::CallerSlots</code>、未実体化の <code>...</code> rest Array を含む）、またはリテラル雛形の <code>value_deep_copy</code></td></tr>
 </tbody>
@@ -3503,8 +3523,9 @@ VM と JIT で共通なので、フレームの作り直しは不要である。
 <li><strong>ループ単位</strong>の bail はその地点をインタプリタのままにするだけ。</li>
 </ul>
 <p>これは不変条件の破れではなく「投機を始めない」判断だが、同じ表に載せておく
-価値がある。<code>eval</code> を呼ぶ callee（§3.6）や <code>&amp;block</code> 転送メソッド（§3.5）が
-ここに来る。</p>
+価値がある。<code>eval</code> を呼ぶメソッド（§3.6）や <code>&amp;block</code> を Proc にする callee の
+呼び出し（§3.5）は、以前はここに来ていたが、今は単位を捨てずに通常の呼び出しと
+してコンパイルする。</p>
 <hr>
 <h2 id="5-実行中フレームがある場合の一般則"><a class="header" href="#5-実行中フレームがある場合の一般則">5. 実行中フレームがある場合の一般則</a></h2>
 <p>コードを捨てる・差し替える操作は、<strong>そのコードを今実行しているフレーム</strong>が
@@ -3537,7 +3558,8 @@ VM と JIT で共通なので、フレームの作り直しは不要である。
 再コンパイルを呼ぶ。既存のマップに<strong>形の違う不変条件を相乗りさせない</strong>。</li>
 <li><strong>遅延した実体があるなら <code>WriteBack</code> に載せたか。</strong> 側方退出だけでなく
 GC セーフポイントとフレームキャプチャも、その実体を要求する。</li>
-<li><strong>バージョン比較の相手はワードか。</strong> 即値にすると salvage が無言で死ぬ。</li>
+<li><strong>バージョン比較の相手は salvage が書き換えるか。</strong> 登録していない即値にすると
+salvage が無言で死ぬ（x86-64 は <code>check_version</code> だけが比較を出す）。</li>
 <li><strong>ガードのミス先ラベルを <code>cfg</code> ブロックの中でバインドしていないか。</strong>
 未バインドの分岐は no-op になり、投機が全件通ってしまう。</li>
 <li><strong>両アーキで lowering したか。</strong> x86-64 と aarch64 は全 <code>AsmInst</code> を
@@ -3568,55 +3590,81 @@ GC セーフポイントとフレームキャプチャも、その実体を要�
 <strong>無効化</strong>（外部イベントがコードを捨てる）、<strong>放棄／前提の成立</strong>
 （投機しない、または入口で条件を真にする）。</li>
 <li>グローバルなバージョンカウンタの破れは、まず<strong>修復</strong>を試みる。
-カウンタが粗い（グローバル）以上、ミス＝変更ではないからである。</li>
+名前で絞っても、ミス＝変更ではないからである。</li>
 <li>復帰は「write-back → pc 復元 → チェーン変換 → VM フェッチ」の 4 段で、
 どの退出形態も同じ道を通る。</li>
 <li>実行中フレームを持つ無効化（BOP、側方退出）は、<strong>コードではなくフレーム</strong>を
 書き換えることで解決する。返りアドレスの差し替えが chain deopt の核心。</li>
-<li>呼び出し・行イベントのフックの不在は暗黙の不変条件であり、実装するなら
-BOP と同型のグローバル無効化として設計するのが自然。</li>
+<li>呼び出し・行イベントのフックの不在も不変条件であり、BOP と同型の、ただし
+全コードを対象とする無効化で守る（§3.9）。</li>
 <li>非移動 GC も暗黙の不変条件である。</li>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="invalidating-compiled-code--and-repairing-it-instead"><a class="header" href="#invalidating-compiled-code--and-repairing-it-instead">Invalidating compiled code — and repairing it instead</a></h1>
 <p>Compiled code bakes in answers that Ruby is allowed to change later: which
 <code>FuncId</code> a call site dispatches to, what value a folded constant has, which
-operator is still the builtin. monoruby guards those answers with two
-global version counters, and a guard failure used to mean one thing —
-throw the body away and compile it again.</p>
-<p>That was far too blunt. The counters are <em>global</em>: any <code>def</code> anywhere moves
-the class version, any <code>X = 1</code> anywhere moves the constant version. A
-program that keeps defining things (a spec suite, a Rails boot) moved them
-constantly, so hot bodies were recompiled over and over even though
-nothing they had cached had actually changed.</p>
-<p><strong>Salvage</strong> is the answer: on a guard failure, re-validate what the body
+operator is still the builtin. monoruby guards the first two with version
+words, compared against a snapshot each compilation unit carries.</p>
+<p>A guard failure once meant one thing — throw the body away and compile it
+again — and the words were <em>global</em>: any <code>def</code> anywhere failed every
+class-version guard, any <code>X = 1</code> every constant one. A program that keeps
+defining things (a spec suite, a Rails boot) recompiled its hot bodies over
+and over even though nothing they had cached had changed. Two mechanisms
+replaced that:</p>
+<ul>
+<li><strong>Invalidation by name</strong> (§1). Defining a method or a constant fails the
+guards of the units that resolved <em>that name</em>, and of no others. Only a
+change no name bounds (<code>include</code> / <code>prepend</code>, <code>refine</code> / <code>using</code>) still
+moves the word every unit compares against.</li>
+<li><strong>Salvage</strong> (§3, §4). On a guard failure, re-validate what the body
 assumed. If every assumption still holds, stamp the current version into
 the body and keep the code. Only a genuine change recompiles. On a
-ruby/spec <code>core</code> run this turns ~107,000 recompiles into ~320.</p>
-<p>This document covers what moves the counters, how a unit records what it
-assumed, and how each guard failure is repaired. For the stub and
+ruby/spec <code>core</code> run this turned ~107,000 recompiles into ~320.</li>
+</ul>
+<p>This document covers what moves the version words, how a unit records what
+it assumed, and how each guard failure is repaired. For the stub and
 class-guard-chain shapes the guards live in, see <a href="#stub-code-for-jited-code-generated-by-compiler"><code>jit.md</code></a>; for
 basic-operator redefinition — the one invalidation that is <em>not</em> repaired
 this way — see <a href="#基本演算の再定義bop-redefinition"><code>bop_redefinition.md</code></a>.</p>
 <hr>
-<h2 id="1-the-two-counters-and-what-moves-them"><a class="header" href="#1-the-two-counters-and-what-moves-them">1. The two counters, and what moves them</a></h2>
-<p>Both live in <code>Codegen</code> (<code>codegen.rs</code>) and are read by compiled code as a
-plain memory word.</p>
-<p><strong>Class version</strong> — <code>Globals::class_version_inc()</code>:</p>
+<h2 id="1-the-version-words-and-what-moves-them"><a class="header" href="#1-the-version-words-and-what-moves-them">1. The version words, and what moves them</a></h2>
+<p>There are two pairs, one for methods and one for constants. In each, one
+word is the VM’s (its inline caches record and compare it) and the other is
+the JIT’s (compiled units’ guards compare it against their snapshot). All
+four live in <code>Codegen</code> / <code>JitModule</code> (<code>codegen.rs</code>) as plain memory words.</p>
+<p><strong>Class version</strong> — <code>class_version</code> (VM) and <code>jit_class_version</code> (JIT):</p>
 <div class="table-wrapper">
 <table>
 <thead>
-<tr><th>Site</th><th>Trigger</th></tr>
+<tr><th>Site</th><th>Trigger</th><th>What it invalidates in compiled code</th></tr>
 </thead>
 <tbody>
-<tr><td><code>Store::insert_method</code> (<code>globals/store/class.rs</code>)</td><td><code>def</code>, <code>define_method</code>, <code>attr_*</code>, <code>alias_method</code></td></tr>
-<tr><td><code>Store::remove_method</code></td><td><code>remove_method</code>, <code>undef_method</code></td></tr>
-<tr><td>visibility update (same file)</td><td><code>public</code> / <code>private</code> / <code>protected</code> on an existing entry</td></tr>
-<tr><td><code>include_or_prepend_module</code> (<code>value/rvalue/module.rs</code>)</td><td><code>include</code>, <code>prepend</code></td></tr>
-<tr><td>refinement import (<code>builtins/module.rs</code>), <code>using</code> (<code>executor.rs</code>)</td><td><code>refine</code>, <code>using</code> — see <a href="#refinements--the-design-and-why-it-is-shaped-this-way"><code>refinements.md</code></a> §6.1</td></tr>
+<tr><td><code>Store::insert_method</code> (<code>globals/store/class.rs</code>)</td><td><code>def</code>, <code>define_method</code>, <code>attr_*</code>, <code>alias_method</code></td><td>units that resolved that name</td></tr>
+<tr><td><code>Store::remove_method</code></td><td><code>remove_method</code>, <code>undef_method</code></td><td>units that resolved that name</td></tr>
+<tr><td>visibility update (same file)</td><td><code>public</code> / <code>private</code> / <code>protected</code> on an existing entry</td><td>units that resolved that name</td></tr>
+<tr><td><code>include_or_prepend_module</code> (<code>value/rvalue/module.rs</code>), <code>propagate_include_to_includers</code> (<code>globals/store/class.rs</code>)</td><td><code>include</code>, <code>prepend</code></td><td>everything</td></tr>
+<tr><td><code>import_methods</code> (<code>builtins/module.rs</code>), <code>Executor::activate_refinements</code> (<code>executor/definition.rs</code>)</td><td>refinement import, <code>using</code> — see <a href="#refinements--the-design-and-why-it-is-shaped-this-way"><code>refinements.md</code></a> §6.1</td><td>everything</td></tr>
 </tbody>
 </table>
 </div>
+<p>The first three go through <code>Store::method_table_changed(name)</code>
+(<code>globals/store/jit_deps.rs</code>). It moves the VM’s word, so every VM inline
+cache is re-resolved on its next use, and leaves the JIT’s word alone.
+Instead it looks <em>name</em> up in the <strong>method-name index</strong>, <code>JitDeps</code>: each
+unit’s salvage record (§3) already lists the names the unit resolved, and
+the index is that list turned around, from a name to the units. Those units
+are <strong>poisoned</strong>: their snapshot word and guard immediates (§2) are set to
+<code>VERSION_IMM_SENTINEL</code>, a value <code>jit_class_version</code> never holds, so their
+next guard fails and goes through salvage. No other unit notices. A unit
+containing a <code>super</code> site with no fixed method name is filed under every
+name (<code>jit_wildcard_units</code>).</p>
+<p>The last two rows call <code>Globals::class_version_inc()</code>, which moves both
+words, because no method name bounds what they can change. (So do the
+native halves of <code>json</code> and <code>coverage</code>, once, when they are loaded.)</p>
+<p>The same index files units by class for the singleton-class assumption
+(<code>jit_singleton_deps</code>): the first singleton class given to an instance
+poisons just the units that relied on there being none
+(<a href="#class-proofs-and-singleton-classes"><code>singleton_class_facts.md</code></a>).</p>
 <p><strong>Constant version</strong> — two words, both moved only by
 <code>Globals::const_version_inc()</code>, plus per-name invalidation:</p>
 <ul>
@@ -3683,19 +3731,21 @@ word and — when the body folded at least one constant — <strong>one</strong>
 const-version word for the whole unit:</p>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
-</span>let class_version_label = self.jit.const_i32(class_version as _);
+</span>let class_version_label = self.jit.const_i32(jit_class_version as _);
 let const_version_label = (!const_folds.is_empty())
     .then(|| self.jit.const_i64(jit_const_version as _));
 <span class="boring">}</span></code></pre>
-<p>Every guard in the unit, children included, compares the global counter
-against that one word. Compilation is atomic at one version, so one word
+<p>Every guard in the unit, children included, compares the JIT’s version word
+against that one snapshot. The class snapshot comes from
+<code>jit_class_version</code>, not from the VM’s word. Compilation is atomic at one version, so one word
 is enough — and one store re-validates the entire unit. <code>set_class_version</code>
 / <code>set_const_version</code> (<code>codegen.rs</code>) are that store.</p>
 <blockquote>
 <p><strong>The snapshot’s representation differs per arch.</strong> aarch64 reads the
 word (<code>a64_guard_class_version</code> takes the unit’s label). x86-64 bakes
-the snapshot into each guard as a <strong>patchable imm32</strong> — a fixed 5-byte
-<code>movl rax, imm32</code> whose last 4 bytes salvage re-stamps — removing the
+the snapshot into each guard as a <strong>patchable imm32</strong> —
+<code>cmpl [rip + jit_class_version], imm32</code>, whose last 4 bytes salvage
+re-stamps — removing the
 per-unit data load (one scattered cache line per compilation unit,
 ~1 D1 miss per call in call-dense code) from the hot path. This is
 safe <em>only</em> because every imm site is registered: <code>check_version</code>
@@ -3730,7 +3780,8 @@ through <code>check_version</code> would reintroduce the bug.</p>
 <h2 id="3-class-version-salvage"><a class="header" href="#3-class-version-salvage">3. Class-version salvage</a></h2>
 <p><code>JitInfo</code> / <code>LoopJitInfo</code> carry an <code>inline_cache_map: Vec&lt;InlineCacheEntry&gt;</code>
 — every method call the compiler resolved at compile time, as
-<code>(recv_class, name, refinements, func_id)</code>. <code>Store::salvage_method_unit</code> /
+<code>(recv_class, name, refinements, func_id)</code>, plus the visibility the call
+depended on. <code>Store::salvage_method_unit</code> /
 <code>salvage_loop_unit</code> (<code>globals/store/class.rs</code>) re-ask each question with
 <code>check_method_for_name</code> and compare the answer:</p>
 <ul>
@@ -3741,7 +3792,9 @@ it and the code stands.</li>
 <p>A unit that carried a class proof across a call also records the classes
 it assumed have no instance with a singleton class (<code>singleton_deps</code>);
 salvage refuses once one has — see
-<a href="#class-proofs-and-singleton-classes"><code>singleton_class_facts.md</code></a>.</p>
+<a href="#class-proofs-and-singleton-classes"><code>singleton_class_facts.md</code></a>. The unit’s
+assumptions about ivar types and about ancestry are checked at the same
+point (<code>ivar_tys_hold</code>, <code>ancestry_holds</code>).</p>
 <p>Two details that are easy to get wrong:</p>
 <ul>
 <li><strong>The refinement set is part of the question.</strong> Re-asking the <em>unrefined</em>
@@ -3793,7 +3846,7 @@ re-enter the current code on their next call.</p>
 word was zeroed, §1) or on a wildcard event. In the first case the
 change may still have left the fold exact (the same value assigned
 again, a definition in a scope the fold does not look at), and in the
-second it usually has. <code>ConstSalvageMap</code> (<code>globals/store/iseq.rs</code>) records what the
+second it usually has. <code>ConstSalvageMap</code> (<code>globals/store/iseq/jit_state.rs</code>) records what the
 unit actually folded — for each site, the <code>ConstCache</code> tuple the emitted
 code relies on and the names whose redefinition could change its
 resolution (the final name plus every path qualifier) — plus a snapshot of
@@ -3828,19 +3881,19 @@ that baked it in.</p>
 <tr><th>Unit</th><th>x86-64</th><th>aarch64</th></tr>
 </thead>
 <tbody>
-<tr><td>whole method, class ver</td><td><code>jit_recompile_method_with_recovery</code> — on a successful salvage returns 1 and the stub’s <code>jnz recover</code> <strong>resumes in place</strong>, no deopt</td><td><code>jit_recompile_method</code> — salvages, then deopts once</td></tr>
+<tr><td>whole method, class ver</td><td><code>jit_recompile_method_with_recovery</code> — on a successful salvage the stub <strong>resumes in place</strong>, no deopt</td><td>same</td></tr>
 <tr><td>whole method, const ver</td><td><code>jit_recompile_method</code> → <code>salvage_method_const</code></td><td>same</td></tr>
 <tr><td>loop (OSR)</td><td><code>jit_recompile_loop</code> → <code>salvage_loop</code> (class or const)</td><td>same</td></tr>
 <tr><td>specialized</td><td><code>jit_recompile_specialized</code> → <code>salvage_specialized</code></td><td>same</td></tr>
 </tbody>
 </table>
 </div>
-<p>Except for x86’s resume-in-place path, a successful salvage still lets the
+<p>Except on that resume-in-place path, a successful salvage still lets the
 current invocation deopt to the VM once; the healed code passes its guards
 from the next call or iteration.</p>
 <p><strong>Salvage must run outside the <code>CODEGEN</code> borrow.</strong> Validation reads
 <code>Globals::class_version()</code> / <code>const_version()</code>, which borrow the same
-thread-local <code>RefCell</code> — so the salvage attempt sits in the <code>extern "C"</code>
+<code>RefCell</code> — so the salvage attempt sits in the <code>extern "C"</code>
 entry point, before <code>CODEGEN.with(...)</code>, and the helpers in <code>Store</code> return
 the <code>DestLabel</code> for the caller to patch in its own borrow context rather
 than patching it themselves.</p>
@@ -3890,6 +3943,8 @@ concurrent-subclasses example compiled ~15,000 <code>Object#should</code> bodies
 <p>Build with <code>--features jit-log</code>; <code>jit_stats::dump()</code> prints at exit:</p>
 <pre><code>version / salvage stats:
   class_version incs:                25022
+  jit_class_version incs:            ...
+  jit units poisoned by name:        ...
   recovery attempts (class guard):   ...
     salvaged (re-resolution ok):     ...
   recovery attempts (loop guard):    ...
@@ -3943,8 +3998,10 @@ class, which is why its emission dwarfs the recompile traffic salvage
 removes.</p>
 <h2 id="9-if-you-change-this-code"><a class="header" href="#9-if-you-change-this-code">9. If you change this code</a></h2>
 <ul>
-<li>A new event that can change method resolution must bump the class
-version; one that can change constant resolution must bump the constant
+<li>A new event that can change method resolution must go through
+<code>Store::method_table_changed(name)</code> when a method name bounds it, and
+<code>Globals::class_version_inc()</code> when none does; moving only the VM’s word
+leaves compiled code stale. One that can change constant resolution must bump the constant
 version <strong>and</strong> the right epoch (a name, or the wildcard when there is
 no single name).</li>
 <li>A new compile path must register a salvage record, or its guard
@@ -4117,7 +4174,7 @@ Ruby を実行する。そこで再定義が起きても、ヘルパを呼んだ
 <code>fib</code> 自身が使う演算子を再定義した場合は、その演算だけがメソッド呼び出しになる。</p>
 <h2 id="5-refinements"><a class="header" href="#5-refinements">5. refinements</a></h2>
 <p>refinement による無効化は <code>refined_set</code> に入り、<code>globally_redefined_set</code> とは
-分けて記録する。JIT は 2 段で問う（<code>JitContext::assume_basic_op</code>）。</p>
+分けて記録する。JIT は 2 段で問う（<code>JitContext::basic_op_assumable</code>）。</p>
 <ol>
 <li>グローバルな再定義なら、どのスコープも逃れられないので inline しない。</li>
 <li>refinement 由来なら、<strong>コンパイル中のスコープの refinement set が実際に
@@ -4692,7 +4749,7 @@ A port has to place the trampolines in the same islands as the handlers.</p>
 順に述べる。</p>
 <p>自フレームの self クラスによる本体の切り替え（メソッド入口のクラス dispatch
 stub と megamorphic gate）は別の仕組みで、<code>docs/src/jit-compiler.md</code> と
-<code>codegen/class_dispatch.rs</code> を参照。</p>
+<code>globals/store/class_dispatch.rs</code> を参照。</p>
 <hr>
 <h2 id="1-背景-単相前提のガード"><a class="header" href="#1-背景-単相前提のガード">1. 背景: 単相前提のガード</a></h2>
 <p>JIT のメソッド呼び出しは、VM のインラインキャッシュ（receiver class →
@@ -4727,7 +4784,7 @@ TraceIR はそれを <code>polymorphic</code> として読む。</p>
 </div>
 <p>callsite はメソッド呼び出しのほか UnOp / BinOp / Cmp / Index / StoreIndex
 にもあり（<code>bytecodegen/encode.rs</code> の <code>new_callsite</code> +
-<code>new_callsite_map_entry</code>）、<code>IseqInfo::callsite_map</code> で <code>CallSiteInfo</code> に
+<code>new_callsite_map_entry</code>）、<code>ISeqInfo::callsite_map</code> で <code>CallSiteInfo</code> に
 届く。例外は <code>RescueTEq</code> だけである（rescue 節のマッチ専用で IC を持たない）。</p>
 <h2 id="3-集合ガード--観測クラスが同じメソッドに解決するサイト"><a class="header" href="#3-集合ガード--観測クラスが同じメソッドに解決するサイト">3. 集合ガード — 観測クラスが同じメソッドに解決するサイト</a></h2>
 <p>観測したクラスがすべて同じ <strong>native</strong> メソッドに解決するサイト（<code>nil?</code>、
@@ -5568,7 +5625,7 @@ that slot is never written while the object is elided — <code>V</code> slots a
 written — so it is excluded from the overwrite check. An endpoint that is
 a local (<code>a..b</code> with locals, the common shape) is not pinned; the object is
 materialized before any survivable instruction that writes the local
-(<code>written_slot</code>).</p>
+(<code>written_slots</code>).</p>
 <p>Materialization is <code>CreateRange</code> (<code>runtime::create_range</code>: <code>Value::range</code>
 with no compare) in the body, in an argument fill, and at a side exit
 (<code>gen_virtual_materialize</code> / <code>a64_gen_virtual_materialize</code> load each
@@ -5976,7 +6033,7 @@ the class is not marked <code>(escaped)</code>.</p>
 本書は「いま実際に動いているもの」を対象とする。</p>
 <blockquote>
 <p>補足: <code>CLAUDE.md</code> は GC を「mark-and-sweep」と一言で書いているが、現行実装は
-より正確には <strong>非移動(non-moving)・単一スレッド・stop-the-world の
+より正確には <strong>非移動(non-moving)・stop-the-world の
 世代別 mark &amp; sweep</strong>(CRuby の RGenGC に相当)である。世代別化は既に有効で、
 オブジェクトは実際に old 世代へ昇格し、マイナー/メジャー GC が使い分けられる。
 <code>alloc.rs</code> に残る一部コメント(「old_bits is always empty」「not enabled yet」等)は
@@ -6003,9 +6060,9 @@ the class is not marked <code>(escaped)</code>.</p>
 <li><strong>非移動 (non-moving)</strong>: オブジェクトは一度確保したセルから動かない。コピーや
 コンパクションを行わないので、生ポインタ(<code>*const RValue</code>)を保持したまま GC を
 跨いでも安全。ページ・フリーリスト・スイープ機構をそのまま世代別化に流用できる。</li>
-<li><strong>単一スレッド・stop-the-world</strong>: monoruby の VM は 1 本の OS スレッドで走る。
-GC は VM セーフポイントで同期的に実行され、並行 GC やインクリメンタル GC は
-持たない。</li>
+<li><strong>stop-the-world</strong>: Ruby の <code>Thread</code> はそれぞれカーネルスレッドだが、ヒープに触れるのは
+GVL を持つ 1 本だけである(<code>doc/threads.md</code> §12)。GC は GVL を持つスレッドが VM
+セーフポイントで同期的に実行し、並行 GC やインクリメンタル GC は持たない。</li>
 <li><strong>世代別 (generational)</strong>: 弱い世代別仮説(多くのオブジェクトは若くして死ぬ)に
 基づき、マイナー GC ではマーク対象を「若い世代 + old→young 参照」に限定する。
 長命オブジェクトを多数抱えるワークロード(Rails 系・optcarrot 等)でのマーク
@@ -6025,8 +6082,8 @@ GC は VM セーフポイントで同期的に実行され、並行 GC やイン
 <pre><code>pub(crate) static ALLOC: VmField&lt;RefCell&lt;Allocator&lt;RValue&gt;&gt;&gt;   // vm.rs(alloc.rs が再エクスポート)
 </code></pre>
 <p><code>Allocator&lt;RValue&gt;</code> はインタプリタ・インスタンス(<code>vm::Vm</code>、<code>src/vm.rs</code>)が持つ
-シングルトン。<code>Vm</code> は OS スレッドごとに 1 つ遅延生成されるので、実態は従来どおり
-スレッドローカル(<code>ALLOC.with(|a| …)</code> の呼び出し形も同じ)。
+シングルトン。<code>Vm</code> は最初に触れた OS スレッドが遅延生成し、Ruby の <code>Thread</code> の
+カーネルスレッドは起動側の <code>Vm</code> を共有する(<code>vm::adopt</code>)。
 <code>RValue</code> は 64 バイト固定(<code>GCBOX_SIZE</code>、<code>Allocator::new</code> で
 <code>assert_eq!(64, GCBOX_SIZE)</code>)。</p>
 <p>主なフィールド(<code>alloc.rs</code> の <code>Allocator</code>):</p>
@@ -6060,11 +6117,12 @@ const PAGE_LEN: usize    = 64 * SIZE;                     // 4096 セル/ペー�
 const DATA_LEN: usize    = 64 * (SIZE - 1);               // 4032 データセル
 const THRESHOLD: usize   = 64 * (SIZE - 2);               // 3968(ページ圧力を数える位置)
 const ALLOC_SIZE: usize  = PAGE_LEN * GCBOX_SIZE;         // 262144 = 256KB
-const MAX_PAGES: usize   = 8192;
+const MAX_PAGES: usize   = 1 &lt;&lt; 18;                       // 262144
 </code></pre>
 <ul>
-<li>アリーナは起動時に <strong><code>ALLOC_SIZE * MAX_PAGES</code>(= 2GB)を 1 回だけ予約</strong>する
-(<code>Allocator::new</code>、<code>System.alloc</code>)。実 RSS はページを使うぶんだけ増える
+<li>アリーナは起動時に <strong><code>ALLOC_SIZE * MAX_PAGES</code>(= 64GiB)を 1 回だけ予約</strong>する
+(<code>reserve_arena</code>、<code>MAP_NORESERVE</code> の <code>mmap</code>)。OS が断れば <code>MIN_ARENA_PAGES</code>(1024
+ページ)まで半分ずつ減らす。実 RSS はページを使うぶんだけ増える
 (予約は仮想アドレス空間)。ページは 256KB 境界に整列。</li>
 <li>ページからポインタへの逆引きは<strong>アドレスマスク</strong>で O(1):
 <code>get_page(ptr) = ptr &amp; !(ALLOC_SIZE - 1)</code>(<code>alloc.rs</code>)。これにより任意の
@@ -6075,6 +6133,7 @@ const MAX_PAGES: usize   = 8192;
     data:      [T; DATA_LEN],       // 4032 セル
     mark_bits: [u64; SIZE - 1],     // 63 ワード = セル1つにつき1ビットのマークビットマップ
     old_bits:  [u64; SIZE - 1],     // 63 ワード = old 世代ビットマップ(mark_bits と並行)
+    sweep_pending: bool,            // 遅延スイープ待ち(§9)
 }
 </code></pre>
 <p><code>size_of::&lt;Page&lt;T&gt;&gt;() &lt;= ALLOC_SIZE</code> が <code>Allocator::new</code> で保証される。
@@ -6153,15 +6212,17 @@ byte が分かれているため互いを踏み潰す競合は原理的にない
 <h4 id="収集間隔はヒープに比例するgc_trigger_pages"><a class="header" href="#収集間隔はヒープに比例するgc_trigger_pages">収集間隔はヒープに比例する(<code>gc_trigger_pages</code>)</a></h4>
 <p>ページ圧力の閾値は固定値ではなく、<strong>稼働中ページ数の一定割合</strong>:</p>
 <pre><code>gc_trigger_pages() = max(PAGES_PER_GC_TRIGGER, 稼働ページ数 / GC_HEAP_FRACTION)
-                   = max(8, pages / 16)
+                   = max(32, pages / 16)
 </code></pre>
 <p>収集 1 回のコスト(ルート走査・remembered set 走査・ビットマップ走査)は<strong>生存量</strong>で
 決まるのに対し、固定予算はそれを一定量の確保にしか償却しない。生存量が増え続ける
 プログラムでは総 GC コストが O(生存量 × 総確保量) になってしまうため、予算をヒープに
 比例させてコレクタ/ミュータタ比を有界に保つ。</p>
 <ul>
-<li>128 ページ(32MB)未満のヒープでは <code>max</code> の下限が効き、<strong>従来と完全に同一挙動</strong>
-(optcarrot・aobench・sudoku 等はページ数・収集回数・RSS すべて不変)。</li>
+<li>512 ページ(128MB)未満のヒープでは <code>max</code> の下限(32 ページ = 8MB のセル)が効く。
+下限は以前 8 だった。マイナー GC も毎回ルート全体(全 ISeq のリテラル、全クラス)を
+走査するので、Rails 規模のコードを読み込んだ小さなヒープでは、固定費が回収する若い
+世代を上回っていた。32 にして graphql −8%、activerecord −6.5%、RSS は +3〜10 MB。</li>
 <li>代償は浮遊ゴミで、ヒープの最大 1/16 が回収を先送りされる。plb2 bedcov(生存 270 万
 オブジェクト)では マイナー 202 → 83 回、GC 時間 −35%、実行時間 −12%、RSS +23%
 (それでも同プログラムの CRuby の RSS より小さい)。</li>
@@ -6177,8 +6238,8 @@ exit:
 ;   write_back(生きたレジスタを退避)
 ;   call exec_gc      ; = execute_gc()
 ;   testq rax, rax
-;   jne  exit         ; nil 以外(=正常)なら復帰
-;   jmp  error        ; None(=例外/シグナル)なら伝播
+;   jeq  error        ; None(=例外/シグナル)なら伝播
+;   jmp  exit         ; それ以外は復帰(JIT は POLL_DEOPT なら deopt、doc/safepoint.md §7)
 </code></pre>
 <p>この poll は<strong>呼び出し先エントリ(callee entry)とループのバックエッジ</strong>という
 セーフポイントで実行される(<code>vm_execute_gc</code>;<code>vmgen/init_method.rs</code> / <code>vm_loop_start</code> ほか。
@@ -6446,12 +6507,16 @@ young オブジェクトも、既に remembered な old オブジェクトも、
 <h3 id="73-昇格可能性is_promotable-rvaluers"><a class="header" href="#73-昇格可能性is_promotable-rvaluers">7.3 昇格可能性(<code>is_promotable</code>, <code>rvalue.rs</code>)</a></h3>
 <p>昇格してよいのは「<strong>そのオブジェクトへの Value 格納経路がすべてバリア保護されている</strong>」
 型のみ。現状 <code>ty()</code> で判定し、以下が <code>true</code>:</p>
-<pre><code>OBJECT | STRING | BIGNUM | FLOAT | ARRAY | STRUCT | HASH
+<pre><code>OBJECT | STRING | BIGNUM | FLOAT | ARRAY | STRUCT | HASH | CLASS | MODULE
+| TIME | REGEXP | UMETHOD | RATIONAL | RANGE | COMPLEX
 </code></pre>
 <ul>
 <li>OBJECT と各リーフ(String バイト列 / Bignum / ヒープ Float)は ivar 経由でしか
 Value を持たず、ivar ストアは全経路バリア済み。</li>
 <li>Array/Struct の要素ストア、Hash ストアもインタプリタ・JIT 双方でバリア済み。</li>
+<li>クラスオブジェクトは superclass / origin / ivar の書き込みがすべてバリア済み。</li>
+<li>TIME / REGEXP / UMETHOD / RATIONAL は自分では <code>Value</code> を持たない。RANGE は書き込みが
+<code>Range#initialize</code> だけ(バリア済み)、COMPLEX は生成後に書き換わらない。</li>
 <li>それ以外の型は昇格しない(マイナーで毎回走査される young のまま)。</li>
 </ul>
 <blockquote>
@@ -6462,20 +6527,24 @@ Value を持たず、ivar ストアは全経路バリア済み。</li>
 <hr>
 <h2 id="8-ルートマーク開始点"><a class="header" href="#8-ルートマーク開始点">8. ルート(マーク開始点)</a></h2>
 <p><code>Root</code>(<code>executor.rs</code>)の <code>mark</code>(<code>executor.rs</code>)が起点:</p>
-<pre><code>Root::mark → YIELDER.mark      (ブロック/ファイバの yielder)
-           → Globals::mark     (globals.rs)
+<pre><code>Root::mark → Globals::mark     (globals.rs)
            → Executor::mark    (executor.rs)
-           → scheduler::mark    (executor.rs — Ruby スレッドの root)
+           → thread_root の Executor::mark (ファイバ実行中の GC で、スレッドの root も辿る)
+           → scheduler::mark   (scheduler.rs — Ruby スレッドの root)
 </code></pre>
 <p><code>Executor::mark</code>(<code>executor.rs</code>)が辿るもの:</p>
 <ul>
 <li><code>temp_stack</code> の全 Value(ビルトインが GC を跨いで生かしたい一時値の退避先)。</li>
-<li><code>cfp</code> 連鎖の各 <code>lfp()</code>(= すべての生きたスタックフレームのローカル変数・レシーバ等)。</li>
+<li><code>cfp</code> 連鎖の各 <code>lfp()</code>(= すべての生きたスタックフレームのローカル変数・レシーバ等。
+<code>Lfp::mark_running</code> なので一時レジスタも含む。§10)。</li>
 <li><code>lexical_class</code> 上の <code>DefinitionContext::Receiver(Value)</code>
 (<code>instance_eval</code>/<code>instance_exec</code> 中のレシーバ)。</li>
 <li>保留例外 <code>exception</code>(<code>MonorubyErr</code> は packed Value を持つ;<code>MonorubyErr::mark</code>)。</li>
 <li>マッチ処理の一時退避 <code>sp_match_regex</code> / <code>sp_match_haystack</code>。</li>
 <li><code>deferred_unwind</code>(ensure で中断した <code>MethodReturn</code>/<code>Throw</code> が握る Value と Lfp)。</li>
+<li><code>$!</code>(<code>errinfo</code>)、<code>$~</code> / <code>$_</code> のコンテナ(<code>root_svar</code>)、fiber-local、現在の <code>Fiber</code>
+オブジェクト、Enumerator の外部イテレーションのブロックが閉じ込めた外側フレーム
+(<code>adapter_blocks</code>)など、その実行コンテキストだけが持つ値。</li>
 </ul>
 <p><code>Globals::mark</code> はクラステーブル・定数・グローバル変数・呼び出しサイト等の
 恒久ルートをマークする。</p>
@@ -6629,15 +6698,15 @@ String は fstring でないこと)</li>
 ページが再び要るとき(<code>take_free_page</code> は <code>salvage_pending</code> を最優先に取り、
 その場でドロップする)、OS に返すとき、または上記の malloc 起因の要求のときに行う。
 ドロップ済みのページは <code>free_pages</code> にある。</p>
-<p><code>free_pages</code> と <code>salvage_pending</code> を合わせた予備(稼働中ページ数の 1/8、最低 2 枚:
-<code>FREE_PAGE_RESERVE_FRACTION</code> / <code>FREE_PAGE_RESERVE_MIN</code>)を超えた分は
+<p><code>free_pages</code> と <code>salvage_pending</code> を合わせた予備(稼働中ページ数の 1/8、<code>gc_trigger_pages()</code>、2 枚の
+うち最大のもの: <code>free_page_reserve</code>)を超えた分は
 <code>release_excess_free_pages</code> が OS に返す(<code>released_pages</code> へ移し、Linux は
 <code>madvise(MADV_DONTNEED)</code>、macOS は <code>MADV_FREE_REUSABLE</code>)。アドレスはアリーナ予約内に
 留まり、<code>salvage_pending</code> と <code>free_pages</code> が尽きたときに <code>take_free_page</code> が(macOS では <code>MADV_FREE_REUSE</code>
 を打って)再び稼働に戻す。返したページの中身は不定だが、稼働に戻るページは
 <code>clear_old_bits</code> とバンプ割り当てが読む前にすべて書き直すので問題ない。</p>
 <p>空きページを常駐させたままにすると、ワークロードのピーク時のヒープがそのまま
-RSS に残る(lee: 生存 22 ページに対して常駐 ~140 ページ、30 MB)。予備は 2 回の収集ぶんの成長(トリガー予算は稼働ページの 1/16)を賄うので、
+RSS に残る(lee: 生存 22 ページに対して常駐 ~140 ページ、30 MB)。予備は収集 1 回ぶんの割り当て予算(§4.1)を下回らないので、
 定常状態のヒープは常駐ページを回し、縮んだヒープだけが再タッチのページフォルトを払う。</p>
 <hr>
 <h2 id="10-ヒープに退避したフレームobjtyframe"><a class="header" href="#10-ヒープに退避したフレームobjtyframe">10. ヒープに退避したフレーム(<code>ObjTy::FRAME</code>)</a></h2>
@@ -6679,7 +6748,7 @@ RSS に残る(lee: 生存 22 ページに対して常駐 ~140 ページ、30 MB)
 <code>ruby_xmalloc</code> などは libc の <code>malloc</code>/<code>free</code> を直接呼ぶので、二つの
 アロケータの間でポインタは行き来しない。</li>
 <li><strong><code>MALLOC_TRACK_LIMIT = 64MB</code> 以上の確保は無視</strong>。これは JIT メモリ予約
-(monoasm が起動時に 3 × 256MB を確保)のような一過性インフラ確保を除外するため。
+(monoasm が起動時に 1 ページ 1GiB で予約する)のような一過性インフラ確保を除外するため。
 無視すると閾値が GB 級に張り付き、通常の String/Array/Hash 成長で永遠に GC が
 発火しなくなる。同じ判定で <code>dealloc</code> も gate するので <code>MALLOC_AMOUNT</code> は
 アンダーフローしない。</li>
@@ -6728,7 +6797,7 @@ GC から見えないと、Regexp を作り続けるループで収集が走ら�
 <tbody>
 <tr><td><code>gc-log</code></td><td>終了時に GC 統計を出力(old 数の実 popcount 等)。</td></tr>
 <tr><td><code>gc-debug</code></td><td>GC 中の各種アサート・ダンプ。<code>old_count</code> と実 popcount の一致検証など。</td></tr>
-<tr><td><code>gc-stress</code></td><td><strong>毎セーフポイントで無条件に強制 GC</strong>(実行時 <code>GC.stress</code> フラグとは独立。<code>execute_gc</code> が常に収集し、GC レーンを常時再アーム)。<code>bin/test</code> の nextest フェーズが使用(CI では x86-64 のみ)。世代別のバリア/remembered set 漏れや、Rust ローカルに保持したままの未ルート <code>Value</code> を最も強く炙り出す。</td></tr>
+<tr><td><code>gc-stress</code></td><td><strong>毎セーフポイントで無条件に強制 GC</strong>(実行時 <code>GC.stress</code> フラグとは独立。<code>execute_gc</code> が常に収集し、GC レーンを常時再アーム)。既定では使わない: <code>GC_STRESS=1</code> を付けた <code>bin/test</code> と、手動の <code>gc-stress</code> ワークフローだけが有効にする。世代別のバリア/remembered set 漏れや、Rust ローカルに保持したままの未ルート <code>Value</code> を最も強く炙り出す。</td></tr>
 <tr><td><code>gc-verify</code></td><td>マイナー GC 後に独立フル再マークで健全性検証(§6.5)。</td></tr>
 </tbody>
 </table>
@@ -6743,7 +6812,7 @@ stderr へ出力して abort する(<code>alloc.rs</code> の <code>malloc_hard_
 <hr>
 <h2 id="14-まとめ"><a class="header" href="#14-まとめ">14. まとめ</a></h2>
 <ul>
-<li>monoruby の GC は <strong>非移動・単一スレッドの世代別 mark &amp; sweep</strong>。マークは
+<li>monoruby の GC は <strong>非移動の世代別 mark &amp; sweep</strong>(GVL を持つスレッドが実行)。マークは
 stop-the-world、スイープは割り当てが進める<strong>遅延スイープ</strong>(§9)。</li>
 <li>256KB ページ + マーク/old の 2 枚のビットマップ(mark-external)で、非移動と
 世代別を両立。ページはアドレスマスクで O(1) 逆引き。</li>
@@ -7177,7 +7246,7 @@ GVL を手放して実行する(§12.7)。</li>
 (<code>invoke_method</code> / <code>invoke_block</code>)は caller 側にルート化されていないヒープ Value を
 ローカルに握るので、caller 側で poll してはならない(汎用 <code>invoke_block</code> の caller-side
 poll が <code>File.open {}</code> を壊した実績あり)。この callee-entry poll のおかげで、
-Rust 側のイテレーションビルトイン(<code>Kernel#loop</code> / <code>Array#each</code> 等)もブロック本体が
+Rust 側のイテレーションビルトイン(<code>Range#each</code> 等)もブロック本体が
 poll-free でも 1 反復ごとにプリエンプト・シグナル応答可能になる(ビルトインごとの
 監査は不要)。</li>
 <li><strong>ループバックエッジ</strong>(<code>vm_loop_start</code>):同じく poll。</li>
@@ -7192,10 +7261,12 @@ poll-free でも 1 反復ごとにプリエンプト・シグナル応答可能�
 <li>保留シグナルを drain(エラーを立てて <code>None</code> を返しうる)。</li>
 <li>GC レーンが立っているときだけ実際に GC(純プリエンプト tick は GC レーンに触れないので
 スキップ = 偽の full GC を起こさない)。</li>
+<li>収集で死んだオブジェクトのファイナライザを実行(<code>run_pending_finalizers</code>)。</li>
 <li><code>stress_renudge()</code> — stress モードでは切替の<strong>前に</strong>レーンを再武装し、切替先スレッドも
 poll するようにする。</li>
 <li><code>if preempt &amp;&amp; scheduler::preempt_ok() { scheduler::pass(vm, globals)? }</code>。
 <code>pass</code> の <code>Err</code>(kill/raise がこのスレッドに配送された)は <code>set_error</code> + <code>None</code> で浮上。</li>
+<li>1〜7 の間に poll したフレームの前提が崩れていれば <code>POLL_DEOPT</code> を返す(§12.9)。</li>
 </ol>
 <p><code>preempt_ok()</code> = <code>main.is_some() &amp;&amp; has_other_live_threads()</code>。</p>
 <h3 id="85-安全性cruby-互換"><a class="header" href="#85-安全性cruby-互換">8.5 安全性(CRuby 互換)</a></h3>
@@ -7288,7 +7359,7 @@ would-block エミュレーション)、タイムスライス・プリエンプ�
 park 中の main への trap ハンドラ配送(§12.8)。)</p>
 <h2 id="11-テスト"><a class="header" href="#11-テスト">11. テスト</a></h2>
 <ul>
-<li><code>builtins/thread.rs</code> の <code>#[cfg(test)]</code>: CRuby 4.0.2 との差分テスト
+<li><code>builtins/thread.rs</code> の <code>#[cfg(test)]</code>: CRuby との差分テスト
 (インターリーブ順序、status ポーリング、kill/raise 意味論、同期プリミティブ、
 thread+IO の各パターン、IO.select エッジ、fiber-local / thread-variable、
 <code>native_offload_flock_and_fifo</code>(flock / FIFO open が呼び出したスレッドだけを
@@ -7826,14 +7897,16 @@ gc:
     write_back        ; 生きたレジスタを退避(§6)
     call exec_gc      ; = executor::execute_gc()
     testq rax, rax
+    jeq  error        ; None(=例外/シグナル/割り込み)なら伝播
+    cmpq rax, POLL_DEOPT   ; JIT tier だけ(VM tier は無条件に exit へ)
     jne  exit         ; Some(nil)(=正常)なら復帰
-    jmp  error        ; None(=例外/シグナル/割り込み)なら伝播
+    jmp  deopt        ; このフレームの前提が崩れた。インタプリタへ
 </code></pre>
 <ul>
 <li><strong>fall-through が最頻ケース</strong>(全レーン未武装)で、収集本体は <code>select_page(1)</code> の別ページに
 置いてホットパスの I-cache を汚さない。</li>
 <li><code>exec_gc</code> は <code>execute_gc</code> を呼ぶスタブ。戻り値 <code>Some</code> を <code>rax != 0</code>、<code>None</code> を <code>rax == 0</code> として
-分岐する。</li>
+分岐する。JIT tier はさらに <code>POLL_DEOPT</code> かどうかを見る(§7)。</li>
 </ul>
 <h3 id="52-vm-tieraarch64"><a class="header" href="#52-vm-tieraarch64">5.2 VM tier(aarch64)</a></h3>
 <p><code>a64_vm_execute_gc</code>(<code>codegen.rs</code>)が対称に出力する:</p>
@@ -7869,25 +7942,48 @@ VM tier との違いは、退避すべきライブレジスタ集合が<strong>�
 <h2 id="7-セーフポイント本体execute_gc-executorrs"><a class="header" href="#7-セーフポイント本体execute_gc-executorrs">7. セーフポイント本体(<code>execute_gc</code>, <code>executor.rs</code>)</a></h2>
 <p>セーフポイントから呼ばれる <code>extern "C"</code> 関数。3 イベントを 1 か所で捌く。順序:</p>
 <ol>
-<li><strong><code>watchdog::poll()</code></strong> — poll 到達はインタプリタの進捗なので、ハングウォッチドッグの
-カウントダウンをリセット(<code>doc/signal.md</code>)。</li>
-<li><strong><code>poll_flag::consume_preempt()</code></strong> — PREEMPT レーンを消費する。GC 判定は GC レーンで
+<li>
+<p><strong><code>watchdog::poll()</code></strong> — poll 到達はインタプリタの進捗なので、ハングウォッチドッグの
+カウントダウンをリセット(<code>doc/signal.md</code>)。</p>
+</li>
+<li>
+<p><strong><code>poll_flag::consume_preempt()</code></strong> — PREEMPT レーンを消費する。GC 判定は GC レーンで
 独立に行う(純プリエンプト tick で偽の full GC を起こさない)。ワード未登録なら
-防御的に「GC 要求あり」とみなす。</li>
-<li><strong>保留シグナルの drain</strong> — SIGNAL レーンをクリアしてから <code>PENDING_SIGNALS</code> ビットマップを
+防御的に「GC 要求あり」とみなす。</p>
+</li>
+<li>
+<p><strong>保留シグナルの drain</strong> — SIGNAL レーンをクリアしてから <code>PENDING_SIGNALS</code> ビットマップを
 取り、最小番号のシグナルを <code>Signal.trap</code> ハンドラ呼び出し / 既定例外(SIGINT ⇒
 <code>Interrupt</code> 等)に変換。エラーを立てて <code>None</code> を返しうる。配送が main にゲートされ
 drain できない poll では SIGNAL レーンを残し(main の wakeup 維持)、GC も次の poll へ
-延期する(<code>doc/signal.md</code> §4.1)。</li>
-<li><strong>GC(GC レーンが立っているときだけ)</strong> — <code>parent_fiber</code> を辿ってルート Executor へ行き、
-<code>ALLOC.borrow_mut().gc(&amp;Root { globals, executor })</code>。</li>
-<li><strong><code>preempt::stress_renudge()</code></strong> — stress モードでは切替の<strong>前に</strong>レーンを再武装し、
-切替先スレッドも poll するようにする。</li>
-<li><strong>プリエンプション</strong> — <code>preempt &amp;&amp; scheduler::preempt_ok()</code> のとき <code>scheduler::pass</code>。
-<code>Err</code>(このスレッドへ配送された kill/raise)は <code>set_error</code> + <code>None</code> で浮上させる。</li>
+延期する(<code>doc/signal.md</code> §4.1)。このとき GVL をすぐ main に渡すため、この poll は
+プリエンプションも行う。</p>
+</li>
+<li>
+<p><strong>GC(GC レーンが立っているときだけ)</strong> — <code>parent_fiber</code> を辿ってルート Executor へ行き、
+<code>ALLOC.borrow_mut().gc(&amp;Root { globals, executor })</code>。</p>
+</li>
+<li>
+<p><strong>ファイナライザ</strong> — 収集で死んだと分かったオブジェクトのファイナライザを、収集の外で
+実行する(<code>run_pending_finalizers</code>、<code>doc/gc.md</code> §6.6)。</p>
+</li>
+<li>
+<p><strong><code>preempt::stress_renudge()</code></strong> — stress モードでは切替の<strong>前に</strong>レーンを再武装し、
+切替先スレッドも poll するようにする。</p>
+</li>
+<li>
+<p><strong>プリエンプション</strong> — <code>preempt &amp;&amp; scheduler::preempt_ok()</code> のとき <code>scheduler::pass</code>。
+<code>Err</code>(このスレッドへ配送された kill/raise)は <code>set_error</code> + <code>None</code> で浮上させる。</p>
+</li>
+<li>
+<p><strong><code>POLL_DEOPT</code></strong> — 1〜7 の間に、poll したフレームの iseq が基本演算の再定義で evict
+されたか、ivar の型の前提が崩れていれば <code>Some(1)</code> を返す。poll 中のフレーム自身は
+chain deopt では書き換えられないので、poll 地点から deopt する(<code>doc/chain_deopt.md</code>
+§10.1)。</p>
+</li>
 </ol>
-<p>戻り値の意味は poll コード(§5.1)と対になる: <code>Some(nil)</code> = 正常復帰、<code>None</code> = 例外 /
-シグナル / 割り込みを伝播せよ。</p>
+<p>戻り値の意味は poll コード(§5.1)と対になる: <code>Some(nil)</code> = 正常復帰、<code>Some(POLL_DEOPT)</code> =
+復帰せずインタプリタへ、<code>None</code> = 例外 / シグナル / 割り込みを伝播せよ。</p>
 <hr>
 <h2 id="8-rust-invoker-とcaller-側で-poll-しない原則"><a class="header" href="#8-rust-invoker-とcaller-側で-poll-しない原則">8. Rust invoker と「caller 側で poll しない」原則</a></h2>
 <p>セーフポイントを <strong>callee entry</strong> に置く設計上の要石は、Rust 側の invoker
@@ -7898,7 +7994,7 @@ invoker を呼ぶ。caller 側に poll を置くと、その <code>Value</code> 
 (汎用 <code>invoke_block</code> の caller-side poll が <code>File.open {}</code> を壊した実績がある — レシーバが
 ブロック復帰後に Rust ローカルにしか無かった)。</li>
 <li>callee entry poll は、これら Rust invoker から呼ばれた Ruby フレームでも一様に発火する。
-結果として <code>Kernel#loop</code> / <code>Array#each</code> などの Rust 側イテレーションビルトインも、ブロック
+結果として <code>Range#each</code> などの Rust 側イテレーションビルトインも、ブロック
 本体が poll-free でも<strong>1 反復ごとに</strong>プリエンプト・シグナル応答可能になる
 (ビルトインごとの監査は不要)。</li>
 </ul>
@@ -8254,8 +8350,7 @@ design differs from CRuby. The through-line is <strong>laziness</strong>: monoru
 the minimum at raise time and defers the expensive work (exception-object
 materialization, backtrace string formatting) until something actually asks
 for it. This keeps the raise path — including the control-flow “pseudo
-exceptions” (<code>return</code> from a block, <code>break</code>, <code>throw</code>, <code>retry</code>, and internal
-<code>StopIteration</code>) that reuse the same machinery — cheap.</p>
+exceptions” (<code>return</code> from a block, <code>break</code>, <code>throw</code>, <code>retry</code>) that reuse the same machinery — cheap.</p>
 <p>Primary sources:</p>
 <ul>
 <li><code>../monoruby/src/globals/error.rs</code> — <code>MonorubyErr</code>, <code>MonorubyErrKind</code>,
@@ -8267,7 +8362,7 @@ deferral.</li>
 <li><code>../monoruby/src/globals/store/iseq.rs</code> — the per-method exception table
 (<code>get_exception_dest</code>, <code>covering_ensure</code>, <code>errinfo_restore_slots</code>,
 <code>nonlocal_exit_needs_vm_unwind</code>).</li>
-<li><code>../monoruby/src/builtins/exception.rs</code>, <code>../monoruby/builtins/startup.rb</code>
+<li><code>../monoruby/src/builtins/exception.rs</code>, <code>../monoruby/builtins/exception.rb</code>
 — the Ruby-visible <code>Exception</code> API (<code>#backtrace</code>, <code>#backtrace_locations</code>,
 <code>#set_backtrace</code>, <code>#cause</code>, …).</li>
 </ul>
@@ -8277,7 +8372,7 @@ deferral.</li>
         │  vm.set_error(MonorubyErr)                (executor/error.rs)
         ▼
    error sentinel returned  ──►  entry_raise  ──►  handle_error(vm, globals, meta, pc)
-                                                        │   (jit_module.rs:85)
+                                                        │   (jit_module.rs)
         ┌───────────────────────────────────────────────┤
         │  For the *current* frame:                      │
         │   1. dispatch control-flow kinds early         │
@@ -8310,7 +8405,7 @@ for the frames it actually unwinds through, defers the caller frames to the
 catch point, and defers string formatting to <code>#backtrace</code>.</p>
 <hr>
 <h2 id="2-monorubyerr--the-in-flight-error"><a class="header" href="#2-monorubyerr--the-in-flight-error">2. <code>MonorubyErr</code> — the in-flight error</a></h2>
-<p><code>MonorubyErr</code> (<code>error.rs:9</code>) is the value held in <code>Executor.exception</code> while an
+<p><code>MonorubyErr</code> is the value held in <code>Executor.exception</code> while an
 error is propagating. It is a Rust struct, <strong>not</strong> a Ruby object:</p>
 <div class="table-wrapper">
 <table>
@@ -8320,10 +8415,12 @@ error is propagating. It is a Rust struct, <strong>not</strong> a Ruby object:</
 <tbody>
 <tr><td><code>kind</code></td><td><code>MonorubyErrKind</code> — the error class / control-flow tag (see §3)</td></tr>
 <tr><td><code>message</code></td><td>the message string</td></tr>
-<tr><td><code>trace</code></td><td><code>Vec&lt;(Option&lt;(Loc, SourceInfoRef)&gt;, Option&lt;FuncId&gt;)&gt;</code> — the backtrace, built incrementally as cheap tuples (no strings)</td></tr>
+<tr><td><code>trace</code></td><td><code>Vec&lt;TraceEntry&gt;</code>, <code>TraceEntry = (Option&lt;(Loc, SourceInfoRef)&gt;, Option&lt;FuncId&gt;, Option&lt;ClassId&gt;)</code> — the backtrace, built incrementally as cheap tuples (no strings); the class is the label hint of the frame’s <code>self</code></td></tr>
+<tr><td><code>raise_traced</code></td><td><code>:raise</code> has been announced for this exception (<code>doc/tracepoint.md</code>)</td></tr>
 <tr><td><code>original</code></td><td>when re-raising an existing exception object (<code>raise exc</code>), that <code>Value</code>, so identity + ivars survive</td></tr>
 <tr><td><code>explicit_cause</code></td><td>an explicit <code>cause:</code> keyword (<code>Some(nil)</code> for <code>cause: nil</code>)</td></tr>
 <tr><td><code>payload</code></td><td>kind-specific extra data surfaced as hidden ivars on materialization (e.g. <code>LocalJumpError#exit_value</code>, <code>StopIteration#result</code>)</td></tr>
+<tr><td><code>raw_message</code>, <code>default_message_class</code>, <code>name_span</code>, …</td><td>how <code>#message</code> is rendered: the exact bytes and encoding, the class whose name stands in for a message never given, where the name is in a NameError’s message</td></tr>
 </tbody>
 </table>
 </div>
@@ -8331,20 +8428,20 @@ error is propagating. It is a Rust struct, <strong>not</strong> a Ruby object:</
 created here. It is materialized lazily by <code>take_ex_obj</code> (§8) only when a
 <code>rescue</code> actually binds it or the top level needs to print it. Deferring
 <code>Value</code> allocation is the first half of the laziness story.</p>
-<p><code>MonorubyErr::mark</code> (<code>error.rs:91</code>) participates in GC: while an error is in
+<p><code>MonorubyErr::mark</code> participates in GC: while an error is in
 flight it is not a Ruby object, so the GC cannot reach the <code>Value</code>s it smuggles
 (<code>original</code>, <code>explicit_cause</code>, <code>payload</code>, and the receiver/tag/value payloads
 of a few kinds) through the normal object graph — <code>mark</code> roots them explicitly.</p>
 <hr>
 <h2 id="3-two-families-of-monorubyerrkind"><a class="header" href="#3-two-families-of-monorubyerrkind">3. Two families of <code>MonorubyErrKind</code></a></h2>
-<p><code>MonorubyErrKind</code> (<code>error.rs:1111</code> and above) mixes <strong>two conceptually
+<p><code>MonorubyErrKind</code> (<code>globals/error.rs</code>) mixes <strong>two conceptually
 different things</strong> into one enum, because monoruby routes both through the same
 unwinder:</p>
 <h3 id="3a-real-exceptions-catchable-by-rescue"><a class="header" href="#3a-real-exceptions-catchable-by-rescue">3a. Real exceptions (catchable by <code>rescue</code>)</a></h3>
 <p><code>Runtime</code>, <code>NotMethod</code>, <code>Name</code>, <code>Type</code>, <code>Index</code>, <code>Key</code>, <code>Frozen</code>, <code>Load</code>,
 <code>Range</code>, <code>DivideByZero</code>, <code>StopIteration</code>, <code>SystemExit</code>, <code>IO</code>, <code>Arguments</code>,
 <code>Syntax</code>, <code>Other(ClassId)</code> (any user-defined subclass), … Each maps to a Ruby
-exception class via <code>from_class_id</code> (<code>error.rs:1143</code>) / a class id, and each
+exception class via <code>from_class_id</code> / a class id, and each
 may carry structured data (e.g. <code>NotMethod { name, receiver }</code>) that becomes
 hidden ivars on the materialized object.</p>
 <h3 id="3b-control-flow-pseudo-exceptions-not-ordinary-rescue-targets"><a class="header" href="#3b-control-flow-pseudo-exceptions-not-ordinary-rescue-targets">3b. Control-flow pseudo-exceptions (NOT ordinary <code>rescue</code> targets)</a></h3>
@@ -8361,14 +8458,16 @@ same way CRuby uses its <code>throw</code>/catch-table <code>TAG_*</code> mechan
 <tr><td><code>Throw(tag, val)</code></td><td><code>Kernel#throw</code> / <code>Kernel#catch</code></td><td>intercepted only by a matching <code>catch</code>, never by <code>rescue</code></td></tr>
 <tr><td><code>Retry</code></td><td><code>retry</code> in a rescue clause</td><td>redirected to the begin-region start</td></tr>
 <tr><td><code>Redo</code></td><td><code>redo</code> in a loop</td><td>redirected to the loop body start</td></tr>
+<tr><td><code>FiberKill</code></td><td><code>Fiber#kill</code></td><td>runs every <code>ensure</code>, skipped by every <code>rescue</code>; ends at the fiber boundary</td></tr>
+<tr><td><code>JitReenter</code></td><td>none (a capture reached a compiled frame inside a frameless helper)</td><td>the same instruction is run again in the interpreter</td></tr>
 <tr><td><code>Fatal</code></td><td>a Rust <code>panic!</code> caught at an <code>extern "C"</code> boundary</td><td>uncatchable — propagates straight to the top level</td></tr>
 </tbody>
 </table>
 </div>
 <p>The crucial property, exploited for performance, is that <strong><code>handle_error</code>
 dispatches every control-flow kind <em>before</em> it touches <code>err.trace</code></strong>
-(<code>jit_module.rs:118</code>–<code>238</code>, all ahead of the <code>push_error_location</code> at
-<code>jit_module.rs:242</code>). A <code>MethodReturn</code> / <code>Throw</code> / <code>BlockBreak</code> therefore
+(all of its control-flow arms come ahead of the <code>push_error_location</code>
+call). A <code>MethodReturn</code> / <code>Throw</code> / <code>BlockBreak</code> therefore
 never accumulates a backtrace tuple and never materializes an exception object.
 <code>return</code> from a block and <code>break</code> are as cheap as they can be while still
 threading through <code>ensure</code> bodies correctly.</p>
@@ -8380,12 +8479,12 @@ uncatchable <code>fatal</code> class. The taxonomy is deliberately parallel; mon
 folds it into one Rust enum.</p>
 <hr>
 <h2 id="4-the-unwinder-handle_error"><a class="header" href="#4-the-unwinder-handle_error">4. The unwinder: <code>handle_error</code></a></h2>
-<p><code>handle_error</code> (<code>jit_module.rs:85</code>) is the heart of the mechanism. For the
+<p><code>handle_error</code> is the heart of the mechanism. For the
 current frame’s <code>FuncKind</code>:</p>
 <p><strong>ISeq (Ruby) frames:</strong></p>
 <ol>
 <li>
-<p><strong>Retry/Redo</strong> (<code>jit_module.rs:106</code>) — take the error and <code>goto</code> the
+<p><strong>Retry/Redo</strong> — take the error and <code>goto</code> the
 begin-region / loop start encoded in the instruction. No trace, no object.
 Only the interpreter raises <code>Redo</code>: compiled code lowers the <code>Redo</code>
 instruction to a side exit whose resume pc is the <code>redo</code> target (the
@@ -8396,13 +8495,13 @@ live (<code>SlotAnalysis::all_live</code>). <code>Retry</code> occurs only in ha
 which are never compiled.</p>
 </li>
 <li>
-<p><strong>MethodReturn</strong> (<code>jit_module.rs:118</code>) — if this frame is the target <code>lfp</code>,
+<p><strong>MethodReturn</strong> — if this frame is the target <code>lfp</code>,
 return the value here; if an <code>ensure</code> sits in the way, defer the unwind
 across it; otherwise keep propagating. <code>$!</code> is restored from the
 region-entry save on the way out (<code>restore_errinfo_on_exit</code>).</p>
 </li>
 <li>
-<p><strong>Throw</strong> (<code>jit_module.rs:157</code>) — run any intervening <code>ensure</code>, else keep
+<p><strong>Throw</strong> / <strong>FiberKill</strong> — run any intervening <code>ensure</code>, else keep
 propagating (a matching <code>Kernel#catch</code> frame consumes it).</p>
 <p>These three non-local-exit arms ask <code>covering_ensure(pc)</code>, not
 <code>get_exception_dest(pc)</code>: the <code>ensure</code> to run is the innermost covering
@@ -8415,22 +8514,22 @@ re-delivers the exit from a pc outside that region, where the next one out
 is now innermost.</p>
 </li>
 <li>
-<p><strong>BlockBreak</strong> (<code>jit_module.rs:173</code>) — at the block’s defining frame, if the
+<p><strong>BlockBreak</strong> — at the block’s defining frame, if the
 in-progress call site is the one that received this block, resume it with
 the break value (CRuby’s <code>BREAK</code> catch table); otherwise degrade to
 <code>LocalJumpError</code> (“break from proc-closure”).</p>
 </li>
 <li>
-<p><strong>Incremental trace capture</strong> (<code>jit_module.rs:242</code>) —
-<code>push_error_location(loc, sourceinfo, fid)</code> appends this frame’s cheap
-tuple. Only <em>real</em> exceptions reach here.</p>
+<p><strong>Incremental trace capture</strong> —
+<code>push_error_location(loc, sourceinfo, fid, self)</code> appends this frame’s cheap
+tuple (and the <code>:raise</code> TracePoint event is raised on the first frame). Only <em>real</em> exceptions reach here.</p>
 </li>
 <li>
-<p><strong>Fatal</strong> (<code>jit_module.rs:247</code>) — never caught; skip <code>rescue</code>/<code>ensure</code>,
+<p><strong>Fatal</strong> — never caught; skip <code>rescue</code>/<code>ensure</code>,
 propagate to the top.</p>
 </li>
 <li>
-<p><strong>Exception table lookup</strong> (<code>jit_module.rs:251</code>) — <code>get_exception_dest(pc)</code>
+<p><strong>Exception table lookup</strong> — <code>get_exception_dest(pc)</code>
 returns <code>(rescue_pc, ensure_pc, err_slot)</code> for the innermost region
 covering <code>pc</code>:</p>
 <ul>
@@ -8443,13 +8542,12 @@ caller re-enters <code>handle_error</code>.</li>
 </ul>
 </li>
 </ol>
-<p><strong>Builtin (native) frames</strong> (<code>jit_module.rs:265</code>): only the control-flow kinds
-that can pass through a builtin are handled (<code>MethodReturn</code>, <code>Throw</code>,
-<code>BlockBreak</code>); a real exception records an <em>internal</em> trace frame
-(<code>push_internal_error_location</code>, no source location — printed as <code>&lt;internal&gt;</code>)
-and unwinds. Builtins have no Ruby-level <code>rescue</code>.</p>
+<p><strong>Builtin (native) frames</strong>: the control-flow kinds pass through
+(<code>Throw</code>, <code>FiberKill</code>, <code>BlockBreak</code>) or stop at their target
+(<code>MethodReturn</code>); a real exception records the native frame at its call site
+(<code>push_builtin_trace</code>, §7) and unwinds. Builtins have no Ruby-level <code>rescue</code>.</p>
 <p>The exception table itself is built by bytecodegen and stored per method
-(<code>iseq.rs:504</code>). Entries nest innermost-first, so <code>get_exception_dest</code> returns
+(<code>globals/store/iseq.rs</code>). Entries nest innermost-first, so <code>get_exception_dest</code> returns
 the tightest enclosing region — right for a raise, which the tightest <code>rescue</code>
 catches, but not for a non-local exit, which wants the tightest <code>ensure</code> (see
 arm 2 above).</p>
@@ -8465,8 +8563,8 @@ and is set when a <code>rescue</code> catches (<code>set_errinfo</code>, <code>e
 control can leave a frame while it is <em>suspended inside a rescue clause</em> (a
 <code>return</code>/<code>break</code> jumping out mid-handler), the region-entry value of <code>$!</code> is
 saved into a bytecode slot, and <code>restore_errinfo_on_exit</code>
-(<code>jit_module.rs:72</code>) replays those saves (outermost wins) when such a frame is
-exited. <code>errinfo_restore_slots</code> (<code>iseq.rs:543</code>) enumerates the relevant slots.</p>
+(<code>jit_module.rs</code>) replays those saves (outermost wins) when such a frame is
+exited. <code>errinfo_restore_slots</code> enumerates the relevant slots.</p>
 <p>Only the generic unwind replays them, so a frame owing one cannot take the
 JIT’s specialized teardown — <code>ISeqInfo::nonlocal_exit_needs_vm_unwind</code> pairs
 that condition with <code>covering_ensure</code> as the two reasons a non-local exit has
@@ -8478,7 +8576,7 @@ plain <code>begin</code>..<code>rescue</code> the exit merely passes through) co
 <p><code>ensure</code> complicates unwinding because the ensure body must run <em>with an empty
 error slot</em> (so it can itself <code>raise</code>/<code>return</code>), yet the original in-flight
 error must be re-raised afterwards unless the body overrides it. monoruby models
-this with a <strong>deferred-unwind stack</strong> (<code>executor.rs:1102</code>–<code>1153</code>):</p>
+this with a <strong>deferred-unwind stack</strong> (<code>Executor::deferred_unwind</code>, <code>executor/error.rs</code>):</p>
 <ul>
 <li><code>defer_unwind(lfp)</code> moves the in-flight error out of <code>exception</code> and stashes
 it keyed by frame, then <code>goto</code>es the ensure body.</li>
@@ -8797,12 +8895,12 @@ raise time). The incremental capture never sees these, because unwinding stops
 at the rescuing frame. CRuby includes them (its eager snapshot walked the whole
 stack). monoruby fills them in at the <strong>catch point</strong> with
 <code>Executor::complete_backtrace_for_rescue</code> (<code>executor/error.rs:complete_backtrace_for_rescue</code>,
-called from <code>jit_module.rs:256</code> just before <code>take_ex_obj</code>):</p>
+called from <code>handle_error</code> just before <code>take_ex_obj</code>):</p>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>// Walk the rescuing frame's callers via each inner frame's saved
 // call-site pc — the same mechanism as Kernel#caller — appending the
-// cheap (loc, sourceinfo, fid) tuples. No strings; formatting stays lazy.
+// cheap trace tuples. No strings; formatting stays lazy.
 <span class="boring">}</span></code></pre>
 <p>Why the catch point, and not lazily at <code>#backtrace</code> time? Because it is the
 <strong>last moment the full stack is coherent</strong>: the raise→rescue tuples are already
@@ -8863,7 +8961,7 @@ calling frame, where an invoker boundary used to leave the line of the
 </thead>
 <tbody>
 <tr><td><code>return</code> from block, <code>break</code>, <code>throw</code></td><td><strong>none</strong> — dispatched before trace capture (§3b)</td></tr>
-<tr><td><code>StopIteration</code> caught by <code>loop</code></td><td>a few tuple pushes only — <code>loop</code> catches at the Rust level (<code>err.is_stop_iteration()</code>, <code>kernel.rs:908</code>), so it never hits a bytecode <code>rescue</code>, so <code>complete_backtrace_for_rescue</code> and <code>take_ex_obj</code> are <strong>never called</strong></td></tr>
+<tr><td><code>StopIteration</code> caught by <code>loop</code></td><td>as the row below: <code>Kernel#loop</code> is written in Ruby (<code>builtins/kernel.rb</code>) and catches it with an ordinary <code>rescue</code>, so that its <code>break</code> / <code>return</code> exits are compiled inline instead of unwinding through a native frame</td></tr>
 <tr><td>exception caught by a Ruby <code>rescue</code></td><td>raise→rescue tuples + one caller-stack walk (tuples only); strings only if <code>#backtrace</code> is called</td></tr>
 <tr><td>uncaught exception (top level)</td><td>full tuple trace; formatted once by the reporter</td></tr>
 </tbody>
@@ -8913,15 +9011,15 @@ are kept CRuby-compatible.</p>
 <hr>
 <h2 id="9-fatal-errors"><a class="header" href="#9-fatal-errors">9. Fatal errors</a></h2>
 <p>A Rust <code>panic!</code> caught at an <code>extern "C"</code> trampoline becomes
-<code>MonorubyErrKind::Fatal</code>. <code>is_fatal()</code> (<code>error.rs:1137</code>) makes <code>handle_error</code>
+<code>MonorubyErrKind::Fatal</code>. <code>is_fatal()</code> makes <code>handle_error</code>
 skip <strong>both</strong> <code>rescue</code> and <code>ensure</code> and propagate straight to the top
-(<code>jit_module.rs:247</code>), because VM/interpreter state may be inconsistent after a
+because VM/interpreter state may be inconsistent after a
 panic. This matches CRuby’s uncatchable <code>fatal</code> — not interceptable even by
 <code>rescue Exception</code>.</p>
 <hr>
 <h2 id="10-top-level-reporting"><a class="header" href="#10-top-level-reporting">10. Top-level reporting</a></h2>
 <p>An exception that reaches the top uncaught is printed by the reporter in
-<code>error.rs</code> (<code>show_error_message_and_all_loc</code>, <code>error.rs:167</code>): the message line
+<code>error.rs</code> (<code>show_error_message_and_all_loc</code>): the message line
 plus each caller frame as <code>\tfrom &lt;file&gt;:&lt;line&gt;:in '&lt;method&gt;'</code>, honouring
 <code>--backtrace-limit=N</code> (extra frames collapse into <code>\t ... K levels...</code>). The
 compact single-location form (<code>show_error_message_and_loc</code>) is used where CRuby
@@ -8936,15 +9034,16 @@ prints only the origin (e.g. <code>SyntaxError</code>, which also gets a source 
 <tbody>
 <tr><td>in-flight error type + kinds</td><td><code>../monoruby/src/globals/error.rs</code></td></tr>
 <tr><td>unwinder</td><td><code>../monoruby/src/codegen/jit_module.rs</code> (<code>handle_error</code>)</td></tr>
-<tr><td>set/take error, <code>$!</code>, ensure defer</td><td><code>../monoruby/src/executor.rs</code></td></tr>
+<tr><td>set/take error, <code>$!</code>, ensure defer</td><td><code>../monoruby/src/executor/error.rs</code></td></tr>
 <tr><td>catch-time caller walk</td><td><code>../monoruby/src/executor/error.rs</code> (<code>complete_backtrace_for_rescue</code>)</td></tr>
 <tr><td>object materialization + cause</td><td><code>../monoruby/src/executor/error.rs</code> (<code>take_ex_obj</code>, <code>chain_cause</code>)</td></tr>
 <tr><td>per-method exception table</td><td><code>../monoruby/src/globals/store/iseq.rs</code></td></tr>
 <tr><td>JIT-spliced non-local exits (§6.3)</td><td><code>../monoruby/src/codegen/jitgen/context.rs</code> (<code>try_splice_exit</code>), <code>jitgen/compile.rs</code> (<code>emit_spliced_exit</code>), <code>jitgen/compile/method_call.rs</code> (<code>emit_spliced_landing</code>)</td></tr>
 <tr><td>frame-label rendering</td><td><code>../monoruby/src/globals/store.rs</code> (<code>func_description</code>)</td></tr>
 <tr><td>Ruby <code>Exception</code> API (Rust side)</td><td><code>../monoruby/src/builtins/exception.rs</code></td></tr>
-<tr><td>Ruby <code>Exception</code> API (Ruby side)</td><td><code>../monoruby/builtins/startup.rb</code></td></tr>
-<tr><td><code>Kernel#raise</code> / <code>#loop</code> / <code>#caller</code></td><td><code>../monoruby/src/builtins/kernel.rs</code></td></tr>
+<tr><td>Ruby <code>Exception</code> API (Ruby side)</td><td><code>../monoruby/builtins/exception.rb</code></td></tr>
+<tr><td><code>Kernel#raise</code> / <code>#caller</code></td><td><code>../monoruby/src/builtins/kernel.rs</code></td></tr>
+<tr><td><code>Kernel#loop</code></td><td><code>../monoruby/builtins/kernel.rb</code></td></tr>
 <tr><td>differential tests</td><td><code>../monoruby/tests/backtrace.rs</code>, <code>tests/exception_api.rs</code></td></tr>
 <tr><td>spliced-exit regression tests</td><td><code>../monoruby/tests/nonlocal_exit_ensure.rs</code>, <code>tests/nonlocal_exit_intermediate_ensure.rs</code>, <code>tests/nonlocal_exit_rescue.rs</code></td></tr>
 <tr><td><code>EnsureEnd</code> gate tests (§6.1)</td><td><code>../monoruby/tests/ensure_end_deferral_gate.rs</code></td></tr>
@@ -8964,8 +9063,7 @@ no Ruby object, no formatted strings.</li>
 <li><strong>Caller frames are completed once, at the catch point</strong> — the last coherent
 moment — not eagerly at raise and not unsafely late at <code>#backtrace</code>.</li>
 <li><strong>Control-flow constructs pay nothing for backtraces</strong> because they are
-dispatched before trace capture, and internal <code>StopIteration</code> (via <code>loop</code>) is
-caught at the Rust level below the bytecode-<code>rescue</code> path.</li>
+dispatched before trace capture.</li>
 </ul>
 <p>The net effect is CRuby-equivalent observable behavior with the backtrace cost
 concentrated on exactly the exceptions that are genuinely caught and inspected.</p>
@@ -9541,7 +9639,7 @@ needed by Ruby semantics that aren’t local-variable lookup:</p>
 <tr><td><code>Foo = 1</code> (unqualified assignment)</td><td>enclosing class for the new constant</td></tr>
 <tr><td><code>public</code> / <code>private</code> / <code>protected</code> / <code>module_function</code></td><td>flags toggled on the innermost CREF</td></tr>
 <tr><td><code>Module.nesting</code></td><td>walk of the lexical chain</td></tr>
-<tr><td><code>using Foo</code></td><td>refinement set (CRuby only)</td></tr>
+<tr><td><code>using Foo</code></td><td>refinement set (monoruby keeps it on the iseq, <code>doc/refinements.md</code>)</td></tr>
 </tbody>
 </table>
 </div>
@@ -9670,15 +9768,14 @@ fall back to the <em>block’s captured</em> CREF, not the runtime receiver.</p>
 <p>Each CREF carries its own <code>refinements</code> hash (lazily shared with
 parent CREFs via <code>CREF_FL_OMOD_SHARED</code>). <code>using Foo</code> populates the
 <em>current</em> CREF’s hash; the lookup walks the chain.</p>
-<p>monoruby does not implement refinements; the <code>Cref</code> struct has no
-<code>refinements</code> field. See <code>doc/refinements.md</code> for what the missing field
-is the smallest part of — the per-frame CREF this document describes is a
-prerequisite, and every method-resolution cache in the tree is keyed
-without a cref.</p>
+<p>monoruby implements refinements without a <code>refinements</code> field on <code>Cref</code>:
+the activated set is an interned id in a cell of the body’s own iseq
+(<code>ISeqInfo::refinements</code>), seeded from the enclosing scope and updated by
+<code>using</code>. See <code>doc/refinements.md</code> §6.3 and §7.</p>
 <hr>
 <h2 id="monoruby-1"><a class="header" href="#monoruby-1">monoruby</a></h2>
 <h3 id="layout-1"><a class="header" href="#layout-1">Layout</a></h3>
-<p><code>Cref</code> lives in <code>monoruby/src/executor.rs:2222</code>:</p>
+<p><code>Cref</code> lives in <code>monoruby/src/executor.rs</code>:</p>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>struct Cref {
@@ -9704,7 +9801,7 @@ enum DefinitionContext {
 <tr><td><code>module_function</code></td><td><code>scope_visi.module_func</code></td></tr>
 <tr><td><code>visibility</code></td><td><code>scope_visi.method_visi</code></td></tr>
 <tr><td><code>is_lexical</code></td><td><strong>inverse</strong> of <code>CREF_FL_PUSHED_BY_EVAL</code> (true when the entry IS a lexical scope)</td></tr>
-<tr><td>(no field)</td><td><code>refinements</code> — refinements aren’t implemented</td></tr>
+<tr><td>(no field)</td><td><code>refinements</code> — kept on the iseq instead (<code>ISeqInfo::refinements</code>)</td></tr>
 <tr><td>(no field)</td><td><code>flags / OMOD_SHARED</code></td></tr>
 </tbody>
 </table>
@@ -9734,13 +9831,14 @@ it’s a single VM-wide stack maintained by the executor.</p>
 <tbody>
 <tr><td>Toplevel script start</td><td><code>Default</code> for <code>Executor</code> initializes <code>lexical_class = vec![vec![]]</code></td><td>empty inner vec — <code>context_class_id()</code> falls back to <code>OBJECT_CLASS</code></td></tr>
 <tr><td><code>require</code> / <code>load</code></td><td><code>enter_class_context</code></td><td>new empty inner Vec</td></tr>
-<tr><td><code>Kernel#load(path, true)</code></td><td><code>enter_class_context</code> then <code>push_class_context(wrap)</code></td><td>inner Vec is <code>[wrap-cref(lexical=true)]</code></td></tr>
+<tr><td><code>Kernel#load(path, true)</code></td><td><code>enter_class_context</code> then <code>push_wrap_class_context(wrap)</code></td><td>inner Vec is <code>[wrap-cref(lexical=true)]</code>, with <em>private</em> default visibility</td></tr>
 <tr><td><code>class Foo … end</code> / <code>module Foo … end</code> keyword (<code>define_class</code> success)</td><td><code>push_class_context(class_id)</code></td><td><code>Cref::new(Foo, false, Public)</code> with <code>is_lexical=true</code></td></tr>
-<tr><td><code>class &lt;&lt; obj … end</code> (singleton class def, <code>codegen/runtime.rs:850</code>)</td><td><code>push_class_context(singleton_class_id)</code></td><td>same — <code>is_lexical=true</code></td></tr>
+<tr><td><code>class &lt;&lt; obj … end</code> (singleton class def, <code>runtime::define_singleton_class</code>)</td><td><code>push_class_context(singleton_class_id)</code></td><td>same — <code>is_lexical=true</code></td></tr>
 <tr><td><code>Module#class_eval { … }</code>, <code>module_eval { … }</code>, <code>class_exec</code>, <code>module_exec</code></td><td><code>push_runtime_class_context(module.id())</code></td><td><code>Cref::new_runtime(module, Public)</code> with <code>is_lexical=false</code>, <code>module_function=false</code></td></tr>
 <tr><td><code>Module#class_eval(string)</code>, <code>module_eval(string)</code></td><td><code>push_runtime_class_context</code> (note: differs from CRuby — see below)</td><td>same as block form</td></tr>
 <tr><td><code>BasicObject#instance_eval { … }</code>, <code>instance_exec</code></td><td><code>push_instance_eval_context(self_val)</code></td><td><code>Cref::new_instance_eval(self_val, Public)</code> — <code>Receiver</code> mode, <code>is_lexical=false</code></td></tr>
 <tr><td><code>Kernel#eval(string)</code> no-binding</td><td><code>push_eval_cref</code> (duplicates current top)</td><td>a copy of the current innermost Cref; toggles inside the eval don’t leak</td></tr>
+<tr><td><code>Kernel#eval(string, binding)</code>, <code>Binding#eval</code></td><td><code>with_binding_cref</code></td><td>a new inner Vec holding the cref the Binding captured (<code>current_cref</code>), so a <code>def</code> or a toggle acts on the Binding’s scope</td></tr>
 </tbody>
 </table>
 </div>
@@ -9765,11 +9863,13 @@ require-frames. Direct equivalent of CRuby’s
 </li>
 <li>
 <p><strong><code>lexical_context_class_id(globals)</code></strong>: the <em>innermost lexical</em>
-class. Walks only the current require-frame top-down, returning the
-first <code>is_lexical=true</code> entry. If none, falls back to the iseq’s
-captured <code>lexical_context.last()</code> (or <code>OBJECT_CLASS</code>). Used for
-<code>module Foo; end</code> / <code>class Foo; end</code> parent and for
-<code>Module.nesting</code>. Equivalent to CRuby’s
+class. Walks only the current require-frame top-down and stops at the
+first <code>is_lexical=false</code> entry: what is beneath it belongs to the
+caller. With no lexical entry above that point it falls back to the
+iseq’s captured <code>lexical_context.last()</code> (or <code>OBJECT_CLASS</code>). Used for
+the parent of <code>module Foo; end</code> / <code>class Foo; end</code>. (<code>Module.nesting</code>
+does not use it: <code>current_class_nesting</code> reads the iseq’s
+<code>lexical_context</code>.) Equivalent to CRuby’s
 “<code>while CREF_PUSHED_BY_EVAL: next</code>” walk in <code>vm_get_ev_const</code>.</p>
 </li>
 </ol>
@@ -9784,7 +9884,7 @@ end
 </code></pre>
 <h3 id="iseq-captured-lexical-context"><a class="header" href="#iseq-captured-lexical-context">iseq-captured lexical context</a></h3>
 <p>Each <code>ISeqInfo</code> also stores <code>lexical_context: Vec&lt;ClassId&gt;</code> —
-populated by <code>enter_classdef</code> (<code>codegen/runtime.rs:43</code>) when entering
+populated by <code>enter_classdef</code> (<code>codegen/runtime.rs</code>) when entering
 a <code>class</code>/<code>module</code> keyword body. This is the <em>static</em> / parse-time
 analog of CRuby attaching the cref to the iseq’s environment.</p>
 <p><code>Executor::definition_func_id</code> chooses between the current frame’s
@@ -9804,7 +9904,7 @@ Cref onto the same require-frame. Mutations from the eval’d source
 <code>pop_eval_cref()</code> discards it on return. Mirrors CRuby’s
 <code>vm_cref_dup(orig_cref)</code> in <code>eval_string_with_cref</code>.</p>
 <h3 id="gc-1"><a class="header" href="#gc-1">GC</a></h3>
-<p><code>Executor</code>’s <code>mark</code> impl (<code>executor.rs:155</code>) walks all frames and
+<p><code>Executor</code>’s <code>mark</code> impl (<code>executor.rs</code>) walks all frames and
 marks <code>DefinitionContext::Receiver(v)</code> entries — <code>instance_eval</code>’s
 receiver only lives on the cref stack while the eval body runs, and
 <code>receiver.class()</code> may be a singleton class held alive only through
@@ -9828,8 +9928,8 @@ need explicit marking here.</p>
 <tr><td>Constant chain</td><td>walks <code>cref.next</code>, skipping <code>PUSHED_BY_EVAL</code></td><td><code>lexical_context_class_id</code> walks current frame skipping <code>!is_lexical</code>, falls back to iseq’s static <code>lexical_context</code></td></tr>
 <tr><td>Toggle reset (<code>public</code> clears <code>module_function</code>)</td><td><code>vm_cref_set_visibility(visi, FALSE)</code></td><td><code>set_context_visibility(visi)</code> + <code>clear_module_function()</code></td></tr>
 <tr><td>Eval cref dup</td><td><code>vm_cref_dup</code> (deep, dup refinements)</td><td><code>push_eval_cref</code> (shallow Copy of innermost Cref)</td></tr>
-<tr><td>Refinements</td><td>first-class field on <code>rb_cref_t</code></td><td>not implemented</td></tr>
-<tr><td><code>Kernel#load(path, true)</code> wrap</td><td>extra cref above toplevel</td><td>extra <code>push_class_context(wrap)</code> after <code>enter_class_context</code></td></tr>
+<tr><td>Refinements</td><td>first-class field on <code>rb_cref_t</code></td><td>interned set id on the iseq (<code>ISeqInfo::refinements</code>)</td></tr>
+<tr><td><code>Kernel#load(path, true)</code> wrap</td><td>extra cref above toplevel</td><td>extra <code>push_wrap_class_context(wrap)</code> after <code>enter_class_context</code></td></tr>
 <tr><td>Require boundary</td><td>implicit (each script gets its own toplevel CREF chain)</td><td>explicit outer Vec (<code>enter_class_context</code>/<code>exit_class_context</code>)</td></tr>
 </tbody>
 </table>
@@ -9837,32 +9937,11 @@ need explicit marking here.</p>
 <hr>
 <h2 id="known-gaps-in-monorubys-cref"><a class="header" href="#known-gaps-in-monorubys-cref">Known gaps in monoruby’s CREF</a></h2>
 <ul>
-<li>
-<p><strong>Refinements.</strong> No tracking; <code>using Foo</code> is a no-op stub.
-~83 <code>core/module</code> ruby/spec failures are attributable to this.</p>
-</li>
-<li>
-<p><strong>Per-PC cref propagation for <code>Module.nesting</code> inside methods.</strong>
-<code>current_class_nesting</code> walks the runtime stack, which is accurate
-inside class/module <em>bodies</em> but not inside <em>method</em> bodies — CRuby
-uses the method’s iseq-captured cref chain. monoruby’s iseq does
-store <code>lexical_context: Vec&lt;ClassId&gt;</code>, but <code>Module.nesting</code> doesn’t
-consult it yet.</p>
-</li>
-<li>
-<p><strong><code>module_function</code> / <code>private</code> toggles inside <code>Kernel#eval</code> with a
-<code>Binding</code>.</strong> PR #444’s <code>push_eval_cref</code> only fires for the
-no-binding form; the binding form uses the binding’s own cref.
-CRuby has the same shape but its binding-cref is never reused
-across calls — monoruby may need a sweep here too.</p>
-</li>
-<li>
-<p><strong><code>pushed_by_eval</code> propagation through <code>define_method</code> proc body.</strong>
+<li><strong><code>pushed_by_eval</code> propagation through <code>define_method</code> proc body.</strong>
 When a <code>proc</code> is wrapped into a method via <code>define_method</code>, the
 proc’s outer cref isn’t faithfully reproduced on the wrapper’s
 iseq. Currently observable as ~3 failures in <code>define_method</code>’s
-“nested method in default definee” / “lambda for break” specs.</p>
-</li>
+“nested method in default definee” / “lambda for break” specs.</li>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="refinements--the-design-and-why-it-is-shaped-this-way"><a class="header" href="#refinements--the-design-and-why-it-is-shaped-this-way">Refinements — the design, and why it is shaped this way</a></h1>
@@ -10266,12 +10345,14 @@ VM and in JIT-compiled code.</p>
 <li><strong>Per-scope precision in the JIT</strong> — since added. <code>BasicOpTable</code> keeps
 the union it always did (“this pair is no longer unconditionally
 sound”, which is what the runtime guards want) but records the reason
-alongside it, so <code>assume_basic_op</code> can ask two questions: a global
+alongside it, so <code>basic_op_assumable</code> can ask two questions: a global
 redefinition binds everywhere and is never inlined, while a refinement
 is checked against the <em>compiling scope’s</em> set
 (<code>Store::basic_op_refined_in_scope</code>). <code>refine</code>-ing an operator no
 longer costs anything outside the scopes that <code>using</code> it — <code>fib(29)</code>
-0.034 → 0.009, back to baseline. The VM’s asm guard is a global word
+0.034 → 0.009, back to baseline. The VM’s asm guard is now one bit per
+operator (<code>Codegen::bop_flags</code>, which replaced
+<code>remove_vm_bop_optimization</code> and its dispatch-table swap), still global
 with no call-site context and stays coarse; correctness there rests on
 the dispatch it falls through to, which is refinement-aware.</li>
 <li><strong>The inline-generator half</strong>, which is still ungated.</li>
@@ -11431,7 +11512,7 @@ VM と JIT がその上のホットな操作をどう安くしているかを、
 <tr><td><a href="#array-の実装と最適化">array.md</a></td><td><code>SmallVec&lt;[Value; 5]&gt;</code> の inline / ヒープ、<code>[]</code> / <code>[]=</code> / <code>&lt;&lt;</code> / リテラル / 多重代入の VM・JIT 経路、Ruby で書かれた <code>each</code> / <code>map</code> / <code>initialize</code>、<code>sum</code> / <code>sort</code> / <code>hash</code> の注記。共有配列を持たない理由</td></tr>
 <tr><td><a href="#hash-の実装と最適化">hash.md</a></td><td>inline（≤ 3 ペア）/ boxed 線形 / boxed 索引の 3 表現、vm 不要の prehashed probe、機械語の probe（Symbol / String キー）、2 つのハッシュ関数、Ruby で書かれた走査とそのプリミティブ、計測と残課題。<code>ar_table</code> / <code>st_table</code> との対比</td></tr>
 <tr><td><a href="#string-の実装と最適化">string.md</a></td><td><code>SmallVec&lt;[u8; 32]&gt;</code> と共有部分文字列（隠れ frozen root、copy-on-write）、エンコーディングと code range の O(1) 畳み込み、frozen リテラルと <code>"lit".freeze</code>、補間、<code>&lt;&lt;</code> / <code>getbyte</code> / <code>setbyte</code> / <code>==</code> の JIT、Hash の String キー</td></tr>
-<tr><td><a href="#regexp-の実装と最適化">regexp.md</a></td><td>Onigmo とプロセス全体のパターンキャッシュ、<code>FrozenLiteral</code> としてのリテラル、<code>LFP_SVAR</code> の <code>$~</code> と 40 バイトの <code>MatchData</code>、<code>MatchData</code> を作らない経路、正規表現を使う <code>String</code> メソッドの高速経路、StringScanner</td></tr>
+<tr><td><a href="#regexp-の実装と最適化">regexp.md</a></td><td>naraku とプロセス全体のパターンキャッシュ、<code>FrozenLiteral</code> としてのリテラル、<code>LFP_SVAR</code> の <code>$~</code> と 40 バイトの <code>MatchData</code>、<code>MatchData</code> を作らない経路、正規表現を使う <code>String</code> メソッドの高速経路、StringScanner</td></tr>
 </tbody>
 </table>
 </div>
@@ -11466,7 +11547,7 @@ write barrier を通る場合だけである。Array / Hash は mutator を barr
 <code>inline_gen2!</code> で登録された生成器（抽象状態と AsmIR を受け取り、機械語を出す
 か <code>false</code> で辞退する）で置き換える。生成器は class-version ガードと
 レシーバクラスガードの後で呼ばれ、辞退すれば状態と IR が巻き戻される
-（trial inlining、<a href="#inline-asm-function"><code>../inline.md</code></a>）。</p>
+（trial inlining、<a href="#inline-asm-functions"><code>../inline.md</code></a>）。</p>
 <p><code>Array#[]</code> / <code>Array#[]=</code> / <code>Hash#[]</code> / <code>String#freeze</code> / <code>String#!=</code> など
 **基本演算（BOP）**として表（<code>globals/store/basic_op.rs</code>）に載っている組は、
 class-version ガード無しの直接発火経路を取れ、再定義は記録した依存
@@ -11515,7 +11596,11 @@ Ruby なのは、JIT がインライン展開するのが <code>FuncKind::ISeq</
 </span><span class="boring">fn main() {
 </span>pub const ARRAY_INLINE_CAPA: usize = 5;
 #[repr(transparent)]
-pub struct ArrayInner(SmallVec&lt;[Value; ARRAY_INLINE_CAPA]&gt;);
+pub struct ArrayInner(ArrayContent);
+union ArrayContent {
+    owned: ManuallyDrop&lt;ArrayBuf&gt;,  // SmallVec&lt;[Value; ARRAY_INLINE_CAPA]&gt;
+    shared: SharedArray,            // 共有ビュー（§1.4）
+}
 <span class="boring">}</span></code></pre>
 <p>で、<strong>5 要素までは 48 バイトの中に直接置かれ、それを超えるとヒープに
 あふれる</strong>（<code>value/rvalue/array.rs</code>）。<code>smallvec</code> は fork
@@ -11635,8 +11720,8 @@ frozen 検査（<code>FrozenError</code>）の後 <code>Array::set_index</code> 
 <li><code>get_array_index(i64) -&gt; Option&lt;usize&gt;</code>: 負なら折り返し、それでも負なら
 <code>None</code>。</li>
 <li><code>get_elem1</code>: Range 添字（beginless / endless / exclusive、負の折り返し、
-<code>len == start → []</code> と <code>len &lt; start → nil</code> の区別）とスカラ。<strong>Range 形は
-常に新しい配列を確保する</strong>（共有しない、§6）。</li>
+<code>len == start → []</code> と <code>len &lt; start → nil</code> の区別）とスカラ。Range 形の
+結果は <code>slice_value</code> が作る（16 要素以上なら共有ビュー、短ければコピー。§1.4）。</li>
 <li><code>get_elem2</code>: <code>ary[start, len]</code> 形。</li>
 <li><code>set_index</code>: 末尾より先の正の添字は nil で埋めて伸ばす、範囲外の負は
 <code>IndexError</code>。</li>
@@ -11662,7 +11747,10 @@ frozen 検査（<code>FrozenError</code>）の後 <code>Array::set_index</code> 
 <tbody>
 <tr><td><code>size</code> / <code>length</code></td><td><code>array_size</code></td><td>型付き LIR <code>ArrayLenFixnum</code>（アーキ固有クロージャ無し）</td></tr>
 <tr><td><code>clone</code> / <code>dup</code></td><td><code>array_clone</code> / <code>array_dup_inline</code></td><td><code>array_clone_extern</code> / <code>array_dup_extern</code> への直接 call。どちらも、レシーバのクラスのコピーフック（<code>initialize_copy</code> / <code>initialize_dup</code> / <code>initialize_clone</code>）が既定のもの（<code>Store::uses_default_copy_hooks</code>。<code>Array#initialize_copy</code> 自身は既定に数える）のときだけ発火し、その解決結果をコンパイル単位の依存として記録する（<code>JitContext::assume_default_copy_hooks</code>）。<code>clone</code> はさらに <code>freeze:</code> 付きの呼び出しと特異クラスを持つレシーバでは発火しない。発火しない場合はネイティブ側が <code>Kernel#clone</code> / <code>#dup</code>（<code>kernel::clone_generic</code> / <code>dup_generic</code>）に渡し、フックが呼ばれる</td></tr>
+<tr><td><code>empty?</code></td><td><code>array_empty</code></td><td><code>ArrayLenFixnum</code> と 0 の比較</td></tr>
 <tr><td><code>&lt;&lt;</code></td><td><code>array_shl</code></td><td><code>guard_frozen</code> + <code>emit_array_shl</code></td></tr>
+<tr><td><code>push</code> / <code>append</code></td><td><code>array_push</code></td><td>引数 1 個のときだけ。<code>&lt;&lt;</code> と同じ</td></tr>
+<tr><td><code>concat</code></td><td><code>array_concat</code></td><td>引数 1 個が Array と証明できるときだけ。<code>guard_frozen</code> + <code>ary_concat1</code> への直接 call（rest 引数の Array を作らない）</td></tr>
 <tr><td><code>[]</code> / <code>slice</code></td><td><code>array_index</code></td><td><code>AsmInst::ArrayIndex</code></td></tr>
 <tr><td><code>[]=</code></td><td><code>array_index_assign</code> / <code>array_slice_assign</code></td><td><code>AsmInst::ArrayIndexAssign</code> / <code>emit_array_slice_assign</code></td></tr>
 <tr><td><code>rotate!</code></td><td><code>array_rotate_</code></td><td><code>guard_frozen</code> + <code>ary_rotate_</code> への call</td></tr>
@@ -11672,9 +11760,9 @@ frozen 検査（<code>FrozenError</code>）の後 <code>Array::set_index</code> 
 </table>
 </div>
 <p>生成器は <code>compile_method_call</code> から、class-version ガードとレシーバクラス
-ガードを<strong>出した後に</strong>呼ばれる。<code>proven: Option&lt;ClassId&gt;</code>（クラス集合ガードや
+ガードを<strong>出した後に</strong>呼ばれる。<code>proven: Option&lt;CachedClass&gt;</code>（クラス集合ガードや
 dispatch アームの陰では <code>None</code>）と <code>arg_class</code> を受け取り、<code>false</code> を返せば
-状態と IR が巻き戻される（trial inlining、<a href="#inline-asm-function"><code>../inline.md</code></a>）。</p>
+状態と IR が巻き戻される（trial inlining、<a href="#inline-asm-functions"><code>../inline.md</code></a>）。</p>
 <h3 id="32----のコンパイル経路"><a class="header" href="#32----のコンパイル経路">3.2 <code>[]</code> / <code>[]=</code> のコンパイル経路</a></h3>
 <p><code>codegen/jitgen/compile/index.rs</code>。<code>index()</code> は次の順で決める:</p>
 <ol>
@@ -11709,24 +11797,28 @@ C 呼び出しに残ってしまうからである。両腕とも <code>dst</cod
 <h3 id="33----の機械語x86-64"><a class="header" href="#33----の機械語x86-64">3.3 <code>[]</code> / <code>[]=</code> の機械語（x86-64）</a></h3>
 <p><code>codegen/arch/x86_64/compile/index.rs</code>。</p>
 <ul>
-<li><strong><code>array_index</code></strong>（非負添字の読み）: <code>movq rax,[rdi+ARY_CAPA]; cmpq rax,5; jgt heap</code>。inline 腕は <code>capa</code>（= 長さ）と添字を比べ、<code>jle out_range</code> の後
-<code>movq rax,[rdi + rsi*8 + INLINE]</code>。heap 腕は <code>HEAP_LEN</code> で境界検査してから
-<code>HEAP_PTR</code> 経由。<code>out_range</code> は <strong><code>NIL_VALUE</code> を返す</strong>（範囲外の <code>[]</code> は
-Ruby でも nil なので deopt しない）。cold ブロックはページ 1 に置く。</li>
-<li><strong><code>array_index_assign</code></strong>: 同じ常駐分岐だが、write barrier は <code>rdi</code> を
-ヒープバッファに付け替える<strong>前</strong>に出す。範囲外の添字はインラインで
-raise せず <code>generic</code> → <code>set_array_integer_index</code>（正なら伸長、負すぎれば
-<code>IndexError</code>）へ落ち、エラーは <code>handle_error</code> に戻る。</li>
-<li><strong><code>gen_array_index</code> / <code>gen_array_index_assign</code></strong>（<code>ArrayIndexKind</code> の駆動）:
-<code>U16</code> なら添字は <code>movl</code> の即値。<code>Fixnum</code> なら <code>sarq rsi,1</code> で untag し
-<code>js negative</code>。negative 腕（ページ 1）は <code>get_array_length</code> を呼んで
-<code>addq rsi,rax; jns checked</code> — <strong>一度折り返して検査済み経路に再入する</strong>。
-まだ負なら generic / out_range。</li>
-<li><strong><code>get_array_length</code></strong> は分岐無し: <code>cmpq rax,5; cmovgtq rax,[rdi+HEAP_LEN]</code>。</li>
+<li><strong><code>gen_array_index</code></strong>（読み）: inline とヒープの場合分けに<strong>分岐を使わない</strong>。
+<code>cmpq capa,5</code> のフラグで、長さ（<code>capa</code> か <code>HEAP_LEN</code>）と要素の先頭
+（セル内か <code>HEAP_PTR</code>）の両方を <code>cmov</code> で選ぶ。元になる値はどちらも RValue
+自身のフィールドなので、常に読んでよい。</li>
+<li><strong>添字は untag しない。</strong> tagged の添字 <code>t = 2i + 1</code> を <code>2 * len</code> と符号なしで
+比べると、<code>0 &lt;= i &lt; len</code> と、負の <code>i</code>（巨大な符号なし値）の除外が 1 回の比較で
+済む。要素は <code>base + 4t - 4</code>。外れたらページ 1 で <code>t + 2 * len</code> を計算し、
+桁上がりすれば <code>-len &lt;= i &lt; 0</code> なので、折り返した添字でそのまま読む。
+しなければ範囲外で <strong><code>NIL_VALUE</code> を返す</strong>（範囲外の <code>[]</code> は Ruby でも nil
+なので deopt しない）。</li>
+<li><strong><code>ArrayIndexKind</code></strong>: <code>U16</code> は即値の添字、<code>NonNegFixnum</code> は抽象状態の範囲
+（<a href="design/jit_int_range.html"><code>../jit_int_range.md</code></a>）が非負と証明した添字で
+折り返しのコードを省く。<code>Fixnum</code> はそれ以外。</li>
+<li><strong><code>gen_array_index_assign</code></strong>（書き）: 先に frozen と共有ビューの <code>tag</code> を検査し、
+どちらかなら <code>generic</code> へ。添字の扱いは読みと同じで、<code>rdi</code> は write barrier の
+ために Array のまま残す。範囲外の添字も <code>generic</code> →
+<code>set_array_integer_index</code>（正なら伸長、負すぎれば <code>IndexError</code>）へ落ち、
+エラーは <code>handle_error</code> に戻る。</li>
 </ul>
 <p>抽象状態側（<code>jitgen/state/index.rs</code>）: 添字がコンパイル時の <code>u16</code> リテラル
 なら <code>ArrayIndexKind::U16</code>、そうでなければ <code>load_fixnum</code>（Fixnum ガードを
-出す）して <code>Fixnum</code>。<code>load_array_ty</code> は抽象状態がまだ配列型を証明していない
+出す）して <code>NonNegFixnum</code> か <code>Fixnum</code>。<code>load_array_ty</code> は抽象状態がまだ配列型を証明していない
 ときだけ <code>GuardArrayTy</code> を出す（<code>ClassInfo::is_array_ty_instance</code> なので
 サブクラスも通る — これが §3.2 でクラスガードを残す理由）。</p>
 <p>aarch64 は <code>cmov</code> を <code>csel</code> で置き換えた同型で、cold ブロックは同じページに
@@ -12016,7 +12108,7 @@ ruby/spec どおりに踏む。</li>
 <tr><th>項目</th><th>CRuby</th><th>monoruby</th></tr>
 </thead>
 <tbody>
-<tr><td>埋め込み／共有</td><td><code>RARRAY_EMBED</code>（埋め込み）と <code>ary_make_shared</code> による共有配列 + copy-on-write の 2 段</td><td><strong>共有配列は無い</strong>。<code>SmallVec&lt;[Value; 5]&gt;</code> の 1 機構: 5 要素まで 48 バイトのペイロードに直置き、超えたらヒープ。<code>get_elem1</code> / <code>get_elem2</code> の Range 形は毎回新しい配列を確保する。String には隠れ frozen root による共有部分文字列があるので（<a href="#string-の実装と最適化">string.md</a>）、Array に無いのは意図的な選択</td></tr>
+<tr><td>埋め込み／共有</td><td><code>RARRAY_EMBED</code>（埋め込み）と <code>ary_make_shared</code> による共有配列 + copy-on-write の 2 段</td><td>5 要素まで 48 バイトのペイロードに直置き、超えたらヒープ（<code>SmallVec&lt;[Value; 5]&gt;</code>）。16 要素以上のスライスは、String と同じく隠れた frozen root への共有ビュー + copy-on-write（§1.4）。短いスライスと inline の親からのスライスはコピー</td></tr>
 <tr><td>基本演算の追跡</td><td><code>BOP_SIZE</code> / <code>BOP_LENGTH</code> / <code>BOP_AREF</code> / <code>BOP_ASET</code> …</td><td><code>Array#[]</code> / <code>Array#[]=</code> / <code>Hash#[]</code> のみ。<code>size</code> は class-version ガードで守る。<code>Hash#[]=</code> は意図的に外す</td></tr>
 <tr><td>組み込みの実装言語</td><td>C（<code>Integer#&lt;</code> を再定義しても <code>Array#map</code> は無傷）</td><td><code>each</code> / <code>map</code> / <code>initialize</code> などが Ruby。<code>Integer#&lt;</code> の再定義は組み込みの内部に及ぶ（意図したトレードオフ、§4）。レシーバの長さと要素は private な <code>__size</code> / <code>__aref</code> / <code>__aset</code> で読むので、サブクラスの <code>size</code> / <code>[]</code> / <code>[]=</code> は及ばない</td></tr>
 <tr><td><code>Array.new</code> と <code>allocate</code></td><td>ユーザー定義の <code>self.allocate</code> を迂回</td><td>同じ。private な <code>__builtin_allocate__</code> 経由で実現</td></tr>
@@ -12041,7 +12133,7 @@ ruby/spec どおりに踏む。</li>
 <tbody>
 <tr><td><code>codegen/arch/x86_64/compile/index.rs</code> のテスト</td><td>添字境界（±100000、伸長、<code>a[-3]=</code> のエラー）</td></tr>
 <tr><td><code>codegen/jitgen/compile/index.rs</code> のテスト</td><td><code>index_redefinition_evicts</code> / <code>index_polymorphic_array_and_method</code> / <code>index_array_subclass_override</code> / <code>index_private_receiver</code> / <code>index_hash_assign_redefinition</code></td></tr>
-<tr><td><code>builtins/array.rs</code> の <code>array_literal_minmax_fusion</code></td><td><code>[a, b].min</code> 融合</td></tr>
+<tr><td><code>builtins/array/tests.rs</code> の <code>array_literal_minmax_fusion</code></td><td><code>[a, b].min</code> 融合</td></tr>
 <tr><td><a href="#基本演算の再定義bop-redefinition"><code>../bop_redefinition.md</code></a></td><td>演算子の再定義の検知と無効化、Ruby で書いたビルトインと再定義</td></tr>
 <tr><td><a href="#unified-low-level-ir-lir"><code>../lir.md</code></a></td><td><code>GuardArrayTy</code> / <code>GuardFrozen</code> / <code>ArrayLenFixnum</code> の LIR</td></tr>
 <tr><td><a href="#argument-forwarding-def-fa--g-end-の最適化"><code>../arg_forwarding_jit.md</code></a></td><td>rest Array の遅延実体化（D1）</td></tr>
@@ -12078,6 +12170,7 @@ activerecord で 13 % が Hash 参照だった
 <tr><td>3</td><td><code>ruby2_keywords</code> フラグ</td></tr>
 <tr><td>4-5</td><td>inline hash の反復深度（飽和カウンタ。boxed は <code>BoxedHash::iter_lev</code>）</td></tr>
 <tr><td>6</td><td>inline hash が <code>compare_by_identity</code></td></tr>
+<tr><td>7</td><td>Set が <code>initialize</code> を通った（<code>SET_INIT_BIT</code>。Hash では立たない）</td></tr>
 </tbody>
 </table>
 </div>
@@ -12645,13 +12738,22 @@ sharer）。所有バッファの複製はバイトコピー。</li>
 <li><code>owned_mut()</code> が<strong>唯一の変更の入口</strong>で、書き込みはまず <code>uniquify()</code>
 （見ているバイト列を新しい所有バッファに写す）を通る。これが CoW の
 「write」側。JIT 向けには同じものが <code>detach()</code> / <code>runtime::str_detach</code> と
-して出ている。</li>
+して出ている。
+追記の直前は <code>owned_mut_for_append</code> / <code>detach_for_append</code>
+（<code>runtime::str_detach_for_append</code>）を使い、伸びる余地のある容量で写して
+直後の再確保を省く。</li>
 <li><code>string_substring(parent, start, end)</code> が共有するのは <strong><code>len &gt; 32</code> かつ
-親が既に共有かヒープあふれのとき</strong>だけ。inline に収まる複製は最大 32
-バイトで、root の確保 + GC エッジより安い。</li>
-<li><code>ensure_shared_root(parent)</code> の 3 ケース: (1) 親が既に sharer → その root
-を返す（<strong>root の連鎖は決して作らない</strong>）、(2) 親が frozen → 親自身が
-root（chilled は該当しない）、(3) 可変でヒープあふれ → バッファを
+親が既に共有かヒープあふれのとき</strong>だけ（<code>shares_buffer</code>）。inline に収まる
+複製は最大 32 バイトで、root の確保 + GC エッジより安い。</li>
+<li>文字列<strong>全体</strong>の複製（<code>dup</code> / <code>clone</code> / <code>String.new(src)</code> / <code>replace</code> など）は
+<code>string_copy_inner</code> が決める。frozen な元は 32 バイト超、可変な元は
+<code>STRING_SHARE_COPY_MIN</code>（1,024 バイト）以上で共有し、それより短ければ
+バイト列を写す。可変な元を共有すると隠れ root と後の detach の費用が
+かかり、短い複製ではその分が勝るためである（#2710）。</li>
+<li><code>ensure_shared_root(parent, grow)</code> の 3 ケース: (1) 親が既に sharer → その
+root を返す（<strong>root の連鎖は決して作らない</strong>）、(2) 親が frozen → 親自身が
+root（chilled は該当しない。バッファに C へ渡すときの NUL を置く 1 バイトの
+空きが無いものは (3) に回る、#2410）、(3) 可変でヒープあふれ → バッファを
 <code>mem::take</code> して<strong>隠れた frozen root String</strong> を新設し、親を最初の sharer に
 する。確保をまたぐ瞬間だけ親は空文字列として妥当な状態にあり、
 <code>parent.write_barrier(root)</code> が String が持ちうる唯一の外向き参照を記録する。</li>
@@ -12659,9 +12761,14 @@ root（chilled は該当しない）、(3) 可変でヒープあふれ → バ�
 スナップショット。ブロックがレシーバを書き換えても match のビューは
 有効なまま。frozen ならそれ自身、共有／あふれなら frozen root（レシーバが
 窓なら frozen なサブビュー）、短い inline なら frozen な複製。</li>
-<li><code>check_string_not_modified</code>（CRuby の <code>str_mod_check</code>）は<strong>バイト長だけ</strong>
-で判定する。monoruby は同じ長さの in-place 編集でも CoW detach で再確保
-するので、ポインタ比較だと過剰に発火する。</li>
+<li><code>StrSnapshot</code>（CRuby の <code>str_mod_check</code>）は、ブロックや Ruby のコールバックの
+前後でレシーバが変わっていないかを、長さ、バッファのアドレス、
+エンコーディングの順に比べる。バッファを共有していない写しを取ったときは
+バイト列も比べるので、アドレスの動かない同じ長さの編集も
+<code>RuntimeError: string modified</code> になる（ruby/ruby#20626 の規則）。写しは
+64 バイトまでは inline に、それより長ければ <code>string_snapshot</code> で持つ。
+<code>encode</code> の <code>fallback:</code> だけは長さのみを見る <code>check_string_not_modified</code> を
+使う。</li>
 </ul>
 <p>共有ビューを作る側: <code>String#[]</code> / <code>slice</code> / <code>chomp</code> / <code>strip</code> 系 / <code>scan</code> /
 <code>byteslice</code> / <code>lines</code> / <code>each_line</code>、<code>MatchData#[]</code> / <code>pre_match</code> /
@@ -12675,7 +12782,9 @@ minor GC が root を足元から解放する。String は OLD へ昇格可能�
 clone が安価で独立していることを固定する。</p>
 <h3 id="13-順序等価ハッシュc-連携"><a class="header" href="#13-順序等価ハッシュc-連携">1.3 順序・等価・ハッシュ・C 連携</a></h3>
 <ul>
-<li><code>PartialEq</code> は <code>as_bytes()</code> の比較（memcmp）。<code>Hash</code> はバイト内容のハッシュで、
+<li><code>PartialEq</code> は <code>as_bytes()</code> の比較（memcmp）に加えて、エンコーディングが
+比較可能かを見る（<code>rb_str_eql</code>、#1569）。<code>Hash</code> はバイト内容のハッシュで、
+ASCII のみでない内容にはエンコーディングも混ぜる。
 <strong>String にダイジェストはキャッシュされない</strong>（§7）。</li>
 <li><code>Ord</code> は手書きの prefix 比較で、ループ内の長さ差分岐を避ける。</li>
 <li><code>nul_terminated_buf_ptr</code>: CoW を先に detach し（C 側が書くかもしれない）、
@@ -12690,14 +12799,20 @@ clone が安価で独立していることを固定する。</p>
 <ul>
 <li><code>CodeRange { Unknown=0, SevenBit=1, Valid=2, Broken=3 }</code> は <code>repr(u8)</code> で
 判別値を固定している（JIT が直接書く）。</li>
-<li><code>Encoding</code> は <code>repr(u8)</code>: <code>Ascii8(0), Utf8(1), UsAscii(2), Utf16Le(3), Utf16Be(4), Utf32Le(5), Utf32Be(6), Iso8859(u8), EucJp, Sjis(u8), Iso2022Jp, Other(u8), NamedByte(u8)</code>。先頭 7 つはペイロード無しで、
-JIT の <code>&lt;&lt;</code> 高速経路の <code>&lt;= 6</code> 判定はこれに対応する。<code>Other</code> は UTF-7 /
-CP50220/1 / BOM 付き UTF-16/32（ASCII 非互換、コーデック無し、名前だけ
-保持）、<code>NamedByte</code> は Big5 / GBK / GB18030 / EUC-KR / Windows-125x /
-IBM* / KOI8 / TIS-620 / Emacs-Mule など約 38 の ASCII 互換コードページで、
-格納と反復は ASCII-8BIT として振る舞う。</li>
+<li><code>Encoding</code> は <code>repr(u8)</code> で、判別値は宣言順に <code>Ascii8</code>(0)、<code>Utf8(u8)</code>(1)、
+<code>UsAscii</code>(2)、<code>Utf16Le</code>(3)、<code>Utf16Be</code>(4)、<code>Utf32Le</code>(5)、<code>Utf32Be</code>(6)、
+<code>Iso8859(u8)</code>、<code>EucJp(u8)</code>、<code>Sjis(u8)</code>、<code>Iso2022Jp</code>、<code>Other(u8)</code>、
+<code>NamedByte(u8)</code>。JIT の <code>&lt;&lt;</code> 高速経路の <code>&lt;= 6</code> 判定は先頭 7 つに対応する。
+そのうち <code>Utf8</code> だけがペイロードを持ち（UTF-8 と UTF8-MAC / 携帯 3 社の
+UTF8-* を区別する）、<code>&lt;&lt;</code> はそこも比べる。<code>Other</code> は UTF-7 /
+CP50220/1 / BOM 付き UTF-16/32（ASCII 非互換、名前を保持）、<code>NamedByte</code> は
+Big5 / GBK / GB18030 / EUC-KR / Windows-125x / IBM* / KOI8 / TIS-620 /
+Emacs-Mule など約 60 の ASCII 互換エンコーディング（<code>NAMED_BYTE_ENCODINGS</code>）。
+単バイトのものは格納と反復が ASCII-8BIT と同じで、CJK の 2 バイト系と
+Emacs-Mule、CESU-8 は <code>mbc_walker</code> の文字境界で反復と検証を行う（#1473）。</li>
 <li><code>cr</code> は<strong>遅延</strong>: <code>code_range()</code> が最初の問い合わせで分類して <code>Cell</code> に
-入れ、<code>set_encoding</code> が無効化する。<code>Encoding::classify</code> は空なら SevenBit、
+入れ、別のエンコーディングへの <code>set_encoding</code> が無効化する（同じ
+エンコーディングなら保つ）。<code>Encoding::classify</code> は空なら SevenBit、
 ASCII 互換で全バイト &lt; 0x80 なら SevenBit（短絡）、あとはエンコーディング
 ごと（UTF-8 は <code>str::from_utf8</code>、UTF-16/32 はバイト数の偶奇、EUC-JP / SJIS
 は <code>*_char_width</code>、ISO-2022-JP は <code>encoding_rs</code>）。</li>
@@ -12715,23 +12830,27 @@ ASCII 互換で全バイト &lt; 0x80 なら SevenBit（短絡）、あとはエ
 畳み込みで O(N) に戻る。<code>extend_from_slice_checked</code> /
 <code>extend_from_slice_merge_cr</code>（<code>pack</code> の <code>buffer:</code>）も同じで、
 <code>extend_from_slice_no_validate</code>（<code>append_as_bytes</code>）は意図的に畳まない。</li>
-<li>部分文字列への伝播 <code>propagated_cr</code>: SevenBit は無条件、Valid は
-単バイト系なら無条件、UTF-8 は両端が文字境界のとき、UTF-16/32 は 2/4
-バイト整合のとき。UsAscii / EucJp / Sjis / Iso2022Jp と Broken / Unknown の
+<li>部分文字列への伝播 <code>propagated_cr</code>: 親が SevenBit なら無条件に SevenBit。
+Valid は、単バイト系では常に、UTF-8 では両端が文字境界のとき、切り出した
+範囲に高位バイトがあるかを見て SevenBit か Valid に決める。UTF-16/32 は 2/4
+バイト整合のとき Valid。BINARY は、分類がその場の走査と同じ仕事なので
+Unknown のまま残し、聞かれたときに分類する。UsAscii / EucJp / Sjis / Iso2022Jp と Broken / Unknown の
 親は Unknown に落とす。</li>
 <li><code>set_byte</code> は ASCII バイトを置くときだけ SevenBit キャッシュを保つ
 （JIT の <code>setbyte</code> が同じ規則を再現する）。</li>
 <li><code>char_length</code> はバイト指向のエンコーディングと、SevenBit がキャッシュ
 された UTF-8 / EUC-JP / SJIS で O(1)。UTF-8 の Valid は非継続バイトを数え、
 Broken は <code>iter_char_bytes</code> を歩く。</li>
-<li><code>regex_view</code> / <code>from_mapped_utf8</code> / <code>needs_byte_mapping</code>: UTF-8 専用の
-<code>regex</code> クレートをバイト指向エンコーディングにかけるための
-バイト ↔ <code>U+00XX</code> 代理写像（<a href="#regexp-の実装と最適化">regexp.md</a>）。</li>
+<li><code>regex_view</code> / <code>from_mapped_utf8</code> / <code>needs_byte_mapping</code>: <code>&amp;str</code> を前提に
+書かれた処理（<code>tr</code>、<code>succ</code> など）と、正規表現エンジンにコーデックの無い
+エンコーディングのための、バイト ↔ <code>U+00XX</code> 代理写像
+（<a href="#regexp-の実装と最適化">regexp.md</a>）。</li>
 <li><code>compatible_encoding</code> / <code>Encoding::compatible</code> は <code>rb_enc_compatible</code> の
 移植で、キャッシュ済みの <code>cr</code> を消費して再走査しない。</li>
 </ul>
-<p>多バイトエンコーディングの文字境界は、EUC-JP / Shift_JIS / Emacs-Mule が
-<code>precise_mbclen</code> を持ち、<code>CharByteIter</code> はそれを通る。</p>
+<p>多バイトエンコーディングの文字境界は、EUC-JP / Shift_JIS / Emacs-Mule と CJK の
+2 バイト系（EUC-KR、Big5、GBK、GB18030 など）が <code>precise_mbclen</code> を持ち
+（<code>mbc_walker</code>）、<code>CharByteIter</code> はそれを通る。</p>
 <hr>
 <h2 id="3-リテラル"><a class="header" href="#3-リテラル">3. リテラル</a></h2>
 <h3 id="31-fstring-プール"><a class="header" href="#31-fstring-プール">3.1 fstring プール</a></h3>
@@ -12794,8 +12913,12 @@ chilled な String を返す。<code>--debug-frozen-string-literal</code> はリ
 になり、キャッシュ済みの <code>cr</code> も継ぐ。ERB / heredoc サイズのテンプレートが
 動機。chilled（デバッグ時は出自も）は各複製に伝播する。</p>
 <p>VM の <code>vm_literal</code> は <code>Value::value_deep_copy</code> への call。JIT の
-<code>TraceIr::Literal</code> → <code>DeepCopyLit</code> → <code>emit_deep_copy_lit</code> で完全にインライン
-確保されるのは <strong>Array リテラルだけ</strong>で、String は <code>deepcopy_literal</code> の
+<code>TraceIr::Literal</code> → <code>DeepCopyLit</code> → <code>emit_deep_copy_lit</code> は、即値だけの短い
+Array リテラルと、<strong>32 バイトに収まる String リテラル</strong>
+（<code>emit_inline_string_lit</code>）をインラインで確保する。String はセルを 1 つ取り、
+ヘッダをテンプレートから読んで GC 用のビットを落とし、長さ、バイト列
+（8 バイトずつの即値）、エンコーディング、<code>cr</code> を直接書く。それより長い
+リテラルと、<code>--debug-frozen-string-literal</code> のときは <code>deepcopy_literal</code> の
 call になる。<code>FrozenLiteral</code> は純粋なレジスタロード。</p>
 <h3 id="35-litfreeze-の畳み込みcruby-の-opt_str_freeze"><a class="header" href="#35-litfreeze-の畳み込みcruby-の-opt_str_freeze">3.5 <code>"lit".freeze</code> の畳み込み（CRuby の <code>opt_str_freeze</code>）</a></h3>
 <p><code>bytecodegen/method_call.rs</code> が、safe-nav でなく・<strong>pragma 下でなく</strong>
@@ -12933,7 +13056,7 @@ read lock を取る前に短絡する。</li>
 <li><code>encode</code> / <code>encode!</code> は、変換が要らない場合に変換器を開かずコピーを返す
 （CRuby の <code>str_transcode0</code> と同じ条件: オプション無しで、変換元と変換先が
 同じか、両方 ASCII 互換でレシーバが 7 ビット）。<code>converts_nothing</code> が判定し、
-<code>RStringInner::copy_under</code> がバイト列を新しいエンコーディングのもとへ複製
+<code>RStringInner::retag_under</code> がバイト列を新しいエンコーディングのもとへ複製
 する（<code>cr</code> は同じエンコーディングならそのまま、ASCII 互換同士の SevenBit も
 引き継ぐ）。そこへ着くまでの解決も名前を経由しない: <code>Encoding</code> オブジェクトは
 <code>Globals::encoding_of_object</code> で、レシーバのエンコーディングは値そのもので、
@@ -12961,19 +13084,32 @@ read lock を取る前に短絡する。</li>
 <tr><th>メソッド</th><th>生成器</th><th>出るもの</th></tr>
 </thead>
 <tbody>
-<tr><td><code>==</code> / <code>===</code> / <code>eql?</code></td><td><code>string_eq_gen</code></td><td>無し — 定数畳み込み</td></tr>
-<tr><td><code>!=</code>（基本演算）</td><td><code>string_ne_gen</code></td><td>無し — 定数畳み込み</td></tr>
+<tr><td><code>==</code> / <code>===</code> / <code>eql?</code></td><td><code>string_eq_gen</code></td><td>定数畳み込み、またはフレーム無しの葉 <code>string_eq_leaf</code></td></tr>
+<tr><td><code>!=</code>（基本演算）</td><td><code>string_ne_gen</code></td><td>同上（<code>string_ne_leaf</code>）。<code>BasicObject#!=</code> の生成器から呼ばれる</td></tr>
+<tr><td><code>&lt;=&gt;</code></td><td><code>string_cmp3_gen</code></td><td><code>string_cmp_values</code> の call（レシーバがちょうど <code>String</code> のとき）</td></tr>
 <tr><td><code>&lt;&lt;</code></td><td><code>string_shl_gen</code></td><td><code>emit_string_shl</code></td></tr>
 <tr><td><code>bytesize</code></td><td><code>string_bytesize</code></td><td>純 LIR <code>StringLenFixnum</code></td></tr>
 <tr><td><code>getbyte</code></td><td><code>string_getbyte</code></td><td><code>emit_string_getbyte</code></td></tr>
 <tr><td><code>setbyte</code></td><td><code>string_setbyte</code></td><td><code>emit_string_setbyte</code></td></tr>
+<tr><td><code>length</code> / <code>size</code> / <code>empty?</code> / <code>to_sym</code> / <code>intern</code></td><td><code>string_length_gen</code> / <code>string_empty_gen</code> / <code>string_to_sym_gen</code></td><td>レシーバがコンパイル時に分かる（frozen リテラルや畳み込まれた定数）ときだけ定数。それ以外は普通の builtin 呼び出し</td></tr>
+<tr><td><code>ord</code> / <code>hash</code> / <code>encoding</code> / <code>ascii_only?</code> / <code>valid_encoding?</code></td><td><code>string_*_gen</code></td><td>フレーム無しの葉関数の call</td></tr>
+<tr><td><code>casecmp</code> / <code>start_with?</code> / <code>end_with?</code>（引数 1 個）</td><td><code>string_*_gen</code></td><td>同上</td></tr>
 </tbody>
 </table>
 </div>
-<p>これ以外の String メソッドはインライン化されていない。特に <code>length</code> /
-<code>empty?</code> / <code>==</code> のバイト比較 emitter は無く、<code>String#length</code> と
-<code>String#empty?</code> は普通の builtin である。</p>
-<h3 id="52----コンパイル時の定数畳み込み"><a class="header" href="#52----コンパイル時の定数畳み込み">5.2 <code>==</code> / <code>!=</code>: コンパイル時の定数畳み込み</a></h3>
+<p>葉関数は <code>string_leaf_gen</code> が出す <code>f(vm, globals, recv, arg)</code> の直接 call で、
+Ruby のコードを実行せず例外も出さない。答えられない場合（空文字列の <code>ord</code>、
+String でない引数など）は 0 を返し、生成コードが deopt してインタプリタが
+普通に呼び出す。断り続けるサイトには <code>RecompileReason::ImpureHelper</code> で印が付き、
+再コンパイル後は普通の呼び出しになる。<code>encoding</code> は、その <code>Encoding</code>
+オブジェクトを一度も引いていない間だけ断る。</p>
+<p>これ以外の String メソッドはインライン化されていない。<code>==</code> のバイト比較を
+その場に展開する emitter も無い。</p>
+<h3 id="52----定数畳み込みと葉呼び出し"><a class="header" href="#52----定数畳み込みと葉呼び出し">5.2 <code>==</code> / <code>!=</code>: 定数畳み込みと葉呼び出し</a></h3>
+<p>片側がコンパイル時に分かる素の String（frozen リテラル、畳み込まれた定数、
+<code>when "lit"</code>）なら <code>string_eq_baked_gen</code> が先に扱う。両側とも分かれば結果は
+定数、片側だけなら、もう一方が String であることをガードして <code>string_eq_leaf</code> を
+フレーム無しで呼ぶ。両側とも変数の String なら普通の builtin 呼び出しになる。</p>
 <p>右辺のクラスがコンパイル時に分かっていて、それが <code>String</code> でも <code>to_str</code> を
 持つクラスでもなければ（<code>store.no_to_str(rhs_class, class_version)</code>）、比較
 全体をコンパイル時定数の <code>false</code> / <code>true</code> に畳む — 至る所にある <code>str == nil</code>
@@ -13026,7 +13162,7 @@ inline / heap の格納と容量検査（満杯は fallback — 成長で deopt 
 Unknown を書く。</p>
 <p><strong>String 引数経路</strong>: 引数が <code>ObjTy::STRING</code> のヒープオブジェクト、レシーバが
 frozen / chilled でない。タグが等しいときは両方<strong>ペイロード無し</strong>
-（<code>&lt;= 6</code>）、<strong>不一致</strong>のときは両方 ASCII 互換（<code>&lt;= 2</code>）で断片が SevenBit
+（<code>&lt;= 6</code>、<code>Utf8</code> はペイロードバイトも一致）、<strong>不一致</strong>のときは両方 ASCII 互換（<code>&lt;= 2</code>）で断片が SevenBit
 キャッシュ済み — これは <code>Encoding.compatible?</code> がレシーバの中身によらず
 レシーバのエンコーディングに解決するケース（コメントは「erubi のバッファの
 形」と呼ぶ）。レシーバ自身の <code>cr</code> は問わない: CRuby の <code>rb_str_buf_append</code>
@@ -13037,9 +13173,9 @@ C 拡張の <code>rb_str_modify</code> はレシーバの <code>cr</code> を捨
 分類し直すと 1 回ごとに O(バッファ長) になる — #2622）。断片の <code>cr</code> が単に未キャッシュ
 なら fallback するが、ヘルパが分類してキャッシュするので、同じ断片は
 <strong>2 回目の追記から</strong>インラインになる。<strong>共有レシーバは out-of-line の
-<code>str_detach</code> + 再試行</strong>で fallback ではない（「共有は <code>dup</code> ごとの出来事で、
+<code>str_detach_for_append</code> + 再試行</strong>で fallback ではない（「共有は <code>dup</code> ごとの出来事で、
 高速経路を永久に離れる理由ではない」）。<strong>引数</strong>は共有でも overlay 経由で
-正しく読める。両側の inline / heap 選択、容量検査、バイトコピーループ
+正しく読める。両側の inline / heap 選択、容量検査、1 バイトずつのコピーループ
 （<code>s &lt;&lt; s</code> は重ならない: 元 <code>[0,len)</code>、先 <code>[len,2len)</code>）、生きているスロット
 （inline なら <code>capa</code>、あふれなら <code>heap_len</code>）への長さ書き戻し。
 <strong>cr の畳み込みはレジスタ内で</strong> <code>RStringInner::extend</code> と同じ: <code>sub 1</code> で
@@ -13071,21 +13207,21 @@ inline（≤ 3 ペア）Hash のキーとして許され、リテラルキーも
 <li><code>include Comparable</code> は <code>between?</code> / <code>clamp</code> を得るため<strong>だけ</strong>。順序演算子
 は native のままで、クラス自身のメソッドがモジュールより勝つので
 <code>&lt;</code> / <code>&lt;=</code> / <code>&gt;</code> / <code>&gt;=</code> は遅い <code>&lt;=&gt;</code> 経由に落ちない。</li>
-<li><code>to_s</code> / <code>to_str</code>、<code>insert</code>、<code>prepend</code>、<code>chop</code> / <code>chop!</code>、<code>delete_suffix</code> /
-<code>!</code>、<code>partition</code> / <code>rpartition</code>、<code>codepoints</code> / <code>each_codepoint</code>、<code>clear</code>
-（<code>bytesplice</code> 経由）、<code>upto</code>。</li>
-<li><code>concat</code> / <code>append</code> は <code>rb_str_concat_multi</code> の実装で、引数が 2 つ以上なら
-先にバッファに集めてからつなぐので、レシーバをエイリアスする引数は
-入口の値で寄与する（<code>str.concat str, str</code> は 4 倍でなく 3 倍）。</li>
+<li><code>String.new</code>（<code>Class#new</code> と同じ本体で、<code>String.method(:new)</code> が <code>String</code> の
+メソッドになる）、<code>to_s</code> / <code>to_str</code>、<code>insert</code>、<code>clear</code>（<code>bytesplice</code> 経由）、
+<code>upto</code>。これら以外は Rust の builtin で、<code>concat</code>、<code>prepend</code>、<code>chop</code>、
+<code>delete_suffix</code>、<code>partition</code> / <code>rpartition</code>、<code>codepoints</code> なども
+<code>builtins/string.rs</code> にある。</li>
 <li><code>each_byte</code> は<strong>明示的に性能上の選択</strong>で、<code>bytes.each(&amp;block)</code> でなく素の
 <code>while</code> ループ。前者は bytesize 個の Array と Proc を呼び出しごとに作って
 いた。ここでは JIT が <code>bytesize</code> / <code>getbyte</code> / <code>yield</code> をインライン化し、
 「バイトあたり約 3 倍速い」。</li>
 <li><code>upto</code> は CRuby の 2 つの特例（全桁数字の端点は整数として、1 文字 ASCII の
 端点はバイトで反復）を再現する。</li>
-<li><code>-@</code> / <code>dedup</code> は <code>frozen? ? self : dup.freeze</code>。<strong>重複排除テーブル無し</strong>。
-<code>+@</code> は chilled に Ruby レベルの述語が無いため Rust に残っている。</li>
 </ul>
+<p><code>-@</code> / <code>dedup</code> は Rust の <code>string_uminus</code> で、素の String は fstring プールを
+通して重複排除する（§3.1、§3.5）。サブクラスのインスタンスとインスタンス変数を
+持つものは対象外で、frozen ならそれ自身、そうでなければ frozen な複製を返す。</p>
 <hr>
 <h2 id="7-cruby-との実装差異"><a class="header" href="#7-cruby-との実装差異">7. CRuby との実装差異</a></h2>
 <div class="table-wrapper">
@@ -13096,7 +13232,7 @@ inline（≤ 3 ペア）Hash のキーとして許され、リテラルキーも
 <tbody>
 <tr><td>埋め込み文字列</td><td><code>RSTRING_EMBED</code>、64 ビットで約 24 バイト</td><td><strong>32 バイト</strong>。fork した <code>SmallVec&lt;[u8; 32]&gt;</code> が 64 バイトの RValue セル内</td></tr>
 <tr><td>共有文字列</td><td><code>STR_SHARED</code> + RString の <code>shared</code> フィールド</td><td>あふれた SmallVec のフィールドに重ねた <code>SharedContent</code>、<code>capacity == isize::MAX</code> でタグ。<strong>読み取り専用の JIT 命令が共有検査を要らないよう</strong>に設計</td></tr>
-<tr><td>共有の方針</td><td>積極的（<code>rb_str_new_shared</code>、<code>RSTRING_EMBED_LEN_MAX</code> 超の <code>rb_str_substr</code>）</td><td><code>len &gt; 32</code> <strong>かつ</strong>親が既に共有かヒープあふれのときだけ</td></tr>
+<tr><td>共有の方針</td><td>積極的（<code>rb_str_new_shared</code>、<code>RSTRING_EMBED_LEN_MAX</code> 超の <code>rb_str_substr</code>）</td><td>部分文字列は <code>len &gt; 32</code> <strong>かつ</strong>親が既に共有かヒープあふれのときだけ。全体の複製は、可変な元なら 1,024 バイト以上（§1.2）</td></tr>
 <tr><td>root</td><td>共有の親自身が共有でありうる（連鎖、<code>rb_str_shared_root</code> で解決）</td><td>隠れた <strong>frozen</strong> root。sharer は連鎖しない。frozen な親は自分自身が root</td></tr>
 <tr><td>CoW</td><td><code>rb_str_modify</code> → <code>str_make_independent</code></td><td><code>owned_mut()</code> / <code>uniquify()</code> の単一入口</td></tr>
 <tr><td><code>rb_fstring</code> の重複排除</td><td>pragma のリテラル<strong>と</strong>実行時の <code>-"str"</code> / <code>String#-@</code> / Hash キーに適用</td><td>同じ範囲。リテラルと <code>-str</code> は GC root のプール <code>Store::frozen_str_pool</code>（<code>(bytes, encoding)</code> キー）、Hash の String キーのコピーは弱いテーブル <code>rvalue::fstring</code>（§3.1）で、互いに同一オブジェクトになる</td></tr>
@@ -13106,11 +13242,11 @@ inline（≤ 3 ペア）Hash のキーとして許され、リテラルキーも
 <tr><td>Hash キーのバケッティング</td><td><code>any_hash</code> はサブクラスでも内容をハッシュ、<code>rb_any_cmp</code> は <code>String</code> ちょうどのときだけバイト比較</td><td>同じ分割: <code>string_digest</code> は無条件に内容、<code>string_key_eq</code> / <code>is_plain_rstring_inner</code> がバイト比較をクラス一致でゲート</td></tr>
 <tr><td><code>opt_str_freeze</code></td><td>あり</td><td>あり — <code>StringFreeze</code> 命令（§3.5）</td></tr>
 <tr><td><code>opt_str_uminus</code></td><td>あり</td><td><strong>無し</strong></td></tr>
-<tr><td>エンコーディング</td><td>約 100 種の本物のコーデック</td><td>native コーデックは <strong>UTF-8, US-ASCII, ASCII-8BIT, UTF-16LE/BE, UTF-32LE/BE, ISO-8859-1..16, EUC-JP, Shift_JIS / CP932 / Windows-31J, ISO-2022-JP（<code>encoding_rs</code>）</strong>。他は名前だけ保持（<code>Other</code> = ASCII 非互換のダミー、<code>NamedByte</code> = 約 38 の ASCII 互換コードページで、格納と文字反復は ASCII-8BIT として振る舞い <code>#name</code> / <code>#inspect</code> / ASCII 互換性だけが違う）</td></tr>
+<tr><td>エンコーディング</td><td>約 100 種の本物のコーデック</td><td>変換は <code>encoding_rs</code> のコーデックと、CRuby から生成した表（<code>value/rvalue/string/transcode/</code>）による補正。文字境界は UTF-8 / UTF-16 / UTF-32 / EUC-JP / Shift_JIS 系と CJK の 2 バイト系・Emacs-Mule・CESU-8 が自前で持つ（<code>mbc_walker</code>）。残りの <code>NamedByte</code>（単バイトのコードページ）と <code>Other</code>（ASCII 非互換のダミー）は、格納と文字反復が ASCII-8BIT と同じ</td></tr>
 <tr><td>EUC-JP / Shift_JIS の文字反復</td><td>完全な <code>mbclen</code></td><td><code>classify</code> / <code>char_length</code> / <code>CharByteIter</code> / <code>#scrub</code> が同じ三値 <code>precise_mbclen</code>（<code>eucjp_precise_len</code> / <code>sjis_precise_len</code>、Emacs-Mule も同形）を通る。継続バイトまで見るので、先頭バイトだけで幅を決めて次のバイトを飲み込むことはない。<code>#scrub</code> の不正部分は CRuby の <code>enc_str_scrub</code> と同じ<strong>連</strong>単位（<code>8F A1</code> は 1 個の置換）</td></tr>
-<tr><td>非 UTF-8 上の正規表現</td><td>onigmo の多エンコーディング</td><td>バイト → <code>U+00XX</code> 代理写像で UTF-8 専用の <code>regex</code> クレートに掛ける（<code>regex_view</code> / <code>from_mapped_utf8</code>）。EUC-JP / SJIS はバイト単位の近似</td></tr>
+<tr><td>非 UTF-8 上の正規表現</td><td>onigmo の多エンコーディング</td><td>コーデックのあるエンコーディングは、元のバイト列をそのコーデックで再コンパイルしたパターンに掛ける。無いものだけバイト → <code>U+00XX</code> 代理写像（<code>regex_view</code> / <code>from_mapped_utf8</code>）を使う（<a href="#regexp-の実装と最適化">regexp.md</a>）</td></tr>
 <tr><td>宣言エンコーディング下の不正バイト</td><td>許容、coderange BROKEN</td><td>同じ（<code>content</code> は不透明なバイトバッファ、<code>ty</code> は情報のみ）</td></tr>
-<tr><td><code>str_mod_check</code></td><td>ポインタ + 長さ</td><td>長さのみ（同じ長さの in-place 編集でも再確保するため）</td></tr>
+<tr><td><code>str_mod_check</code></td><td>ポインタ + 長さ（4.0.9）</td><td>ポインタ + 長さ + エンコーディング、必要ならバイト列（<code>StrSnapshot</code>、§1.2）。アドレスの動かない同じ長さの編集も検出する</td></tr>
 <tr><td><code>#tr</code> の否定集合 + 多バイト置換</td><td>受信側の coderange が 7BIT と<strong>キャッシュ済み</strong>なら置換文字の下位 1 バイトだけを書く（<code>"abc".tr("^x", "う")</code> → <code>"FFF"</code>。<code>#length</code> を先に呼んだかどうかで答えが変わる）</td><td>常に文字全体を書く（<code>"ううう"</code>）。CRuby の coderange キャッシュを観測可能な状態として模倣しないという判断（#1492、<code>tests/tr_wide_replacement.rs</code>）</td></tr>
 </tbody>
 </table>
@@ -13129,7 +13265,7 @@ inline（≤ 3 ペア）Hash のキーとして許され、リテラルキーも
 <tr><td><code>tests/literal.rs</code></td><td>リテラルの評価</td></tr>
 <tr><td><code>string.rs</code> の <code>shared_string_tests</code> / <code>inline_shl_encoding_tags_are_pinned</code></td><td>overlay のレイアウト、CoW の分離、タグの固定</td></tr>
 <tr><td><a href="#hash-の実装と最適化">hash.md</a></td><td>String キーの probe、<code>frozen_hash_key</code></td></tr>
-<tr><td><a href="#inline-asm-function"><code>../inline.md</code></a></td><td>インライン生成器の契約（trial inlining、<code>is_simple()</code>）</td></tr>
+<tr><td><a href="#inline-asm-functions"><code>../inline.md</code></a></td><td>インライン生成器の契約（trial inlining、<code>is_simple()</code>）</td></tr>
 <tr><td><a href="#unified-low-level-ir-lir"><code>../lir.md</code></a></td><td><code>StringLenFixnum</code> の LIR</td></tr>
 <tr><td><a href="#monoruby-の-gc--機構と実装"><code>../gc.md</code></a></td><td>共有 root の write barrier、<code>young_child_exists</code></td></tr>
 <tr><td><a href="#基本演算の再定義bop-redefinition"><code>../bop_redefinition.md</code></a></td><td><code>(STRING_CLASS, "freeze")</code> / <code>"!="</code> の BOP</td></tr>
@@ -13408,12 +13544,17 @@ VM は 1 文字ごとに積む</li>
 UTF-8 エンジンはそうではなく、2 本目のコンパイルと照合状態の方が高く
 ついたので廃止した（動的に作る Regexp で Ir −35 %）。</p>
 <h3 id="12-regexpinner"><a class="header" href="#12-regexpinner">1.2 <code>RegexpInner</code></a></h3>
-<pre><code>regex: Arc&lt;Regex&gt;            // 共有されるコンパイル済みパターン
+<pre><code>regex: Arc&lt;CachedRegex&gt;      // 共有されるコンパイル済みパターン
 source: Arc&lt;[u8]&gt;            // CRuby から見える #source の生バイト列（\u{} 展開前）
-encoding: OnigmoEncoding     // エンジンが実際に使うエンコーディング（UTF8 / ASCII のみ）
+encoding: OnigmoEncoding     // `regex` のエンコーディング（UTF8 / ASCII のみ）
 declared_encoding: Encoding  // Regexp#encoding
 fixed_encoding: bool         // Regexp#fixed_encoding?
 initialized: bool            // Regexp.allocate の placeholder だけ false
+noencoding: bool             // `/…/n`・`Regexp::NOENCODING` で書かれた
+native: OnceCell&lt;Arc&lt;Regex&gt;&gt; // 最初に出会った native コーデックでのコンパイル結果（§1.4）
+native_enc                   // ↑ のコーデック
+ascii_state                  // 遅延で決める「ソースが他のエンコーディングで別の読みになるか」
+timeout: u64                 // Regexp.new(timeout:)。0 ならグローバルに従う
 </code></pre>
 <p>重いフィールドは両方 <code>Arc</code> なので <code>clone</code> は参照カウント 2 回。<code>PartialEq</code> は
 <code>Arc::ptr_eq</code> で短絡する。<strong><code>Value</code> を 1 つも持たない</strong>ことが <code>ObjTy::REGEXP</code>
@@ -13456,16 +13597,18 @@ String パターンから 1 回の呼び出しのために作られ、オブジ�
 <h3 id="14-第-2-のキャッシュnative-エンコーディング"><a class="header" href="#14-第-2-のキャッシュnative-エンコーディング">1.4 第 2 のキャッシュ（native エンコーディング）</a></h3>
 <p><code>RegexpInner::native_regex</code> は <code>NATIVE_CACHE</code>（生ソースバイト列 + オプション</p>
 <ul>
-<li>コーデックがキー）を持ち、被照合文字列が EUC-JP / Windows-31J / ISO-8859-* /
-KOI8 / Windows-125x のとき、そのコーデックでパターンを再コンパイルする。
-こちらは <code>read()</code> の高速経路が先にある。コーデック対応表 <code>onigmo_encoding_for</code>
-は多バイトの <code>NamedByte</code> コーデック（Big5 / GB18030 / EUC-KR）を意図的に
-外している — monoruby の文字イテレータが Onigmo の境界と食い違うため。
+<li>コーデックがキー）を持ち、被照合文字列が 8 ビット内容を持つバイト指向
+エンコーディング（BINARY、EUC-JP、Shift_JIS / Windows-31J、ISO-8859-*、KOI8、
+Windows-125x など）か UTF-16 / UTF-32 のとき、そのコーデックでパターンを
+再コンパイルする（判定は <code>native_codec_for</code>）。直前の結果は Regexp 自身の
+<code>native</code> にも 1 件持つので、同じエンコーディングを続けて照合する間は表を
+引かない。コーデック対応表 <code>onigmo_encoding_for</code> には多バイトの <code>NamedByte</code>
+（EUC-KR / EUC-TW / Big5 系 / GB18030 / GBK / CP949 / Emacs-Mule / CESU-8）も
+ある。文字の境界は <code>mbc_walker</code> がエンジンと同じように切る。
 CRuby が固有のコーデックを持たず <code>ENC_REPLICATE</code> で定義しているコードページ
 （IBM437 などの DOS / Mac 系は ASCII-8BIT、TIS-620 / Windows-874 は
 ISO-8859-11、Windows-1255 / 1256 は ISO-8859-8 / -6 の複製）は、複製元の
-コーデックに対応づける（#1959）。これでバイト指向エンコーディングのうち
-コーデックが無いのは CESU-8 だけになる（#1975）。
+コーデックに対応づける（#1959）。
 これが CRuby の <code>rb_reg_prepare_re</code> のエンコーディング別再コンパイル
 キャッシュに相当する（§5）。</li>
 </ul>
@@ -13487,7 +13630,11 @@ Onigmo が見つけるので、その <code>too short multibyte code string</cod
 （<code>normalize_onigmo_message</code>）。</li>
 <li><code>pre_validate_regex</code>: Onigmo が黙って受けてしまう入力に CRuby の文言で
 <code>RegexpError</code> を出す（末尾の <code>\</code>、桁ゼロの <code>\x</code>、閉じていない <code>\p{</code>）。</li>
-<li><code>expand_unicode_braces</code>: Onigmo の <code>\u</code> は 4 桁ちょうどしか受けないので
+<li><code>reg_preprocess</code>: CRuby の <code>rb_reg_preprocess</code> にあたる走査。<code>\u</code> を展開し、
+非 ASCII 文字を綴るバイトエスケープを 1 文字の生バイトにし、コメントを
+落とし、エンコーディングを固定する要素を見つける。UTF-8 のエンジンには
+この結果を渡す。</li>
+<li><code>expand_unicode_braces</code>: <code>reg_preprocess</code> が受け付けなかったソースの代替。
 <code>\u{XXXX}</code> / <code>\u{XX YY}</code> を <code>\uHHHH</code>（BMP）か生 UTF-8（補助面）に書き換え、
 <code>\uXYZ</code> 形のエラーは CRuby の文言で出す。<code>\u</code> を含まなければ即座に抜ける。</li>
 <li><code>resolve_declared_encoding</code> 系: CRuby のエンコーディング解決の梯子
@@ -13514,22 +13661,20 @@ raise せずバイト単位でエスケープする。</li>
 そのまま返す</strong>、<code>to_regexp</code> に応える 1 個 → その regexp。それ以外は
 <code>parts.join("|")</code> して 1 回コンパイル（キャッシュが効きうる）。
 エンコーディング合成の状態機械 <code>UnionEnc</code> / <code>ArgEnc</code> がある。</li>
-<li><code>Regexp.linear_time?</code> は<strong>エンジンに訊く</strong>（<code>onig_check_linear_time</code>）。
-コンパイル済みプログラムを走査して、match cache がメモ化を跨げない構成
-—— 後方参照、部分式呼び出し（<code>\g&lt;…&gt;</code>）、absent operator、push に落ちる
-look-around 内のキャプチャ、入れ子の repeat —— を探す。ソースの構文走査
-ではないので、<code>/.(?=(a))/</code> は false で <code>/.(?&lt;=(a))/</code> は true になる
-（ソースだけ読んでもこの差は出ない）。</li>
+<li><code>Regexp.linear_time?</code> は<strong>エンジンに訊く</strong>（<code>nk_program_linear_time</code>）。
+プログラム全体をコンパイルして、memoization が効かない構成（後方参照、
+再帰する部分式呼び出し、不在演算子など）があるかを見る。答えは CRuby より
+広く true になる（§5。例: <code>/.(?=(a))/</code> は CRuby で false、monoruby で true）。</li>
 <li><code>Regexp.timeout</code> / <code>timeout=</code> は<strong>強制される</strong>。regexp 自身の timeout →
 グローバル → 無し の順（CRuby と同じ順）で deadline を引き、越えたら
-<code>Regexp::TimeoutError</code>。deadline は <code>onig_set_interrupt_func</code> フックが
-読むスレッドローカルで、ガードがスコープを抜けると元に戻る。</li>
+<code>Regexp::TimeoutError</code>。deadline は naraku の割り込み点
+（<code>interrupt_check</code>）が読むスレッドローカルで、ガードがスコープを抜けると元に戻る。</li>
 </ul>
 <h3 id="18-bytecodegen-でのリテラル"><a class="header" href="#18-bytecodegen-でのリテラル">1.8 bytecodegen でのリテラル</a></h3>
 <ul>
 <li>パーサ（<code>prism_backend.rs</code>）は <code>NodeKind::RegExp(parts, flags, is_const)</code> を
-作る。フラグ抽出 <code>regex_flags_from_closing</code> は <code>i m x n u e s</code> だけを残し、
-<strong><code>o</code> を落とす</strong>（§5）。</li>
+作る。フラグ抽出 <code>regex_flags_from_closing</code> は <code>i m x n u e s</code> だけを残す。
+<code>o</code> は補間リテラルでだけ意味を持ち、<code>regex_once</code> が別に扱う（下）。</li>
 <li><strong>非補間リテラル</strong>（<code>is_const</code>）: <code>const_regexp</code> が bytecode 生成時に
 <strong>1 回だけ</strong>コンパイルし、結果の <code>Value</code> を frozen にして <code>emit_literal</code> に
 渡す。<code>REGEXP_CLASS.is_always_frozen()</code> が真なので命令は
@@ -13547,6 +13692,9 @@ GP レジスタへの即値ロードになる。<strong><code>/re/</code> を回
 <code>with_option_kcode_source</code> に渡す。つまり<strong>補間 regexp は評価のたびに
 組み直されるが、補間結果が同じなら Onigmo のコンパイルは <code>REGEX_CACHE</code> が
 省く</strong>。VM / JIT の lowering は素の実行時呼び出し。</li>
+<li><strong><code>/…#{}…/o</code></strong>: <code>regex_once</code> がサイトごとの隠しグローバル
+（<code>/regexp_once_N</code>）を作り、<code>&lt;cache&gt; || (&lt;cache&gt; = /#{…}/)</code> に書き換える。
+2 回目以降は補間もせず、最初に作った同じ Regexp を返す。</li>
 <li>条件式の裸のリテラル（<code>if /pat/</code>）はパーサが <code>regex =~ $_</code> に脱糖する。
 <code>/(?&lt;name&gt;…)/ =~ str</code> の名前付きキャプチャのローカル束縛は、パーサが
 <code>Regexp.last_match(:name)</code> の代入列に書き換える。</li>
@@ -13582,14 +13730,19 @@ GP レジスタへの即値ロードになる。<strong><code>/re/</code> を回
 <code>$1..$N</code>（<code>IdentId</code> から桁を読む）、<code>$_</code> は全部、格納された 1 つの
 <code>MatchData</code> から<strong>導出する読み手</strong>で、別の格納は無い。<code>$~</code> が設定される
 までは <code>None</code>（<code>defined?</code> が nil）を返し、<code>$~</code> 自身は常に <code>Some</code>。
-<code>stdlib/stringio.rb</code> が <code>rb_lastline_set</code> を真似るための
-<code>__set_lastline_in_caller</code> もある。</p>
+C 拡張（<code>StringIO#gets</code> など）は C API 層の <code>rb_lastline_get</code> /
+<code>rb_lastline_set</code> で <code>$_</code> を読み書きする。</p>
 <h3 id="23-matchdatainner--rvalue-のセルに収める"><a class="header" href="#23-matchdatainner--rvalue-のセルに収める">2.3 <code>MatchDataInner</code> — RValue のセルに収める</a></h3>
 <pre><code>regex:    Option&lt;Regexp&gt;        // 8
 heystack: Value                 // 8   (String のスナップショット)
 matches:  SmallVec&lt;[Span; 2]&gt;   // 24
-                                 = 40 ≤ RValue の 48 バイト
+substring / char_cached / walk_owned: bool   // 1 × 3
+                                 ≤ RValue の 48 バイト
 </code></pre>
+<p><code>substring</code> は String パターンの検索結果（Regexp は要求時に作る）、<code>char_cached</code>
+は文字単位の span を <code>matches</code> の後ろに計算済みか、<code>walk_owned</code> は <code>gsub</code> の
+走査が作った MatchData をまだ誰もオブジェクトとして取り出していないこと
+（次の一致に使い回せる）を表す。</p>
 <p><code>Span = (u32, u32)</code> で <code>NO_MATCH = (u32::MAX, u32::MAX)</code> が不参加グループ。
 <code>usize</code> 対の半分の幅で、inline 容量 2 は「全体一致のみ」と「キャプチャ 1 つ」
 を位置の確保無しで賄う。被照合文字列は 4 GiB 未満に制限（構築時に assert）。</p>
@@ -13630,7 +13783,7 @@ Regexp を持たず、<code>#regexp</code> / <code>#==</code> / <code>#hash</cod
 <li><code>RegexpInner::match_pred</code>: 真偽だけの照合で、<strong><code>$~</code> に触れず <code>MatchData</code>
 も作らない</strong>。<code>Regexp#match?</code>、<code>String#match?</code>、<code>Array#grep</code> /
 <code>Enumerable#grep</code>（grep は <code>$~</code> を乱してはいけない、CRuby 準拠）。</li>
-<li><code>strscan_match</code>: <code>onig_match</code> / <code>onig_search</code> を再利用 region に、<code>$~</code>
+<li><code>strscan_match</code>: <code>match_at_with_region</code> / <code>search_with_region</code> を再利用 region に、<code>$~</code>
 無し（§3.6）。</li>
 <li><code>String#match</code> / <code>Regexp#match</code> は<strong>保存したばかりの <code>$~</code> を返り値として
 再利用</strong>し、別の haystack ビュー上に 2 個目の <code>MatchData</code> を作らない
@@ -13641,7 +13794,7 @@ Regexp を持たず、<code>#regexp</code> / <code>#==</code> / <code>#hash</cod
 確保する。<code>Regexp#=~</code> → <code>find_one</code> → <code>captures</code> → <code>captures_from_pos</code> →
 無条件の <code>save_capture_special_variables</code>。bytecodegen にも JIT にも
 <strong><code>$~</code> の死活解析は無い</strong>ので、JIT されたループ内の <code>if str =~ /x/</code> は
-1 反復あたり <code>MatchData</code> 1 個（+ <code>onig_region_new</code> / <code>free</code> 1 回）を確保する。
+1 反復あたり <code>MatchData</code> 1 個を確保する。
 <code>Regexp#===</code>（<code>teq</code>）も <code>find_one</code> を通るので <code>case s when /x/</code> はテストごと
 に <code>MatchData</code> を確保する — CRuby も同じだが、CRuby は busy でない
 <code>MatchData</code> オブジェクトを再利用する（§5）。</p>
@@ -13696,19 +13849,25 @@ nil / true / false だけ）。<code>case/when</code> に regexp が来ると <c
 小さな Integer の <code>when</code> が 8 個以上のときだけで、regexp には効かない。</li>
 </ul>
 <h3 id="31-regex_view-の継ぎ目"><a class="header" href="#31-regex_view-の継ぎ目">3.1 <code>regex_view</code> の継ぎ目</a></h3>
+<p>エンジンに渡す被照合は <code>Subject</code>（<code>value/rvalue/regexp.rs</code>）で、2 通りある。
+8 ビット内容を持つバイト指向エンコーディング（と UTF-16 / UTF-32）の文字列を
+Regexp で照合するときは、<strong>自身の生バイト</strong>を native コーデックで照合する
+（<code>native_subject</code>、§1.4、#1377）。それ以外は <code>&amp;str</code> で、次の <code>regex_view</code> を
+通す。String パターン（エスケープして作った regexp）は代理像の側で組むので、
+こちらを通る。</p>
 <p><code>RStringInner::regex_view</code> はエンジン向けに UTF-8 として妥当な <code>Cow&lt;str&gt;</code> を
 返す: UTF-8 / US-ASCII / ASCII のみの内容なら <code>check_utf8</code> 経由の<strong>借用</strong>
 ビュー、8 ビット内容を持つバイト指向エンコーディングなら各バイト <code>b</code> を
 <code>U+00bb</code> にした<strong>所有の代理像</strong>（元の 1 バイト ↔ ビューの 1 文字）。述語
 <code>needs_byte_mapping</code> は<strong>宣言された</strong>エンコーディングで決め、バイト列が
 たまたま UTF-8 として妥当かどうかは見ない。逆写像は <code>from_mapped_utf8</code>。
-全 <code>String</code> 正規表現メソッドが <code>mapped</code> フラグを持ち回って結果を戻す。
+代理像を使う経路は <code>mapped</code> フラグを持ち回って結果を戻す。
 <code>check_utf8</code> はキャッシュ済み <code>CodeRange</code> が <code>SevenBit</code> か <code>Utf8 + Valid</code>
 なら O(n) の再検証を飛ばす。</p>
 <h3 id="32-coderange--o1-の分類キャッシュ"><a class="header" href="#32-coderange--o1-の分類キャッシュ">3.2 <code>CodeRange</code> — O(1) の分類キャッシュ</a></h3>
 <p><a href="#string-の実装と最適化">string.md</a> §2 の <code>cr</code> が regexp 経路を安くしている当のもの:
 <code>is_ascii_only()</code> が「文字添字 == バイト添字」の全ショートカットをゲートし、
-<code>char_length()</code> は SevenBit で O(1)、<code>Regexp#match</code> は
+<code>char_length()</code> は SevenBit で O(1)、<code>Regexp#match</code> / <code>#=~</code> / <code>#===</code> は
 <code>code_range() != SevenBit</code> で native コーデック経路が要るかを決め、
 <code>String#match</code> / <code>#match?</code> は ASCII のみのレシーバで <code>chars().count()</code> を
 飛ばす。</p>
@@ -13757,7 +13916,7 @@ splice 端点が UTF-8 境界なら変更後の code range 分類を O(1) に短
 <tr><td><code>Regexp#=~</code></td><td>nil 引数は <code>$~</code> を消して nil（エンジン呼び出し無し）。1 回の <code>from_utf8</code> 検証後 <code>from_utf8_unchecked</code> でバイト列を借り、CoW スナップショットのために被照合を stash。<strong>バイト</strong>オフセットを返す</td></tr>
 <tr><td><code>Regexp#===</code></td><td>nil / Regexp / 非文字列様の引数は照合せず false。Symbol → String、他は <code>to_str</code></td></tr>
 <tr><td><code>Regexp#match?</code></td><td><code>match_pred</code>。<code>MatchData</code> 無し、<code>$~</code> 無し</td></tr>
-<tr><td><code>Regexp#match</code></td><td>まずエンコーディング検証。非 SevenBit でコーデックのある被照合は <strong>native コーデックのバイト経路</strong>（<code>.</code> が宣言エンコーディングに従う）、それ以外は借用 UTF-8 経路で、保存したばかりの <code>$~</code> を返す</td></tr>
+<tr><td><code>Regexp#match</code></td><td>まずエンコーディング検証。非 SevenBit でコーデックのある被照合は <strong>native コーデックのバイト経路</strong>（<code>.</code> が宣言エンコーディングに従う）、それ以外は借用 UTF-8 経路で、保存したばかりの <code>$~</code> を返す。<code>#=~</code> / <code>#===</code> / <code>#match?</code> も同じ分岐を持つ</td></tr>
 <tr><td><code>String#=~</code></td><td>Regexp 右辺が高速経路で<strong>文字</strong>添字を返す。String 右辺は <code>TypeError</code>、他は <code>to_str</code> の前に <code>rhs =~ self</code> を逆 dispatch</td></tr>
 <tr><td><code>String#match</code></td><td>両引数を借用の前に変換（ユーザーの <code>to_str</code> がレシーバを変えうる）。文字 → バイト位置は ASCII のみで O(1)、末尾超えは CRuby どおり clamp</td></tr>
 <tr><td><code>String#match?</code></td><td><code>match_pred</code>。範囲外の位置は clamp せず拒否</td></tr>
@@ -13785,10 +13944,11 @@ splice 端点が UTF-8 境界なら変更後の code range 分類を O(1) に短
 <li><code>thread_local! STRSCAN_REGION: RefCell&lt;naraku_regex::Region&gt;</code> — <strong>スレッド
 全体で 1 つの再利用 region</strong> なので、グループ無しのヒットは確保ゼロ。</li>
 <li>String パターンはリテラルバイト列: アンカー時 <code>starts_with</code>、それ以外は
-<code>windows().position()</code> — Onigmo に入らない。</li>
-<li>Regexp パターンはエンジンビューがバッファそのもの（<code>is_ascii_only() || (Utf8 &amp;&amp; valid)</code>）のときだけバイトバッファ上で<strong>その場</strong>照合し、それ以外は
+<code>windows().position()</code> — エンジンに入らない。</li>
+<li>Regexp パターンはエンジンビューがバッファそのもの（<code>is_ascii_only() || (Utf8 &amp;&amp; valid)</code>）か、エンコーディングに native コーデックがある
+（<code>strscan_match_bytes</code>）ときにバイトバッファ上で<strong>その場</strong>照合し、それ以外は
 <code>false</code> を返して Ruby 側がコピーに対する <code>String#match</code> に落ちる。</li>
-<li>アンカーは suffix に対する <code>onig_match</code>（<code>strscan_match</code>）で、高速経路では
+<li>アンカーは suffix の先頭での照合（<code>match_at_with_region</code>）で、高速経路では
 <strong><code>\A(?:…)</code> の包み regexp を決して作らない</strong>。</li>
 <li>返り値は確保を意識している: 走査位置から始まるグループ無しの全体一致は
 素の Fixnum、それ以外は平坦な <code>[b0, e0, b1, e1, …]</code> Array。</li>
@@ -13798,20 +13958,21 @@ splice 端点が UTF-8 境界なら変更後の code range 分類を O(1) に短
 <hr>
 <h2 id="4-エンジンとエンコーディングの相互作用"><a class="header" href="#4-エンジンとエンコーディングの相互作用">4. エンジンとエンコーディングの相互作用</a></h2>
 <ul>
-<li>主経路でエンジンに渡るのは <strong>UTF-8 か ASCII だけ</strong>。より豊かな宣言
-エンコーディングは <code>declared_encoding</code> に残り、<code>#encoding</code> /
-<code>#fixed_encoding?</code> / <code>Regexp.union</code> の互換判定に使われ、走査自体は
-UTF-8 / 代理ビュー上で走る。</li>
-<li>例外は非 SevenBit でコーデックのある被照合に対する <code>Regexp#match</code>:
-<code>onigmo_encoding_for</code> → <code>native_regex</code>（<code>NATIVE_CACHE</code>）→
-<code>captures_bytes_from_pos</code> → <code>MatchDataInner::from_captures_bytes</code>。Onigmo が
-多エンコーディング照合をするのはここだけ。</li>
+<li>UTF-8 / US-ASCII / ASCII だけの内容の被照合は、UTF-8（か ASCII）で
+コンパイルした <code>regex</code> で照合する。宣言エンコーディングは
+<code>declared_encoding</code> に残り、<code>#encoding</code> / <code>#fixed_encoding?</code> /
+<code>Regexp.union</code> の互換判定に使われる。</li>
+<li>それ以外でコーデックのある被照合は、生バイトを native コーデックで照合する
+（<code>native_regex</code>）。<code>Regexp#match</code> / <code>#=~</code> / <code>#===</code>、<code>String#match</code> /
+<code>#match?</code> は <code>captures_bytes_from_pos</code> / <code>match_pred_bytes</code>、<code>scan</code> / <code>split</code> /
+<code>sub</code> / <code>gsub</code> / <code>[]</code> / <code>slice!</code> / <code>index</code> などは <code>Subject::bytes</code> を通る
+（<code>native_subject</code>、#1377）。</li>
 <li>互換ゲートは CRuby の <code>rb_reg_prepare_enc</code> を写す: <code>check_match_encoding</code>
 の 3 規則、<code>regexp_encoding_mismatch</code>、<code>check_subject_match_encoding</code>、
 <code>warn_binary_regexp_match</code>（「historical binary regexp match /…/n
 against X string」）、<code>Regexp#match</code> の <code>ArgumentError: invalid byte sequence</code>、String 側の <code>check_pattern_encoding_compat</code> 等。</li>
-<li>代理写像は多バイトのバイト指向エンコーディングに対する CRuby のエンコー
-ディング別文字走査の<strong>バイト単位の近似</strong>である。</li>
+<li>コーデックの無い場合と String パターンの場合に残る代理写像は、多バイトの
+エンコーディングに対する CRuby の文字走査の<strong>バイト単位の近似</strong>である。</li>
 <li>結果のエンコーディング: <code>sub</code> / <code>gsub</code> の出力はレシーバのエンコーディングに
 再タグされ（置換機構は既定で UTF-8 を組む）、
 <code>Regexp#source</code> は <code>fixed_encoding?</code> に従い、補間 regexp は修飾子で固定
@@ -13825,14 +13986,14 @@ against X string」）、<code>Regexp#match</code> の <code>ArgumentError: inva
 <tr><th>項目</th><th>CRuby</th><th>monoruby</th></tr>
 </thead>
 <tbody>
-<tr><td><strong><code>/o</code>（once）</strong></td><td>補間リテラルを 1 回だけコンパイルして再利用</td><td><code>o</code> を<strong>パーサが落とす</strong>ので <code>/#{x}/o</code> は評価ごとに組み直す。<code>REGEX_CACHE</code> のヒットで再構築はハッシュ探索で済むが、<code>Regexp</code> オブジェクトの同一性は違う。ruby/spec の regexp 関連で唯一の失敗タグ（<code>spec/tags/language/regexp/modifiers_tags.txt</code> の “supports /o (once)”）</td></tr>
+<tr><td><code>/o</code>（once）</td><td>補間リテラルを 1 回だけコンパイルして再利用</td><td>同じ。サイトごとの隠しグローバルに最初の Regexp を置く（<code>regex_once</code>、§1.8）</td></tr>
 <tr><td>非補間リテラル</td><td>1 回コンパイル、frozen、共有</td><td>同じだがさらに早く、<em>bytecodegen</em> 時にコンパイルして <code>FrozenLiteral</code> で出す。コンパイルエラーは実行時 <code>RegexpError</code> でなく<strong>ロード時の構文エラー</strong></td></tr>
 <tr><td>エンコーディング別の再コンパイル</td><td><code>rb_reg_prepare_re</code> が regexp オブジェクト上にキャッシュ</td><td><strong>プロセス全体</strong>の 2 つのキャッシュ（<code>REGEX_CACHE</code> / <code>NATIVE_CACHE</code>）。どちらも弱参照の表で、パターンは最後の Regexp と一緒に解放される（§1.3）。<code>Arc&lt;Regex&gt;</code> でスレッド間共有</td></tr>
-<tr><td>エンジンが見るエンコーディング</td><td>被照合の実エンコーディングで Onigmo が動く</td><td>既定で UTF-8 / ASCII。<code>Regexp#match</code> + 非 SevenBit + 対応コーデックだけ native 経路。多バイト <code>NamedByte</code>（Big5 / GB18030 / EUC-KR/TW）は意図的に除外。他はバイト ↔ <code>U+00XX</code> の代理空間</td></tr>
+<tr><td>エンジンが見るエンコーディング</td><td>被照合の実エンコーディングで Onigmo が動く</td><td>ASCII だけか UTF-8 の内容なら UTF-8 / ASCII。それ以外は被照合のコーデックで生バイトを照合する（§4）。コーデックが無いときと String パターンはバイト ↔ <code>U+00XX</code> の代理空間</td></tr>
 <tr><td><code>$~</code> の格納</td><td>MFP の <code>vm_svar</code></td><td>同じ設計を意図的に写す: LEP の <code>LFP_SVAR</code>、遅延確保の <code>[$~, $_]</code>、ブロック / lambda が <code>outer</code> を辿る。追加で <code>is_internal_builtin</code>（monoruby の Ruby 実装コアメソッド用。CRuby はそれらを C で書くので相当物が無い）</td></tr>
 <tr><td><code>Regexp#match?</code> の <code>MatchData</code> 回避</td><td>あり（<code>rb_reg_match_p</code>）</td><td>あり（<code>match_pred</code>）。CRuby より広く <code>Array#grep</code> / <code>Enumerable#grep</code> も使う</td></tr>
-<tr><td><code>MatchData</code> オブジェクトの再利用</td><td><code>rb_reg_search0</code> が backref スロットの busy でない <code>MatchData</code> を再利用</td><td><strong>常に新規確保</strong>。40 バイトのペイロード、<code>SmallVec&lt;[Span; 2]&gt;</code> の inline 容量、コピー無しの CoW haystack スナップショットで緩和</td></tr>
-<tr><td><code>onig_region</code> の再利用</td><td>照合ごとに再利用</td><td><code>captures_from_pos</code> は照合ごとに <code>Region</code>（<code>SmallVec</code>、グループ 3 つまではスタック上）を作る。再利用は StringScanner のプリミティブ（スレッドローカル <code>Region</code>）<strong>のみ</strong>。naraku の照合状態はパターンごとに 1 つを使い回す</td></tr>
+<tr><td><code>MatchData</code> オブジェクトの再利用</td><td><code>rb_reg_search0</code> が backref スロットの busy でない <code>MatchData</code> を再利用</td><td><code>gsub</code> + ブロックの走査だけは、取り出されていない <code>MatchData</code> を次の一致に使い回す（<code>walk_owned</code>）。ほかは<strong>常に新規確保</strong>。<code>SmallVec&lt;[Span; 2]&gt;</code> の inline 容量、コピー無しの CoW haystack スナップショットで緩和</td></tr>
+<tr><td><code>onig_region</code> の再利用</td><td>照合ごとに再利用</td><td><code>scan</code> / <code>split</code> / <code>sub</code> / <code>gsub</code> / <code>slice!</code> などはスレッドごとのプールから借りる（<code>ScratchRegion</code>）。StringScanner のプリミティブも専用のスレッドローカル <code>Region</code> を使い回す。<code>captures_from_pos</code>（<code>Regexp#match</code> など）は照合ごとに <code>Region</code>（<code>SmallVec</code>、グループ 3 つまではスタック上）を作る。naraku の照合状態はパターンごとに 1 つを使い回す</td></tr>
 <tr><td>リテラル接頭辞の最適探索 / <code>ONIG_OPTION_FIND_NOT_EMPTY</code></td><td>使う</td><td>使わない。代わりに <code>scan</code> / <code>replace_repeat</code> / <code>replace_all_block_inner</code> / <code>scan_block_loop</code> で<strong>手動走査</strong>（クレートの <code>captures_iter</code> は CRuby が yield するはずのゼロ幅一致を落とすため）</td></tr>
 <tr><td><code>Regexp.timeout</code></td><td>強制（ReDoS 中断）</td><td>同じ。naraku の割り込み点（<code>interrupt_check</code>）がスレッドローカルの deadline を見て、<code>Regexp::TimeoutError</code> を上げる</td></tr>
 <tr><td>照合の線形時間保証（match cache）</td><td>あり（3.2 以降）。<code>onig_check_linear_time</code> が分類</td><td>naraku の memoization。CRuby より広く線形になる（再帰しない部分式呼び出し、先読み内の捕獲、入れ子の大きい有界反復も <code>Regexp.linear_time?</code> が true）</td></tr>
@@ -13852,16 +14013,13 @@ against X string」）、<code>Regexp#match</code> の <code>ArgumentError: inva
 <li>C 拡張に渡す <code>regex_t</code> のキャッシュ（<code>ext.rs</code> の <code>CAPI_REGEX_CACHE</code>）は
 解放しない（拡張がポインタを保持し続けるため）。正規表現 JIT のコード領域
 （64 MB まで）も、パターンが解放されても回収しない。</li>
-<li><code>captures_from_pos</code> は照合ごとに <code>Region</code> を確保する。再利用は
-StringScanner だけ。</li>
+<li><code>captures_from_pos</code> は照合ごとに <code>Region</code> を作る（グループが 4 つ以上なら
+ヒープを確保する）。</li>
 <li><code>$~</code> の死活解析が無いので <code>str =~ /x/</code> と <code>case … when /x/</code> は結果を
 使わなくても評価ごとに <code>MatchData</code> を確保する。</li>
 <li>naraku の memoization が効かないパターン（後方参照、再帰する部分式
 呼び出し、不在演算子など）は <code>Regexp.linear_time?</code> が false を返す。
 それを縛るには <code>Regexp.timeout</code> を使う。</li>
-<li><code>Regexp#multiline?</code> は未実装。</li>
-<li>非 UTF-8 レシーバに対する Regexp 付き <code>String#slice!</code>、同一エンコーディング
-の多バイト <code>tr</code> / <code>count</code> 集合は追記予定として <code>string.rs</code> に記録がある。</li>
 </ol>
 <hr>
 <h2 id="7-テストと関連文書-1"><a class="header" href="#7-テストと関連文書-1">7. テストと関連文書</a></h2>
@@ -13872,8 +14030,8 @@ StringScanner だけ。</li>
 </thead>
 <tbody>
 <tr><td><code>value/rvalue/regexp.rs</code> の <code>regex_cache_tests</code></td><td>キャッシュの契約（Ruby だけのビットがキャッシュを分割しない、等）</td></tr>
-<tr><td><code>builtins/regexp.rs</code> のテスト</td><td><code>regexp_match_pred_does_not_set_special_vars</code>、<code>gsub_block_without_a_match_probes_first</code>、<code>regexp_hash_ignores_encoding</code>、<code>initialize</code> の raise</td></tr>
-<tr><td><code>builtins/string.rs</code> の <code>gsub_many_matches_linear</code></td><td><code>splice_all</code> の線形性</td></tr>
+<tr><td><code>builtins/regexp/tests.rs</code></td><td><code>regexp_match_pred_does_not_set_special_vars</code>、<code>gsub_block_without_a_match_probes_first</code>、<code>regexp_hash_ignores_encoding</code>、<code>initialize</code> の raise</td></tr>
+<tr><td><code>builtins/string/tests.rs</code> の <code>gsub_many_matches_linear</code></td><td><code>splice_all</code> の線形性</td></tr>
 <tr><td><code>builtins/fiber.rs</code> / <code>builtins/thread.rs</code> の svar テスト</td><td><code>root_svar</code> の分離</td></tr>
 <tr><td><a href="#stack-layout-for-the-bytecode-interpreter--jited-code"><code>../stack_frame.md</code></a></td><td><code>LFP_SVAR</code> スロットと LEP の所有規則</td></tr>
 <tr><td><a href="#monoruby-の-gc--機構と実装"><code>../gc.md</code></a></td><td><code>sp_match_regex</code> / <code>sp_match_haystack</code> の root</td></tr>
@@ -14066,9 +14224,10 @@ GVL を持ったまま呼ばれる（CRuby の <code>rb_threadptr_interrupt</cod
 <code>RUBY_UBF_IO</code> は関数なしで、割り込みの <code>SIGVTALRM</code> がシステムコールを
 <code>EINTR</code> で切る。
 fixture は <code>tests/capi/capi_nogvl.c</code>。</li>
-<li>多くの関数は Ruby のメソッドを <code>rb_funcall</code> で呼ぶだけの薄い実装
-（TruffleRuby の <code>Truffle::CExt</code> と同じ方針）。正しさ優先で、ホットな
-ものから順に ABI 側へ寄せる。</li>
+<li>多くの関数は組み込みメソッドを起動するだけの薄い実装。CRuby が
+メソッド呼び出しなしで処理するものは ABI の <code>call_builtin</code> で組み込みを
+直接起動し（§4）、CRuby もメソッドを呼ぶものだけ <code>rb_funcall</code> を使う。
+ホットなものは専用の ABI 項目を持つ。</li>
 </ul>
 <h3 id="37-data--typeddata-と-alloc-関数段階-2"><a class="header" href="#37-data--typeddata-と-alloc-関数段階-2">3.7 Data / TypedData と alloc 関数（段階 2）</a></h3>
 <p><code>Data</code> / <code>TypedData</code> のオブジェクトは本体のネイティブオブジェクト
@@ -14291,7 +14450,8 @@ cargo test からは外した）がホスト CRuby の gem cache にある <code
 <code>SIZEOF_UINT64_T</code> / <code>HAVE_(U)INT64_T</code>。</li>
 <li><strong>Bignum 系</strong>: <code>rb_big2ll</code> / <code>rb_big2ull</code> / <code>rb_big2long</code> / <code>rb_big2ulong</code>
 / <code>rb_big2dbl</code> / <code>rb_big2str</code> / <code>rb_dbl2big</code>、<code>rb_big_cmp</code> / <code>eq</code> / 四則 /
-ビット演算 / シフト（すべて <code>rb_funcall</code> 経由）、<code>RBIGNUM_SIGN</code> /
+ビット演算 / シフト（当時はすべて <code>rb_funcall</code> 経由。今は §4 の
+<code>call_builtin</code>）、<code>RBIGNUM_SIGN</code> /
 <code>RBIGNUM_POSITIVE_P</code>、<code>rb_absint_size</code>（<code>abs.bit_length</code> から）、
 <code>rb_absint_singlebit_p</code>。<code>rb_num2ll</code> は Fixnum が 63 bit なので
 <code>long long</code> の端 1/64 が T_BIGNUM になることを踏まえて範囲を判定し、
@@ -14302,8 +14462,8 @@ RangeError にする（<code>'long'</code> ではなく）。</li>
 String に載せて GC に解放させるが、ここでは <code>ruby_xmalloc</code> の
 ポインタを VALUE スロットに入れて <code>ALLOCV_END</code> で <code>free</code> する。</li>
 <li><strong>encoding.h</strong>: <code>ENCODING_GET</code> / <code>SET</code>（<code>_INLINED</code> 含む）、coderange
-定数と <code>ENC_CODERANGE(obj)</code>（<code>valid_encoding?</code> / <code>ascii_only?</code> から毎回
-計算、<code>SET</code> / <code>CLEAR</code> は no-op）、<code>rb_enc_check</code> / <code>rb_enc_compatible</code> /
+定数と <code>ENC_CODERANGE(obj)</code>（当時は <code>valid_encoding?</code> / <code>ascii_only?</code> から
+毎回計算、今は ABI の <code>str_coderange</code>。<code>SET</code> / <code>CLEAR</code> は no-op）、<code>rb_enc_check</code> / <code>rb_enc_compatible</code> /
 <code>rb_enc_strlen</code> / <code>rb_enc_mbclen</code> / <code>rb_enc_precise_mbclen</code> /
 <code>rb_enc_codelen</code> / <code>rb_enc_codepoint_len</code> / <code>rb_enc_mbminlen</code> /
 <code>mbmaxlen</code> / <code>unicode_p</code> / <code>dummy_p</code>、<code>rb_enc_raise</code>、<code>rb_intern3</code>、
@@ -15819,7 +15979,6 @@ CRuby の <code>warn_vsprintf</code> と同じ <code>&lt;file&gt;:&lt;line&gt;: 
 フレームから直接）では CRuby の <code>load_ext</code> フレームと同じく拡張自身の
 パスと行 0（<code>&lt;path&gt;: warning: ...</code>、パスは <code>Kernel.__loading_extension</code>）。
 <code>rb_sourcefile</code> / <code>rb_sourceline</code> も同じ位置を返す。</li>
-<li><code>rb_gv_get</code> / <code>rb_gv_set</code> は <code>eval</code> 経由。</li>
 <li>mkmf の <code>create_header</code> は使えるが、<code>$(hdrdir)/ruby/backward/2/*</code> の中身
 は無い。<code>RbConfig::CONFIG["CC"]</code> は Linux では
 スナップショットの <code>gcc</code> のまま（<code>CC</code> 環境変数で上書きできる）。</li>
@@ -15827,11 +15986,9 @@ CRuby の <code>warn_vsprintf</code> と同じ <code>&lt;file&gt;:&lt;line&gt;: 
 書き込みは Array に届かず、1 回の Ruby 呼び出しの中で 9 本目の Array の
 ポインタを取ると最初のものが使い回される。</li>
 <li><code>ruby/re.h</code> は <code>onig_new</code> と Onigmo のテーブル群を出さない（§3.13）。
-<code>OnigRegion</code> は CRuby より 8 バイト大きい（<code>history_root</code>）。
 <code>rb_reg_prepare_re</code> のバッファは解放されない。</li>
-<li><code>rb_enc_codepoint_len</code> が符号位置を組み立てるのは UTF-8 だけ（ほかの
-多バイト encoding では先頭バイトを返す）。<code>ENC_CODERANGE</code> は呼ぶたびに
-計算する。</li>
+<li><code>ENC_CODERANGE</code> は String 自身のキャッシュを ABI の <code>str_coderange</code> で読む
+関数呼び出しで、<code>ENC_CODERANGE_SET</code> / <code>CLEAR</code> は何もしない。</li>
 <li><code>ALLOCV</code> の確保は例外で巻き戻ると解放されない（CRuby は String に
 載せて GC に任せる）。</li>
 <li>ホスト CRuby に同じ gem があると、<code>require "msgpack"</code> の Ruby 側
@@ -15839,8 +15996,11 @@ CRuby の <code>warn_vsprintf</code> と同じ <code>&lt;file&gt;:&lt;line&gt;: 
 <code>.so</code> だけ monoruby の gem home のものになる。<code>gem "msgpack"</code> で
 monoruby 側を先に activate すれば両方そろう。</li>
 <li><code>gem install</code> は monoruby の gem home に入れる。ホスト CRuby で
-入れた C 拡張 gem の <code>.so</code> は monoruby では読めない（stub のあるものは
-stub が読まれる）ので、monoruby で使うには monoruby で入れ直す。</li>
+入れた C 拡張 gem の <code>.so</code> はそのままでは読めないが、stub のあるものは
+stub が読まれ、拡張がすべて <code>extconf.rb</code> の gem は最初の <code>require</code> で
+gem のソースから層に対して自動で建て直される（§3.24）。入れ直しが要るのは、
+ソースを含まないビルド済み gem（§3.10）、<code>extconf.rb</code> 以外でビルドする
+拡張、建て直しに失敗した gem。</li>
 <li>組み込みのレイアウトを持つクラス（String / Array などの派生）には
 <code>rb_define_alloc_func</code> できない（TypeError）。普通のクラスでも alloc
 関数は遅延して走るので、<code>klass.allocate</code> の直後にはまだ走っていない（§3.7）。</li>
@@ -15853,7 +16013,7 @@ alloc 関数は無視する。<code>rb_set_foreach</code> は呼んだ時点の�
 <code>rb_class_new</code> は呼ばない）。<code>rb_method_basic_definition_p</code> はソース位置
 の有無で決める近似。<code>rb_io_mode</code> は <code>FMODE_CREATE</code> / <code>FMODE_TRUNC</code> を
 返さない（core が開いたときのフラグを持たない）。<code>rb_io_set_write_io</code>
-と <code>rb_io_stdio_file</code> は無い。<code>rb_exc_fatal</code> は <code>fatal</code> クラスが無いので
+と <code>rb_io_stdio_file</code> は無い。<code>rb_exc_fatal</code> は <code>fatal</code> にはせず、
 渡した例外をそのまま上げる。</li>
 <li><code>rb_call_super</code> はエイリアスで二つの名前に定義した同じ C 関数の
 super を区別しない。<code>rb_errinfo</code> は Ruby の <code>$!</code> と別物（<code>rb_protect</code>
@@ -15881,10 +16041,12 @@ C crate への依存は一方向（コア → 拡張）だったので、分離�
 <h3 id="12-前提として引き継ぐ-3-つの判断"><a class="header" href="#12-前提として引き継ぐ-3-つの判断">1.2 前提として引き継ぐ 3 つの判断</a></h3>
 <ol>
 <li><strong>CRuby ビルド済みの <code>.so</code> は原理的に読めない。</strong> <code>Value</code> のビット配置が
-CRuby の <code>VALUE</code> と違う（<code>Qnil</code> = <code>0x04</code> vs <code>0x08</code>、Fixnum タグ位置）ので、
-<code>.so</code> に埋め込まれた即値定数がそのままでは意味を持たない。「ロードできる」
-ためには最低でも monoruby のヘッダでの再コンパイルが要る（C API 層は
-ABI 境界で値を変換する、<code>doc/c_api.md</code>）。</li>
+CRuby の <code>VALUE</code> と一部違う（<code>false</code> が <code>0x14</code> vs <code>0x00</code>、<code>true</code> が <code>0x1c</code> vs
+<code>0x14</code>、Symbol の ID のシフト幅が 32 vs 8。<code>nil</code> = <code>0x04</code> と Fixnum / Flonum
+は同じ、<code>doc/c_api.md</code> §2）ので、<code>.so</code> に埋め込まれた即値定数がそのままでは
+意味を持たない。<code>rb_*</code> の実体も libruby ではない。「ロードできる」ためには
+最低でも monoruby のヘッダでの再コンパイルが要る（C API 層は ABI 境界で値を
+変換する、<code>doc/c_api.md</code>）。</li>
 <li><strong>汎用 FFI（Fiddle）経由はホットなライブラリには遅すぎる。</strong> activerecord
 では Fiddle 版 sqlite3 が 1 反復の <strong>35 %</strong> を占め、native builtin 化で 0 に
 なった（2026-09 の activerecord / liquid-il / rack 調査による）。
@@ -16084,7 +16246,7 @@ Sulong（同種の間接実行）を捨ててネイティブ実行に戻った�
 何も減らない。</li>
 <li>B の作業は既に書いてある 11k 行を<strong>ABI の向こうへ動かす</strong>ことが主で、
 新しい振る舞いをほとんど含まない。出力比較テスト
-（<code>tests/{nokogiri,sqlite3,zstd,…}.rs</code>）がそのまま回帰テストになる。</li>
+（<code>tests/sqlite3.rs</code>、<code>gem_tests/tests/gems/{nokogiri,zstd,…}.rs</code>）がそのまま回帰テストになる。</li>
 </ul>
 <h3 id="41-段階"><a class="header" href="#41-段階">4.1 段階</a></h3>
 <p>実際に踏んだ段階で、各段階の状態は §6 の表にある。</p>
@@ -16135,8 +16297,8 @@ Sulong（同種の間接実行）を捨ててネイティブ実行に戻った�
 <li><strong><code>bundled</code> / <code>system</code></strong>: 既定はすべて <code>bundled</code>。<code>system</code> はディストリ側の
 opt-in（§6.3）。</li>
 <li><strong>A</strong>: CRuby 互換 C API 層を積み（<code>doc/c_api.md</code>）、標準ライブラリの C 拡張
-（date / zlib / stringio / socket / openssl / etc / bigdecimal）は CRuby の
-ものを層の上でビルドして使う。</li>
+（date / zlib / stringio / socket / openssl / etc / digest / psych /
+bigdecimal）は CRuby のものを層の上でビルドして使う。</li>
 </ul>
 <h2 id="6-実装状況"><a class="header" href="#6-実装状況">6. 実装状況</a></h2>
 <div class="table-wrapper">
@@ -16150,11 +16312,11 @@ opt-in（§6.3）。</li>
 <tr><td>3. sqlite3 の分離</td><td>済</td><td><code>ext/sqlite3/</code>（crate <code>sqlite3_native</code>、cdylib）。<code>gem/sqlite3/sqlite3_native.rb</code> が <code>require "sqlite3_native.so"</code> する。<code>tests/sqlite3.rs</code> の 23 本は無変更で通る。コアから <code>src/builtins/sqlite3.rs</code>（2.2k 行）と <code>libsqlite3-src</code> 依存が消えた。</td></tr>
 <tr><td>3. zlib / zstd の分離</td><td>済</td><td><code>ext/zlib/</code>（<code>zlib_native</code>、checksum と <code>__zstream_*</code>）、<code>ext/zstd/</code>（<code>zstd_native</code>）。<code>stdlib/zlib.rb</code> / <code>gem/zstd-ruby/zstdruby.rb</code> が <code>require "…_native.so"</code> する。コアから <code>libz-sys</code> / <code>zstd-safe</code> が消えた。rubygems が <code>zlib</code> を要るので、インストール時は <code>build.rs</code> が（artifact dependency 経由で）拡張を <code>&lt;install root&gt;/ext/</code> に置く（§7）。</td></tr>
 <tr><td>3. psych の分離</td><td>済</td><td><code>ext/psych/</code>（<code>psych_native</code>、<code>__yaml_parse</code> は <code>Psych::Handler</code> を <code>funcall</code> で駆動）。<code>gem/psych/psych.rb</code> が <code>require "psych_native.so"</code> する。コアから <code>libyaml-safer</code> が消えた。2026-12 に psych gem 自身の C 拡張（<code>monoruby_capi/ext/psych/</code>、libyaml 0.2.5 を同梱、<code>doc/c_api.md</code> §3.32）に置き換えて <code>ext/psych</code> は削除した。</td></tr>
-<tr><td>3. nokogiri の分離</td><td>済</td><td><code>ext/nokogiri/</code>（<code>nokogiri_native</code>、12 ファイル ~7k 行）。<code>gem/nokogiri/nokogiri.rb</code> が <code>require "nokogiri_native.so"</code> する。コアから <code>src/builtins/nokogiri/</code> と <code>libxml2-src</code> 依存が消え、<code>ObjTy::NATIVE</code> を使う builtin はコア側に無くなった（<code>ext.rs</code> の <code>ExtNative</code> だけ）。<code>tests/nokogiri.rs</code> の 23 本（CRuby の gem と出力比較）はスクリプト無変更。</td></tr>
+<tr><td>3. nokogiri の分離</td><td>済</td><td><code>ext/nokogiri/</code>（<code>nokogiri_native</code>、12 ファイル ~7k 行）。<code>gem/nokogiri/nokogiri.rb</code> が <code>require "nokogiri_native.so"</code> する。コアから <code>src/builtins/nokogiri/</code> と <code>libxml2-src</code> 依存が消え、<code>ObjTy::NATIVE</code> を使う builtin はコア側に無くなった（<code>ext.rs</code> の <code>ExtNative</code> だけ）。<code>gem_tests/tests/gems/nokogiri.rs</code> の 23 本（CRuby の gem と出力比較）はスクリプト無変更。</td></tr>
 <tr><td>3. markly / bcrypt / digest の分離</td><td>済</td><td>外部 C ライブラリは持たないが Rust の依存 crate を抱えたもの。<code>ext/markly</code>（<code>markly_native</code>、comrak）、<code>ext/bcrypt</code>（<code>bcrypt_native</code>）、<code>ext/digest</code>（<code>digest_native</code>、md-5 / sha1 / sha2 / hmac / pbkdf2。後に CRuby の <code>ext/digest</code> を C API 層でビルドしたものに置き換えて削除、<code>doc/c_api.md</code> §3.29）。<code>gem/markly/markly.rb</code>・<code>gem/bcrypt_ext.rb</code>・<code>stdlib/digest.rb</code> が <code>require "…_native.so"</code> する。どれも引数のバイト列・整数・配列を読んで文字列か配列を返すだけなので、ABI の追加は無い。各 <code>.so</code> は std を抱えるので 0.45〜1.6 MB ずつある（使わなければ開かれない）。json（ホットで ABI の追加も多い）はコアに残した。<code>OpenSSL</code> は CRuby の <code>ext/openssl</code> を C API 層でビルドしたもの（<code>doc/c_api.md</code>）。</td></tr>
 <tr><td>3. zlib を CRuby の <code>ext/zlib</code> に置き換え</td><td>済</td><td><code>ext/zlib</code>（<code>zlib_native</code>）は削除した。CRuby の <code>zlib.c</code> を C API 層でビルドした <code>zlib.so</code>（<code>monoruby_capi/ext/zlib/</code>、<code>doc/c_api.md</code> §3.19）が <code>Zlib</code> 全体を担い、<code>stdlib/zlib.rb</code> は <code>require "zlib.so"</code> だけ。libz は <code>monoruby</code> の <code>libz-sys</code> 依存（<code>bundled-zlib</code> 既定）の <code>DEP_Z_ROOT/lib/libz.a</code> を <code>zlib.so</code> に静的リンクし、<code>system-zlib</code> では <code>-lz</code>。同時に strscan / stringio も CRuby の C 拡張にした（strscan は呼び出しごとの層の固定費が重く、後に Ruby 実装へ戻した。<code>doc/c_api.md</code> §3.21）。</td></tr>
 <tr><td>4. <code>bundled</code> / <code>system</code> feature</td><td>済（3 拡張。nokogiri / psych は対象外、§6.3）</td><td><code>ext/{sqlite3,zstd}</code>（と当時の <code>ext/zlib</code>。今は <code>zlib.so</code> が <code>monoruby</code> の <code>libz-sys</code> 経由で同じ対を持つ）に <code>default = ["bundled"]</code> と <code>system</code>。Cargo の feature は加算しかしないので、選ぶときは <code>--no-default-features --features system</code>。拡張が artifact dependency になったので、選択は <code>monoruby</code> 側の feature（<code>system-zlib</code> とその <code>bundled-…</code> の対）に持ち上げてある。<code>bin/install</code> は <code>MONORUBY_SYSTEM_LIBS="zlib zstd"</code>（または <code>all</code>）を <code>--no-default-features --features "system-zlib,system-zstd,bundled-sqlite3"</code> に翻訳する。</td></tr>
-<tr><td>5. CRuby API 互換層</td><td>段階 1〜3 済</td><td><code>monoruby_capi/</code>（<code>ruby.h</code> 互換ヘッダと <code>capi.c</code>）。CRuby 向けの C ソースを monoruby のヘッダで再ビルドし、<code>$LOAD_PATH</code> から <code>require</code> できる。<code>tests/capi.rs</code> が同じ C ソースを CRuby と monoruby で動かして出力一致を見る。段階 2（TypedData / alloc 関数（遅延 payload）、C 関数のブロック化、<code>rb_call_super</code>、Struct）、段階 3（<code>RbConfig</code> が <code>&lt;root&gt;/include</code> と <code>&lt;root&gt;/capi/libmonoruby_capi.a</code> を指し、<code>extconf.rb</code> + <code>make</code> と <code>gem install</code> がそのまま通る。gem home は monoruby 専用 <code>~/.monoruby/gems/&lt;api&gt;</code>、<code>tests/mkmf.rs</code>）も済。<code>doc/c_api.md</code>。</td></tr>
+<tr><td>5. CRuby API 互換層</td><td>済（段階 1〜25、<code>doc/c_api.md</code> §5）</td><td><code>monoruby_capi/</code>（<code>ruby.h</code> 互換ヘッダと <code>capi.c</code>）。CRuby 向けの C ソースを monoruby のヘッダで再ビルドし、<code>$LOAD_PATH</code> から <code>require</code> できる。<code>tests/capi.rs</code> が同じ C ソースを CRuby と monoruby で動かして出力一致を見る。段階 2（TypedData / alloc 関数（遅延 payload）、C 関数のブロック化、<code>rb_call_super</code>、Struct）、段階 3（<code>RbConfig</code> が <code>&lt;root&gt;/include</code> と <code>&lt;root&gt;/capi/libmonoruby_capi.a</code> を指し、<code>extconf.rb</code> + <code>make</code> と <code>gem install</code> がそのまま通る。gem home は monoruby 専用 <code>~/.monoruby/gems/&lt;api&gt;</code>、<code>tests/mkmf.rs</code>）も済。<code>doc/c_api.md</code>。</td></tr>
 </tbody>
 </table>
 </div>
@@ -16190,7 +16352,7 @@ opt-in（§6.3）。</li>
 </thead>
 <tbody>
 <tr><td>zlib</td><td>あり</td><td><code>libz.so.1</code>（1.3）にリンク。入力 5 種 × level 0–9 × strategy 4 種の <strong>200 ケースすべてで deflate の出力バイトが同梱版（1.3.2）と一致</strong>、crc32 / adler32 も一致。差は <code>Zlib.zlib_version</code> が <code>"1.3"</code> を返すことだけで、これはホストの CRuby と同じ値になる。</td></tr>
-<tr><td>zstd</td><td>あり</td><td><code>libzstd.so.1</code>（1.5.5）にリンク。同じ入力 5 種 × level 1 / 3 / 9 / 19 の 20 ケースのうち <strong>1 ケースだけ圧縮バイトが同梱版（1.5.7）と食い違う</strong>（60 KB の C ヘッダ、level 3）。復元はもちろん両方できるが、<code>tests/zstd.rs</code> は gem と byte 一致を見るので、既定が <code>bundled</code> であることに意味があるのはこの 1 件が示している。<code>Zstd.zstd_version</code> は <code>10505</code> を返す。</td></tr>
+<tr><td>zstd</td><td>あり</td><td><code>libzstd.so.1</code>（1.5.5）にリンク。同じ入力 5 種 × level 1 / 3 / 9 / 19 の 20 ケースのうち <strong>1 ケースだけ圧縮バイトが同梱版（1.5.7）と食い違う</strong>（60 KB の C ヘッダ、level 3）。復元はもちろん両方できるが、<code>gem_tests/tests/gems/zstd.rs</code> は gem と byte 一致を見るので、既定が <code>bundled</code> であることに意味があるのはこの 1 件が示している。<code>Zstd.zstd_version</code> は <code>10505</code> を返す。</td></tr>
 <tr><td>sqlite3</td><td>あり</td><td><code>libsqlite3.so.0</code>（3.45.1）にリンク。CRUD、<code>create_function</code> のコールバック、エラーメッセージ（トークン位置の <code>^</code> 付き）、FTS5 まで同梱版（3.48.0）と同じ。<code>SQLite3.libversion</code> は当然リンクした版を返す。<code>build.rs</code> の <code>-D</code> は効かないので、変数の上限は 999、拡張の有無はディストリの選択、<code>load_extension</code> が有効な場合もある。3.38 以上が要る（FFI が <code>sqlite3_error_offset</code> を呼ぶ）。</td></tr>
 <tr><td>psych</td><td>なし</td><td><code>psych.so</code>（C API 層の C 拡張）が libyaml 0.2.5 の C ソースを取り込んでビルドする。システムの libyaml にリンクする選択はまだ無い。</td></tr>
 <tr><td>nokogiri</td><td>なし</td><td>危険が実測で確認できたので出していない。下記。</td></tr>
@@ -16201,7 +16363,7 @@ opt-in（§6.3）。</li>
 <ol>
 <li><strong>FFI が構造体レイアウトを写している。</strong> <code>libxml2-src/src/lib.rs</code> は
 <code>xmlNode</code> / <code>xmlDoc</code> / <code>xmlSAXHandler</code> などをフィールド単位で持つ。
-同梱の 2.13.8 と Ubuntu 24.04 の 2.9.14 でヘッダを突き合わせると、
+当時同梱していた 2.13.8（今は 2.13.9）と Ubuntu 24.04 の 2.9.14 でヘッダを突き合わせると、
 18 個中 15 個は完全一致だが <code>xmlAttr</code> は 2.13.8 にだけ末尾の
 <code>struct _xmlID *id</code> があり（12 対 13）、<code>xmlEntity</code> は 18 番目以降が
 食い違う（<code>int checked</code> 対 <code>int flags</code>、21 対 20）。今 monoruby が
@@ -16209,8 +16371,8 @@ opt-in（§6.3）。</li>
 ときの症状が静かなメモリ破壊で、リンク時にも実行時にも警告が出ない。</li>
 <li><strong>nokogiri のパッチが出力に効く。</strong> 同梱しているのはパッチ適用済みの
 libxml2 で、エラーメッセージや直列化の細部はそれ込みの挙動
-（<code>doc/nokogiri.md</code> §1）。<code>tests/nokogiri.rs</code> は gem（こちらも自前の
-2.13.8 を同梱する）と出力を突き合わせるので、システム版では差が出る。</li>
+（<code>doc/nokogiri.md</code> §1）。<code>gem_tests/tests/gems/nokogiri.rs</code> は gem（こちらも
+自前の 2.13 系を同梱する）と出力を突き合わせるので、システム版では差が出る。</li>
 <li><strong>どのみち半分しか外せない。</strong> gumbo-parser は nokogiri のフォークで
 システムパッケージが無く、<code>system</code> にしても同梱ビルドが残る。</li>
 </ol>
@@ -16517,9 +16679,9 @@ CSS → XPath は Ruby 側なので <code>css</code> / <code>at_css</code> は�
 入っていないので checkout が要る。まず <code>test/xml/test_document.rb</code>、
 <code>test_node.rb</code>、<code>test_node_set.rb</code>、<code>test_xpath.rb</code>、<code>html4/test_document.rb</code>
 から。</li>
-<li><code>tests/ruby_bench_outputs.rs</code> と同じ形の CRuby 出力比較テスト（同じ
+<li><code>gem_tests/tests/gems/ruby_bench_outputs.rs</code> と同じ形の CRuby 出力比較テスト（同じ
 HTML / XML を両方でパースして <code>to_xml</code> / <code>xpath</code> の結果を突き合わせる）。
-同じ libxml2 なので byte 単位で一致する（<code>tests/nokogiri.rs</code>）。</li>
+同じ libxml2 なので byte 単位で一致する（<code>gem_tests/tests/gems/nokogiri.rs</code>）。</li>
 </ul>
 <h2 id="5-ネイティブオブジェクトと-c-api-層"><a class="header" href="#5-ネイティブオブジェクトと-c-api-層">5. ネイティブオブジェクトと C API 層</a></h2>
 <p>libxml2 のポインタを包むオブジェクトはネイティブオブジェクト
@@ -16534,7 +16696,7 @@ HTML / XML を両方でパースして <code>to_xml</code> / <code>xpath</code> 
 <code>Ctx</code> 越しに書かれている、<code>doc/native_extension_loading.md</code>）、
 <code>monoruby/gem/nokogiri/</code>（gem 1.19.7 の Ruby 半分をそのまま +
 <code>nokogiri/nokogiri.rb</code> のスタブ、拡張を <code>require</code> する）。
-<code>tests/nokogiri.rs</code> が CRuby の nokogiri gem と同じスクリプトを走らせて出力を
+<code>gem_tests/tests/gems/nokogiri.rs</code> が CRuby の nokogiri gem と同じスクリプトを走らせて出力を
 突き合わせる（gem が無ければ skip、CI は入れる）。</p>
 <p>動くもの:</p>
 <ul>

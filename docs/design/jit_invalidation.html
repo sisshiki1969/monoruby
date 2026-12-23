@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-cadb4f5b.js";
+            window.path_to_searchindex_js = "../searchindex-509d2d83.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -180,42 +180,68 @@
                         <h1 id="invalidating-compiled-code--and-repairing-it-instead"><a class="header" href="#invalidating-compiled-code--and-repairing-it-instead">Invalidating compiled code — and repairing it instead</a></h1>
 <p>Compiled code bakes in answers that Ruby is allowed to change later: which
 <code>FuncId</code> a call site dispatches to, what value a folded constant has, which
-operator is still the builtin. monoruby guards those answers with two
-global version counters, and a guard failure used to mean one thing —
-throw the body away and compile it again.</p>
-<p>That was far too blunt. The counters are <em>global</em>: any <code>def</code> anywhere moves
-the class version, any <code>X = 1</code> anywhere moves the constant version. A
-program that keeps defining things (a spec suite, a Rails boot) moved them
-constantly, so hot bodies were recompiled over and over even though
-nothing they had cached had actually changed.</p>
-<p><strong>Salvage</strong> is the answer: on a guard failure, re-validate what the body
+operator is still the builtin. monoruby guards the first two with version
+words, compared against a snapshot each compilation unit carries.</p>
+<p>A guard failure once meant one thing — throw the body away and compile it
+again — and the words were <em>global</em>: any <code>def</code> anywhere failed every
+class-version guard, any <code>X = 1</code> every constant one. A program that keeps
+defining things (a spec suite, a Rails boot) recompiled its hot bodies over
+and over even though nothing they had cached had changed. Two mechanisms
+replaced that:</p>
+<ul>
+<li><strong>Invalidation by name</strong> (§1). Defining a method or a constant fails the
+guards of the units that resolved <em>that name</em>, and of no others. Only a
+change no name bounds (<code>include</code> / <code>prepend</code>, <code>refine</code> / <code>using</code>) still
+moves the word every unit compares against.</li>
+<li><strong>Salvage</strong> (§3, §4). On a guard failure, re-validate what the body
 assumed. If every assumption still holds, stamp the current version into
 the body and keep the code. Only a genuine change recompiles. On a
-ruby/spec <code>core</code> run this turns ~107,000 recompiles into ~320.</p>
-<p>This document covers what moves the counters, how a unit records what it
-assumed, and how each guard failure is repaired. For the stub and
+ruby/spec <code>core</code> run this turned ~107,000 recompiles into ~320.</li>
+</ul>
+<p>This document covers what moves the version words, how a unit records what
+it assumed, and how each guard failure is repaired. For the stub and
 class-guard-chain shapes the guards live in, see <a href="jit.html"><code>jit.md</code></a>; for
 basic-operator redefinition — the one invalidation that is <em>not</em> repaired
 this way — see <a href="bop_redefinition.html"><code>bop_redefinition.md</code></a>.</p>
 <hr>
-<h2 id="1-the-two-counters-and-what-moves-them"><a class="header" href="#1-the-two-counters-and-what-moves-them">1. The two counters, and what moves them</a></h2>
-<p>Both live in <code>Codegen</code> (<code>codegen.rs</code>) and are read by compiled code as a
-plain memory word.</p>
-<p><strong>Class version</strong> — <code>Globals::class_version_inc()</code>:</p>
+<h2 id="1-the-version-words-and-what-moves-them"><a class="header" href="#1-the-version-words-and-what-moves-them">1. The version words, and what moves them</a></h2>
+<p>There are two pairs, one for methods and one for constants. In each, one
+word is the VM’s (its inline caches record and compare it) and the other is
+the JIT’s (compiled units’ guards compare it against their snapshot). All
+four live in <code>Codegen</code> / <code>JitModule</code> (<code>codegen.rs</code>) as plain memory words.</p>
+<p><strong>Class version</strong> — <code>class_version</code> (VM) and <code>jit_class_version</code> (JIT):</p>
 <div class="table-wrapper">
 <table>
 <thead>
-<tr><th>Site</th><th>Trigger</th></tr>
+<tr><th>Site</th><th>Trigger</th><th>What it invalidates in compiled code</th></tr>
 </thead>
 <tbody>
-<tr><td><code>Store::insert_method</code> (<code>globals/store/class.rs</code>)</td><td><code>def</code>, <code>define_method</code>, <code>attr_*</code>, <code>alias_method</code></td></tr>
-<tr><td><code>Store::remove_method</code></td><td><code>remove_method</code>, <code>undef_method</code></td></tr>
-<tr><td>visibility update (same file)</td><td><code>public</code> / <code>private</code> / <code>protected</code> on an existing entry</td></tr>
-<tr><td><code>include_or_prepend_module</code> (<code>value/rvalue/module.rs</code>)</td><td><code>include</code>, <code>prepend</code></td></tr>
-<tr><td>refinement import (<code>builtins/module.rs</code>), <code>using</code> (<code>executor.rs</code>)</td><td><code>refine</code>, <code>using</code> — see <a href="refinements.html"><code>refinements.md</code></a> §6.1</td></tr>
+<tr><td><code>Store::insert_method</code> (<code>globals/store/class.rs</code>)</td><td><code>def</code>, <code>define_method</code>, <code>attr_*</code>, <code>alias_method</code></td><td>units that resolved that name</td></tr>
+<tr><td><code>Store::remove_method</code></td><td><code>remove_method</code>, <code>undef_method</code></td><td>units that resolved that name</td></tr>
+<tr><td>visibility update (same file)</td><td><code>public</code> / <code>private</code> / <code>protected</code> on an existing entry</td><td>units that resolved that name</td></tr>
+<tr><td><code>include_or_prepend_module</code> (<code>value/rvalue/module.rs</code>), <code>propagate_include_to_includers</code> (<code>globals/store/class.rs</code>)</td><td><code>include</code>, <code>prepend</code></td><td>everything</td></tr>
+<tr><td><code>import_methods</code> (<code>builtins/module.rs</code>), <code>Executor::activate_refinements</code> (<code>executor/definition.rs</code>)</td><td>refinement import, <code>using</code> — see <a href="refinements.html"><code>refinements.md</code></a> §6.1</td><td>everything</td></tr>
 </tbody>
 </table>
 </div>
+<p>The first three go through <code>Store::method_table_changed(name)</code>
+(<code>globals/store/jit_deps.rs</code>). It moves the VM’s word, so every VM inline
+cache is re-resolved on its next use, and leaves the JIT’s word alone.
+Instead it looks <em>name</em> up in the <strong>method-name index</strong>, <code>JitDeps</code>: each
+unit’s salvage record (§3) already lists the names the unit resolved, and
+the index is that list turned around, from a name to the units. Those units
+are <strong>poisoned</strong>: their snapshot word and guard immediates (§2) are set to
+<code>VERSION_IMM_SENTINEL</code>, a value <code>jit_class_version</code> never holds, so their
+next guard fails and goes through salvage. No other unit notices. A unit
+containing a <code>super</code> site with no fixed method name is filed under every
+name (<code>jit_wildcard_units</code>).</p>
+<p>The last two rows call <code>Globals::class_version_inc()</code>, which moves both
+words, because no method name bounds what they can change. (So do the
+native halves of <code>json</code> and <code>coverage</code>, once, when they are loaded.)</p>
+<p>The same index files units by class for the singleton-class assumption
+(<code>jit_singleton_deps</code>): the first singleton class given to an instance
+poisons just the units that relied on there being none
+(<a href="singleton_class_facts.html"><code>singleton_class_facts.md</code></a>).</p>
 <p><strong>Constant version</strong> — two words, both moved only by
 <code>Globals::const_version_inc()</code>, plus per-name invalidation:</p>
 <ul>
@@ -282,19 +308,21 @@ word and — when the body folded at least one constant — <strong>one</strong>
 const-version word for the whole unit:</p>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
-</span>let class_version_label = self.jit.const_i32(class_version as _);
+</span>let class_version_label = self.jit.const_i32(jit_class_version as _);
 let const_version_label = (!const_folds.is_empty())
     .then(|| self.jit.const_i64(jit_const_version as _));
 <span class="boring">}</span></code></pre>
-<p>Every guard in the unit, children included, compares the global counter
-against that one word. Compilation is atomic at one version, so one word
+<p>Every guard in the unit, children included, compares the JIT’s version word
+against that one snapshot. The class snapshot comes from
+<code>jit_class_version</code>, not from the VM’s word. Compilation is atomic at one version, so one word
 is enough — and one store re-validates the entire unit. <code>set_class_version</code>
 / <code>set_const_version</code> (<code>codegen.rs</code>) are that store.</p>
 <blockquote>
 <p><strong>The snapshot’s representation differs per arch.</strong> aarch64 reads the
 word (<code>a64_guard_class_version</code> takes the unit’s label). x86-64 bakes
-the snapshot into each guard as a <strong>patchable imm32</strong> — a fixed 5-byte
-<code>movl rax, imm32</code> whose last 4 bytes salvage re-stamps — removing the
+the snapshot into each guard as a <strong>patchable imm32</strong> —
+<code>cmpl [rip + jit_class_version], imm32</code>, whose last 4 bytes salvage
+re-stamps — removing the
 per-unit data load (one scattered cache line per compilation unit,
 ~1 D1 miss per call in call-dense code) from the hot path. This is
 safe <em>only</em> because every imm site is registered: <code>check_version</code>
@@ -329,7 +357,8 @@ through <code>check_version</code> would reintroduce the bug.</p>
 <h2 id="3-class-version-salvage"><a class="header" href="#3-class-version-salvage">3. Class-version salvage</a></h2>
 <p><code>JitInfo</code> / <code>LoopJitInfo</code> carry an <code>inline_cache_map: Vec&lt;InlineCacheEntry&gt;</code>
 — every method call the compiler resolved at compile time, as
-<code>(recv_class, name, refinements, func_id)</code>. <code>Store::salvage_method_unit</code> /
+<code>(recv_class, name, refinements, func_id)</code>, plus the visibility the call
+depended on. <code>Store::salvage_method_unit</code> /
 <code>salvage_loop_unit</code> (<code>globals/store/class.rs</code>) re-ask each question with
 <code>check_method_for_name</code> and compare the answer:</p>
 <ul>
@@ -340,7 +369,9 @@ it and the code stands.</li>
 <p>A unit that carried a class proof across a call also records the classes
 it assumed have no instance with a singleton class (<code>singleton_deps</code>);
 salvage refuses once one has — see
-<a href="singleton_class_facts.html"><code>singleton_class_facts.md</code></a>.</p>
+<a href="singleton_class_facts.html"><code>singleton_class_facts.md</code></a>. The unit’s
+assumptions about ivar types and about ancestry are checked at the same
+point (<code>ivar_tys_hold</code>, <code>ancestry_holds</code>).</p>
 <p>Two details that are easy to get wrong:</p>
 <ul>
 <li><strong>The refinement set is part of the question.</strong> Re-asking the <em>unrefined</em>
@@ -392,7 +423,7 @@ re-enter the current code on their next call.</p>
 word was zeroed, §1) or on a wildcard event. In the first case the
 change may still have left the fold exact (the same value assigned
 again, a definition in a scope the fold does not look at), and in the
-second it usually has. <code>ConstSalvageMap</code> (<code>globals/store/iseq.rs</code>) records what the
+second it usually has. <code>ConstSalvageMap</code> (<code>globals/store/iseq/jit_state.rs</code>) records what the
 unit actually folded — for each site, the <code>ConstCache</code> tuple the emitted
 code relies on and the names whose redefinition could change its
 resolution (the final name plus every path qualifier) — plus a snapshot of
@@ -427,19 +458,19 @@ that baked it in.</p>
 <tr><th>Unit</th><th>x86-64</th><th>aarch64</th></tr>
 </thead>
 <tbody>
-<tr><td>whole method, class ver</td><td><code>jit_recompile_method_with_recovery</code> — on a successful salvage returns 1 and the stub’s <code>jnz recover</code> <strong>resumes in place</strong>, no deopt</td><td><code>jit_recompile_method</code> — salvages, then deopts once</td></tr>
+<tr><td>whole method, class ver</td><td><code>jit_recompile_method_with_recovery</code> — on a successful salvage the stub <strong>resumes in place</strong>, no deopt</td><td>same</td></tr>
 <tr><td>whole method, const ver</td><td><code>jit_recompile_method</code> → <code>salvage_method_const</code></td><td>same</td></tr>
 <tr><td>loop (OSR)</td><td><code>jit_recompile_loop</code> → <code>salvage_loop</code> (class or const)</td><td>same</td></tr>
 <tr><td>specialized</td><td><code>jit_recompile_specialized</code> → <code>salvage_specialized</code></td><td>same</td></tr>
 </tbody>
 </table>
 </div>
-<p>Except for x86’s resume-in-place path, a successful salvage still lets the
+<p>Except on that resume-in-place path, a successful salvage still lets the
 current invocation deopt to the VM once; the healed code passes its guards
 from the next call or iteration.</p>
 <p><strong>Salvage must run outside the <code>CODEGEN</code> borrow.</strong> Validation reads
 <code>Globals::class_version()</code> / <code>const_version()</code>, which borrow the same
-thread-local <code>RefCell</code> — so the salvage attempt sits in the <code>extern "C"</code>
+<code>RefCell</code> — so the salvage attempt sits in the <code>extern "C"</code>
 entry point, before <code>CODEGEN.with(...)</code>, and the helpers in <code>Store</code> return
 the <code>DestLabel</code> for the caller to patch in its own borrow context rather
 than patching it themselves.</p>
@@ -489,6 +520,8 @@ concurrent-subclasses example compiled ~15,000 <code>Object#should</code> bodies
 <p>Build with <code>--features jit-log</code>; <code>jit_stats::dump()</code> prints at exit:</p>
 <pre><code>version / salvage stats:
   class_version incs:                25022
+  jit_class_version incs:            ...
+  jit units poisoned by name:        ...
   recovery attempts (class guard):   ...
     salvaged (re-resolution ok):     ...
   recovery attempts (loop guard):    ...
@@ -542,8 +575,10 @@ class, which is why its emission dwarfs the recompile traffic salvage
 removes.</p>
 <h2 id="9-if-you-change-this-code"><a class="header" href="#9-if-you-change-this-code">9. If you change this code</a></h2>
 <ul>
-<li>A new event that can change method resolution must bump the class
-version; one that can change constant resolution must bump the constant
+<li>A new event that can change method resolution must go through
+<code>Store::method_table_changed(name)</code> when a method name bounds it, and
+<code>Globals::class_version_inc()</code> when none does; moving only the VM’s word
+leaves compiled code stale. One that can change constant resolution must bump the constant
 version <strong>and</strong> the right epoch (a name, or the wildcard when there is
 no single name).</li>
 <li>A new compile path must register a salvage record, or its guard

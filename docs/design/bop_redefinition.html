@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-cadb4f5b.js";
+            window.path_to_searchindex_js = "../searchindex-509d2d83.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -335,7 +335,7 @@ Ruby を実行する。そこで再定義が起きても、ヘルパを呼んだ
 <code>fib</code> 自身が使う演算子を再定義した場合は、その演算だけがメソッド呼び出しになる。</p>
 <h2 id="5-refinements"><a class="header" href="#5-refinements">5. refinements</a></h2>
 <p>refinement による無効化は <code>refined_set</code> に入り、<code>globally_redefined_set</code> とは
-分けて記録する。JIT は 2 段で問う（<code>JitContext::assume_basic_op</code>）。</p>
+分けて記録する。JIT は 2 段で問う（<code>JitContext::basic_op_assumable</code>）。</p>
 <ol>
 <li>グローバルな再定義なら、どのスコープも逃れられないので inline しない。</li>
 <li>refinement 由来なら、<strong>コンパイル中のスコープの refinement set が実際に

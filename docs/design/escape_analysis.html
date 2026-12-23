@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-cadb4f5b.js";
+            window.path_to_searchindex_js = "../searchindex-509d2d83.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -618,7 +618,7 @@ that slot is never written while the object is elided — <code>V</code> slots a
 written — so it is excluded from the overwrite check. An endpoint that is
 a local (<code>a..b</code> with locals, the common shape) is not pinned; the object is
 materialized before any survivable instruction that writes the local
-(<code>written_slot</code>).</p>
+(<code>written_slots</code>).</p>
 <p>Materialization is <code>CreateRange</code> (<code>runtime::create_range</code>: <code>Value::range</code>
 with no compare) in the body, in an argument fill, and at a side exit
 (<code>gen_virtual_materialize</code> / <code>a64_gen_virtual_materialize</code> load each

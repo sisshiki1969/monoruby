@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-cadb4f5b.js";
+            window.path_to_searchindex_js = "../searchindex-509d2d83.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -184,7 +184,7 @@
 順に述べる。</p>
 <p>自フレームの self クラスによる本体の切り替え（メソッド入口のクラス dispatch
 stub と megamorphic gate）は別の仕組みで、<code>docs/src/jit-compiler.md</code> と
-<code>codegen/class_dispatch.rs</code> を参照。</p>
+<code>globals/store/class_dispatch.rs</code> を参照。</p>
 <hr>
 <h2 id="1-背景-単相前提のガード"><a class="header" href="#1-背景-単相前提のガード">1. 背景: 単相前提のガード</a></h2>
 <p>JIT のメソッド呼び出しは、VM のインラインキャッシュ（receiver class →
@@ -219,7 +219,7 @@ TraceIR はそれを <code>polymorphic</code> として読む。</p>
 </div>
 <p>callsite はメソッド呼び出しのほか UnOp / BinOp / Cmp / Index / StoreIndex
 にもあり（<code>bytecodegen/encode.rs</code> の <code>new_callsite</code> +
-<code>new_callsite_map_entry</code>）、<code>IseqInfo::callsite_map</code> で <code>CallSiteInfo</code> に
+<code>new_callsite_map_entry</code>）、<code>ISeqInfo::callsite_map</code> で <code>CallSiteInfo</code> に
 届く。例外は <code>RescueTEq</code> だけである（rescue 節のマッチ専用で IC を持たない）。</p>
 <h2 id="3-集合ガード--観測クラスが同じメソッドに解決するサイト"><a class="header" href="#3-集合ガード--観測クラスが同じメソッドに解決するサイト">3. 集合ガード — 観測クラスが同じメソッドに解決するサイト</a></h2>
 <p>観測したクラスがすべて同じ <strong>native</strong> メソッドに解決するサイト（<code>nil?</code>、

@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-cadb4f5b.js";
+            window.path_to_searchindex_js = "../searchindex-509d2d83.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -590,7 +590,7 @@ GVL を手放して実行する(§12.7)。</li>
 (<code>invoke_method</code> / <code>invoke_block</code>)は caller 側にルート化されていないヒープ Value を
 ローカルに握るので、caller 側で poll してはならない(汎用 <code>invoke_block</code> の caller-side
 poll が <code>File.open {}</code> を壊した実績あり)。この callee-entry poll のおかげで、
-Rust 側のイテレーションビルトイン(<code>Kernel#loop</code> / <code>Array#each</code> 等)もブロック本体が
+Rust 側のイテレーションビルトイン(<code>Range#each</code> 等)もブロック本体が
 poll-free でも 1 反復ごとにプリエンプト・シグナル応答可能になる(ビルトインごとの
 監査は不要)。</li>
 <li><strong>ループバックエッジ</strong>(<code>vm_loop_start</code>):同じく poll。</li>
@@ -605,10 +605,12 @@ poll-free でも 1 反復ごとにプリエンプト・シグナル応答可能�
 <li>保留シグナルを drain(エラーを立てて <code>None</code> を返しうる)。</li>
 <li>GC レーンが立っているときだけ実際に GC(純プリエンプト tick は GC レーンに触れないので
 スキップ = 偽の full GC を起こさない)。</li>
+<li>収集で死んだオブジェクトのファイナライザを実行(<code>run_pending_finalizers</code>)。</li>
 <li><code>stress_renudge()</code> — stress モードでは切替の<strong>前に</strong>レーンを再武装し、切替先スレッドも
 poll するようにする。</li>
 <li><code>if preempt &amp;&amp; scheduler::preempt_ok() { scheduler::pass(vm, globals)? }</code>。
 <code>pass</code> の <code>Err</code>(kill/raise がこのスレッドに配送された)は <code>set_error</code> + <code>None</code> で浮上。</li>
+<li>1〜7 の間に poll したフレームの前提が崩れていれば <code>POLL_DEOPT</code> を返す(§12.9)。</li>
 </ol>
 <p><code>preempt_ok()</code> = <code>main.is_some() &amp;&amp; has_other_live_threads()</code>。</p>
 <h3 id="85-安全性cruby-互換"><a class="header" href="#85-安全性cruby-互換">8.5 安全性(CRuby 互換)</a></h3>
@@ -701,7 +703,7 @@ would-block エミュレーション)、タイムスライス・プリエンプ�
 park 中の main への trap ハンドラ配送(§12.8)。)</p>
 <h2 id="11-テスト"><a class="header" href="#11-テスト">11. テスト</a></h2>
 <ul>
-<li><code>builtins/thread.rs</code> の <code>#[cfg(test)]</code>: CRuby 4.0.2 との差分テスト
+<li><code>builtins/thread.rs</code> の <code>#[cfg(test)]</code>: CRuby との差分テスト
 (インターリーブ順序、status ポーリング、kill/raise 意味論、同期プリミティブ、
 thread+IO の各パターン、IO.select エッジ、fiber-local / thread-variable、
 <code>native_offload_flock_and_fifo</code>(flock / FIFO open が呼び出したスレッドだけを

@@ -35,7 +35,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-cadb4f5b.js";
+            window.path_to_searchindex_js = "../../searchindex-509d2d83.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2dc4913e.js"></script>
@@ -235,13 +235,22 @@ sharer）。所有バッファの複製はバイトコピー。</li>
 <li><code>owned_mut()</code> が<strong>唯一の変更の入口</strong>で、書き込みはまず <code>uniquify()</code>
 （見ているバイト列を新しい所有バッファに写す）を通る。これが CoW の
 「write」側。JIT 向けには同じものが <code>detach()</code> / <code>runtime::str_detach</code> と
-して出ている。</li>
+して出ている。
+追記の直前は <code>owned_mut_for_append</code> / <code>detach_for_append</code>
+（<code>runtime::str_detach_for_append</code>）を使い、伸びる余地のある容量で写して
+直後の再確保を省く。</li>
 <li><code>string_substring(parent, start, end)</code> が共有するのは <strong><code>len &gt; 32</code> かつ
-親が既に共有かヒープあふれのとき</strong>だけ。inline に収まる複製は最大 32
-バイトで、root の確保 + GC エッジより安い。</li>
-<li><code>ensure_shared_root(parent)</code> の 3 ケース: (1) 親が既に sharer → その root
-を返す（<strong>root の連鎖は決して作らない</strong>）、(2) 親が frozen → 親自身が
-root（chilled は該当しない）、(3) 可変でヒープあふれ → バッファを
+親が既に共有かヒープあふれのとき</strong>だけ（<code>shares_buffer</code>）。inline に収まる
+複製は最大 32 バイトで、root の確保 + GC エッジより安い。</li>
+<li>文字列<strong>全体</strong>の複製（<code>dup</code> / <code>clone</code> / <code>String.new(src)</code> / <code>replace</code> など）は
+<code>string_copy_inner</code> が決める。frozen な元は 32 バイト超、可変な元は
+<code>STRING_SHARE_COPY_MIN</code>（1,024 バイト）以上で共有し、それより短ければ
+バイト列を写す。可変な元を共有すると隠れ root と後の detach の費用が
+かかり、短い複製ではその分が勝るためである（#2710）。</li>
+<li><code>ensure_shared_root(parent, grow)</code> の 3 ケース: (1) 親が既に sharer → その
+root を返す（<strong>root の連鎖は決して作らない</strong>）、(2) 親が frozen → 親自身が
+root（chilled は該当しない。バッファに C へ渡すときの NUL を置く 1 バイトの
+空きが無いものは (3) に回る、#2410）、(3) 可変でヒープあふれ → バッファを
 <code>mem::take</code> して<strong>隠れた frozen root String</strong> を新設し、親を最初の sharer に
 する。確保をまたぐ瞬間だけ親は空文字列として妥当な状態にあり、
 <code>parent.write_barrier(root)</code> が String が持ちうる唯一の外向き参照を記録する。</li>
@@ -249,9 +258,14 @@ root（chilled は該当しない）、(3) 可変でヒープあふれ → バ�
 スナップショット。ブロックがレシーバを書き換えても match のビューは
 有効なまま。frozen ならそれ自身、共有／あふれなら frozen root（レシーバが
 窓なら frozen なサブビュー）、短い inline なら frozen な複製。</li>
-<li><code>check_string_not_modified</code>（CRuby の <code>str_mod_check</code>）は<strong>バイト長だけ</strong>
-で判定する。monoruby は同じ長さの in-place 編集でも CoW detach で再確保
-するので、ポインタ比較だと過剰に発火する。</li>
+<li><code>StrSnapshot</code>（CRuby の <code>str_mod_check</code>）は、ブロックや Ruby のコールバックの
+前後でレシーバが変わっていないかを、長さ、バッファのアドレス、
+エンコーディングの順に比べる。バッファを共有していない写しを取ったときは
+バイト列も比べるので、アドレスの動かない同じ長さの編集も
+<code>RuntimeError: string modified</code> になる（ruby/ruby#20626 の規則）。写しは
+64 バイトまでは inline に、それより長ければ <code>string_snapshot</code> で持つ。
+<code>encode</code> の <code>fallback:</code> だけは長さのみを見る <code>check_string_not_modified</code> を
+使う。</li>
 </ul>
 <p>共有ビューを作る側: <code>String#[]</code> / <code>slice</code> / <code>chomp</code> / <code>strip</code> 系 / <code>scan</code> /
 <code>byteslice</code> / <code>lines</code> / <code>each_line</code>、<code>MatchData#[]</code> / <code>pre_match</code> /
@@ -265,7 +279,9 @@ minor GC が root を足元から解放する。String は OLD へ昇格可能�
 clone が安価で独立していることを固定する。</p>
 <h3 id="13-順序等価ハッシュc-連携"><a class="header" href="#13-順序等価ハッシュc-連携">1.3 順序・等価・ハッシュ・C 連携</a></h3>
 <ul>
-<li><code>PartialEq</code> は <code>as_bytes()</code> の比較（memcmp）。<code>Hash</code> はバイト内容のハッシュで、
+<li><code>PartialEq</code> は <code>as_bytes()</code> の比較（memcmp）に加えて、エンコーディングが
+比較可能かを見る（<code>rb_str_eql</code>、#1569）。<code>Hash</code> はバイト内容のハッシュで、
+ASCII のみでない内容にはエンコーディングも混ぜる。
 <strong>String にダイジェストはキャッシュされない</strong>（§7）。</li>
 <li><code>Ord</code> は手書きの prefix 比較で、ループ内の長さ差分岐を避ける。</li>
 <li><code>nul_terminated_buf_ptr</code>: CoW を先に detach し（C 側が書くかもしれない）、
@@ -280,14 +296,20 @@ clone が安価で独立していることを固定する。</p>
 <ul>
 <li><code>CodeRange { Unknown=0, SevenBit=1, Valid=2, Broken=3 }</code> は <code>repr(u8)</code> で
 判別値を固定している（JIT が直接書く）。</li>
-<li><code>Encoding</code> は <code>repr(u8)</code>: <code>Ascii8(0), Utf8(1), UsAscii(2), Utf16Le(3), Utf16Be(4), Utf32Le(5), Utf32Be(6), Iso8859(u8), EucJp, Sjis(u8), Iso2022Jp, Other(u8), NamedByte(u8)</code>。先頭 7 つはペイロード無しで、
-JIT の <code>&lt;&lt;</code> 高速経路の <code>&lt;= 6</code> 判定はこれに対応する。<code>Other</code> は UTF-7 /
-CP50220/1 / BOM 付き UTF-16/32（ASCII 非互換、コーデック無し、名前だけ
-保持）、<code>NamedByte</code> は Big5 / GBK / GB18030 / EUC-KR / Windows-125x /
-IBM* / KOI8 / TIS-620 / Emacs-Mule など約 38 の ASCII 互換コードページで、
-格納と反復は ASCII-8BIT として振る舞う。</li>
+<li><code>Encoding</code> は <code>repr(u8)</code> で、判別値は宣言順に <code>Ascii8</code>(0)、<code>Utf8(u8)</code>(1)、
+<code>UsAscii</code>(2)、<code>Utf16Le</code>(3)、<code>Utf16Be</code>(4)、<code>Utf32Le</code>(5)、<code>Utf32Be</code>(6)、
+<code>Iso8859(u8)</code>、<code>EucJp(u8)</code>、<code>Sjis(u8)</code>、<code>Iso2022Jp</code>、<code>Other(u8)</code>、
+<code>NamedByte(u8)</code>。JIT の <code>&lt;&lt;</code> 高速経路の <code>&lt;= 6</code> 判定は先頭 7 つに対応する。
+そのうち <code>Utf8</code> だけがペイロードを持ち（UTF-8 と UTF8-MAC / 携帯 3 社の
+UTF8-* を区別する）、<code>&lt;&lt;</code> はそこも比べる。<code>Other</code> は UTF-7 /
+CP50220/1 / BOM 付き UTF-16/32（ASCII 非互換、名前を保持）、<code>NamedByte</code> は
+Big5 / GBK / GB18030 / EUC-KR / Windows-125x / IBM* / KOI8 / TIS-620 /
+Emacs-Mule など約 60 の ASCII 互換エンコーディング（<code>NAMED_BYTE_ENCODINGS</code>）。
+単バイトのものは格納と反復が ASCII-8BIT と同じで、CJK の 2 バイト系と
+Emacs-Mule、CESU-8 は <code>mbc_walker</code> の文字境界で反復と検証を行う（#1473）。</li>
 <li><code>cr</code> は<strong>遅延</strong>: <code>code_range()</code> が最初の問い合わせで分類して <code>Cell</code> に
-入れ、<code>set_encoding</code> が無効化する。<code>Encoding::classify</code> は空なら SevenBit、
+入れ、別のエンコーディングへの <code>set_encoding</code> が無効化する（同じ
+エンコーディングなら保つ）。<code>Encoding::classify</code> は空なら SevenBit、
 ASCII 互換で全バイト &lt; 0x80 なら SevenBit（短絡）、あとはエンコーディング
 ごと（UTF-8 は <code>str::from_utf8</code>、UTF-16/32 はバイト数の偶奇、EUC-JP / SJIS
 は <code>*_char_width</code>、ISO-2022-JP は <code>encoding_rs</code>）。</li>
@@ -305,23 +327,27 @@ ASCII 互換で全バイト &lt; 0x80 なら SevenBit（短絡）、あとはエ
 畳み込みで O(N) に戻る。<code>extend_from_slice_checked</code> /
 <code>extend_from_slice_merge_cr</code>（<code>pack</code> の <code>buffer:</code>）も同じで、
 <code>extend_from_slice_no_validate</code>（<code>append_as_bytes</code>）は意図的に畳まない。</li>
-<li>部分文字列への伝播 <code>propagated_cr</code>: SevenBit は無条件、Valid は
-単バイト系なら無条件、UTF-8 は両端が文字境界のとき、UTF-16/32 は 2/4
-バイト整合のとき。UsAscii / EucJp / Sjis / Iso2022Jp と Broken / Unknown の
+<li>部分文字列への伝播 <code>propagated_cr</code>: 親が SevenBit なら無条件に SevenBit。
+Valid は、単バイト系では常に、UTF-8 では両端が文字境界のとき、切り出した
+範囲に高位バイトがあるかを見て SevenBit か Valid に決める。UTF-16/32 は 2/4
+バイト整合のとき Valid。BINARY は、分類がその場の走査と同じ仕事なので
+Unknown のまま残し、聞かれたときに分類する。UsAscii / EucJp / Sjis / Iso2022Jp と Broken / Unknown の
 親は Unknown に落とす。</li>
 <li><code>set_byte</code> は ASCII バイトを置くときだけ SevenBit キャッシュを保つ
 （JIT の <code>setbyte</code> が同じ規則を再現する）。</li>
 <li><code>char_length</code> はバイト指向のエンコーディングと、SevenBit がキャッシュ
 された UTF-8 / EUC-JP / SJIS で O(1)。UTF-8 の Valid は非継続バイトを数え、
 Broken は <code>iter_char_bytes</code> を歩く。</li>
-<li><code>regex_view</code> / <code>from_mapped_utf8</code> / <code>needs_byte_mapping</code>: UTF-8 専用の
-<code>regex</code> クレートをバイト指向エンコーディングにかけるための
-バイト ↔ <code>U+00XX</code> 代理写像（<a href="regexp.html">regexp.md</a>）。</li>
+<li><code>regex_view</code> / <code>from_mapped_utf8</code> / <code>needs_byte_mapping</code>: <code>&amp;str</code> を前提に
+書かれた処理（<code>tr</code>、<code>succ</code> など）と、正規表現エンジンにコーデックの無い
+エンコーディングのための、バイト ↔ <code>U+00XX</code> 代理写像
+（<a href="regexp.html">regexp.md</a>）。</li>
 <li><code>compatible_encoding</code> / <code>Encoding::compatible</code> は <code>rb_enc_compatible</code> の
 移植で、キャッシュ済みの <code>cr</code> を消費して再走査しない。</li>
 </ul>
-<p>多バイトエンコーディングの文字境界は、EUC-JP / Shift_JIS / Emacs-Mule が
-<code>precise_mbclen</code> を持ち、<code>CharByteIter</code> はそれを通る。</p>
+<p>多バイトエンコーディングの文字境界は、EUC-JP / Shift_JIS / Emacs-Mule と CJK の
+2 バイト系（EUC-KR、Big5、GBK、GB18030 など）が <code>precise_mbclen</code> を持ち
+（<code>mbc_walker</code>）、<code>CharByteIter</code> はそれを通る。</p>
 <hr>
 <h2 id="3-リテラル"><a class="header" href="#3-リテラル">3. リテラル</a></h2>
 <h3 id="31-fstring-プール"><a class="header" href="#31-fstring-プール">3.1 fstring プール</a></h3>
@@ -384,8 +410,12 @@ chilled な String を返す。<code>--debug-frozen-string-literal</code> はリ
 になり、キャッシュ済みの <code>cr</code> も継ぐ。ERB / heredoc サイズのテンプレートが
 動機。chilled（デバッグ時は出自も）は各複製に伝播する。</p>
 <p>VM の <code>vm_literal</code> は <code>Value::value_deep_copy</code> への call。JIT の
-<code>TraceIr::Literal</code> → <code>DeepCopyLit</code> → <code>emit_deep_copy_lit</code> で完全にインライン
-確保されるのは <strong>Array リテラルだけ</strong>で、String は <code>deepcopy_literal</code> の
+<code>TraceIr::Literal</code> → <code>DeepCopyLit</code> → <code>emit_deep_copy_lit</code> は、即値だけの短い
+Array リテラルと、<strong>32 バイトに収まる String リテラル</strong>
+（<code>emit_inline_string_lit</code>）をインラインで確保する。String はセルを 1 つ取り、
+ヘッダをテンプレートから読んで GC 用のビットを落とし、長さ、バイト列
+（8 バイトずつの即値）、エンコーディング、<code>cr</code> を直接書く。それより長い
+リテラルと、<code>--debug-frozen-string-literal</code> のときは <code>deepcopy_literal</code> の
 call になる。<code>FrozenLiteral</code> は純粋なレジスタロード。</p>
 <h3 id="35-litfreeze-の畳み込みcruby-の-opt_str_freeze"><a class="header" href="#35-litfreeze-の畳み込みcruby-の-opt_str_freeze">3.5 <code>"lit".freeze</code> の畳み込み（CRuby の <code>opt_str_freeze</code>）</a></h3>
 <p><code>bytecodegen/method_call.rs</code> が、safe-nav でなく・<strong>pragma 下でなく</strong>
@@ -523,7 +553,7 @@ read lock を取る前に短絡する。</li>
 <li><code>encode</code> / <code>encode!</code> は、変換が要らない場合に変換器を開かずコピーを返す
 （CRuby の <code>str_transcode0</code> と同じ条件: オプション無しで、変換元と変換先が
 同じか、両方 ASCII 互換でレシーバが 7 ビット）。<code>converts_nothing</code> が判定し、
-<code>RStringInner::copy_under</code> がバイト列を新しいエンコーディングのもとへ複製
+<code>RStringInner::retag_under</code> がバイト列を新しいエンコーディングのもとへ複製
 する（<code>cr</code> は同じエンコーディングならそのまま、ASCII 互換同士の SevenBit も
 引き継ぐ）。そこへ着くまでの解決も名前を経由しない: <code>Encoding</code> オブジェクトは
 <code>Globals::encoding_of_object</code> で、レシーバのエンコーディングは値そのもので、
@@ -551,19 +581,32 @@ read lock を取る前に短絡する。</li>
 <tr><th>メソッド</th><th>生成器</th><th>出るもの</th></tr>
 </thead>
 <tbody>
-<tr><td><code>==</code> / <code>===</code> / <code>eql?</code></td><td><code>string_eq_gen</code></td><td>無し — 定数畳み込み</td></tr>
-<tr><td><code>!=</code>（基本演算）</td><td><code>string_ne_gen</code></td><td>無し — 定数畳み込み</td></tr>
+<tr><td><code>==</code> / <code>===</code> / <code>eql?</code></td><td><code>string_eq_gen</code></td><td>定数畳み込み、またはフレーム無しの葉 <code>string_eq_leaf</code></td></tr>
+<tr><td><code>!=</code>（基本演算）</td><td><code>string_ne_gen</code></td><td>同上（<code>string_ne_leaf</code>）。<code>BasicObject#!=</code> の生成器から呼ばれる</td></tr>
+<tr><td><code>&lt;=&gt;</code></td><td><code>string_cmp3_gen</code></td><td><code>string_cmp_values</code> の call（レシーバがちょうど <code>String</code> のとき）</td></tr>
 <tr><td><code>&lt;&lt;</code></td><td><code>string_shl_gen</code></td><td><code>emit_string_shl</code></td></tr>
 <tr><td><code>bytesize</code></td><td><code>string_bytesize</code></td><td>純 LIR <code>StringLenFixnum</code></td></tr>
 <tr><td><code>getbyte</code></td><td><code>string_getbyte</code></td><td><code>emit_string_getbyte</code></td></tr>
 <tr><td><code>setbyte</code></td><td><code>string_setbyte</code></td><td><code>emit_string_setbyte</code></td></tr>
+<tr><td><code>length</code> / <code>size</code> / <code>empty?</code> / <code>to_sym</code> / <code>intern</code></td><td><code>string_length_gen</code> / <code>string_empty_gen</code> / <code>string_to_sym_gen</code></td><td>レシーバがコンパイル時に分かる（frozen リテラルや畳み込まれた定数）ときだけ定数。それ以外は普通の builtin 呼び出し</td></tr>
+<tr><td><code>ord</code> / <code>hash</code> / <code>encoding</code> / <code>ascii_only?</code> / <code>valid_encoding?</code></td><td><code>string_*_gen</code></td><td>フレーム無しの葉関数の call</td></tr>
+<tr><td><code>casecmp</code> / <code>start_with?</code> / <code>end_with?</code>（引数 1 個）</td><td><code>string_*_gen</code></td><td>同上</td></tr>
 </tbody>
 </table>
 </div>
-<p>これ以外の String メソッドはインライン化されていない。特に <code>length</code> /
-<code>empty?</code> / <code>==</code> のバイト比較 emitter は無く、<code>String#length</code> と
-<code>String#empty?</code> は普通の builtin である。</p>
-<h3 id="52----コンパイル時の定数畳み込み"><a class="header" href="#52----コンパイル時の定数畳み込み">5.2 <code>==</code> / <code>!=</code>: コンパイル時の定数畳み込み</a></h3>
+<p>葉関数は <code>string_leaf_gen</code> が出す <code>f(vm, globals, recv, arg)</code> の直接 call で、
+Ruby のコードを実行せず例外も出さない。答えられない場合（空文字列の <code>ord</code>、
+String でない引数など）は 0 を返し、生成コードが deopt してインタプリタが
+普通に呼び出す。断り続けるサイトには <code>RecompileReason::ImpureHelper</code> で印が付き、
+再コンパイル後は普通の呼び出しになる。<code>encoding</code> は、その <code>Encoding</code>
+オブジェクトを一度も引いていない間だけ断る。</p>
+<p>これ以外の String メソッドはインライン化されていない。<code>==</code> のバイト比較を
+その場に展開する emitter も無い。</p>
+<h3 id="52----定数畳み込みと葉呼び出し"><a class="header" href="#52----定数畳み込みと葉呼び出し">5.2 <code>==</code> / <code>!=</code>: 定数畳み込みと葉呼び出し</a></h3>
+<p>片側がコンパイル時に分かる素の String（frozen リテラル、畳み込まれた定数、
+<code>when "lit"</code>）なら <code>string_eq_baked_gen</code> が先に扱う。両側とも分かれば結果は
+定数、片側だけなら、もう一方が String であることをガードして <code>string_eq_leaf</code> を
+フレーム無しで呼ぶ。両側とも変数の String なら普通の builtin 呼び出しになる。</p>
 <p>右辺のクラスがコンパイル時に分かっていて、それが <code>String</code> でも <code>to_str</code> を
 持つクラスでもなければ（<code>store.no_to_str(rhs_class, class_version)</code>）、比較
 全体をコンパイル時定数の <code>false</code> / <code>true</code> に畳む — 至る所にある <code>str == nil</code>
@@ -616,7 +659,7 @@ inline / heap の格納と容量検査（満杯は fallback — 成長で deopt 
 Unknown を書く。</p>
 <p><strong>String 引数経路</strong>: 引数が <code>ObjTy::STRING</code> のヒープオブジェクト、レシーバが
 frozen / chilled でない。タグが等しいときは両方<strong>ペイロード無し</strong>
-（<code>&lt;= 6</code>）、<strong>不一致</strong>のときは両方 ASCII 互換（<code>&lt;= 2</code>）で断片が SevenBit
+（<code>&lt;= 6</code>、<code>Utf8</code> はペイロードバイトも一致）、<strong>不一致</strong>のときは両方 ASCII 互換（<code>&lt;= 2</code>）で断片が SevenBit
 キャッシュ済み — これは <code>Encoding.compatible?</code> がレシーバの中身によらず
 レシーバのエンコーディングに解決するケース（コメントは「erubi のバッファの
 形」と呼ぶ）。レシーバ自身の <code>cr</code> は問わない: CRuby の <code>rb_str_buf_append</code>
@@ -627,9 +670,9 @@ C 拡張の <code>rb_str_modify</code> はレシーバの <code>cr</code> を捨
 分類し直すと 1 回ごとに O(バッファ長) になる — #2622）。断片の <code>cr</code> が単に未キャッシュ
 なら fallback するが、ヘルパが分類してキャッシュするので、同じ断片は
 <strong>2 回目の追記から</strong>インラインになる。<strong>共有レシーバは out-of-line の
-<code>str_detach</code> + 再試行</strong>で fallback ではない（「共有は <code>dup</code> ごとの出来事で、
+<code>str_detach_for_append</code> + 再試行</strong>で fallback ではない（「共有は <code>dup</code> ごとの出来事で、
 高速経路を永久に離れる理由ではない」）。<strong>引数</strong>は共有でも overlay 経由で
-正しく読める。両側の inline / heap 選択、容量検査、バイトコピーループ
+正しく読める。両側の inline / heap 選択、容量検査、1 バイトずつのコピーループ
 （<code>s &lt;&lt; s</code> は重ならない: 元 <code>[0,len)</code>、先 <code>[len,2len)</code>）、生きているスロット
 （inline なら <code>capa</code>、あふれなら <code>heap_len</code>）への長さ書き戻し。
 <strong>cr の畳み込みはレジスタ内で</strong> <code>RStringInner::extend</code> と同じ: <code>sub 1</code> で
@@ -661,21 +704,21 @@ inline（≤ 3 ペア）Hash のキーとして許され、リテラルキーも
 <li><code>include Comparable</code> は <code>between?</code> / <code>clamp</code> を得るため<strong>だけ</strong>。順序演算子
 は native のままで、クラス自身のメソッドがモジュールより勝つので
 <code>&lt;</code> / <code>&lt;=</code> / <code>&gt;</code> / <code>&gt;=</code> は遅い <code>&lt;=&gt;</code> 経由に落ちない。</li>
-<li><code>to_s</code> / <code>to_str</code>、<code>insert</code>、<code>prepend</code>、<code>chop</code> / <code>chop!</code>、<code>delete_suffix</code> /
-<code>!</code>、<code>partition</code> / <code>rpartition</code>、<code>codepoints</code> / <code>each_codepoint</code>、<code>clear</code>
-（<code>bytesplice</code> 経由）、<code>upto</code>。</li>
-<li><code>concat</code> / <code>append</code> は <code>rb_str_concat_multi</code> の実装で、引数が 2 つ以上なら
-先にバッファに集めてからつなぐので、レシーバをエイリアスする引数は
-入口の値で寄与する（<code>str.concat str, str</code> は 4 倍でなく 3 倍）。</li>
+<li><code>String.new</code>（<code>Class#new</code> と同じ本体で、<code>String.method(:new)</code> が <code>String</code> の
+メソッドになる）、<code>to_s</code> / <code>to_str</code>、<code>insert</code>、<code>clear</code>（<code>bytesplice</code> 経由）、
+<code>upto</code>。これら以外は Rust の builtin で、<code>concat</code>、<code>prepend</code>、<code>chop</code>、
+<code>delete_suffix</code>、<code>partition</code> / <code>rpartition</code>、<code>codepoints</code> なども
+<code>builtins/string.rs</code> にある。</li>
 <li><code>each_byte</code> は<strong>明示的に性能上の選択</strong>で、<code>bytes.each(&amp;block)</code> でなく素の
 <code>while</code> ループ。前者は bytesize 個の Array と Proc を呼び出しごとに作って
 いた。ここでは JIT が <code>bytesize</code> / <code>getbyte</code> / <code>yield</code> をインライン化し、
 「バイトあたり約 3 倍速い」。</li>
 <li><code>upto</code> は CRuby の 2 つの特例（全桁数字の端点は整数として、1 文字 ASCII の
 端点はバイトで反復）を再現する。</li>
-<li><code>-@</code> / <code>dedup</code> は <code>frozen? ? self : dup.freeze</code>。<strong>重複排除テーブル無し</strong>。
-<code>+@</code> は chilled に Ruby レベルの述語が無いため Rust に残っている。</li>
 </ul>
+<p><code>-@</code> / <code>dedup</code> は Rust の <code>string_uminus</code> で、素の String は fstring プールを
+通して重複排除する（§3.1、§3.5）。サブクラスのインスタンスとインスタンス変数を
+持つものは対象外で、frozen ならそれ自身、そうでなければ frozen な複製を返す。</p>
 <hr>
 <h2 id="7-cruby-との実装差異"><a class="header" href="#7-cruby-との実装差異">7. CRuby との実装差異</a></h2>
 <div class="table-wrapper">
@@ -686,7 +729,7 @@ inline（≤ 3 ペア）Hash のキーとして許され、リテラルキーも
 <tbody>
 <tr><td>埋め込み文字列</td><td><code>RSTRING_EMBED</code>、64 ビットで約 24 バイト</td><td><strong>32 バイト</strong>。fork した <code>SmallVec&lt;[u8; 32]&gt;</code> が 64 バイトの RValue セル内</td></tr>
 <tr><td>共有文字列</td><td><code>STR_SHARED</code> + RString の <code>shared</code> フィールド</td><td>あふれた SmallVec のフィールドに重ねた <code>SharedContent</code>、<code>capacity == isize::MAX</code> でタグ。<strong>読み取り専用の JIT 命令が共有検査を要らないよう</strong>に設計</td></tr>
-<tr><td>共有の方針</td><td>積極的（<code>rb_str_new_shared</code>、<code>RSTRING_EMBED_LEN_MAX</code> 超の <code>rb_str_substr</code>）</td><td><code>len &gt; 32</code> <strong>かつ</strong>親が既に共有かヒープあふれのときだけ</td></tr>
+<tr><td>共有の方針</td><td>積極的（<code>rb_str_new_shared</code>、<code>RSTRING_EMBED_LEN_MAX</code> 超の <code>rb_str_substr</code>）</td><td>部分文字列は <code>len &gt; 32</code> <strong>かつ</strong>親が既に共有かヒープあふれのときだけ。全体の複製は、可変な元なら 1,024 バイト以上（§1.2）</td></tr>
 <tr><td>root</td><td>共有の親自身が共有でありうる（連鎖、<code>rb_str_shared_root</code> で解決）</td><td>隠れた <strong>frozen</strong> root。sharer は連鎖しない。frozen な親は自分自身が root</td></tr>
 <tr><td>CoW</td><td><code>rb_str_modify</code> → <code>str_make_independent</code></td><td><code>owned_mut()</code> / <code>uniquify()</code> の単一入口</td></tr>
 <tr><td><code>rb_fstring</code> の重複排除</td><td>pragma のリテラル<strong>と</strong>実行時の <code>-"str"</code> / <code>String#-@</code> / Hash キーに適用</td><td>同じ範囲。リテラルと <code>-str</code> は GC root のプール <code>Store::frozen_str_pool</code>（<code>(bytes, encoding)</code> キー）、Hash の String キーのコピーは弱いテーブル <code>rvalue::fstring</code>（§3.1）で、互いに同一オブジェクトになる</td></tr>
@@ -696,11 +739,11 @@ inline（≤ 3 ペア）Hash のキーとして許され、リテラルキーも
 <tr><td>Hash キーのバケッティング</td><td><code>any_hash</code> はサブクラスでも内容をハッシュ、<code>rb_any_cmp</code> は <code>String</code> ちょうどのときだけバイト比較</td><td>同じ分割: <code>string_digest</code> は無条件に内容、<code>string_key_eq</code> / <code>is_plain_rstring_inner</code> がバイト比較をクラス一致でゲート</td></tr>
 <tr><td><code>opt_str_freeze</code></td><td>あり</td><td>あり — <code>StringFreeze</code> 命令（§3.5）</td></tr>
 <tr><td><code>opt_str_uminus</code></td><td>あり</td><td><strong>無し</strong></td></tr>
-<tr><td>エンコーディング</td><td>約 100 種の本物のコーデック</td><td>native コーデックは <strong>UTF-8, US-ASCII, ASCII-8BIT, UTF-16LE/BE, UTF-32LE/BE, ISO-8859-1..16, EUC-JP, Shift_JIS / CP932 / Windows-31J, ISO-2022-JP（<code>encoding_rs</code>）</strong>。他は名前だけ保持（<code>Other</code> = ASCII 非互換のダミー、<code>NamedByte</code> = 約 38 の ASCII 互換コードページで、格納と文字反復は ASCII-8BIT として振る舞い <code>#name</code> / <code>#inspect</code> / ASCII 互換性だけが違う）</td></tr>
+<tr><td>エンコーディング</td><td>約 100 種の本物のコーデック</td><td>変換は <code>encoding_rs</code> のコーデックと、CRuby から生成した表（<code>value/rvalue/string/transcode/</code>）による補正。文字境界は UTF-8 / UTF-16 / UTF-32 / EUC-JP / Shift_JIS 系と CJK の 2 バイト系・Emacs-Mule・CESU-8 が自前で持つ（<code>mbc_walker</code>）。残りの <code>NamedByte</code>（単バイトのコードページ）と <code>Other</code>（ASCII 非互換のダミー）は、格納と文字反復が ASCII-8BIT と同じ</td></tr>
 <tr><td>EUC-JP / Shift_JIS の文字反復</td><td>完全な <code>mbclen</code></td><td><code>classify</code> / <code>char_length</code> / <code>CharByteIter</code> / <code>#scrub</code> が同じ三値 <code>precise_mbclen</code>（<code>eucjp_precise_len</code> / <code>sjis_precise_len</code>、Emacs-Mule も同形）を通る。継続バイトまで見るので、先頭バイトだけで幅を決めて次のバイトを飲み込むことはない。<code>#scrub</code> の不正部分は CRuby の <code>enc_str_scrub</code> と同じ<strong>連</strong>単位（<code>8F A1</code> は 1 個の置換）</td></tr>
-<tr><td>非 UTF-8 上の正規表現</td><td>onigmo の多エンコーディング</td><td>バイト → <code>U+00XX</code> 代理写像で UTF-8 専用の <code>regex</code> クレートに掛ける（<code>regex_view</code> / <code>from_mapped_utf8</code>）。EUC-JP / SJIS はバイト単位の近似</td></tr>
+<tr><td>非 UTF-8 上の正規表現</td><td>onigmo の多エンコーディング</td><td>コーデックのあるエンコーディングは、元のバイト列をそのコーデックで再コンパイルしたパターンに掛ける。無いものだけバイト → <code>U+00XX</code> 代理写像（<code>regex_view</code> / <code>from_mapped_utf8</code>）を使う（<a href="regexp.html">regexp.md</a>）</td></tr>
 <tr><td>宣言エンコーディング下の不正バイト</td><td>許容、coderange BROKEN</td><td>同じ（<code>content</code> は不透明なバイトバッファ、<code>ty</code> は情報のみ）</td></tr>
-<tr><td><code>str_mod_check</code></td><td>ポインタ + 長さ</td><td>長さのみ（同じ長さの in-place 編集でも再確保するため）</td></tr>
+<tr><td><code>str_mod_check</code></td><td>ポインタ + 長さ（4.0.9）</td><td>ポインタ + 長さ + エンコーディング、必要ならバイト列（<code>StrSnapshot</code>、§1.2）。アドレスの動かない同じ長さの編集も検出する</td></tr>
 <tr><td><code>#tr</code> の否定集合 + 多バイト置換</td><td>受信側の coderange が 7BIT と<strong>キャッシュ済み</strong>なら置換文字の下位 1 バイトだけを書く（<code>"abc".tr("^x", "う")</code> → <code>"FFF"</code>。<code>#length</code> を先に呼んだかどうかで答えが変わる）</td><td>常に文字全体を書く（<code>"ううう"</code>）。CRuby の coderange キャッシュを観測可能な状態として模倣しないという判断（#1492、<code>tests/tr_wide_replacement.rs</code>）</td></tr>
 </tbody>
 </table>

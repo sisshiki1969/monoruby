@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-cadb4f5b.js";
+            window.path_to_searchindex_js = "../searchindex-509d2d83.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -231,12 +231,12 @@
 <tr><th>#</th><th>不変条件</th><th>破るイベント</th><th>検知</th><th>復帰</th></tr>
 </thead>
 <tbody>
-<tr><td>I1</td><td>呼び出し先の解決（<code>(recv_class, name, refinements) → FuncId</code>）</td><td><code>def</code> / <code>define_method</code> / <code>attr_*</code> / <code>alias</code> / <code>undef</code> / 可視性変更 / <code>include</code> / <code>prepend</code> / <code>refine</code> / <code>using</code></td><td>クラスバージョンワードの比較</td><td>salvage → 成功なら継続、失敗なら再コンパイル</td></tr>
+<tr><td>I1</td><td>呼び出し先の解決（<code>(recv_class, name, refinements) → FuncId</code>）</td><td><code>def</code> / <code>define_method</code> / <code>attr_*</code> / <code>alias</code> / <code>undef</code> / 可視性変更 / <code>include</code> / <code>prepend</code> / <code>refine</code> / <code>using</code></td><td>クラスバージョンの比較（名前の分かる変更は、その名前を解決した単位だけを失敗させる）</td><td>salvage → 成功なら継続、失敗なら再コンパイル</td></tr>
 <tr><td>I2</td><td>畳み込んだ定数の値</td><td>定数代入・<code>remove_const</code>・<code>include</code>/<code>prepend</code></td><td>定数バージョンワードの比較</td><td>2 段 salvage（名前エポック → 値比較）</td></tr>
 <tr><td>I3</td><td>基本演算が組み込みのまま</td><td><code>Integer#+</code> 等の再定義</td><td><code>CheckBOP</code>（バージョン即値比較）＋ 依存 iseq のエビクション</td><td>コード破棄 + 実行中フレームの chain 変換</td></tr>
 <tr><td>I4</td><td>レシーバ／スロットの型・クラス</td><td>別クラスの値が流れてくる、Fixnum のオーバーフロー、<code>freeze</code></td><td>クラスガード／型ガード／<code>jo</code></td><td>deopt</td></tr>
 <tr><td>I5</td><td>フレームが未キャプチャ</td><td>ブロック・<code>Proc.new</code>・<code>binding</code>・<code>eval</code> によるヒープ昇格</td><td><code>GuardCapture</code>（meta のビット検査）</td><td>deopt</td></tr>
-<tr><td>I6</td><td><code>eval</code> 族がフレームを覗かない</td><td><code>eval</code> / <code>instance_eval</code> / <code>binding</code> の呼び出し</td><td><strong>コンパイル時に拒否</strong>（<code>Effect::EVAL</code>/<code>BINDING</code>）</td><td>そもそも投機しない</td></tr>
+<tr><td>I6</td><td><code>eval</code> 族がフレームを覗かない</td><td><code>eval</code> / <code>instance_eval</code> / <code>binding</code> の呼び出し</td><td>コンパイル時に分かる（<code>Effect::EVAL</code>/<code>BINDING</code>）</td><td>呼び出しの前にアンボックスを解き、直後に I5 のガードを置く</td></tr>
 <tr><td>I7</td><td>呼び出し・行イベントのフックが存在しない</td><td><code>:call</code> / <code>:return</code> / <code>:b_call</code> / <code>:b_return</code> / <code>:c_call</code> / <code>:c_return</code> / <code>:line</code> を求める <code>TracePoint#enable</code>（<code>set_trace_func</code> を含む）</td><td><code>enable</code> / <code>disable</code> が trace mode を切り替える（<code>Store::trace_level</code>）</td><td>全コード破棄 + 実行中フレームの chain 変換、trace mode の間はコンパイルしない</td></tr>
 <tr><td>I8</td><td>呼び出しが単相</td><td>2 つ目のレシーバクラスの到来</td><td>クラスガードのミス</td><td>一度だけ再コンパイル（多相形へ）／以後は素の deopt</td></tr>
 <tr><td>I9</td><td>遅延した実体（float・転送 rest/kwrest・定数）はフレームに無い</td><td>あらゆる側方退出・セーフポイント</td><td>— （破れではなく<strong>義務</strong>）</td><td>write-back で実体化してから戻る</td></tr>
@@ -245,33 +245,43 @@
 </table>
 </div>
 <p>I1〜I3 が「グローバルな再定義」、I4〜I5 が「そのフレーム固有の投機」、
-I6〜I7・I10 が「そもそも投機しない／前提を置いている」もの、I9 は復帰の
+I6 はその投機をコンパイル時に畳むもの、I7・I10 が「前提を置いている」もの、I9 は復帰の
 <strong>手続き</strong>そのものである。</p>
 <hr>
 <h2 id="3-個別の不変条件"><a class="header" href="#3-個別の不変条件">3. 個別の不変条件</a></h2>
 <h3 id="31-i1-メソッド解決クラスバージョン"><a class="header" href="#31-i1-メソッド解決クラスバージョン">3.1 I1: メソッド解決（クラスバージョン）</a></h3>
 <p>コンパイル時に <code>(recv_class, name, refinements) → FuncId</code> を解決してコードへ
-焼き込む。この答えを変えうる全イベントが <code>Globals::class_version_inc()</code> で
-グローバルなクラスバージョンを進める（<code>def</code>、<code>define_method</code>、<code>attr_*</code>、
-<code>alias_method</code>、<code>remove_method</code>、<code>undef_method</code>、可視性変更、<code>include</code> /
-<code>prepend</code>、<code>refine</code> / <code>using</code>）。</p>
+焼き込む。この答えを変えうるイベントは 2 種類ある。</p>
+<ul>
+<li><strong>名前の分かる変更</strong>（<code>def</code>、<code>define_method</code>、<code>attr_*</code>、<code>alias_method</code>、
+<code>remove_method</code>、<code>undef_method</code>、可視性変更）は
+<code>Store::method_table_changed(name)</code> を通り、メソッド名の索引（<code>JitDeps</code>、
+<code>globals/store/jit_deps.rs</code>）から<strong>その名前を解決した単位だけ</strong>を失敗させる。
+JIT 用のバージョン <code>jit_class_version</code> は動かない。</li>
+<li><strong>名前で絞れない変更</strong>（<code>include</code> / <code>prepend</code>、<code>refine</code> / <code>using</code>）は
+<code>Globals::class_version_inc()</code> で <code>jit_class_version</code> を進め、全単位の
+ガードを失敗させる。</li>
+</ul>
 <p><strong>検知</strong>: コンパイル単位（ルート本体 + そこへインライン展開された全
 specialize 済み callee）につき<strong>ひとつ</strong>のバージョンワードを持ち、単位内の
-全ガードがグローバルカウンタとそのワードを比較する。ワードは<strong>即値ではなく
-メモリ</strong>でなければならない（即値にすると salvage が無言で効かなくなる。
-aarch64 で実際に起きた）。</p>
-<p><strong>復帰</strong>: カウンタはグローバルなので、無関係な <code>def</code> ひとつでも動く。そこで
+全ガードが <code>jit_class_version</code> とその値を比較する。aarch64 はワードを読み、
+x86-64 は同じ値を各ガードの imm32 に置いて、salvage がワードと一緒に
+書き換える（<code>version_imm_sites</code>）。書き換え先として<strong>登録されていない即値</strong>に
+すると salvage が無言で効かなくなる（aarch64 で実際に起きた）。</p>
+<p><strong>復帰</strong>: ガードが外れても、答えが変わったとは限らない（同名のメソッドが
+無関係なクラスに定義された、無関係な <code>include</code> があった、など）。そこで
 ミスは即再コンパイルではなく <strong>salvage</strong>（修復）を試みる。単位は自分が
 解決したメソッドを <code>inline_cache_map</code> に記録しており、全件を現在の
 バージョンで再解決して答えが変わっていなければワードに現在値を書き込んで
 コードを生かす。ruby/spec <code>core</code> で ~107,000 回の再コンパイルが ~320 回に
 なった。詳細は <a href="jit_invalidation.html"><code>jit_invalidation.md</code></a> §1〜§3。</p>
-<p><strong>復帰の粒度</strong>: x86-64 のメソッド単位クラスガードだけは salvage 成功時に
-その場で実行を再開する（<code>jit_recompile_method_with_recovery</code> が 1 を返し、
-スタブの <code>jnz recover</code> が戻る）。それ以外は salvage が成功しても当該呼び出しは
+<p><strong>復帰の粒度</strong>: メソッド単位のクラスガードは、両アーキとも salvage 成功時に
+その場で実行を再開する（<code>jit_recompile_method_with_recovery</code>）。それ以外は salvage が成功しても当該呼び出しは
 一度 deopt し、次回から修復済みコードが走る。</p>
 <h3 id="32-i2-定数の畳み込み定数バージョン"><a class="header" href="#32-i2-定数の畳み込み定数バージョン">3.2 I2: 定数の畳み込み（定数バージョン）</a></h3>
 <p>定数を畳み込んだ単位は、クラスバージョンとは別に定数バージョンワードを持つ。
+定数の代入・削除は、その名前を畳み込んだ単位のワードだけを 0 にして失敗させ、
+全単位を失敗させるのは <code>include</code> / <code>prepend</code> だけである。
 ミス時の salvage は 2 段:</p>
 <ol>
 <li><strong>名前エポック</strong> — 各イベントは触った名前のエポックを進める。畳み込んだ
@@ -377,10 +387,15 @@ deopt する（<code>runtime::block_param_recv_ready</code>）ので、コンパ
 <h3 id="36-i6-eval-族"><a class="header" href="#36-i6-eval-族">3.6 I6: <code>eval</code> 族</a></h3>
 <p><code>eval</code> / <code>instance_eval</code> / <code>class_eval</code> / <code>module_eval</code> / <code>Binding#eval</code> は
 <code>Effect::EVAL</code>、<code>Kernel#binding</code> は <code>Effect::CAPTURE | Effect::BINDING</code> を
-持つ。<code>possibly_capture_without_block()</code> が真の callee を呼ぶサイトは
-<strong>specialize を拒否</strong>する（<code>CompileError</code> → その呼び出しは通常ディスパッチ）。
-これらはブロックを介さずに任意のフレームを覗ける＝ローカル変数の配置に
-関するあらゆる投機を無効化しうるので、ガードではなく投機の放棄で対処する。</p>
+持つ（<code>possibly_capture_without_block()</code>）。これらはブロックを介さずに
+呼び出し元のフレームを覗ける＝ローカル変数の配置に関する投機を無効化しうる。
+そこで、これらを呼ぶサイトはリテラルブロックを渡す呼び出しと同じ扱いにする:
+呼び出しの前に、アンボックスしたローカルとコンパイル時定数を自フレームと
+レキシカルな祖先のスロットへ戻し、<code>no_capture_guard</code> を落とし、呼び出しの
+直後にキャプチャガード（§3.5）を置く。フレームが昇格していれば、メソッドの
+残りはインタプリタがヒープコピーに対して実行する。呼び出しを含むメソッドの
+コンパイル自体は続く。PIC やインライン化した基本演算のアームなど、この扱いを
+持たない経路は、こうした callee を対象から外す。</p>
 <p>加えて eval/binding は<strong>遅延実体化の強制解決</strong>も引き起こす:
 文字列 <code>eval</code>（<code>globals.rs</code>）と <code>Kernel#binding</code>（<code>builtins/kernel.rs</code>）は
 <code>materialize_lazy_forwarding</code> を呼び、cfp チェーン上の
@@ -455,7 +470,7 @@ ruby/spec が ~15,000 本 / ~300MB を吐いてタイムアウトした
 <h3 id="310-i10-gc-がオブジェクトを動かさないこと"><a class="header" href="#310-i10-gc-がオブジェクトを動かさないこと">3.10 I10: GC がオブジェクトを動かさないこと</a></h3>
 <p>JIT コードは畳み込んだ <code>Value</code>（定数、シンボル、<code>ISeqHint::ConstReturn</code> の
 戻り値）を<strong>即値としてコードに埋め込む</strong>。現在の GC は非移動
-（<a href="gc.html"><code>gc.md</code></a>：非移動・単一スレッド・stop-the-world の世代別
+（<a href="gc.html"><code>gc.md</code></a>：非移動・stop-the-world の世代別
 mark &amp; sweep）なので、これは安全である。埋め込んだ <code>Value</code> が回収されない
 ことは、salvage レコードを GC ルートとして走査することで保証している。</p>
 <p>移動 GC（コンパクション）を導入する場合、この暗黙の前提が破れる。焼き込んだ
@@ -465,7 +480,7 @@ mark &amp; sweep）なので、これは安全である。埋め込んだ <code>
 <h2 id="4-復帰の機構"><a class="header" href="#4-復帰の機構">4. 復帰の機構</a></h2>
 <p>破れの検知はここまでで、以降は<strong>どう戻るか</strong>である。復帰は 4 つの部品から
 なる。</p>
-<h3 id="41-側方退出side-exitの-4-形態"><a class="header" href="#41-側方退出side-exitの-4-形態">4.1 側方退出（side exit）の 4 形態</a></h3>
+<h3 id="41-側方退出side-exitの形態"><a class="header" href="#41-側方退出side-exitの形態">4.1 側方退出（side exit）の形態</a></h3>
 <p><code>SideExit</code>（<code>jitgen/asmir.rs</code>）:</p>
 <div class="table-wrapper">
 <table>
@@ -473,13 +488,16 @@ mark &amp; sweep）なので、これは安全である。埋め込んだ <code>
 <tr><th>形態</th><th>使われ方</th></tr>
 </thead>
 <tbody>
-<tr><td><code>Deoptimize(pc, wb, chain)</code></td><td>素の deopt。インタプリタで <code>pc</code> から再開</td></tr>
-<tr><td><code>RecompileDeoptimize(pc, wb, reason, target, chain)</code></td><td>deopt に加え、カウンタが尽きたら <code>target</code> を再コンパイル（§3.8）</td></tr>
+<tr><td><code>Deoptimize(pc, wb, chain, materialize)</code></td><td>素の deopt。インタプリタで <code>pc</code> から再開</td></tr>
+<tr><td><code>RecompileDeoptimize(pc, wb, reason, target, chain, materialize)</code></td><td>deopt に加え、カウンタが尽きたら <code>target</code> を再コンパイル（§3.8）</td></tr>
 <tr><td><code>Error(pc, wb, chain)</code></td><td>例外送出。write-back 後に <code>entry_raise</code> へ</td></tr>
 <tr><td><code>Evict(..)</code></td><td>歴史的な即時エビクション用。現在どこからも<strong>入らない</strong>が、<code>AsmEvict</code> が chain 変換のための返りアドレス登録キーなのでスロットは残る</td></tr>
+<tr><td><code>Branch(label)</code></td><td>退出ではない。クラス別 dispatch のアームの中で、ガードの失敗先を同じ本体の残余アームに向ける（<code>AsmIr::redirect_deopts</code>）</td></tr>
 </tbody>
 </table>
 </div>
+<p><code>materialize</code> はフレームなしで展開した callee の中の退出でだけ意味を持つ。真なら
+callee のフレームを作ってその途中から再開し、偽なら呼び出し全体をやり直す。</p>
 <p>退出ハンドラはホットパスの外に置かれる（x86-64 はコールドページ page 1、
 aarch64 は本体の後ろへ島として outline する）ので、ホットパスが払うのは
 分岐命令 1 つだけである。</p>
@@ -494,7 +512,7 @@ aarch64 は本体の後ろへ島として outline する）ので、ホットパ
 <tr><td><code>fpr</code></td><td>XMM/D レジスタにアンボックスで載っている float（<code>f64_to_val</code> でボックス化）</td></tr>
 <tr><td><code>literal</code></td><td>コンパイル時定数として持っていたスロット</td></tr>
 <tr><td><code>void</code></td><td>未定義スロット（<code>nil</code> で埋める）</td></tr>
-<tr><td><code>gp</code></td><td>GP プール（x86-64 の <code>r8</code>–<code>r11</code>）に載っているスロット</td></tr>
+<tr><td><code>gp</code></td><td>汎用レジスタのプールに載っているスロット。<code>GP_ALLOC_POOL</code> は現在両アーキとも空なので、基本ブロックをまたぐ割り当ては起きない</td></tr>
 <tr><td><code>forward_kwrest</code></td><td>K1: 未実体化の <code>**kwrest</code> Hash（<code>correct_rest_kw</code>）</td></tr>
 <tr><td><code>virtual_obj</code></td><td>エスケープ解析が省略した未確保オブジェクト（<code>doc/escape_analysis.md</code>）: 自フレームの要素スロットからの <code>create_array</code>、呼び出し元のスロット窓からの <code>create_array</code>（<code>VirtualSrc::CallerSlots</code>、未実体化の <code>...</code> rest Array を含む）、またはリテラル雛形の <code>value_deep_copy</code></td></tr>
 </tbody>
@@ -546,8 +564,9 @@ VM と JIT で共通なので、フレームの作り直しは不要である。
 <li><strong>ループ単位</strong>の bail はその地点をインタプリタのままにするだけ。</li>
 </ul>
 <p>これは不変条件の破れではなく「投機を始めない」判断だが、同じ表に載せておく
-価値がある。<code>eval</code> を呼ぶ callee（§3.6）や <code>&amp;block</code> 転送メソッド（§3.5）が
-ここに来る。</p>
+価値がある。<code>eval</code> を呼ぶメソッド（§3.6）や <code>&amp;block</code> を Proc にする callee の
+呼び出し（§3.5）は、以前はここに来ていたが、今は単位を捨てずに通常の呼び出しと
+してコンパイルする。</p>
 <hr>
 <h2 id="5-実行中フレームがある場合の一般則"><a class="header" href="#5-実行中フレームがある場合の一般則">5. 実行中フレームがある場合の一般則</a></h2>
 <p>コードを捨てる・差し替える操作は、<strong>そのコードを今実行しているフレーム</strong>が
@@ -580,7 +599,8 @@ VM と JIT で共通なので、フレームの作り直しは不要である。
 再コンパイルを呼ぶ。既存のマップに<strong>形の違う不変条件を相乗りさせない</strong>。</li>
 <li><strong>遅延した実体があるなら <code>WriteBack</code> に載せたか。</strong> 側方退出だけでなく
 GC セーフポイントとフレームキャプチャも、その実体を要求する。</li>
-<li><strong>バージョン比較の相手はワードか。</strong> 即値にすると salvage が無言で死ぬ。</li>
+<li><strong>バージョン比較の相手は salvage が書き換えるか。</strong> 登録していない即値にすると
+salvage が無言で死ぬ（x86-64 は <code>check_version</code> だけが比較を出す）。</li>
 <li><strong>ガードのミス先ラベルを <code>cfg</code> ブロックの中でバインドしていないか。</strong>
 未バインドの分岐は no-op になり、投機が全件通ってしまう。</li>
 <li><strong>両アーキで lowering したか。</strong> x86-64 と aarch64 は全 <code>AsmInst</code> を
@@ -611,13 +631,13 @@ GC セーフポイントとフレームキャプチャも、その実体を要�
 <strong>無効化</strong>（外部イベントがコードを捨てる）、<strong>放棄／前提の成立</strong>
 （投機しない、または入口で条件を真にする）。</li>
 <li>グローバルなバージョンカウンタの破れは、まず<strong>修復</strong>を試みる。
-カウンタが粗い（グローバル）以上、ミス＝変更ではないからである。</li>
+名前で絞っても、ミス＝変更ではないからである。</li>
 <li>復帰は「write-back → pc 復元 → チェーン変換 → VM フェッチ」の 4 段で、
 どの退出形態も同じ道を通る。</li>
 <li>実行中フレームを持つ無効化（BOP、側方退出）は、<strong>コードではなくフレーム</strong>を
 書き換えることで解決する。返りアドレスの差し替えが chain deopt の核心。</li>
-<li>呼び出し・行イベントのフックの不在は暗黙の不変条件であり、実装するなら
-BOP と同型のグローバル無効化として設計するのが自然。</li>
+<li>呼び出し・行イベントのフックの不在も不変条件であり、BOP と同型の、ただし
+全コードを対象とする無効化で守る（§3.9）。</li>
 <li>非移動 GC も暗黙の不変条件である。</li>
 </ul>
 

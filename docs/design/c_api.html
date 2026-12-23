@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-cadb4f5b.js";
+            window.path_to_searchindex_js = "../searchindex-509d2d83.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -359,9 +359,10 @@ GVL を持ったまま呼ばれる（CRuby の <code>rb_threadptr_interrupt</cod
 <code>RUBY_UBF_IO</code> は関数なしで、割り込みの <code>SIGVTALRM</code> がシステムコールを
 <code>EINTR</code> で切る。
 fixture は <code>tests/capi/capi_nogvl.c</code>。</li>
-<li>多くの関数は Ruby のメソッドを <code>rb_funcall</code> で呼ぶだけの薄い実装
-（TruffleRuby の <code>Truffle::CExt</code> と同じ方針）。正しさ優先で、ホットな
-ものから順に ABI 側へ寄せる。</li>
+<li>多くの関数は組み込みメソッドを起動するだけの薄い実装。CRuby が
+メソッド呼び出しなしで処理するものは ABI の <code>call_builtin</code> で組み込みを
+直接起動し（§4）、CRuby もメソッドを呼ぶものだけ <code>rb_funcall</code> を使う。
+ホットなものは専用の ABI 項目を持つ。</li>
 </ul>
 <h3 id="37-data--typeddata-と-alloc-関数段階-2"><a class="header" href="#37-data--typeddata-と-alloc-関数段階-2">3.7 Data / TypedData と alloc 関数（段階 2）</a></h3>
 <p><code>Data</code> / <code>TypedData</code> のオブジェクトは本体のネイティブオブジェクト
@@ -584,7 +585,8 @@ cargo test からは外した）がホスト CRuby の gem cache にある <code
 <code>SIZEOF_UINT64_T</code> / <code>HAVE_(U)INT64_T</code>。</li>
 <li><strong>Bignum 系</strong>: <code>rb_big2ll</code> / <code>rb_big2ull</code> / <code>rb_big2long</code> / <code>rb_big2ulong</code>
 / <code>rb_big2dbl</code> / <code>rb_big2str</code> / <code>rb_dbl2big</code>、<code>rb_big_cmp</code> / <code>eq</code> / 四則 /
-ビット演算 / シフト（すべて <code>rb_funcall</code> 経由）、<code>RBIGNUM_SIGN</code> /
+ビット演算 / シフト（当時はすべて <code>rb_funcall</code> 経由。今は §4 の
+<code>call_builtin</code>）、<code>RBIGNUM_SIGN</code> /
 <code>RBIGNUM_POSITIVE_P</code>、<code>rb_absint_size</code>（<code>abs.bit_length</code> から）、
 <code>rb_absint_singlebit_p</code>。<code>rb_num2ll</code> は Fixnum が 63 bit なので
 <code>long long</code> の端 1/64 が T_BIGNUM になることを踏まえて範囲を判定し、
@@ -595,8 +597,8 @@ RangeError にする（<code>'long'</code> ではなく）。</li>
 String に載せて GC に解放させるが、ここでは <code>ruby_xmalloc</code> の
 ポインタを VALUE スロットに入れて <code>ALLOCV_END</code> で <code>free</code> する。</li>
 <li><strong>encoding.h</strong>: <code>ENCODING_GET</code> / <code>SET</code>（<code>_INLINED</code> 含む）、coderange
-定数と <code>ENC_CODERANGE(obj)</code>（<code>valid_encoding?</code> / <code>ascii_only?</code> から毎回
-計算、<code>SET</code> / <code>CLEAR</code> は no-op）、<code>rb_enc_check</code> / <code>rb_enc_compatible</code> /
+定数と <code>ENC_CODERANGE(obj)</code>（当時は <code>valid_encoding?</code> / <code>ascii_only?</code> から
+毎回計算、今は ABI の <code>str_coderange</code>。<code>SET</code> / <code>CLEAR</code> は no-op）、<code>rb_enc_check</code> / <code>rb_enc_compatible</code> /
 <code>rb_enc_strlen</code> / <code>rb_enc_mbclen</code> / <code>rb_enc_precise_mbclen</code> /
 <code>rb_enc_codelen</code> / <code>rb_enc_codepoint_len</code> / <code>rb_enc_mbminlen</code> /
 <code>mbmaxlen</code> / <code>unicode_p</code> / <code>dummy_p</code>、<code>rb_enc_raise</code>、<code>rb_intern3</code>、
@@ -2112,7 +2114,6 @@ CRuby の <code>warn_vsprintf</code> と同じ <code>&lt;file&gt;:&lt;line&gt;: 
 フレームから直接）では CRuby の <code>load_ext</code> フレームと同じく拡張自身の
 パスと行 0（<code>&lt;path&gt;: warning: ...</code>、パスは <code>Kernel.__loading_extension</code>）。
 <code>rb_sourcefile</code> / <code>rb_sourceline</code> も同じ位置を返す。</li>
-<li><code>rb_gv_get</code> / <code>rb_gv_set</code> は <code>eval</code> 経由。</li>
 <li>mkmf の <code>create_header</code> は使えるが、<code>$(hdrdir)/ruby/backward/2/*</code> の中身
 は無い。<code>RbConfig::CONFIG["CC"]</code> は Linux では
 スナップショットの <code>gcc</code> のまま（<code>CC</code> 環境変数で上書きできる）。</li>
@@ -2120,11 +2121,9 @@ CRuby の <code>warn_vsprintf</code> と同じ <code>&lt;file&gt;:&lt;line&gt;: 
 書き込みは Array に届かず、1 回の Ruby 呼び出しの中で 9 本目の Array の
 ポインタを取ると最初のものが使い回される。</li>
 <li><code>ruby/re.h</code> は <code>onig_new</code> と Onigmo のテーブル群を出さない（§3.13）。
-<code>OnigRegion</code> は CRuby より 8 バイト大きい（<code>history_root</code>）。
 <code>rb_reg_prepare_re</code> のバッファは解放されない。</li>
-<li><code>rb_enc_codepoint_len</code> が符号位置を組み立てるのは UTF-8 だけ（ほかの
-多バイト encoding では先頭バイトを返す）。<code>ENC_CODERANGE</code> は呼ぶたびに
-計算する。</li>
+<li><code>ENC_CODERANGE</code> は String 自身のキャッシュを ABI の <code>str_coderange</code> で読む
+関数呼び出しで、<code>ENC_CODERANGE_SET</code> / <code>CLEAR</code> は何もしない。</li>
 <li><code>ALLOCV</code> の確保は例外で巻き戻ると解放されない（CRuby は String に
 載せて GC に任せる）。</li>
 <li>ホスト CRuby に同じ gem があると、<code>require "msgpack"</code> の Ruby 側
@@ -2132,8 +2131,11 @@ CRuby の <code>warn_vsprintf</code> と同じ <code>&lt;file&gt;:&lt;line&gt;: 
 <code>.so</code> だけ monoruby の gem home のものになる。<code>gem "msgpack"</code> で
 monoruby 側を先に activate すれば両方そろう。</li>
 <li><code>gem install</code> は monoruby の gem home に入れる。ホスト CRuby で
-入れた C 拡張 gem の <code>.so</code> は monoruby では読めない（stub のあるものは
-stub が読まれる）ので、monoruby で使うには monoruby で入れ直す。</li>
+入れた C 拡張 gem の <code>.so</code> はそのままでは読めないが、stub のあるものは
+stub が読まれ、拡張がすべて <code>extconf.rb</code> の gem は最初の <code>require</code> で
+gem のソースから層に対して自動で建て直される（§3.24）。入れ直しが要るのは、
+ソースを含まないビルド済み gem（§3.10）、<code>extconf.rb</code> 以外でビルドする
+拡張、建て直しに失敗した gem。</li>
 <li>組み込みのレイアウトを持つクラス（String / Array などの派生）には
 <code>rb_define_alloc_func</code> できない（TypeError）。普通のクラスでも alloc
 関数は遅延して走るので、<code>klass.allocate</code> の直後にはまだ走っていない（§3.7）。</li>
@@ -2146,7 +2148,7 @@ alloc 関数は無視する。<code>rb_set_foreach</code> は呼んだ時点の�
 <code>rb_class_new</code> は呼ばない）。<code>rb_method_basic_definition_p</code> はソース位置
 の有無で決める近似。<code>rb_io_mode</code> は <code>FMODE_CREATE</code> / <code>FMODE_TRUNC</code> を
 返さない（core が開いたときのフラグを持たない）。<code>rb_io_set_write_io</code>
-と <code>rb_io_stdio_file</code> は無い。<code>rb_exc_fatal</code> は <code>fatal</code> クラスが無いので
+と <code>rb_io_stdio_file</code> は無い。<code>rb_exc_fatal</code> は <code>fatal</code> にはせず、
 渡した例外をそのまま上げる。</li>
 <li><code>rb_call_super</code> はエイリアスで二つの名前に定義した同じ C 関数の
 super を区別しない。<code>rb_errinfo</code> は Ruby の <code>$!</code> と別物（<code>rb_protect</code>

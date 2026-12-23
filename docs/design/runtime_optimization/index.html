@@ -35,7 +35,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-cadb4f5b.js";
+            window.path_to_searchindex_js = "../../searchindex-509d2d83.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2dc4913e.js"></script>
@@ -191,7 +191,7 @@ VM と JIT がその上のホットな操作をどう安くしているかを、
 <tr><td><a href="array.html">array.md</a></td><td><code>SmallVec&lt;[Value; 5]&gt;</code> の inline / ヒープ、<code>[]</code> / <code>[]=</code> / <code>&lt;&lt;</code> / リテラル / 多重代入の VM・JIT 経路、Ruby で書かれた <code>each</code> / <code>map</code> / <code>initialize</code>、<code>sum</code> / <code>sort</code> / <code>hash</code> の注記。共有配列を持たない理由</td></tr>
 <tr><td><a href="hash.html">hash.md</a></td><td>inline（≤ 3 ペア）/ boxed 線形 / boxed 索引の 3 表現、vm 不要の prehashed probe、機械語の probe（Symbol / String キー）、2 つのハッシュ関数、Ruby で書かれた走査とそのプリミティブ、計測と残課題。<code>ar_table</code> / <code>st_table</code> との対比</td></tr>
 <tr><td><a href="string.html">string.md</a></td><td><code>SmallVec&lt;[u8; 32]&gt;</code> と共有部分文字列（隠れ frozen root、copy-on-write）、エンコーディングと code range の O(1) 畳み込み、frozen リテラルと <code>"lit".freeze</code>、補間、<code>&lt;&lt;</code> / <code>getbyte</code> / <code>setbyte</code> / <code>==</code> の JIT、Hash の String キー</td></tr>
-<tr><td><a href="regexp.html">regexp.md</a></td><td>Onigmo とプロセス全体のパターンキャッシュ、<code>FrozenLiteral</code> としてのリテラル、<code>LFP_SVAR</code> の <code>$~</code> と 40 バイトの <code>MatchData</code>、<code>MatchData</code> を作らない経路、正規表現を使う <code>String</code> メソッドの高速経路、StringScanner</td></tr>
+<tr><td><a href="regexp.html">regexp.md</a></td><td>naraku とプロセス全体のパターンキャッシュ、<code>FrozenLiteral</code> としてのリテラル、<code>LFP_SVAR</code> の <code>$~</code> と 40 バイトの <code>MatchData</code>、<code>MatchData</code> を作らない経路、正規表現を使う <code>String</code> メソッドの高速経路、StringScanner</td></tr>
 </tbody>
 </table>
 </div>

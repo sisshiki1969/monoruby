@@ -35,7 +35,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-cadb4f5b.js";
+            window.path_to_searchindex_js = "../../searchindex-509d2d83.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2dc4913e.js"></script>
@@ -196,7 +196,11 @@
 </span><span class="boring">fn main() {
 </span>pub const ARRAY_INLINE_CAPA: usize = 5;
 #[repr(transparent)]
-pub struct ArrayInner(SmallVec&lt;[Value; ARRAY_INLINE_CAPA]&gt;);
+pub struct ArrayInner(ArrayContent);
+union ArrayContent {
+    owned: ManuallyDrop&lt;ArrayBuf&gt;,  // SmallVec&lt;[Value; ARRAY_INLINE_CAPA]&gt;
+    shared: SharedArray,            // 共有ビュー（§1.4）
+}
 <span class="boring">}</span></code></pre>
 <p>で、<strong>5 要素までは 48 バイトの中に直接置かれ、それを超えるとヒープに
 あふれる</strong>（<code>value/rvalue/array.rs</code>）。<code>smallvec</code> は fork
@@ -316,8 +320,8 @@ frozen 検査（<code>FrozenError</code>）の後 <code>Array::set_index</code> 
 <li><code>get_array_index(i64) -&gt; Option&lt;usize&gt;</code>: 負なら折り返し、それでも負なら
 <code>None</code>。</li>
 <li><code>get_elem1</code>: Range 添字（beginless / endless / exclusive、負の折り返し、
-<code>len == start → []</code> と <code>len &lt; start → nil</code> の区別）とスカラ。<strong>Range 形は
-常に新しい配列を確保する</strong>（共有しない、§6）。</li>
+<code>len == start → []</code> と <code>len &lt; start → nil</code> の区別）とスカラ。Range 形の
+結果は <code>slice_value</code> が作る（16 要素以上なら共有ビュー、短ければコピー。§1.4）。</li>
 <li><code>get_elem2</code>: <code>ary[start, len]</code> 形。</li>
 <li><code>set_index</code>: 末尾より先の正の添字は nil で埋めて伸ばす、範囲外の負は
 <code>IndexError</code>。</li>
@@ -343,7 +347,10 @@ frozen 検査（<code>FrozenError</code>）の後 <code>Array::set_index</code> 
 <tbody>
 <tr><td><code>size</code> / <code>length</code></td><td><code>array_size</code></td><td>型付き LIR <code>ArrayLenFixnum</code>（アーキ固有クロージャ無し）</td></tr>
 <tr><td><code>clone</code> / <code>dup</code></td><td><code>array_clone</code> / <code>array_dup_inline</code></td><td><code>array_clone_extern</code> / <code>array_dup_extern</code> への直接 call。どちらも、レシーバのクラスのコピーフック（<code>initialize_copy</code> / <code>initialize_dup</code> / <code>initialize_clone</code>）が既定のもの（<code>Store::uses_default_copy_hooks</code>。<code>Array#initialize_copy</code> 自身は既定に数える）のときだけ発火し、その解決結果をコンパイル単位の依存として記録する（<code>JitContext::assume_default_copy_hooks</code>）。<code>clone</code> はさらに <code>freeze:</code> 付きの呼び出しと特異クラスを持つレシーバでは発火しない。発火しない場合はネイティブ側が <code>Kernel#clone</code> / <code>#dup</code>（<code>kernel::clone_generic</code> / <code>dup_generic</code>）に渡し、フックが呼ばれる</td></tr>
+<tr><td><code>empty?</code></td><td><code>array_empty</code></td><td><code>ArrayLenFixnum</code> と 0 の比較</td></tr>
 <tr><td><code>&lt;&lt;</code></td><td><code>array_shl</code></td><td><code>guard_frozen</code> + <code>emit_array_shl</code></td></tr>
+<tr><td><code>push</code> / <code>append</code></td><td><code>array_push</code></td><td>引数 1 個のときだけ。<code>&lt;&lt;</code> と同じ</td></tr>
+<tr><td><code>concat</code></td><td><code>array_concat</code></td><td>引数 1 個が Array と証明できるときだけ。<code>guard_frozen</code> + <code>ary_concat1</code> への直接 call（rest 引数の Array を作らない）</td></tr>
 <tr><td><code>[]</code> / <code>slice</code></td><td><code>array_index</code></td><td><code>AsmInst::ArrayIndex</code></td></tr>
 <tr><td><code>[]=</code></td><td><code>array_index_assign</code> / <code>array_slice_assign</code></td><td><code>AsmInst::ArrayIndexAssign</code> / <code>emit_array_slice_assign</code></td></tr>
 <tr><td><code>rotate!</code></td><td><code>array_rotate_</code></td><td><code>guard_frozen</code> + <code>ary_rotate_</code> への call</td></tr>
@@ -353,7 +360,7 @@ frozen 検査（<code>FrozenError</code>）の後 <code>Array::set_index</code> 
 </table>
 </div>
 <p>生成器は <code>compile_method_call</code> から、class-version ガードとレシーバクラス
-ガードを<strong>出した後に</strong>呼ばれる。<code>proven: Option&lt;ClassId&gt;</code>（クラス集合ガードや
+ガードを<strong>出した後に</strong>呼ばれる。<code>proven: Option&lt;CachedClass&gt;</code>（クラス集合ガードや
 dispatch アームの陰では <code>None</code>）と <code>arg_class</code> を受け取り、<code>false</code> を返せば
 状態と IR が巻き戻される（trial inlining、<a href="../inline.html"><code>../inline.md</code></a>）。</p>
 <h3 id="32----のコンパイル経路"><a class="header" href="#32----のコンパイル経路">3.2 <code>[]</code> / <code>[]=</code> のコンパイル経路</a></h3>
@@ -390,24 +397,28 @@ C 呼び出しに残ってしまうからである。両腕とも <code>dst</cod
 <h3 id="33----の機械語x86-64"><a class="header" href="#33----の機械語x86-64">3.3 <code>[]</code> / <code>[]=</code> の機械語（x86-64）</a></h3>
 <p><code>codegen/arch/x86_64/compile/index.rs</code>。</p>
 <ul>
-<li><strong><code>array_index</code></strong>（非負添字の読み）: <code>movq rax,[rdi+ARY_CAPA]; cmpq rax,5; jgt heap</code>。inline 腕は <code>capa</code>（= 長さ）と添字を比べ、<code>jle out_range</code> の後
-<code>movq rax,[rdi + rsi*8 + INLINE]</code>。heap 腕は <code>HEAP_LEN</code> で境界検査してから
-<code>HEAP_PTR</code> 経由。<code>out_range</code> は <strong><code>NIL_VALUE</code> を返す</strong>（範囲外の <code>[]</code> は
-Ruby でも nil なので deopt しない）。cold ブロックはページ 1 に置く。</li>
-<li><strong><code>array_index_assign</code></strong>: 同じ常駐分岐だが、write barrier は <code>rdi</code> を
-ヒープバッファに付け替える<strong>前</strong>に出す。範囲外の添字はインラインで
-raise せず <code>generic</code> → <code>set_array_integer_index</code>（正なら伸長、負すぎれば
-<code>IndexError</code>）へ落ち、エラーは <code>handle_error</code> に戻る。</li>
-<li><strong><code>gen_array_index</code> / <code>gen_array_index_assign</code></strong>（<code>ArrayIndexKind</code> の駆動）:
-<code>U16</code> なら添字は <code>movl</code> の即値。<code>Fixnum</code> なら <code>sarq rsi,1</code> で untag し
-<code>js negative</code>。negative 腕（ページ 1）は <code>get_array_length</code> を呼んで
-<code>addq rsi,rax; jns checked</code> — <strong>一度折り返して検査済み経路に再入する</strong>。
-まだ負なら generic / out_range。</li>
-<li><strong><code>get_array_length</code></strong> は分岐無し: <code>cmpq rax,5; cmovgtq rax,[rdi+HEAP_LEN]</code>。</li>
+<li><strong><code>gen_array_index</code></strong>（読み）: inline とヒープの場合分けに<strong>分岐を使わない</strong>。
+<code>cmpq capa,5</code> のフラグで、長さ（<code>capa</code> か <code>HEAP_LEN</code>）と要素の先頭
+（セル内か <code>HEAP_PTR</code>）の両方を <code>cmov</code> で選ぶ。元になる値はどちらも RValue
+自身のフィールドなので、常に読んでよい。</li>
+<li><strong>添字は untag しない。</strong> tagged の添字 <code>t = 2i + 1</code> を <code>2 * len</code> と符号なしで
+比べると、<code>0 &lt;= i &lt; len</code> と、負の <code>i</code>（巨大な符号なし値）の除外が 1 回の比較で
+済む。要素は <code>base + 4t - 4</code>。外れたらページ 1 で <code>t + 2 * len</code> を計算し、
+桁上がりすれば <code>-len &lt;= i &lt; 0</code> なので、折り返した添字でそのまま読む。
+しなければ範囲外で <strong><code>NIL_VALUE</code> を返す</strong>（範囲外の <code>[]</code> は Ruby でも nil
+なので deopt しない）。</li>
+<li><strong><code>ArrayIndexKind</code></strong>: <code>U16</code> は即値の添字、<code>NonNegFixnum</code> は抽象状態の範囲
+（<a href="../jit_int_range.html"><code>../jit_int_range.md</code></a>）が非負と証明した添字で
+折り返しのコードを省く。<code>Fixnum</code> はそれ以外。</li>
+<li><strong><code>gen_array_index_assign</code></strong>（書き）: 先に frozen と共有ビューの <code>tag</code> を検査し、
+どちらかなら <code>generic</code> へ。添字の扱いは読みと同じで、<code>rdi</code> は write barrier の
+ために Array のまま残す。範囲外の添字も <code>generic</code> →
+<code>set_array_integer_index</code>（正なら伸長、負すぎれば <code>IndexError</code>）へ落ち、
+エラーは <code>handle_error</code> に戻る。</li>
 </ul>
 <p>抽象状態側（<code>jitgen/state/index.rs</code>）: 添字がコンパイル時の <code>u16</code> リテラル
 なら <code>ArrayIndexKind::U16</code>、そうでなければ <code>load_fixnum</code>（Fixnum ガードを
-出す）して <code>Fixnum</code>。<code>load_array_ty</code> は抽象状態がまだ配列型を証明していない
+出す）して <code>NonNegFixnum</code> か <code>Fixnum</code>。<code>load_array_ty</code> は抽象状態がまだ配列型を証明していない
 ときだけ <code>GuardArrayTy</code> を出す（<code>ClassInfo::is_array_ty_instance</code> なので
 サブクラスも通る — これが §3.2 でクラスガードを残す理由）。</p>
 <p>aarch64 は <code>cmov</code> を <code>csel</code> で置き換えた同型で、cold ブロックは同じページに
@@ -697,7 +708,7 @@ ruby/spec どおりに踏む。</li>
 <tr><th>項目</th><th>CRuby</th><th>monoruby</th></tr>
 </thead>
 <tbody>
-<tr><td>埋め込み／共有</td><td><code>RARRAY_EMBED</code>（埋め込み）と <code>ary_make_shared</code> による共有配列 + copy-on-write の 2 段</td><td><strong>共有配列は無い</strong>。<code>SmallVec&lt;[Value; 5]&gt;</code> の 1 機構: 5 要素まで 48 バイトのペイロードに直置き、超えたらヒープ。<code>get_elem1</code> / <code>get_elem2</code> の Range 形は毎回新しい配列を確保する。String には隠れ frozen root による共有部分文字列があるので（<a href="string.html">string.md</a>）、Array に無いのは意図的な選択</td></tr>
+<tr><td>埋め込み／共有</td><td><code>RARRAY_EMBED</code>（埋め込み）と <code>ary_make_shared</code> による共有配列 + copy-on-write の 2 段</td><td>5 要素まで 48 バイトのペイロードに直置き、超えたらヒープ（<code>SmallVec&lt;[Value; 5]&gt;</code>）。16 要素以上のスライスは、String と同じく隠れた frozen root への共有ビュー + copy-on-write（§1.4）。短いスライスと inline の親からのスライスはコピー</td></tr>
 <tr><td>基本演算の追跡</td><td><code>BOP_SIZE</code> / <code>BOP_LENGTH</code> / <code>BOP_AREF</code> / <code>BOP_ASET</code> …</td><td><code>Array#[]</code> / <code>Array#[]=</code> / <code>Hash#[]</code> のみ。<code>size</code> は class-version ガードで守る。<code>Hash#[]=</code> は意図的に外す</td></tr>
 <tr><td>組み込みの実装言語</td><td>C（<code>Integer#&lt;</code> を再定義しても <code>Array#map</code> は無傷）</td><td><code>each</code> / <code>map</code> / <code>initialize</code> などが Ruby。<code>Integer#&lt;</code> の再定義は組み込みの内部に及ぶ（意図したトレードオフ、§4）。レシーバの長さと要素は private な <code>__size</code> / <code>__aref</code> / <code>__aset</code> で読むので、サブクラスの <code>size</code> / <code>[]</code> / <code>[]=</code> は及ばない</td></tr>
 <tr><td><code>Array.new</code> と <code>allocate</code></td><td>ユーザー定義の <code>self.allocate</code> を迂回</td><td>同じ。private な <code>__builtin_allocate__</code> 経由で実現</td></tr>
@@ -722,7 +733,7 @@ ruby/spec どおりに踏む。</li>
 <tbody>
 <tr><td><code>codegen/arch/x86_64/compile/index.rs</code> のテスト</td><td>添字境界（±100000、伸長、<code>a[-3]=</code> のエラー）</td></tr>
 <tr><td><code>codegen/jitgen/compile/index.rs</code> のテスト</td><td><code>index_redefinition_evicts</code> / <code>index_polymorphic_array_and_method</code> / <code>index_array_subclass_override</code> / <code>index_private_receiver</code> / <code>index_hash_assign_redefinition</code></td></tr>
-<tr><td><code>builtins/array.rs</code> の <code>array_literal_minmax_fusion</code></td><td><code>[a, b].min</code> 融合</td></tr>
+<tr><td><code>builtins/array/tests.rs</code> の <code>array_literal_minmax_fusion</code></td><td><code>[a, b].min</code> 融合</td></tr>
 <tr><td><a href="../bop_redefinition.html"><code>../bop_redefinition.md</code></a></td><td>演算子の再定義の検知と無効化、Ruby で書いたビルトインと再定義</td></tr>
 <tr><td><a href="../lir.html"><code>../lir.md</code></a></td><td><code>GuardArrayTy</code> / <code>GuardFrozen</code> / <code>ArrayLenFixnum</code> の LIR</td></tr>
 <tr><td><a href="../arg_forwarding_jit.html"><code>../arg_forwarding_jit.md</code></a></td><td>rest Array の遅延実体化（D1）</td></tr>

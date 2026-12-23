@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-cadb4f5b.js";
+            window.path_to_searchindex_js = "../searchindex-509d2d83.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -293,14 +293,16 @@ gc:
     write_back        ; 生きたレジスタを退避(§6)
     call exec_gc      ; = executor::execute_gc()
     testq rax, rax
+    jeq  error        ; None(=例外/シグナル/割り込み)なら伝播
+    cmpq rax, POLL_DEOPT   ; JIT tier だけ(VM tier は無条件に exit へ)
     jne  exit         ; Some(nil)(=正常)なら復帰
-    jmp  error        ; None(=例外/シグナル/割り込み)なら伝播
+    jmp  deopt        ; このフレームの前提が崩れた。インタプリタへ
 </code></pre>
 <ul>
 <li><strong>fall-through が最頻ケース</strong>(全レーン未武装)で、収集本体は <code>select_page(1)</code> の別ページに
 置いてホットパスの I-cache を汚さない。</li>
 <li><code>exec_gc</code> は <code>execute_gc</code> を呼ぶスタブ。戻り値 <code>Some</code> を <code>rax != 0</code>、<code>None</code> を <code>rax == 0</code> として
-分岐する。</li>
+分岐する。JIT tier はさらに <code>POLL_DEOPT</code> かどうかを見る(§7)。</li>
 </ul>
 <h3 id="52-vm-tieraarch64"><a class="header" href="#52-vm-tieraarch64">5.2 VM tier(aarch64)</a></h3>
 <p><code>a64_vm_execute_gc</code>(<code>codegen.rs</code>)が対称に出力する:</p>
@@ -336,25 +338,48 @@ VM tier との違いは、退避すべきライブレジスタ集合が<strong>�
 <h2 id="7-セーフポイント本体execute_gc-executorrs"><a class="header" href="#7-セーフポイント本体execute_gc-executorrs">7. セーフポイント本体(<code>execute_gc</code>, <code>executor.rs</code>)</a></h2>
 <p>セーフポイントから呼ばれる <code>extern "C"</code> 関数。3 イベントを 1 か所で捌く。順序:</p>
 <ol>
-<li><strong><code>watchdog::poll()</code></strong> — poll 到達はインタプリタの進捗なので、ハングウォッチドッグの
-カウントダウンをリセット(<code>doc/signal.md</code>)。</li>
-<li><strong><code>poll_flag::consume_preempt()</code></strong> — PREEMPT レーンを消費する。GC 判定は GC レーンで
+<li>
+<p><strong><code>watchdog::poll()</code></strong> — poll 到達はインタプリタの進捗なので、ハングウォッチドッグの
+カウントダウンをリセット(<code>doc/signal.md</code>)。</p>
+</li>
+<li>
+<p><strong><code>poll_flag::consume_preempt()</code></strong> — PREEMPT レーンを消費する。GC 判定は GC レーンで
 独立に行う(純プリエンプト tick で偽の full GC を起こさない)。ワード未登録なら
-防御的に「GC 要求あり」とみなす。</li>
-<li><strong>保留シグナルの drain</strong> — SIGNAL レーンをクリアしてから <code>PENDING_SIGNALS</code> ビットマップを
+防御的に「GC 要求あり」とみなす。</p>
+</li>
+<li>
+<p><strong>保留シグナルの drain</strong> — SIGNAL レーンをクリアしてから <code>PENDING_SIGNALS</code> ビットマップを
 取り、最小番号のシグナルを <code>Signal.trap</code> ハンドラ呼び出し / 既定例外(SIGINT ⇒
 <code>Interrupt</code> 等)に変換。エラーを立てて <code>None</code> を返しうる。配送が main にゲートされ
 drain できない poll では SIGNAL レーンを残し(main の wakeup 維持)、GC も次の poll へ
-延期する(<code>doc/signal.md</code> §4.1)。</li>
-<li><strong>GC(GC レーンが立っているときだけ)</strong> — <code>parent_fiber</code> を辿ってルート Executor へ行き、
-<code>ALLOC.borrow_mut().gc(&amp;Root { globals, executor })</code>。</li>
-<li><strong><code>preempt::stress_renudge()</code></strong> — stress モードでは切替の<strong>前に</strong>レーンを再武装し、
-切替先スレッドも poll するようにする。</li>
-<li><strong>プリエンプション</strong> — <code>preempt &amp;&amp; scheduler::preempt_ok()</code> のとき <code>scheduler::pass</code>。
-<code>Err</code>(このスレッドへ配送された kill/raise)は <code>set_error</code> + <code>None</code> で浮上させる。</li>
+延期する(<code>doc/signal.md</code> §4.1)。このとき GVL をすぐ main に渡すため、この poll は
+プリエンプションも行う。</p>
+</li>
+<li>
+<p><strong>GC(GC レーンが立っているときだけ)</strong> — <code>parent_fiber</code> を辿ってルート Executor へ行き、
+<code>ALLOC.borrow_mut().gc(&amp;Root { globals, executor })</code>。</p>
+</li>
+<li>
+<p><strong>ファイナライザ</strong> — 収集で死んだと分かったオブジェクトのファイナライザを、収集の外で
+実行する(<code>run_pending_finalizers</code>、<code>doc/gc.md</code> §6.6)。</p>
+</li>
+<li>
+<p><strong><code>preempt::stress_renudge()</code></strong> — stress モードでは切替の<strong>前に</strong>レーンを再武装し、
+切替先スレッドも poll するようにする。</p>
+</li>
+<li>
+<p><strong>プリエンプション</strong> — <code>preempt &amp;&amp; scheduler::preempt_ok()</code> のとき <code>scheduler::pass</code>。
+<code>Err</code>(このスレッドへ配送された kill/raise)は <code>set_error</code> + <code>None</code> で浮上させる。</p>
+</li>
+<li>
+<p><strong><code>POLL_DEOPT</code></strong> — 1〜7 の間に、poll したフレームの iseq が基本演算の再定義で evict
+されたか、ivar の型の前提が崩れていれば <code>Some(1)</code> を返す。poll 中のフレーム自身は
+chain deopt では書き換えられないので、poll 地点から deopt する(<code>doc/chain_deopt.md</code>
+§10.1)。</p>
+</li>
 </ol>
-<p>戻り値の意味は poll コード(§5.1)と対になる: <code>Some(nil)</code> = 正常復帰、<code>None</code> = 例外 /
-シグナル / 割り込みを伝播せよ。</p>
+<p>戻り値の意味は poll コード(§5.1)と対になる: <code>Some(nil)</code> = 正常復帰、<code>Some(POLL_DEOPT)</code> =
+復帰せずインタプリタへ、<code>None</code> = 例外 / シグナル / 割り込みを伝播せよ。</p>
 <hr>
 <h2 id="8-rust-invoker-とcaller-側で-poll-しない原則"><a class="header" href="#8-rust-invoker-とcaller-側で-poll-しない原則">8. Rust invoker と「caller 側で poll しない」原則</a></h2>
 <p>セーフポイントを <strong>callee entry</strong> に置く設計上の要石は、Rust 側の invoker
@@ -365,7 +390,7 @@ invoker を呼ぶ。caller 側に poll を置くと、その <code>Value</code> 
 (汎用 <code>invoke_block</code> の caller-side poll が <code>File.open {}</code> を壊した実績がある — レシーバが
 ブロック復帰後に Rust ローカルにしか無かった)。</li>
 <li>callee entry poll は、これら Rust invoker から呼ばれた Ruby フレームでも一様に発火する。
-結果として <code>Kernel#loop</code> / <code>Array#each</code> などの Rust 側イテレーションビルトインも、ブロック
+結果として <code>Range#each</code> などの Rust 側イテレーションビルトインも、ブロック
 本体が poll-free でも<strong>1 反復ごとに</strong>プリエンプト・シグナル応答可能になる
 (ビルトインごとの監査は不要)。</li>
 </ul>

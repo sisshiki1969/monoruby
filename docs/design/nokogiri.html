@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-cadb4f5b.js";
+            window.path_to_searchindex_js = "../searchindex-509d2d83.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -378,9 +378,9 @@ CSS → XPath は Ruby 側なので <code>css</code> / <code>at_css</code> は�
 入っていないので checkout が要る。まず <code>test/xml/test_document.rb</code>、
 <code>test_node.rb</code>、<code>test_node_set.rb</code>、<code>test_xpath.rb</code>、<code>html4/test_document.rb</code>
 から。</li>
-<li><code>tests/ruby_bench_outputs.rs</code> と同じ形の CRuby 出力比較テスト（同じ
+<li><code>gem_tests/tests/gems/ruby_bench_outputs.rs</code> と同じ形の CRuby 出力比較テスト（同じ
 HTML / XML を両方でパースして <code>to_xml</code> / <code>xpath</code> の結果を突き合わせる）。
-同じ libxml2 なので byte 単位で一致する（<code>tests/nokogiri.rs</code>）。</li>
+同じ libxml2 なので byte 単位で一致する（<code>gem_tests/tests/gems/nokogiri.rs</code>）。</li>
 </ul>
 <h2 id="5-ネイティブオブジェクトと-c-api-層"><a class="header" href="#5-ネイティブオブジェクトと-c-api-層">5. ネイティブオブジェクトと C API 層</a></h2>
 <p>libxml2 のポインタを包むオブジェクトはネイティブオブジェクト
@@ -395,7 +395,7 @@ HTML / XML を両方でパースして <code>to_xml</code> / <code>xpath</code> 
 <code>Ctx</code> 越しに書かれている、<code>doc/native_extension_loading.md</code>）、
 <code>monoruby/gem/nokogiri/</code>（gem 1.19.7 の Ruby 半分をそのまま +
 <code>nokogiri/nokogiri.rb</code> のスタブ、拡張を <code>require</code> する）。
-<code>tests/nokogiri.rs</code> が CRuby の nokogiri gem と同じスクリプトを走らせて出力を
+<code>gem_tests/tests/gems/nokogiri.rs</code> が CRuby の nokogiri gem と同じスクリプトを走らせて出力を
 突き合わせる（gem が無ければ skip、CI は入れる）。</p>
 <p>動くもの:</p>
 <ul>
