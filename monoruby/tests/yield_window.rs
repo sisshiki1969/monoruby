@@ -362,3 +362,45 @@ fn what_the_block_does() {
         PRELUDE,
     );
 }
+
+/// A lambda literal given with `&` counts its arguments: the elements of
+/// a splat are not handed to it as to a block (#2981).
+#[test]
+fn a_lambda_literal_counts_its_arguments() {
+    run_test_with_prelude(
+        &format!(
+            r##"
+        r = nil
+        {warm}.times do
+          r = [
+            try {{ l_rest(1, 2, &->(a) {{ a }}) }},
+            try {{ l_one([1, 2], &->(a) {{ a }}) }},
+            try {{ l_rest([1, 2], &->(a, b) {{ a }}) }},
+            try {{ l_one([[1, 2]], &->(a, b) {{ a }}) }},
+            try {{ l_rest(&->(a) {{ a }}) }},
+            try {{ l_lone([1, 2], &->(a, b) {{ a }}) }},
+            l_rest(1, &->(a) {{ a }}),
+            l_one([1, 2], &->(a, b) {{ [a, b] }}),
+            l_rest(1, 2, &->(a, b = 5) {{ [a, b] }}),
+            l_rest(1, 2, &->(*a) {{ a }}),
+            l_lone([1, 2], &->(a) {{ a }}),
+            l_rest(1, 2) {{ |a| a }},
+            l_one([1, 2]) {{ |a, b, c| [a, b, c] }},
+          ]
+        end
+        r
+        "##,
+            warm = warm()
+        ),
+        r##"
+        def l_rest(*a) = yield(*a)
+        def l_one(a) = yield(*a)
+        def l_lone(a) = yield(a)
+        def try
+          yield
+        rescue StandardError => e
+          [e.class, e.message]
+        end
+        "##,
+    );
+}
