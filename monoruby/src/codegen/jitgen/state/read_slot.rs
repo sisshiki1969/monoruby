@@ -83,14 +83,21 @@ pub(in crate::codegen::jitgen) enum FprLoad {
     FromF64(f64, FPReg),
     /// `i64_to_stack_and_fpr(i, slot, x)` (guard-free)
     FromFixnum(i64, FPReg),
+    /// Already in an fpr as the float of a fixnum or a Float
+    /// (`Sf(_, FixnumOrFloat)`): `stack2reg(slot, Rdi)` and a guard that
+    /// the boxed value is a Float. Nothing is converted.
+    GuardFloat,
 }
 
 impl FprLoad {
     /// Whether [`Self::emit`] would materialize a deopt side exit. Mirrors
-    /// the match below: only `FromStack` is guarded; the rest are literal
-    /// conversions with nothing to check.
+    /// the match below: the loads from the stack and `GuardFloat` are
+    /// guarded; the rest are literal conversions with nothing to check.
     pub(in crate::codegen::jitgen) fn deopts(self) -> bool {
-        matches!(self, FprLoad::FromStack(_, _) | FprLoad::FromStackNumeric(_, _))
+        matches!(
+            self,
+            FprLoad::FromStack(_, _) | FprLoad::FromStackNumeric(_, _) | FprLoad::GuardFloat
+        )
     }
 
     /// `deopt` (the program point) is required by the guarded (`FromStack` /
@@ -132,6 +139,12 @@ impl FprLoad {
             }
             FprLoad::FromF64(f, x) => ir.f64_to_fpr(f, x),
             FprLoad::FromFixnum(i, x) => ir.i64_to_stack_and_fpr(i, slot, x),
+            FprLoad::GuardFloat => {
+                let deopt = ir.deopt_from_point(deopt.unwrap());
+                // The stack home of an `Sf` holds the boxed value.
+                ir.stack2reg(slot, GP::Rdi);
+                ir.push(AsmInst::GuardClass(GP::Rdi, CachedClass::FLOAT, deopt));
+            }
         }
     }
 }
@@ -545,6 +558,28 @@ impl AbstractState {
     }
 
     ///
+    /// The two operands of an Integer-by-Float operation: `lhs` through
+    /// [`Self::load_fpr_fixnum`], `rhs` through [`Self::load_fpr`].
+    ///
+    /// `lhs`'s register is pinned across the second load. Without the pin
+    /// the allocator may hand it out again for `rhs` when the pool is
+    /// short (see `load_binary_fpr`), and the consumer then reads `rhs`
+    /// twice: `2 ** t` answered `t ** t`.
+    ///
+    pub(crate) fn load_fpr_fixnum_and_float(
+        &mut self,
+        ir: &mut AsmIr,
+        lhs: SlotId,
+        rhs: SlotId,
+    ) -> (FPReg, FPReg) {
+        let lhs_fpr = self.load_fpr_fixnum(ir, lhs);
+        self.pin_fpr(lhs_fpr);
+        let rhs_fpr = self.load_fpr(ir, rhs);
+        self.unpin_fpr(lhs_fpr);
+        (lhs_fpr, rhs_fpr)
+    }
+
+    ///
     /// load *slot*, a fixnum or a Float, as f64 into an fpr.
     /// The slot keeps its boxed value and gains a float shadow:
     /// `Sf(x, FixnumOrFloat)`.
@@ -600,6 +635,18 @@ impl AbstractState {
     fn load_fpr_state(&mut self, slot: SlotId) -> (FPReg, FprLoad) {
         self.use_as_float(slot);
         match self.mode(slot) {
+            // The register holds the float of a fixnum or of a Float (a
+            // merge of the two, or `load_fpr_numeric`), and this read is
+            // of a Float: the caller computes what a Float receiver or
+            // argument gives, which for a fixnum is another answer
+            // (`7 + 1` is not `8.0`, #2784). So the class is checked
+            // here, as the load of a boxed slot below checks it while
+            // unboxing, and the slot is a Float from here on.
+            LinkMode::Sf(x, SfGuarded::FixnumOrFloat) => {
+                let guard = self.guard_class_state(slot, CachedClass::FLOAT);
+                debug_assert!(guard);
+                (x, FprLoad::GuardFloat)
+            }
             LinkMode::Sf(x, _) | LinkMode::F(x) => (x, FprLoad::None),
             LinkMode::S(_) => {
                 // -> Sf. Capture any live GP resident before `set_new_Sf` clears

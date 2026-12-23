@@ -3747,10 +3747,20 @@ impl Value {
     /// Replace the underlying `RStringInner` with the supplied one.
     /// Used by `sub!` / `gsub!` to land an already-built result
     /// (with cached cr / encoding) without an extra String round-trip.
+    ///
+    /// `inner` may be a view of another String's buffer (a clone of a
+    /// sharer, `string_copy_inner`), which makes `self` one more sharer
+    /// of that buffer's root: an edge the collector has to be told of,
+    /// since `self` may be old and the root young (#2783).
+    #[inline(always)]
     pub(crate) fn replace_with_inner(&mut self, inner: RStringInner) {
         assert_eq!(ObjTy::STRING, self.rvalue().ty());
+        let root = inner.shared_root();
         // SAFETY: The assert ensures this RValue contains a string.
         unsafe { *self.rvalue_mut().as_rstring_mut() = inner };
+        if let Some(root) = root {
+            self.write_barrier(root);
+        }
     }
 
     pub(crate) fn replace_str(&mut self, replace: &str) {

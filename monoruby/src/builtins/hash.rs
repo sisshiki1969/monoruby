@@ -163,6 +163,14 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin_func(HASH_CLASS, "clear", clear, 0);
     globals.define_builtin(HASH_CLASS, builtin_sig("replace", REPLACE_SIG));
+    // A method of its own, as in CRuby (`rb_hash_replace`), and private
+    // as every `initialize_copy` is: what fills the copy `dup` / `clone`
+    // hand to a subclass's hooks (`kernel::blank_before_copy_hooks`).
+    let init_copy_fid = globals.define_builtin(
+        HASH_CLASS,
+        builtin_sig("initialize_copy", REPLACE_SIG).private(),
+    );
+    globals.store.add_replacing_initialize_copy(init_copy_fid);
     globals.define_builtin_func(HASH_CLASS, "compare_by_identity", compare_by_identity, 0);
     globals.define_builtin_func(HASH_CLASS, "rehash", rehash, 0);
     globals.define_builtin(HASH_CLASS, builtin_sig("delete", DELETE_SIG));
@@ -221,10 +229,8 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin_func(HASH_CLASS, "keep_if", keep_if, 0);
     globals.define_builtin_func(HASH_CLASS, "values", values, 0);
-    globals.define_builtin(
-        HASH_CLASS,
-        builtin_sig("clone", CLONE_SIG).aliases(&["dup"]),
-    );
+    globals.define_builtin_func(HASH_CLASS, "dup", dup, 0);
+    globals.define_builtin(HASH_CLASS, builtin_sig("clone", CLONE_SIG));
     globals.define_builtin(
         HASH_CLASS,
         builtin("compare_by_identity?", compare_by_identity_, 0)
@@ -2450,30 +2456,85 @@ fn values(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
 }
 
 ///
-/// ### Hash#clone
+/// ### Hash#dup
 ///
-/// - clone -> Hash
 /// - dup -> Hash
 ///
-/// [https://docs.ruby-lang.org/ja/latest/method/Hash/i/clone.html]
+/// `Kernel#dup` with a fast path for the plain Hash, which is most of
+/// them: one with no instance variables whose class has the default copy
+/// hooks. Any other is `kernel::dup_generic`'s.
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/Object/i/clone.html]
+#[monoruby_builtin]
+fn dup(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let self_val = lfp.self_val();
+    match plain_copy_class(globals, self_val, self_val.rvalue().class()) {
+        Some(class_id) => Ok(plain_copy(globals, self_val, class_id)),
+        None => kernel::dup_generic(vm, globals, self_val),
+    }
+}
+
+///
+/// ### Hash#clone
+///
+/// - clone(freeze: nil) -> Hash
+///
+/// `Kernel#clone` with the same fast path as [`dup`]: no `freeze:`, a
+/// plain Hash, and a class that is the real one (a singleton class is
+/// copied for the clone, and the class standing in for one after an
+/// `extend` is kept). Any other is `kernel::clone_generic`'s.
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/Object/i/clone.html]
 #[monoruby_builtin]
 fn clone(
-    _vm: &mut Executor,
+    vm: &mut Executor,
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    _arg0: Option<Value>,
+    #[kw(freeze)] freeze: Option<Value>,
 ) -> Result<Value> {
-    // Use the real class (skipping singleton/iclass) so that singleton
-    // methods on the receiver do NOT show up on the clone.
-    let class_id = lfp.self_val().real_class(&globals.store).id();
-    let inner = lfp.self_val().as_hashmap_inner().clone_inner();
-    let mut v = Value::hash_from_inner(inner);
-    if class_id != HASH_CLASS {
-        v.change_class_fresh(class_id);
+    let self_val = lfp.self_val();
+    let class_id = self_val.rvalue().class();
+    // A singleton class, or the class an `extend` gave the receiver,
+    // goes with a clone: Kernel's business.
+    if freeze.is_none() && plain_copy_class(globals, self_val, class_id) == Some(class_id) {
+        let mut copy = plain_copy(globals, self_val, class_id);
+        if self_val.is_frozen() {
+            copy.set_frozen();
+        }
+        return Ok(copy);
     }
-    globals.finalizers.copy(lfp.self_val(), v);
-    Ok(v)
+    kernel::clone_generic(vm, globals, self_val, freeze)
+}
+
+/// The real class of the Hash *val* when a copy of it is its pairs and
+/// nothing else: it has no instance variables, and `initialize_copy`,
+/// `initialize_dup` and `initialize_clone` of its class are the default
+/// ones, which do nothing to a copy of the same class.
+fn plain_copy_class(globals: &Globals, val: Value, class_id: ClassId) -> Option<ClassId> {
+    if val.rvalue().has_var_table() {
+        return None;
+    }
+    let class_id = match class_id {
+        HASH_CLASS => HASH_CLASS,
+        _ => val.real_class(&globals.store).id(),
+    };
+    globals
+        .store
+        .uses_default_copy_hooks(class_id, Globals::class_version())
+        .then_some(class_id)
+}
+
+/// An unfrozen Hash of *class_id* with the pairs, the default, the
+/// `compare_by_identity` state and the finalizers of *val*.
+fn plain_copy(globals: &mut Globals, val: Value, class_id: ClassId) -> Value {
+    let inner = val.as_hashmap_inner().clone_inner();
+    let mut copy = Value::hash_from_inner(inner);
+    if class_id != HASH_CLASS {
+        copy.change_class_fresh(class_id);
+    }
+    globals.finalizers.copy(val, copy);
+    copy
 }
 
 ///

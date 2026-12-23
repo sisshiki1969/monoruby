@@ -369,10 +369,18 @@ This is what `Enumerable`'s gathering blocks are written for
 (`builtins/enumerable.rb`):
 
 ```ruby
-def __gather_each                 # select, find, group_by, min_by, ...
+def __gather_each                 # inject, each_slice, sum, include?, ...
   self.each do |*__ys|
     __ys = __ys.__values_pack     # nil / the value / the Array
     yield __ys
+  end
+end
+
+def select                        # reject, find, group_by, min_by, ...
+  each do |*x|
+    n = x.__values_size           # a constant
+    x = x.__values_pack           # the element these methods keep
+    res << x if (n == 1 ? yield(x) : n == 0 ? yield : ...)
   end
 end
 
@@ -387,6 +395,12 @@ def any?(...)                     # map, all?, none?, one?, count, ...
   false
 end
 ```
+
+The second kind is CRuby's `enum_yield`: the packed element is what the
+method keeps, and the block it was given is called with no argument for a
+yield of no value, so the count is read too (a lambda given as the block
+binds several values the way a block does, `rb_yield_force_blockarg`,
+through `Kernel#__block_lambda?` / `#__lambda_args`).
 
 The rest is read and its slot written again in the block's first basic
 block, so the object is consumed before anything could make it cross a
@@ -649,15 +663,18 @@ call site gets that site's chain-deopt conversion, which builds its
 objects, and one inside a frameless helper is left through the
 instruction's error exit and run again by the interpreter.
 
-A `yield` has neither: the block is entered through an invoker, a return
-address with no conversion behind it, and `yield x` to `&:name` is
-`x.name` called from this frame — `binding` or `eval`, if that is what
-`name` is an alias of. So a `yield` that is not inlined into the unit
-builds every object of the frame first (`yield_captures`, a rule of
-`settle_virtuals` rather than of the liveness tables: what the block is
-depends on the call site the method is compiled for, and the tables are
-per iseq). An inlined one runs a block literal in a frame of its own.
-Before blocks were handed their rest (§6) no object could be live at a
-`yield` that reads none of its slots: the gate of §6 kept `yield` out of
-a body that is handed objects, and a literal's elements are in the
-temporaries the `yield` pushes its arguments over.
+A `yield` is of the second kind when the block is `&:name`: `yield x` is
+then `x.name` called from this frame, with no block frame between —
+`binding` or `eval`, if that is what `name` is an alias of — and it is
+called from a runtime helper (`runtime::yield_symbol_proc` /
+`yield_symbol_proc1`) through an invoker, a return address with no
+conversion behind it. The two helper calls are bracketed like the other
+helpers that may run Ruby (`Executor::jit_helper_cfp`), so the capture
+fails with `JitReenter`, the `yield`'s error exit writes the frame back
+and builds its objects, and the interpreter runs the `yield` again
+(issue #2762). Any other block is called through its funcdata, at a
+registered call site: a block literal runs in a frame of its own whose
+home is another frame, and the Proc of a Method object of `eval`, which
+does evaluate in the yielding frame, converts it as any native method
+calling back does. So a `yield` builds nothing in front of itself,
+inlined into the unit or not.

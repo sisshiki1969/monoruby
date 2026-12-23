@@ -39,7 +39,9 @@ pub(super) fn init_kernel(globals: &mut Globals, kernel_class: ClassId) {
     globals.define_builtin_func(kernel_class, "freeze", freeze, 0);
     globals.define_builtin(
         kernel_class,
-        builtin("frozen?", frozen, 0).inline(inline_gen2!(object_frozen)),
+        builtin("frozen?", frozen, 0)
+            .inline(inline_gen2!(object_frozen))
+            .any_receiver(),
     );
 }
 
@@ -55,7 +57,9 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         BASIC_OBJECT_CLASS,
-        builtin("__id__", object_id, 0).inline(inline_gen2!(object_object_id)),
+        builtin("__id__", object_id, 0)
+            .inline(inline_gen2!(object_object_id))
+            .any_receiver(),
     );
     // `equal?` is an alias of `==` on BasicObject (they share one method
     // entry/FuncId), so `BasicObject.instance_method(:equal?) ==
@@ -65,11 +69,14 @@ pub(super) fn init(globals: &mut Globals) {
         BASIC_OBJECT_CLASS,
         builtin_sig("==", EQ_SIG)
             .aliases(&["equal?"])
-            .inline(inline_gen2!(super::symbol::symbol_eq)),
+            .inline(inline_gen2!(super::symbol::symbol_eq))
+            .any_receiver(),
     );
     globals.define_builtin(
         BASIC_OBJECT_CLASS,
-        builtin("!", not_, 0).inline(inline_gen2!(object_not)),
+        builtin("!", not_, 0)
+            .inline(inline_gen2!(object_not))
+            .any_receiver(),
     );
     let neq_fid = globals.define_builtin(
         BASIC_OBJECT_CLASS,

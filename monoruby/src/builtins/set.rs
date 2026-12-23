@@ -45,11 +45,14 @@ pub(super) fn init(globals: &mut Globals) {
         builtin("inspect", set_inspect, 0).aliases(&["to_s"]),
     );
     // No `dup` / `clone` of its own, as in CRuby: `Kernel#dup` copies the
-    // table (and its comparison mode) and then runs this.
-    globals.define_builtin(
+    // table (and its comparison mode), and runs this on an emptied copy
+    // only for a subclass with hooks of its own.
+    let init_copy_fid = globals.define_builtin(
         SET_CLASS,
         builtin_sig("initialize_copy", INITIALIZE_COPY_SIG).private(),
     );
+    // It installs a copy of the other Set's table: the shallow copy.
+    globals.store.add_replacing_initialize_copy(init_copy_fid);
     globals.define_builtin(SET_CLASS, builtin_sig("merge", MERGE_SIG));
     globals.define_builtin(SET_CLASS, builtin_sig("subtract", SUBTRACT_SIG));
     globals.define_builtin(SET_CLASS, builtin_sig("replace", REPLACE_SIG));

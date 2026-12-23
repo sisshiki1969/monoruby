@@ -1356,6 +1356,36 @@ fn count_delete_squeeze_ascii_only_in_a_walked_encoding() {
 }
 
 #[test]
+fn byte_paths_on_an_empty_string_of_a_wide_encoding() {
+    // #2802: an empty string is ASCII-only in every encoding, so the
+    // byte paths take it also where the encoding is not
+    // ASCII-compatible. `squeeze` without a set (and with two) and the
+    // default pad of `ljust` / `rjust` / `center` aborted there on a
+    // debug assertion.
+    run_test(
+        r##"
+        %w[UTF-16LE UTF-16BE UTF-32LE UTF-32BE UTF-16 UTF-32 ISO-2022-JP UTF-7].map do |e|
+          [
+            ->(s) { s.squeeze }, ->(s) { s.squeeze! }, ->(s) { s.squeeze("a") },
+            ->(s) { s.squeeze("a", "a-c") }, ->(s) { s.ljust(3) }, ->(s) { s.rjust(3) },
+            ->(s) { s.center(3) }, ->(s) { s.ljust(0) }, ->(s) { s.ljust(3, "a") },
+            ->(s) { s.delete("a") }, ->(s) { s.tr("a", "b") }, ->(s) { s.tr_s("a", "b") },
+            ->(s) { s.upcase }, ->(s) { s.swapcase }, ->(s) { s.capitalize },
+          ].map do |f|
+            # Case mapping refuses the dummy encodings.
+            r = begin
+              f.("".dup.force_encoding(e))
+            rescue Encoding::CompatibilityError => ex
+              :refused
+            end
+            r.is_a?(String) ? [r.bytes, r.encoding.to_s] : r
+          end
+        end
+        "##,
+    );
+}
+
+#[test]
 fn delete() {
     run_tests(&[
         r##""abcdefg".delete("b")"##,

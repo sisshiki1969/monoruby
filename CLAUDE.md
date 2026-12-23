@@ -26,7 +26,9 @@ monoruby/                   # Workspace root
 │   │   │   ├── prism_backend.rs # Drives the `ruby-prism` crate
 │   │   │   ├── prism_backend/   # pragmas (magic comments), diagnostics (parse-time
 │   │   │   │                    #   warnings), lower (`Lowerer`) + lower/{node,literal,
-│   │   │   │                    #   control,variable,call,pattern,def}
+│   │   │   │                    #   control,variable,call,pattern,def}; node_arms = the
+│   │   │   │                    #   arms of `lower_node` kept out of line (its frame is
+│   │   │   │                    #   on the stack once per nesting level of the source)
 │   │   │   ├── trace_lines.rs   # Where TracePoint's `:line` and `Coverage`'s lines go
 │   │   │   │                    #   (prism's newline flag), parsed again only then
 │   │   │   └── branch_sites.rs  # `Coverage`'s branches: the conditionals in the order

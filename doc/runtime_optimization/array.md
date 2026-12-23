@@ -183,7 +183,7 @@ frozen 検査（`FrozenError`）の後 `Array::set_index` を呼び、メソッ�
 | メソッド | 生成器 | 出るもの |
 |---|---|---|
 | `size` / `length` | `array_size` | 型付き LIR `ArrayLenFixnum`（アーキ固有クロージャ無し） |
-| `clone` / `dup` | `array_clone` / `array_dup_inline` | `array_clone_extern` / `array_dup_extern` への直接 call |
+| `clone` / `dup` | `array_clone` / `array_dup_inline` | `array_clone_extern` / `array_dup_extern` への直接 call。どちらも、レシーバのクラスのコピーフック（`initialize_copy` / `initialize_dup` / `initialize_clone`）が既定のもの（`Store::uses_default_copy_hooks`。`Array#initialize_copy` 自身は既定に数える）のときだけ発火し、その解決結果をコンパイル単位の依存として記録する（`JitContext::assume_default_copy_hooks`）。`clone` はさらに `freeze:` 付きの呼び出しと特異クラスを持つレシーバでは発火しない。発火しない場合はネイティブ側が `Kernel#clone` / `#dup`（`kernel::clone_generic` / `dup_generic`）に渡し、フックが呼ばれる |
 | `<<` | `array_shl` | `guard_frozen` + `emit_array_shl` |
 | `[]` / `slice` | `array_index` | `AsmInst::ArrayIndex` |
 | `[]=` | `array_index_assign` / `array_slice_assign` | `AsmInst::ArrayIndexAssign` / `emit_array_slice_assign` |
