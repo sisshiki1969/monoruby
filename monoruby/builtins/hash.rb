@@ -151,7 +151,7 @@ class Hash
             pair = yield __key_at(i), __value_at(i)
             unless pair.is_a?(Array)
               ary = __check_ary(pair)
-              raise TypeError, "wrong element type #{pair.class} (expected array)" if ary.nil?
+              raise TypeError, "wrong element type #{__builtin_class_name(pair)} (expected array)" if ary.nil?
               pair = ary
             end
             raise ArgumentError, "element has wrong array length (expected 2, was #{pair.size})" unless pair.size == 2
@@ -556,28 +556,63 @@ class Hash
   end
   __define_twin :collect, :map
 
+  # `Enumerable#find`, `#flat_map` and `#min_by` over Hash's own `each`
+  # (`__pair_block`; with another `each` they are Enumerable's). The block
+  # is owed the `[key, value]` that `each` yields. One that takes the pair
+  # apart itself (`{ |k, v| }`) is given key and value instead, which
+  # binds the same and builds no pair per entry.
+  #
+  # CRuby's `find` (with `map`) is where `Hash#each` hands key and value
+  # over as two values (`RB_BLOCK_NO_USE_PACKED_ARGS`), which `enum_yield`
+  # packs and gives to the block through `rb_yield_force_blockarg`. So a
+  # lambda has the pair bound to its parameters the way a block's are:
+  # `->(k, v) { }` takes key and value here, and refuses the pair
+  # everywhere else.
+  def find(ifnone = (no_ifnone = true; nil))
+    kind = block_given? ? __pair_block : 0
+    if kind == 1
+      each { |k, v| return [k, v] if yield(k, v) }
+    elsif kind == 2
+      each { |pair| return pair if yield(*__lambda_args(pair)) }
+    elsif kind == 3
+      each { |pair| return pair if yield(pair) }
+    else
+      return no_ifnone ? super() : super
+    end
+    ifnone.nil? ? nil : ifnone.call
+  end
+  __define_twin :detect, :find
+
   def flat_map
-    return to_enum(__frame_this_func) unless block_given?
+    kind = block_given? ? __pair_block : 0
+    return super if kind == 0
     res = []
-    # The pair goes whole to a block that does not split it (a Symbol proc,
-    # `{ |pair| }`), as in `map` above; rubygems' `flat_map(&:last)` needs it.
-    split = __block_splits_pair?
-    each { |k, v|
-      r = split ? yield(k, v) : yield([k, v])
-      if r.is_a?(Array)
-        res.concat(r)
-      else
-        res << r
-      end
-    }
+    if kind == 1
+      each { |k, v|
+        r = yield(k, v)
+        if r.is_a?(Array)
+          res.concat(r)
+        else
+          res << r
+        end
+      }
+    else
+      each { |pair|
+        r = yield(pair)
+        if r.is_a?(Array)
+          res.concat(r)
+        else
+          res << r
+        end
+      }
+    end
     res
   end
 
   def min_by(*n)
     # With a count this is Enumerable's (`min_by(2) { }`); the loop below
     # is the single-entry form only.
-    return super unless n.empty?
-    return __sized_enum(:min_by, :size) unless block_given?
+    return super unless n.empty? && block_given? && __pair_block == 1
     min_entry = nil
     min_val = nil
     each do |k, v|

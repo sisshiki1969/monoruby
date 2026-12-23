@@ -80,6 +80,9 @@ pub(super) struct WellKnown {
     /// recorded once the bootstrap sources have loaded; see
     /// [`Store::array_each_is_basic`].
     array_each_fid: Option<FuncId>,
+    /// `Hash#each`'s `FuncId` (builtins/hash.rb), as `array_each_fid`:
+    /// [`Store::hash_each_is_basic`].
+    hash_each_fid: Option<FuncId>,
     /// `FuncId` of the native twin of `Class#new` a call site resolves to
     /// instead when its scope may refine `initialize` — see
     /// [`Store::site_target`].
@@ -185,6 +188,7 @@ impl WellKnown {
             hash_hash_fid: None,
             class_new_fid: None,
             array_each_fid: None,
+            hash_each_fid: None,
             class_new_refined_fid: None,
             struct_initialize_fid: None,
             errno_classes: 0..0,
@@ -253,11 +257,35 @@ impl Store {
             .and_then(|e| e.func_id());
     }
 
-    /// Record `Array#each`'s `FuncId`, once array.rb has run.
+    /// Record `Array#each`'s and `Hash#each`'s `FuncId`s, once array.rb
+    /// and hash.rb have run.
     pub(crate) fn record_array_each_fid(&mut self) {
         self.well_known.array_each_fid = self
             .search_method_by_class_id(ARRAY_CLASS, IdentId::EACH)
             .and_then(|e| e.func_id());
+        self.well_known.hash_each_fid = self
+            .search_method_by_class_id(HASH_CLASS, IdentId::EACH)
+            .and_then(|e| e.func_id());
+    }
+
+    /// Whether `each` on a Hash of class `class_id` (a subclass or a
+    /// singleton class included) is still the builtin `Hash#each`, which
+    /// yields one `[key, value]` per entry: what a method Hash has of its
+    /// own in place of Enumerable's must know before it walks the entries
+    /// in another shape. One probe of the method cache; false without the
+    /// bootstrap.
+    pub(crate) fn hash_each_is_basic(&self, class_id: ClassId) -> bool {
+        let basic = self.well_known.hash_each_fid;
+        basic.is_some()
+            && self
+                .lookup_method(
+                    class_id,
+                    IdentId::EACH,
+                    RefinementSetId::EMPTY,
+                    Globals::class_version(),
+                )
+                .and_then(|e| e.func_id())
+                == basic
     }
 
     /// Whether `each` on an Array of class `class_id` (a subclass or a

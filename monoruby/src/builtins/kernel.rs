@@ -7143,12 +7143,40 @@ fn kernel_rb_equal(
 /// called.
 fn calling_lambda_block(vm: &Executor, globals: &Globals) -> Option<FuncId> {
     let bh = vm.cfp().prev()?.lfp().yield_home().block()?;
+    lambda_block_func(globals, bh)
+}
+
+/// [`calling_lambda_block`] for the block handler *bh*.
+pub(super) fn lambda_block_func(globals: &Globals, bh: BlockHandler) -> Option<FuncId> {
     let func_id = match bh.try_proxy() {
         Some((func_id, _)) => func_id,
         None => bh.try_proc()?.func_id(),
     };
     let info = &globals.store[func_id];
     (info.is_iseq().is_some() && !info.is_block_style()).then_some(func_id)
+}
+
+/// The arguments that bind the parameters of the lambda *func_id* the way
+/// a block of the same parameters binds the lone value *arg0*
+/// (`rb_yield_force_blockarg`): its elements when it is an Array a block
+/// would take one by one (`FuncInfo::spreads_lone_array`) and *arg0*
+/// itself otherwise, with nil for the required parameters left over and
+/// without the values past the last parameter, which a lambda would
+/// refuse. Keywords are left to the call, as a block's are.
+pub(super) fn blockarg_args(globals: &Globals, func_id: FuncId, arg0: Value) -> Vec<Value> {
+    let info = &globals.store[func_id];
+    let mut args = match arg0.try_array_ty() {
+        Some(ary) if info.spreads_lone_array() => ary.to_vec(),
+        _ => vec![arg0],
+    };
+    let min = info.min_positional_args();
+    let max = info.max_positional_args();
+    if args.len() < min {
+        args.resize(min, Value::nil());
+    } else if args.len() > max && !info.is_explicit_rest() {
+        args.truncate(max);
+    }
+    args
 }
 
 /// `Kernel#__block_lambda?`: whether the block of the calling method is
@@ -7174,13 +7202,7 @@ fn kernel_block_lambda(
 /// `Kernel#__lambda_args(ary)`: the arguments that bind the parameters of
 /// the calling method's lambda block ([`calling_lambda_block`]) the way a
 /// block of the same parameters binds the lone Array *ary*, as an Array to
-/// spread into the `yield`.
-///
-/// That is *ary*'s elements when a block would take them one by one
-/// (`FuncInfo::spreads_lone_array`) and *ary* itself otherwise, with nil
-/// for the required parameters left over and without the values past the
-/// last parameter, which a lambda would refuse. Keywords are left to the
-/// call, as a block's are.
+/// spread into the `yield` ([`blockarg_args`]).
 #[monoruby_builtin]
 fn kernel_lambda_args(
     vm: &mut Executor,
@@ -7192,19 +7214,7 @@ fn kernel_lambda_args(
     let Some(func_id) = calling_lambda_block(vm, globals) else {
         return Ok(Value::array1(arg0));
     };
-    let info = &globals.store[func_id];
-    let mut args = match arg0.try_array_ty() {
-        Some(ary) if info.spreads_lone_array() => ary.to_vec(),
-        _ => vec![arg0],
-    };
-    let min = info.min_positional_args();
-    let max = info.max_positional_args();
-    if args.len() < min {
-        args.resize(min, Value::nil());
-    } else if args.len() > max && !info.is_explicit_rest() {
-        args.truncate(max);
-    }
-    Ok(Value::array_from_vec(args))
+    Ok(Value::array_from_vec(blockarg_args(globals, func_id, arg0)))
 }
 
 /// `Kernel#__each_is_array_each`: whether `self` is an Array whose

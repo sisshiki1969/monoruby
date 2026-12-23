@@ -263,6 +263,7 @@ mod outer_float_write_through;
 mod outgoing_block_reach;
 mod pack_bytes;
 mod pack_single_directive;
+mod pair_lambda_block;
 mod pic_shared_target;
 mod predefined_gvar;
 mod prism_bridge;
