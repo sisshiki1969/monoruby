@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-e89d4200.js";
+            window.path_to_searchindex_js = "searchindex-ac95b15c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -6794,8 +6794,10 @@ ConditionVariable は park permit とロックで書いてある(§5)。</li>
 スレッド root の扱い(§2)と GC(§3.1)で関わる:</p>
 <ul>
 <li><code>FiberInner { handle: Box&lt;Executor&gt;, proc: Proc, stack: Option&lt;FiberStack&gt; }</code></li>
-<li>各 Fiber は <strong>256 KiB の専用マシンスタック</strong>(最下位ページは <code>mprotect(PROT_NONE)</code> の
-ガードページ)と、自分専用の <code>Executor</code>(VM コンテキスト: cfp、エラー情報、<code>$~</code>/<code>$_</code> など)を持つ。</li>
+<li>各 Fiber は <strong>1 MiB の専用マシンスタック</strong>(最下位ページは <code>mprotect(PROT_NONE)</code> の
+ガードページ。上から 256 KiB が Ruby のフレーム用 <code>FIBER_STACK_BUDGET</code>、残り約 768 KiB が
+その下で動く Rust のフレーム用。触れたページしか常駐しないので、浅い Fiber が持つのは
+大きさによらず 4 KB)と、自分専用の <code>Executor</code>(VM コンテキスト: cfp、エラー情報、<code>$~</code>/<code>$_</code> など)を持つ。</li>
 <li>スタックはグローバルアロケータのバッファではなく、1 本ずつの匿名 <code>mmap</code>
 (<code>value/rvalue/fiber/stack.rs</code>)。初回の起動時に確保し、<strong>本体が終了したら切り替え元で
 すぐ返す</strong>(<code>Fiber::switched_back</code>。CRuby の <code>fiber_stack_release</code> と同じ)。中断したまま
@@ -7618,7 +7620,7 @@ rsp_save == -1    → Terminated
 </thead>
 <tbody>
 <tr><td><code>[*] → Created</code></td><td><code>Fiber.new</code>(<code>FiberInner::new</code>、スタック未確保)</td><td><code>value/rvalue/fiber.rs</code></td></tr>
-<tr><td><code>Created → Suspended</code>(実行開始)</td><td>初回 <code>#resume</code> / <code>Enumerator#next</code> / Generator 起動。<code>initialize()</code> が 256 KiB スタックを確保し(プールにあれば再利用)<code>rsp_save</code> にスタックトップを書く → <code>fiber_invoker</code></td><td><code>Fiber::invoke_fiber</code> / <code>invoke_fiber_with_self</code></td></tr>
+<tr><td><code>Created → Suspended</code>(実行開始)</td><td>初回 <code>#resume</code> / <code>Enumerator#next</code> / Generator 起動。<code>initialize()</code> が 1 MiB スタックを確保し(プールにあれば再利用)<code>rsp_save</code> にスタックトップを書く → <code>fiber_invoker</code></td><td><code>Fiber::invoke_fiber</code> / <code>invoke_fiber_with_self</code></td></tr>
 <tr><td><code>Suspended ⇄ Suspended</code></td><td><code>Fiber.yield</code>(<code>yield_fiber</code>: 自分の <code>rsp_save</code> に現コンテキストを保存し <code>parent_fiber</code> へ switch)と <code>#resume</code>(<code>resume_fiber</code>: 逆方向)</td><td><code>executor.rs</code> / <code>codegen/arch/*/invoker.rs</code></td></tr>
 <tr><td><code>Suspended → Terminated</code></td><td>本体の return または例外。<code>fiber_invoker</code> のエピローグが <code>rsp_save = -1</code> を書いて parent へ復帰。復帰した側(<code>switched_back</code>)がスタックをプールへ返す</td><td><code>codegen/arch/*/invoker.rs</code></td></tr>
 <tr><td><code>Terminated → (エラー)</code></td><td><code>#resume</code> は <code>FiberError</code>(“attempt to resume a terminated fiber”)、Enumerator / Generator 経路は <code>StopIteration</code></td><td><code>Fiber::resume</code> / <code>enum_yield_values</code> / <code>generator_yield_values</code></td></tr>

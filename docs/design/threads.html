@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-e89d4200.js";
+            window.path_to_searchindex_js = "../searchindex-ac95b15c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -240,8 +240,10 @@ ConditionVariable は park permit とロックで書いてある(§5)。</li>
 スレッド root の扱い(§2)と GC(§3.1)で関わる:</p>
 <ul>
 <li><code>FiberInner { handle: Box&lt;Executor&gt;, proc: Proc, stack: Option&lt;FiberStack&gt; }</code></li>
-<li>各 Fiber は <strong>256 KiB の専用マシンスタック</strong>(最下位ページは <code>mprotect(PROT_NONE)</code> の
-ガードページ)と、自分専用の <code>Executor</code>(VM コンテキスト: cfp、エラー情報、<code>$~</code>/<code>$_</code> など)を持つ。</li>
+<li>各 Fiber は <strong>1 MiB の専用マシンスタック</strong>(最下位ページは <code>mprotect(PROT_NONE)</code> の
+ガードページ。上から 256 KiB が Ruby のフレーム用 <code>FIBER_STACK_BUDGET</code>、残り約 768 KiB が
+その下で動く Rust のフレーム用。触れたページしか常駐しないので、浅い Fiber が持つのは
+大きさによらず 4 KB)と、自分専用の <code>Executor</code>(VM コンテキスト: cfp、エラー情報、<code>$~</code>/<code>$_</code> など)を持つ。</li>
 <li>スタックはグローバルアロケータのバッファではなく、1 本ずつの匿名 <code>mmap</code>
 (<code>value/rvalue/fiber/stack.rs</code>)。初回の起動時に確保し、<strong>本体が終了したら切り替え元で
 すぐ返す</strong>(<code>Fiber::switched_back</code>。CRuby の <code>fiber_stack_release</code> と同じ)。中断したまま
