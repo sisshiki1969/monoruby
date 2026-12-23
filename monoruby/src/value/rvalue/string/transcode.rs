@@ -4386,6 +4386,63 @@ pub(crate) fn dummy_wide_source(
     }
 }
 
+/// A dummy `UTF-16` / `UTF-32` source that does not start with a BOM,
+/// as CRuby's decoder walks it under `invalid: :replace`: it stays in
+/// its first state, where the only thing it accepts is a BOM, so each
+/// code unit in front of one (and a cut one at the end) is an
+/// ill-formed sequence of its own, and the BOM it meets at a code-unit
+/// boundary names the byte order of the rest.
+///
+/// The answer is that source in the concrete encoding (big-endian
+/// when no BOM ever comes): one lone low surrogate, which that
+/// encoding's decoder replaces as one sequence, per refused unit, and
+/// then what follows the BOM.
+pub(crate) fn dummy_wide_without_bom(
+    enc: crate::value::Encoding,
+    bytes: &[u8],
+) -> (crate::value::Encoding, Vec<u8>) {
+    use crate::value::Encoding as E;
+    let width = match dummy_wide_target(enc) {
+        Some(E::Utf16Be) => 2,
+        _ => 4,
+    };
+    let mut refused = 0;
+    let mut at = 0;
+    let (wide, rest) = loop {
+        if let Some(found) = dummy_wide_source(enc, &bytes[at..]) {
+            break found;
+        }
+        if at >= bytes.len() {
+            break (dummy_wide_target(enc).unwrap_or(E::Utf16Be), &bytes[at..]);
+        }
+        refused += 1;
+        at = (at + width).min(bytes.len());
+    };
+    let marker: &[u8] = match wide {
+        E::Utf16Be => &[0xDC, 0x00],
+        E::Utf16Le => &[0x00, 0xDC],
+        E::Utf32Le => &[0x00, 0xDC, 0x00, 0x00],
+        _ => &[0x00, 0x00, 0xDC, 0x00],
+    };
+    let mut out = Vec::with_capacity(refused * marker.len() + rest.len());
+    for _ in 0..refused {
+        out.extend_from_slice(marker);
+    }
+    out.extend_from_slice(rest);
+    (wide, out)
+}
+
+/// Whether `err` is the `Encoding::<class>` a conversion raises.
+pub(crate) fn is_econv_error(store: &Store, err: &MonorubyErr, class: &str) -> bool {
+    let crate::MonorubyErrKind::Other(cid) = err.kind() else {
+        return false;
+    };
+    store
+        .get_constant_noautoload(OBJECT_CLASS, IdentId::ENCODING)
+        .and_then(|enc| store.get_constant_noautoload(enc.as_class_id(), IdentId::get_id(class)))
+        .is_some_and(|c| c.as_class_id() == *cid)
+}
+
 /// An error converting from what a dummy `UTF-16` / `UTF-32` source's
 /// BOM selected (*wide*), told as CRuby tells it: about the dummy
 /// encoding itself (`incomplete "\x00" on UTF-16`, `#source_encoding_name`
@@ -4412,6 +4469,23 @@ pub(crate) fn error_on_dummy_wide(
     {
         let mut fields: Vec<Value> = fields.iter().copied().collect();
         fields[0] = Value::string_from_str(to);
+        // The dummy UTF-32's decoder takes four bytes before it looks
+        // at any of them, so a cut code unit at the end is incomplete
+        // input whatever its bytes are; UTF-32BE's and UTF-32LE's own
+        // refuse `FF` or `00 00 D8` on sight, as a sequence that is
+        // already wrong.
+        if matches!(
+            wide,
+            crate::value::Encoding::Utf32Be | crate::value::Encoding::Utf32Le
+        ) && let [_, _, bad, again, incomplete] = fields.as_mut_slice()
+            && again.is_nil()
+            && *incomplete == Value::bool(false)
+            && bad.is_rstring_inner().is_some_and(|b| b.len() < 4)
+            && err.message.starts_with('"')
+        {
+            *incomplete = Value::bool(true);
+            err.message.insert_str(0, "incomplete ");
+        }
         *detail = Value::array_from_vec(fields);
     }
     err
@@ -4432,6 +4506,30 @@ pub(crate) fn dummy_wide_target(enc: crate::value::Encoding) -> Option<crate::va
 }
 
 impl TranscodeOpts {
+    /// [`Self::replace_str`] as the bytes that go into text of `enc`.
+    ///
+    /// The replacement is carried as UTF-8 text, and the conversions
+    /// that put it between converted runs of bytes (rather than into
+    /// the pivot, as text) have to write it as `enc` spells it: `あ`
+    /// is `82 A0` in Shift_JIS, not its three UTF-8 bytes (#2858). A
+    /// replacement `enc` cannot spell was refused when the converter
+    /// was opened ([`validate_replacement`]); should one get here
+    /// anyway it goes in as it is.
+    pub(crate) fn replace_bytes(&self, enc: crate::value::Encoding, store: &Store) -> Vec<u8> {
+        let text = self.replace_str(enc);
+        if enc.is_utf8_compatible() || (text.is_ascii() && enc.is_ascii_compatible()) {
+            return text.as_bytes().to_vec();
+        }
+        transcode_bytes_with_opts(
+            text.as_bytes(),
+            crate::value::Encoding::UTF8,
+            enc,
+            &TranscodeOpts::DEFAULT,
+            store,
+        )
+        .unwrap_or_else(|_| text.as_bytes().to_vec())
+    }
+
     pub(crate) fn replace_str(&self, dst_enc: crate::value::Encoding) -> &str {
         if let Some(s) = &self.replace {
             return s;
@@ -6286,7 +6384,7 @@ fn stateless_dest_stream(
                         && !matches!(kind, StreamConvertResult::SourceBufferEmpty)
                     {
                         let skip = bad.error_bytes.len().max(1);
-                        (opts.replace_str(dst_enc).as_bytes().to_vec(), skip)
+                        (opts.replace_bytes(dst_enc, store), skip)
                     } else {
                         let through = through_bad_run(at, &kind, &bad, eucjp.len());
                         return (
@@ -7340,10 +7438,10 @@ pub(crate) fn stream_convert(
             let (bytes, n, refusal) = match jis_direct_one(&src_bytes[at..], from_euc) {
                 JisCell::Cell(b, n) => (b, n, None),
                 JisCell::Undefined(n) if opts.undef_replace => {
-                    (opts.replace_str(dst_enc).as_bytes().to_vec(), n, None)
+                    (opts.replace_bytes(dst_enc, store), n, None)
                 }
                 JisCell::Invalid(n) if opts.invalid_replace => {
-                    (opts.replace_str(dst_enc).as_bytes().to_vec(), n, None)
+                    (opts.replace_bytes(dst_enc, store), n, None)
                 }
                 JisCell::Undefined(n) => (vec![], n, Some(false)),
                 JisCell::Invalid(n) => (vec![], n, Some(true)),

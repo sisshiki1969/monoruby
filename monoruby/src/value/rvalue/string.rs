@@ -3470,6 +3470,22 @@ impl RStringInner {
         }
     }
 
+    /// `String#dump`'s text: [`Self::dump`] in its quotes. A
+    /// non-ASCII-compatible encoding cannot be recovered from the
+    /// escaped bytes alone, so CRuby appends the call that restores
+    /// it.
+    pub fn dump_quoted(&self) -> String {
+        if self.encoding().is_ascii_compatible() {
+            format!(r#""{}""#, self.dump())
+        } else {
+            format!(
+                r#""{}".dup.force_encoding("{}")"#,
+                self.dump(),
+                self.encoding().name()
+            )
+        }
+    }
+
     pub fn dump(&self) -> String {
         // `rb_str_dump` spells a character as `\u` only in UTF-8
         // itself; a UTF8-MAC or CESU-8 string gets its bytes.
@@ -6371,7 +6387,139 @@ fn encode_dummy_wide(text: &str, wide: crate::value::Encoding) -> Vec<u8> {
     out
 }
 
+/// `src_bytes` of `src_enc` as `dst_enc` writes them.
+///
+/// The conversion itself is [`transcode_whole`], which looks at its
+/// whole input at every hop; CRuby's converter is a pipeline, in which
+/// everything in front of a malformed sequence has gone through every
+/// transcoder before the sequence is reported. So when the source
+/// turns out malformed, a character in front of the malformed bytes
+/// that the destination has no place for is what is wrong first:
+///
+/// ```text
+/// "\u00e9\xFF".encode("US-ASCII")    # U+00E9 from UTF-8 to US-ASCII
+/// ```
+///
+/// rather than `"\xFF" on UTF-8` (#2860). Only an error path: the
+/// well-formed prefix is converted once more, by itself, and its
+/// error, if it has one, is the one to report.
 pub(crate) fn transcode_bytes_with_opts(
+    src_bytes: &[u8],
+    src_enc: crate::value::Encoding,
+    dst_enc: crate::value::Encoding,
+    opts: &TranscodeOpts,
+    store: &Store,
+) -> Result<Vec<u8>> {
+    // A conversion through several encodings calls itself for each
+    // step, and the steps word their errors for the conversion they
+    // are part of: the question is asked once, of the conversion the
+    // caller asked for.
+    thread_local! {
+        static NESTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    struct Nesting;
+    impl Drop for Nesting {
+        fn drop(&mut self) {
+            NESTED.with(|n| n.set(n.get() - 1));
+        }
+    }
+    let outermost = NESTED.with(|n| {
+        n.set(n.get() + 1);
+        n.get() == 1
+    });
+    let _nesting = Nesting;
+    let err = match transcode_whole(src_bytes, src_enc, dst_enc, opts, store) {
+        Ok(out) => return Ok(out),
+        Err(err) => err,
+    };
+    if !outermost
+        || opts.invalid_replace
+        || !transcode::is_econv_error(store, &err, "InvalidByteSequenceError")
+    {
+        return Err(err);
+    }
+    let mut good = well_formed_prefix(src_enc, src_bytes);
+    if good == 0 || good >= src_bytes.len() {
+        return Err(err);
+    }
+    // UTF8-MAC's reader composes, so the character it read last is
+    // still in its hands, waiting for a mark to follow, when the
+    // malformed bytes turn up: that one has gone nowhere yet.
+    if src_enc == crate::value::Encoding::Utf8(crate::value::UTF8_MAC) {
+        good = src_bytes[..good]
+            .iter()
+            .rposition(|b| b & 0xC0 != 0x80)
+            .unwrap_or(0);
+    }
+    match transcode_whole(&src_bytes[..good], src_enc, dst_enc, opts, store) {
+        Err(first) if transcode::is_econv_error(store, &first, "UndefinedConversionError") => {
+            Err(first)
+        }
+        _ => Err(err),
+    }
+}
+
+/// How many bytes of `bytes` are whole sequences of `enc` before the
+/// first that is not, as far as the encoding's own walk can tell. An
+/// encoding without one answers the whole length, which leaves the
+/// caller nothing to look at.
+fn well_formed_prefix(enc: crate::value::Encoding, bytes: &[u8]) -> usize {
+    use crate::value::Encoding as E;
+    let wide = |be: bool, unit: usize, bytes: &[u8]| {
+        let read = |i: usize| -> u32 {
+            let g = &bytes[i..i + unit];
+            match (unit, be) {
+                (2, true) => u16::from_be_bytes([g[0], g[1]]) as u32,
+                (2, false) => u16::from_le_bytes([g[0], g[1]]) as u32,
+                (_, true) => u32::from_be_bytes([g[0], g[1], g[2], g[3]]),
+                (_, false) => u32::from_le_bytes([g[0], g[1], g[2], g[3]]),
+            }
+        };
+        let mut at = 0;
+        while at + unit <= bytes.len() {
+            let u = read(at);
+            if unit == 4 {
+                if char::from_u32(u).is_none() {
+                    break;
+                }
+                at += 4;
+            } else if (0xD800..=0xDBFF).contains(&u) {
+                if at + 4 > bytes.len() || !(0xDC00..=0xDFFF).contains(&read(at + 2)) {
+                    break;
+                }
+                at += 4;
+            } else if (0xDC00..=0xDFFF).contains(&u) {
+                break;
+            } else {
+                at += 2;
+            }
+        }
+        at
+    };
+    match enc {
+        E::UsAscii => bytes.iter().position(|b| *b >= 0x80).unwrap_or(bytes.len()),
+        E::Utf16Le | E::Utf16Be => wide(enc == E::Utf16Be, 2, bytes),
+        E::Utf32Le | E::Utf32Be => wide(enc == E::Utf32Be, 4, bytes),
+        _ if dummy_wide_target(enc).is_some() => match dummy_wide_source(enc, bytes) {
+            Some((concrete, rest)) => bytes.len() - rest.len() + well_formed_prefix(concrete, rest),
+            None => 0,
+        },
+        _ if enc.is_utf8_compatible() => match std::str::from_utf8(bytes) {
+            Ok(_) => bytes.len(),
+            Err(e) => e.valid_up_to(),
+        },
+        _ => match jis_wrapper(enc) {
+            Some(w) => match (w.read)(bytes, None) {
+                Ok(_) => bytes.len(),
+                Err(stop) => stop.at,
+            },
+            None => inner_good_prefix(enc, bytes),
+        },
+    }
+}
+
+/// One conversion, with its error worded for the whole of it.
+fn transcode_whole(
     src_bytes: &[u8],
     src_enc: crate::value::Encoding,
     dst_enc: crate::value::Encoding,
@@ -6527,6 +6675,35 @@ fn transcode_bytes_one_level(
             let utf8 = to_pivot_for(src_bytes, src_enc, dst_enc, opts, store)?;
             return Ok(crate::value::utf8_to_mac(&utf8).into_bytes());
         }
+        // The sources on the JIS lines settle a malformed run where
+        // they read it: each well-formed run converts on its own and
+        // the replacement goes between them, already in the
+        // destination's bytes. That is only so when the destination's
+        // bytes can be put together run by run. A UTF-16 / UTF-32
+        // destination, or one that writes escape sequences, has an
+        // encoder as its last transcoder, and CRuby inserts the
+        // replacement in front of that one, in the ASCII-compatible
+        // text it is handed (`rb_econv_encoding_to_insert_output`):
+        // UTF-8 for the first kind, the stateless form for the other.
+        // So such a conversion is two: into that text, replacing
+        // there, and then the encoder over the whole (#2858).
+        if opts.invalid_replace
+            && let Some(mid) = insert_text_encoding(dst_enc)
+            && mid != src_enc
+            && broken_jis_line_source(src_enc, src_bytes)
+        {
+            let text = transcode_bytes_with_opts(src_bytes, src_enc, mid, opts, store)
+                .map_err(|e| name_pivot_destination(e, src_enc, dst_enc))?;
+            // The decorators ran with the first step, on that text.
+            let encoder = TranscodeOpts {
+                universal_newline: false,
+                crlf_newline: false,
+                cr_newline: false,
+                lf_newline: false,
+                ..reporting_as(opts, src_enc)
+            };
+            return transcode_bytes_with_opts(&text, mid, dst_enc, &encoder, store);
+        }
         // stateless-ISO-2022-JP-KDDI rides UTF8-KDDI, not EUC-JP: the
         // emoji rows have no EUC-JP form, and the cells the two share
         // are CP51932's (#1530).
@@ -6545,7 +6722,7 @@ fn transcode_bytes_one_level(
                         opts,
                         store,
                     )?;
-                    out.extend_from_slice(opts.replace_str(dst_enc).as_bytes());
+                    out.extend_from_slice(&opts.replace_bytes(dst_enc, store));
                     let run = first_bad_sequence(src_enc, &src_bytes[good..])
                         .map(|(e, _, _)| e.len().max(1))
                         .unwrap_or(1);
@@ -6769,12 +6946,12 @@ fn transcode_bytes_one_level(
             return match unicode_to_carrier_sjis(&utf8, table, store) {
                 Ok(bytes) => Ok(bytes),
                 Err(c) if opts.undef_replace => {
-                    let replace = opts.replace_str(dst_enc);
+                    let replace = opts.replace_bytes(dst_enc, store);
                     let mut out: Vec<u8> = Vec::with_capacity(utf8.len());
                     for c in utf8.chars() {
                         match unicode_to_carrier_sjis(&c.to_string(), table, store) {
                             Ok(piece) => out.extend_from_slice(&piece),
-                            Err(_) => out.extend_from_slice(replace.as_bytes()),
+                            Err(_) => out.extend_from_slice(&replace),
                         }
                     }
                     let _ = c;
@@ -6870,7 +7047,7 @@ fn transcode_bytes_one_level(
                                     &reporting_as(opts, src_enc),
                                     store,
                                 )?);
-                                out.extend_from_slice(opts.replace_str(dst_enc).as_bytes());
+                                out.extend_from_slice(&opts.replace_bytes(dst_enc, store));
                                 state = left;
                                 let step = (stop.at + stop.error.len().max(1)).max(1);
                                 at += step;
@@ -6887,7 +7064,10 @@ fn transcode_bytes_one_level(
                 }
             };
             if dst_enc == w.inner {
-                return Ok(stateless);
+                // Nothing converts past this point, so a newline
+                // decorator has its turn here: the stateless form is
+                // ASCII-compatible text, where it works (#2859).
+                return Ok(apply_newline_bytes(&stateless, opts));
             }
             return transcode_bytes_with_opts(
                 &stateless,
@@ -6899,7 +7079,9 @@ fn transcode_bytes_one_level(
         }
         if let Some(w) = jis_wrapper(dst_enc) {
             let stateless = if src_enc == w.inner {
-                src_bytes.to_vec()
+                // The source is the text the decorators work on, and
+                // no conversion in front of this one ran them (#2859).
+                apply_newline_bytes(src_bytes, opts)
             } else {
                 transcode_bytes_with_opts(src_bytes, src_enc, w.inner, opts, store).map_err(
                     |e| wrapper_dst_error(e, src_bytes, src_enc, dst_enc, w, opts, store),
@@ -6907,28 +7089,33 @@ fn transcode_bytes_one_level(
             };
             if opts.invalid_replace && (w.write)(&stateless, None, true).map(|(o, _)| o).is_err() {
                 // The malformed run is the stateless source's, so it
-                // is settled at that hop: each good run converts whole
-                // and the replacement goes between them.
-                let mut out: Vec<u8> = Vec::new();
+                // is settled at that hop: the replacement goes into
+                // the stateless text, where the converter inserts it
+                // (the last transcoder writes escapes, so what it is
+                // handed is what the replacement joins), and the
+                // whole is written once: a replacement next to a
+                // character of its own set shares that set's escape
+                // sequences (#2858).
+                let replace = opts.replace_bytes(w.inner, store);
+                let mut scrubbed: Vec<u8> = Vec::with_capacity(stateless.len());
                 let mut at = 0;
                 while at < stateless.len() {
                     let good = inner_good_prefix(w.inner, &stateless[at..]);
-                    if good > 0 {
-                        let (piece, _) =
-                            (w.write)(&stateless[at..at + good], None, true).unwrap_or_default();
-                        out.extend_from_slice(&piece);
-                    }
+                    scrubbed.extend_from_slice(&stateless[at..at + good]);
                     at += good;
                     if at >= stateless.len() {
                         break;
                     }
-                    out.extend_from_slice(opts.replace_str(dst_enc).as_bytes());
+                    scrubbed.extend_from_slice(&replace);
                     let run = first_bad_sequence(w.inner, &stateless[at..])
                         .map(|(e, _, _)| e.len().max(1))
                         .unwrap_or(1);
                     at += run;
                 }
-                return Ok(out);
+                return match (w.write)(&scrubbed, None, true).map(|(o, _)| o) {
+                    Ok(out) => Ok(out),
+                    Err(_) => Err(invalid_byte_sequence(store, w.inner, dst_enc, &scrubbed)),
+                };
             }
             return match (w.write)(&stateless, None, true).map(|(o, _)| o) {
                 Ok(out) => Ok(out),
@@ -6957,7 +7144,7 @@ fn transcode_bytes_one_level(
                         opts,
                         store,
                     )?;
-                    out.extend_from_slice(opts.replace_str(dst_enc).as_bytes());
+                    out.extend_from_slice(&opts.replace_bytes(dst_enc, store));
                     let run = first_bad_sequence(stateless, &src_bytes[good..])
                         .map(|(e, _, _)| e.len().max(1))
                         .unwrap_or(1);
@@ -6974,7 +7161,7 @@ fn transcode_bytes_one_level(
                 return Err(invalid_byte_sequence(store, stateless, dst_enc, src_bytes));
             };
             if dst_enc == crate::value::Encoding::EUC_JP {
-                return Ok(eucjp);
+                return Ok(apply_newline_bytes(&eucjp, opts));
             }
             return transcode_bytes_with_opts(
                 &eucjp,
@@ -6985,8 +7172,19 @@ fn transcode_bytes_one_level(
             );
         }
         if let Some(stateless) = stateless_iso2022jp(dst_enc) {
+            // The newline decorators have run by the time the text is
+            // EUC-JP: in the conversion that made it, or right here
+            // when EUC-JP is the source. What is left of this branch
+            // converts EUC-JP it has in hand, so it asks for none.
+            let undecorated = TranscodeOpts {
+                universal_newline: false,
+                crlf_newline: false,
+                cr_newline: false,
+                lf_newline: false,
+                ..opts.clone()
+            };
             let eucjp = if src_enc == crate::value::Encoding::EUC_JP {
-                src_bytes.to_vec()
+                apply_newline_bytes(src_bytes, opts)
             } else {
                 transcode_bytes_with_opts(
                     src_bytes,
@@ -7008,6 +7206,20 @@ fn transcode_bytes_one_level(
                                 stateless,
                             ),
                         ),
+                        // A byte of the source that stands for no
+                        // character: the hop is the source's own, and
+                        // the chain it is one step of goes on past
+                        // EUC-JP (#2860).
+                        None if transcode::is_econv_error(
+                            store,
+                            &e,
+                            "UndefinedConversionError",
+                        ) && e.message().contains(" in conversion from ")
+                            && e.message().ends_with(" to EUC-JP") =>
+                        {
+                            let msg = format!("{} to {}", e.message(), stateless.name());
+                            MonorubyErr::undefined_conversion_error(store, msg)
+                        }
                         None => e,
                     }
                 })?
@@ -7023,17 +7235,28 @@ fn transcode_bytes_one_level(
                         // is `"\x80" on EUC-JP` and not an undefined
                         // conversion (#1618).
                         if opts.invalid_replace {
+                            // The replacement joins EUC-JP text, so it
+                            // is written as EUC-JP writes it: its
+                            // UTF-8 bytes would be one more malformed
+                            // run, scrubbed again and again (#2872).
+                            // What is left after one scrub is
+                            // well-formed, so the conversion of it
+                            // has nothing more to replace.
                             let scrubbed = crate::value::scrub_mbc(
                                 &eucjp,
-                                opts.replace_str(stateless).as_bytes(),
+                                &opts.replace_bytes(crate::value::Encoding::EUC_JP, store),
                                 3,
                                 crate::value::eucjp_precise_len,
                             );
+                            let settled = TranscodeOpts {
+                                invalid_replace: false,
+                                ..undecorated
+                            };
                             return transcode_bytes_with_opts(
                                 &scrubbed,
                                 crate::value::Encoding::EUC_JP,
                                 stateless,
-                                opts,
+                                &settled,
                                 store,
                             );
                         }
@@ -7049,12 +7272,12 @@ fn transcode_bytes_one_level(
                     if opts.undef_replace {
                         let mut out = crate::value::eucjp_to_stateless_iso2022jp(&eucjp[..at])
                             .unwrap_or_default();
-                        out.extend_from_slice(opts.replace_str(stateless).as_bytes());
+                        out.extend_from_slice(&opts.replace_bytes(stateless, store));
                         let rest = transcode_bytes_with_opts(
                             &eucjp[at + cell.len()..],
                             crate::value::Encoding::EUC_JP,
                             stateless,
-                            opts,
+                            &undecorated,
                             store,
                         )?;
                         out.extend_from_slice(&rest);
@@ -7084,11 +7307,33 @@ fn transcode_bytes_one_level(
         if src_bytes.is_empty() {
             return Ok(vec![]);
         }
+        // What the BOM selected is a conversion's source even when
+        // it is the destination too (`UTF-16` behind an LE BOM into
+        // UTF-16LE): the body is read and written, not handed over,
+        // so that pair goes through the pivot instead of the
+        // same-encoding paths above.
+        let convert = |wide: E, body: &[u8]| {
+            let converted = if wide == dst_enc {
+                transcode_bytes_with_opts(body, wide, E::UTF8, opts, store).and_then(|pivot| {
+                    transcode_bytes_with_opts(&pivot, E::UTF8, dst_enc, opts, store)
+                })
+            } else {
+                transcode_bytes_with_opts(body, wide, dst_enc, opts, store)
+            };
+            converted.map_err(|err| transcode::error_on_dummy_wide(err, wide, src_enc))
+        };
         let Some((wide, rest)) = dummy_wide_source(src_enc, src_bytes) else {
+            if opts.invalid_replace {
+                // `invalid: :replace` goes on looking: every code
+                // unit in front of a BOM is an ill-formed sequence of
+                // its own, and what follows the BOM is read by it
+                // (#2858).
+                let (wide, marked) = transcode::dummy_wide_without_bom(src_enc, src_bytes);
+                return convert(wide, &marked);
+            }
             return Err(invalid_byte_sequence(store, src_enc, dst_enc, src_bytes));
         };
-        return transcode_bytes_with_opts(rest, wide, dst_enc, opts, store)
-            .map_err(|err| transcode::error_on_dummy_wide(err, wide, src_enc));
+        return convert(wide, rest);
     }
     // EUC-JP ↔ Shift_JIS needs no pivot: CRuby maps the shared JIS
     // X 0208 plane cell to cell, which reaches the cells its own
@@ -7096,7 +7341,7 @@ fn transcode_bytes_one_level(
     if let Some(from_euc) = jis_direct_from_euc(src_enc, dst_enc)
         && !opts.has_newline()
     {
-        let (out, stop) = jis_direct_all(src_bytes, from_euc, opts, src_enc, dst_enc);
+        let (out, stop) = jis_direct_all(src_bytes, from_euc, opts, src_enc, dst_enc, store);
         return match stop {
             None => Ok(out),
             Some((at, _n, true)) => Err(invalid_byte_sequence(
@@ -7698,6 +7943,7 @@ fn jis_direct_all(
     opts: &TranscodeOpts,
     src_enc: crate::value::Encoding,
     dst_enc: crate::value::Encoding,
+    store: &Store,
 ) -> (Vec<u8>, Option<(usize, usize, bool)>) {
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
@@ -7708,11 +7954,11 @@ fn jis_direct_all(
                 at += n;
             }
             JisCell::Undefined(n) if opts.undef_replace => {
-                out.extend_from_slice(opts.replace_str(dst_enc).as_bytes());
+                out.extend_from_slice(&opts.replace_bytes(dst_enc, store));
                 at += n;
             }
             JisCell::Invalid(n) if opts.invalid_replace => {
-                out.extend_from_slice(opts.replace_str(dst_enc).as_bytes());
+                out.extend_from_slice(&opts.replace_bytes(dst_enc, store));
                 // The bytes read to disprove the sequence are read
                 // again rather than swallowed with it, so the walk
                 // decides how far the malformed run reaches — the
@@ -7808,6 +8054,32 @@ fn undefined_byte_message(
     }
 }
 
+/// The ASCII-compatible text a conversion into `dst` passes through
+/// last, when `dst`'s own transcoder is an encoder out of such text:
+/// UTF-8 for the UTF-16 / UTF-32 forms, the stateless form for the
+/// encodings that write escape sequences. `None` for a destination
+/// that is ASCII-compatible itself.
+fn insert_text_encoding(dst: crate::value::Encoding) -> Option<crate::value::Encoding> {
+    if is_utf16_or_32(dst) || dummy_wide_target(dst).is_some() {
+        return Some(crate::value::Encoding::UTF8);
+    }
+    jis_wrapper(dst).map(|w| w.inner)
+}
+
+/// Whether `bytes` is a source on one of the JIS lines (ISO-2022-JP
+/// and its relatives, and their stateless forms) with a malformed run
+/// in it: the sources `transcode_bytes_with_opts` converts run by run
+/// under `invalid: :replace`.
+fn broken_jis_line_source(enc: crate::value::Encoding, bytes: &[u8]) -> bool {
+    if let Some(w) = jis_wrapper(enc) {
+        return (w.read)(bytes, None).is_err();
+    }
+    if enc == stateless_kddi_enc() {
+        return kddi_read(bytes).2 < bytes.len();
+    }
+    stateless_iso2022jp(enc).is_some() && crate::value::stateless_iso2022jp_to_eucjp(bytes).is_err()
+}
+
 /// [`wrapper_dst_undefined`] for the single-shot transcoder: the
 /// inner conversion's error, re-worded from a streamed run of the
 /// same bytes when it is a character the inner encoding refused.
@@ -7820,10 +8092,38 @@ fn wrapper_dst_error(
     opts: &TranscodeOpts,
     store: &Store,
 ) -> MonorubyErr {
+    // Only a character that was refused is worded here: malformed
+    // bytes are the source's, and are reported as they were found
+    // (with `undef: :replace` they are all there is to report).
+    if !transcode::is_econv_error(store, &e, "UndefinedConversionError") {
+        return e;
+    }
     let (kind, _, _, mut meta) =
         stream_convert(src_bytes, src_enc, w.inner, None, false, opts, store);
     if !matches!(kind, StreamConvertResult::UndefinedConversion) {
         return e;
+    }
+    // A byte of the source that stands for no character never reached
+    // the line: the hop that gave up is the source's own, into UTF-8,
+    // and only the chain it is named against is the whole one (#2860).
+    let utf8 = crate::value::Encoding::UTF8;
+    if !src_enc.is_utf8_compatible()
+        && let Some(chain) = transcode::jis_family_chain(src_enc, dst_enc)
+        && chain.get(1) == Some(&utf8)
+        && let Err(read) =
+            transcode_bytes_with_opts(src_bytes, src_enc, utf8, &TranscodeOpts::DEFAULT, store)
+        && transcode::is_econv_error(store, &read, "UndefinedConversionError")
+    {
+        let quoted = quote_error_bytes(&meta.error_bytes);
+        if read.message().split(' ').next() == Some(quoted.as_str()) {
+            return MonorubyErr::undefined_conversion_error(
+                store,
+                format!(
+                    "{quoted} to UTF-8 in conversion from {}",
+                    transcode::chain_names(&chain)
+                ),
+            );
+        }
     }
     wrapper_dst_undefined(&mut meta, opts.report_src.unwrap_or(src_enc), dst_enc, w);
     match meta.message {
@@ -8071,7 +8371,7 @@ fn carrier_hop(
                 )
                 .or_else(|e| {
                     if opts.undef_replace {
-                        Ok(opts.replace_str(dst_enc).as_bytes().to_vec())
+                        Ok(opts.replace_bytes(dst_enc, store))
                     } else {
                         Err(e)
                     }
@@ -8306,6 +8606,26 @@ fn to_pivot_for(
     } else {
         opts
     };
+    // A source that is UTF-8 already has no conversion into the pivot,
+    // and between an encoding and itself a newline decorator is all
+    // that runs: `invalid: :replace` would be left with nothing to act
+    // in. Here it is one step of a conversion that does have a
+    // transcoder, so the malformed bytes are replaced first and the
+    // decorator runs on what that leaves (#2858).
+    if src_enc == crate::value::Encoding::UTF8 && opts.invalid_replace && opts.has_newline() {
+        let undecorated = TranscodeOpts {
+            universal_newline: false,
+            crlf_newline: false,
+            cr_newline: false,
+            lf_newline: false,
+            ..opts.clone()
+        };
+        let scrubbed = transcode_bytes_with_opts(src_bytes, src_enc, src_enc, &undecorated, store)?;
+        return match String::from_utf8(scrubbed) {
+            Ok(s) => Ok(opts.apply_newline(&s)),
+            Err(e) => Err(invalid_byte_sequence(store, src_enc, dst_enc, e.as_bytes())),
+        };
+    }
     let utf8 = transcode_bytes_with_opts(
         src_bytes,
         src_enc,
