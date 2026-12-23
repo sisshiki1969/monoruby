@@ -3818,12 +3818,6 @@ impl Value {
         }
     }
 
-    pub(crate) fn replace_str(&mut self, replace: &str) {
-        assert_eq!(ObjTy::STRING, self.rvalue().ty());
-        // SAFETY: The assert ensures this RValue contains a string.
-        unsafe { *self.rvalue_mut().as_rstring_mut() = RStringInner::from_str(replace) };
-    }
-
     pub(crate) fn as_range(&self) -> &RangeInner {
         assert_eq!(ObjTy::RANGE, self.rvalue().ty());
         // SAFETY: The assert ensures this RValue contains a range.

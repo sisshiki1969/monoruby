@@ -9744,3 +9744,246 @@ fn sub_gsub_replacement_converts_by_to_hash() {
         "##,
     );
 }
+
+// #2748: `tr` / `tr_s` read the replacement set one character for each
+// character of the source set and no further, so what is wrong with
+// the rest of it is never met. A negated source set reads all of it
+// (it wants the last character). A backslash escapes the start of a
+// range, never its end.
+#[test]
+fn tr_reads_the_replacement_set_as_far_as_the_source_set_reaches() {
+    run_test(
+        r##"
+        def t; yield; rescue Exception => e; "#{e.class}: #{e.message}"; end
+        [
+          t { "aabb".tr("a", "xz-a") },
+          t { "aabb".tr_s("a", "xz-a") },
+          t { "aabb".dup.tr!("ab", "xyz-a") },
+          t { "aabb".dup.tr_s!("ab", "xyz-a") },
+          t { "aabb".tr("abc", "xyz-a") },
+          t { "aabb".tr("^a", "xz-a") },
+          t { "abc".tr("a", "x\xFF") },
+          t { "abc".tr("ab", "x\xFF") },
+          t { "abc".tr("^a", "x\xFF") },
+          t { "abc".tr("z-a\xFF", "x") },
+          t { "abc".tr("\xFFz-a", "x") },
+          t { "abc".tr("a-\\z", "x") },
+          t { "a+-\\b".delete("+-\\z") },
+          t { "a\\bc]".tr("\\\\-a", "x") },
+          t { "a-c".tr("a\\-c", "xyz") },
+          t { "a-c".tr("a-", "xy") },
+          t { "a-c".tr("-c", "xy") },
+          t { "hello".tr("a-y", "b-z") },
+          t { "hello".tr("el", "ip") },
+          t { "hello".tr("lo", "x") },
+          t { "hello".tr("^l", "*") },
+          t { "hello".tr_s("l", "r") },
+          t { "hello".tr_s("^l", "*") },
+          t { "^a^".tr("^", "x") },
+          t { "^a^".tr("a^", "xy") },
+        ]
+        "##,
+    );
+}
+
+// #2749: a set that `to_str` converts is a set like any other — the
+// encoding of the result is the one negotiated with it.
+#[test]
+fn tr_negotiates_the_encoding_with_a_converted_set() {
+    run_test(
+        r##"
+        ts = Class.new { def initialize(s) = @s = s; def to_str = @s }
+        show = ->(r) { r.nil? ? nil : [r.unpack1("H*"), r.encoding.to_s, r.valid_encoding?] }
+        res = []
+        ["US-ASCII", "BINARY", "ISO-8859-1", "EUC-JP", "CESU-8", "UTF-8"].each do |enc|
+          recv = "abca".dup.force_encoding(enc)
+          [:tr, :tr_s].each do |m|
+            res << show.(recv.send(m, ts.new("a"), ts.new("\u3042")))
+            res << show.(recv.send(m, "a", "\u3042"))
+            s = recv.dup
+            res << show.(s.send("#{m}!", ts.new("a"), ts.new("\u3042"))) << show.(s)
+            res << show.(recv.send(m, ts.new("a\u3042"), "xy"))
+            res << show.(recv.send(m, ts.new("z\u3042"), "xy"))
+            res << show.(recv.send(m, ts.new("z"), ts.new("\u3042")))
+          end
+        end
+        res
+        "##,
+    );
+}
+
+// #2750: an empty replacement set makes `tr` a `delete`, whose walk
+// refuses a receiver that is broken in its own encoding, and whose
+// result keeps the receiver's encoding.
+#[test]
+fn tr_with_an_empty_replacement_is_delete() {
+    run_test(
+        r##"
+        def t; yield; rescue Exception => e; "#{e.class}: #{e.message}"; end
+        ts = Class.new { def initialize(s) = @s = s; def to_str = @s }
+        b = "a\xffa".dup.force_encoding("US-ASCII")
+        show = ->(r) { r.nil? ? nil : [r.unpack1("H*"), r.encoding.to_s] }
+        [
+          t { b.tr("a", "") },
+          t { b.dup.tr!("a", "") },
+          t { b.delete("a") },
+          t { b.tr("a", ts.new("")) },
+          t { b.tr_s("a", "") },
+          t { b.b.tr("a", "") },
+          t { "a\xffa".tr("a", "") },
+          t { show.("abca".tr("a".encode("EUC-JP"), "")) },
+          t { show.("abca".encode("EUC-JP").tr("a", "")) },
+          t { show.("abca".tr("a", "".encode("UTF-16LE"))) },
+          t { show.("abca".dup.tr!("x", "")) },
+          t { show.("abca".tr("^a", "")) },
+          t { show.("abca".tr_s("a-b", "")) },
+          t { "abca".tr("z-a", "") },
+          t { show.("".tr("z-a", "")) },
+          t { show.("".dup.tr!("z-a", "x")) },
+        ]
+        "##,
+    );
+}
+
+// #2751, #2861: `delete` / `squeeze` / `count` / `strip` take their
+// sets one at a time — convert, check against the receiver's
+// encoding, read — so of two bad arguments the first is reported.
+#[test]
+fn selector_sets_are_taken_one_at_a_time() {
+    run_test(
+        r##"
+        def t; yield; rescue Exception => e; "#{e.class}: #{e.message}"; end
+        euc = "\xA4\xA2".dup.force_encoding("EUC-JP")
+        u = "aab".encode("UTF-16LE")
+        bad16 = "\xFF".dup.force_encoding("UTF-16LE")
+        log = []
+        o1 = Object.new; o1.define_singleton_method(:to_str) { log << 1; "z-a" }
+        o2 = Object.new; o2.define_singleton_method(:to_str) { log << 2; "a" }
+        [
+          t { "\u3042".delete("z-a", euc) },
+          t { "\u3042".squeeze("z-a", euc) },
+          t { "\u3042".count("z-a", euc) },
+          t { "\u3042".strip("z-a", euc) },
+          t { "\u3042".delete(1, euc) },
+          t { "\u3042".delete(euc, 1) },
+          t { "\u3042".count(euc, "z-a") },
+          t { u.delete(bad16, "^b") },
+          t { u.count("z-a".encode("UTF-16LE"), "b") },
+          t { u.squeeze("b", "z-a".encode("UTF-16LE")) },
+          t { "aab".delete(o1, o2) },
+          t { "aab".count(o2, o1) },
+          t { "aab".squeeze(o2, o2) },
+          t { "aab".lstrip(o2, o2) },
+          log,
+          t { "hello world".delete("l", "lo") },
+          t { "hello world".count("lo", "o") },
+          t { "hello world".count("a-z", "^l") },
+          t { "hello  world".squeeze("a-z", "^l") },
+          t { "あいあ".delete("あ-う", "^い") },
+          t { "あいあ".count("^あ", "^a") },
+          t { "あいあ".delete("あ-う", "a-z") },
+        ]
+        "##,
+    );
+}
+
+// #2861: the `strip` family with a selector reads its sets before it
+// looks at the receiver's encoding; `lstrip` decodes every character
+// it passes, and `rstrip` refuses a dummy encoding, then a broken
+// receiver.
+#[test]
+fn strip_selectors_on_dummy_and_broken_receivers() {
+    run_test(
+        r##"
+        def t; yield; rescue Exception => e; "#{e.class}: #{e.message}"; end
+        show = ->(r) { r.nil? ? nil : [r.unpack1("H*"), r.encoding.to_s] }
+        d = "aab".encode("UTF-16")
+        s = "\xFF\xFEa".dup.force_encoding("EUC-JP")
+        k = "\xE3\x81\x82\xE3\x81\x84".dup.force_encoding("EUC-JP")
+        res = []
+        [:strip, :lstrip, :rstrip, :strip!, :lstrip!, :rstrip!].each do |m|
+          res << t { show.(d.dup.send(m, "a".b)) }
+          res << t { show.(d.dup.send(m, "a".encode("UTF-16"))) }
+          res << t { show.(d.dup.send(m)) }
+          res << t { show.(s.dup.send(m, "a")) }
+          res << t { show.(s.dup.send(m)) }
+          res << t { show.(k.dup.send(m, "")) }
+          res << t { show.("a\xFFa".dup.send(m, "a")) }
+          res << t { show.("a\xFFa".b.send(m, "a")) }
+          res << t { show.("xxaxx".freeze.send(m, "z-a")) }
+          res << t { show.("xxaxx".freeze.send(m, "x")) }
+          res << t { show.("xxあxx".send(m, "x", "^y")) }
+          res << t { show.("ああxああ".send(m, "あ")) }
+          res << t { show.("ああxああ".encode("EUC-JP").send(m, "あ".encode("EUC-JP"))) }
+          res << t { show.("ああxああ".encode("UTF-16LE").send(m, "あ".encode("UTF-16LE"))) }
+        end
+        res
+        "##,
+    );
+}
+
+// A range of a set counts the codes its encoding takes for
+// characters by its own rough test: Shift_JIS passes over the hole in
+// its katakana row (so the kana rows pair up), and UTF-8 counts the
+// surrogates.
+#[test]
+fn tr_ranges_count_the_codes_of_the_encoding() {
+    run_test(
+        r##"
+        show = ->(r) { [r.unpack1("H*"), r.encoding.to_s, r.valid_encoding?] }
+        sjis = ->(s) { s.encode("Shift_JIS") }
+        euc = ->(s) { s.encode("EUC-JP") }
+        [
+          sjis.("ぁあみむめんabc").tr(sjis.("ぁ-ん"), sjis.("ァ-ン")).encode("UTF-8"),
+          sjis.("ァアミムメン").tr(sjis.("ァ-ン"), sjis.("ぁ-ん")).encode("UTF-8"),
+          show.(sjis.("abc").tr("a-c", "\x82\xFC-\x83\x41".dup.force_encoding("Shift_JIS"))),
+          euc.("ぁあみむめん").tr(euc.("ぁ-ん"), euc.("ァ-ン")).encode("UTF-8"),
+          euc.("あa").delete(euc.("ぁ-ん")).encode("UTF-8"),
+          euc.("あいa").count(euc.("^a-z")),
+          "\uD7FF\uE000\uE001".tr("\uD7FF-\uE001", "abc"),
+          "ぁあみむめん".tr("ぁ-ん", "ァ-ン"),
+          "あいう".encode("UTF-16LE").tr("あ-う".encode("UTF-16LE"), "a-c".encode("UTF-16LE")).encode("UTF-8"),
+          "あいう".encode("UTF-32BE").squeeze("あ-う".encode("UTF-32BE")).encode("UTF-8"),
+        ]
+        "##,
+    );
+}
+
+// What `tr` / `delete` / `squeeze` hand back knows whether it is
+// 7-bit: a result that lost its last wide character joins a String of
+// another encoding, one that gained a wide character does not.
+#[test]
+fn tr_and_delete_results_know_their_code_range() {
+    run_test(
+        r##"
+        def t; yield; rescue Exception => e; e.class.to_s; end
+        l1 = "\xE9".dup.force_encoding("ISO-8859-1")
+        show = ->(r) { [r.unpack1("H*"), r.encoding.to_s, r.ascii_only?, r.valid_encoding?, t { (r + l1).encoding.to_s }] }
+        [
+          t { show.("hello".tr("l", "あ")) },
+          t { show.("hello".tr("l", "L")) },
+          t { show.("hello".tr_s("l", "あ")) },
+          t { show.("hello".tr_s("l", "L")) },
+          t { show.("hあllo".tr("あ", "e")) },
+          t { show.("hあllo".tr_s("あl", "e")) },
+          t { show.("hあllo".tr("l", "L")) },
+          t { show.("hあllo".delete("あ")) },
+          t { show.("hあllo".delete("l")) },
+          t { show.("hあllo".delete("^あ")) },
+          t { show.("hあllo".delete("a-zあ")) },
+          t { show.("hああllo".squeeze) },
+          t { show.("hああllo".squeeze("あ")) },
+          t { show.("hello".b.tr("l", "\xFF".b)) },
+          t { show.("hello".encode("ISO-8859-1").tr("l", l1)) },
+          t { show.("h\xFFllo".delete("l")) },
+          t { show.("h\xFFllo".b.delete("\xFF".b)) },
+          t { show.("hあllo".encode("EUC-JP").delete("あ".encode("EUC-JP"))) },
+          t { show.("hあllo".encode("UTF-16LE").delete("あ".encode("UTF-16LE"))) },
+          t { show.("あ".encode("UTF-16LE").delete("あ".encode("UTF-16LE"))) },
+          t { show.("hello".dup.tap { |s| s.tr!("l", "あ") }) },
+          t { show.("hあllo".dup.tap { |s| s.delete!("あ") }) },
+          t { show.("hあllo".dup.tap { |s| s.squeeze!("l") }) },
+        ]
+        "##,
+    );
+}
