@@ -1018,7 +1018,7 @@ fn yielder_push(
 ) -> Result<Value> {
     // `<<` takes exactly one value, so it always yields exactly one.
     let self_val = lfp.self_val();
-    yielder_call(vm, globals, self_val, &[arg0])?;
+    yielder_call(vm, globals, self_val, &[arg0], None)?;
     // CRuby's `yielder_yield_push` returns the yielder so `y << 1 << 2`
     // chains; the consumer block's value is only surfaced by `#yield`.
     Ok(self_val)
@@ -1036,18 +1036,23 @@ fn yielder_yield(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    #[rest] rest: Array,
+    #[variadic] args: &[Value],
+    #[kw_rest] kw: Option<Value>,
 ) -> Result<Value> {
-    // `yield` is rest-args and forwards them verbatim: `Enumerator#each`
+    // `yield` forwards its arguments verbatim: `Enumerator#each`
     // reproduces the source yield exactly, it does not pack.
     //   `y.yield`      -> block called with no args
     //   `y.yield 1, 2` -> block called with two args
     // Packing into a single value (`rb_enum_values_pack`) is the job of
     // the `Enumerable` methods that consume the yield, not of the
     // yielder — see monoruby/builtins/enumerable.rb.
-    let args: Array = rest;
-    let args: Vec<Value> = args.iter().copied().collect();
-    yielder_call(vm, globals, lfp.self_val(), &args)
+    // Keywords stay keywords (CRuby: `RB_PASS_CALLED_KEYWORDS`); the
+    // block's own parameters decide what becomes of them.
+    let kw = kw
+        .filter(|v| v.ty() == Some(ObjTy::HASH))
+        .map(Hashmap::new)
+        .filter(|h| !h.inner().is_empty());
+    yielder_call(vm, globals, lfp.self_val(), args, kw)
 }
 
 /// The hidden slot of a Yielder made by `Yielder.new { }`: its block, as
@@ -1089,14 +1094,20 @@ fn yielder_call(
     globals: &mut Globals,
     yielder: Value,
     args: &[Value],
+    kw: Option<Hashmap>,
 ) -> Result<Value> {
     if let Some(data) = vm.adapter_block(yielder) {
         // `each` without a block: CRuby's yielder is `rb_yield`.
         let data = data.ok_or_else(MonorubyErr::need_block)?;
-        return vm.invoke_block(globals, &data, args);
+        return match kw {
+            None => vm.invoke_block(globals, &data, args),
+            Some(_) => vm.invoke_block_kw(globals, &data, args, kw),
+        };
     }
     match globals.store.get_ivar(yielder, yielder_proc_slot()) {
-        Some(proc) if let Some(proc) = proc.is_proc() => vm.invoke_proc(globals, &proc, args),
+        Some(proc) if let Some(proc) = proc.is_proc() => {
+            vm.invoke_proc_with_block(globals, &proc, args, None, kw)
+        }
         // `Yielder.allocate`, and a yielder used after the `each` that
         // made it has returned.
         _ => Err(MonorubyErr::argumenterr("uninitialized yielder")),
