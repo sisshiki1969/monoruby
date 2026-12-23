@@ -625,7 +625,6 @@ impl<'a> JitContext<'a> {
         ir: &mut AsmIr,
         dst: DynVar,
         src: SlotId,
-        bc_pos: BcIndex,
     ) {
         let outer_spec = self.outer_specialized_ids(state, dst.outer);
         // Write-through keep (outer-F roadmap, stage 1'): when the outer
@@ -663,8 +662,7 @@ impl<'a> JitContext<'a> {
                         // Weaken the owner to `F(home)` and skip the boxed
                         // slot store: the per-iteration cost of the store
                         // becomes one raw movq. Only for an owner already
-                        // holding a *spill* home (a stage-2 promotion in
-                        // this subtree, or the loop-entry `F(home)`
+                        // holding a *spill* home (the loop-entry `F(home)`
                         // adoption). A pool `Sf` keeps the stage-1' boxed
                         // store: migrating it to a fresh spill mid-callee
                         // was tried, and on shapes where the claim dies at
@@ -677,11 +675,10 @@ impl<'a> JitContext<'a> {
                         //
                         // And only for a home the owner already had when
                         // its call began (#2188). One issued under the
-                        // call — a stage-2 promotion by an earlier store
-                        // of this subtree — is filled from that store on,
-                        // and the owner's chain exit boxes an `F(home)`
-                        // on *every* way out of the call: an exit taken
-                        // before the promoting store (the capture guard
+                        // call is filled only from the point that issued
+                        // it on, and the owner's chain exit boxes an
+                        // `F(home)` on *every* way out of the call: an
+                        // exit taken before that point (the capture guard
                         // after `proc { }`, say) wrote the unfilled home
                         // over the local. Such a home keeps the boxed
                         // store, so the owner stays at `Sf` and its exit
@@ -724,14 +721,13 @@ impl<'a> JitContext<'a> {
                         ir.push(AsmInst::StoreOuterFprHomeF { src: fsrc, home });
                         return None; // fully handled — `deferred` skips the rest
                     } else {
-                        // Stage 2: the owner holds only `S` — promote it to
-                        // `Sf` with a fresh spill home, when this store
-                        // dominates the whole call subtree (see
-                        // `try_promote_outer_sf`).
-                        let (_, home) = self.try_promote_outer_sf(
-                            state, ids, *extra, dst.outer, dst.reg, bc_pos,
-                        )?;
-                        Some((fsrc, home))
+                        // The owner holds only `S`: a plain boxed store.
+                        // (Promoting it to `Sf` here, with a fresh spill
+                        // home, was tried: it needs the store to dominate
+                        // the whole call subtree, which no iterator with
+                        // a loop around its `yield` allows, and it paid
+                        // nowhere.)
+                        None
                     }
                 })
             }

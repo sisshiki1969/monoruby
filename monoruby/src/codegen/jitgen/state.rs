@@ -191,8 +191,12 @@ impl AbstractState {
     }
 
     ///
-    /// Position-addressed twin of [`Self::promote_outer_sf`], for the
-    /// loop-entry adoption whose owner is found by trace position.
+    /// Bind an outer frame's slot to `Sf(Float)` in the spill home
+    /// *fpr*, for the loop-entry adoption, whose owner is found by trace
+    /// position. The id comes from the owner's frame-global ledger and
+    /// may lie past this file's length: grow it so the id resolves (the
+    /// merge machinery reconciles differing lengths between sibling
+    /// clones, `grow_fpr_to`).
     ///
     pub(super) fn set_outer_sf_at(&mut self, pos: usize, slot: SlotId, fpr: FPReg) {
         let frame = FrameRef::make_mut(&mut self.frames[pos]);
@@ -267,29 +271,6 @@ impl AbstractState {
     pub(super) fn set_frames(&mut self, frames: Vec<FrameRef>) {
         debug_assert_eq!(frames.len(), self.frames.len());
         self.frames = frames;
-    }
-
-    ///
-    /// Give up whatever this chain claimed about *slot* of the frame
-    /// *outer* levels out — the live half of
-    /// [`JitContext::widen_outer_slot`].
-    ///
-    ///
-    /// Stage 2: bind an outer-frame `S -> Sf` promotion on the live
-    /// chain. The id comes from the owner's frame-global ledger and may
-    /// lie past this file's length — grow it so the id resolves; the
-    /// merge machinery already reconciles differing lengths between
-    /// sibling clones (`grow_fpr_to`).
-    ///
-    pub(super) fn promote_outer_sf(&mut self, outer: usize, slot: SlotId, fpr: FPReg) {
-        if outer == 0 {
-            return;
-        }
-        if let Some(level) = self.outer_level(outer) {
-            let frame = FrameRef::make_mut(&mut self.frames[level]);
-            frame.grow_fpr_to(fpr.0 + 1);
-            frame.set_Sf(slot, fpr, SfGuarded::Float);
-        }
     }
 
     /// Widen the innermost frame's `slot` to `S` (stage 1' drain: the

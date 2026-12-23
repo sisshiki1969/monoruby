@@ -2005,8 +2005,8 @@ impl SlotState {
                 // claim) or boxed it into the slot on its return segment,
                 // so adopting the joined `F(spill home)` is exactly as
                 // sound as the kept `C` above. The parked mode may be `S`
-                // (the claim began as a stage-2 promotion in the subtree)
-                // or the pre-call `Sf` (the deferral upgraded it).
+                // (the claim began in the subtree) or the pre-call `Sf`
+                // (the deferral upgraded it).
                 (LinkMode::S(_) | LinkMode::Sf(_, _), LinkMode::F(fpr))
                     if fpr.0 >= crate::codegen::PHYS_FPR_POOL =>
                 {
