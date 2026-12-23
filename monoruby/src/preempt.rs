@@ -168,15 +168,13 @@ fn timer_should_exit(shared: &Shared) -> bool {
 /// (#2968). Two threads without a timer would be no way out: one that
 /// waits for the other in a busy loop would never let it run.
 pub(crate) fn ensure_timer() -> std::io::Result<()> {
-    if no_preempt() || stress() {
-        return Ok(());
-    }
+    let wanted = !no_preempt() && !stress();
     STATE.with(|st| {
         let mut st = st.borrow_mut();
         // `RUNNING` or `STOP_REQUESTED`: the timer is still there and
         // now keeps going. `IDLE`: it is gone, or has committed to
         // leaving, so start a new one.
-        if st.shared.run.swap(RUNNING, Ordering::AcqRel) == IDLE {
+        if wanted && st.shared.run.swap(RUNNING, Ordering::AcqRel) == IDLE {
             // The old timer, if any, did its last step in
             // `timer_should_exit` and only returns from here on, so
             // its handle is dropped rather than joined.
@@ -206,7 +204,7 @@ pub(crate) fn on_thread_count(live: usize) {
         // this only withdraws a stop request. Should it be gone after
         // all and not start, the next change of the count tries again.
         let _ = ensure_timer();
-    } else if !no_preempt() && !stress() {
+    } else {
         STATE.with(|st| request_stop(&st.borrow().shared));
     }
 }

@@ -422,10 +422,9 @@ pub(super) fn spawn(vm: &mut Executor, globals: &mut Globals, mut thread: Thread
 
 /// The kernel refused a thread (`Thread.new` at the thread limit).
 fn cannot_create_thread(globals: &Globals, err: std::io::Error) -> MonorubyErr {
-    let reason = match err.raw_os_error() {
-        Some(errno) => crate::builtins::errno::strerror(errno),
-        None => err.to_string(),
-    };
+    // Always the number a pthread function returned.
+    let errno = err.raw_os_error().unwrap_or(libc::EAGAIN);
+    let reason = crate::builtins::errno::strerror(errno);
     MonorubyErr::threaderr(&globals.store, format!("can't create Thread: {reason}"))
 }
 
