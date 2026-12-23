@@ -1131,6 +1131,13 @@ pub(super) fn fork_child_reset_threads(cur: Option<Thread>) {
         // Gone from `Thread.list` too, as a thread that finished is.
         s.threads.retain(|t| Some(*t) == cur);
         if cur.is_some() {
+            if s.main != cur {
+                // The parent's main thread is one of those the child
+                // does not have: what it published is its executor, on
+                // its stack. The new main publishes its own at its
+                // first release of the GVL.
+                s.main_exec = None;
+            }
             s.main = cur;
         }
         // The parent's kernel threads do not exist here, so their handles

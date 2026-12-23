@@ -2689,6 +2689,56 @@ mod new_api_tests {
         );
     }
 
+    /// A collection in the child must not walk the frames of a thread
+    /// the child does not have (#2765). libc hands such a thread's stack
+    /// to the next thread the child starts, so the frame chain its
+    /// executor still pointed at was whatever that thread had written
+    /// there: the child died of `SIGSEGV`, or walked the chain for ever.
+    #[test]
+    fn fork_child_collects_without_the_threads_it_lacks() {
+        run_test_once(
+            r#"
+            t = Thread.new { loop { Thread.pass } }
+            ok = 0
+            20.times do
+              pid = fork do
+                fine = Thread.new { GC.start; 2 }.value == 2
+                GC.start
+                exit!(fine ? 0 : 1)
+              end
+              deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
+              st = nil
+              until (st = Process.wait2(pid, Process::WNOHANG))
+                if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+                  Process.kill(:KILL, pid)
+                  Process.wait(pid)
+                  break
+                end
+                sleep 0.001
+              end
+              ok += 1 if st && st[1].exitstatus == 0
+            end
+            t.kill
+            t.join
+            ok
+            "#,
+        );
+        // The same when the forking thread is not the main one: the
+        // child lacks the parent's main thread too.
+        run_test_once(
+            r#"
+            Thread.new do
+              pid = fork do
+                fine = Thread.new { GC.start; 2 }.value == 2
+                GC.start
+                exit!(fine ? 0 : 1)
+              end
+              Process.wait2(pid)[1].exitstatus
+            end.value
+            "#,
+        );
+    }
+
     #[test]
     fn process_detach_type_errors() {
         run_test_error(r#"Process.detach(Object.new)"#);
