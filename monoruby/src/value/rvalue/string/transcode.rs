@@ -2357,6 +2357,7 @@ pub(crate) fn single_byte_table(
 
     /// A table written as its 128 code points, `0` for a cell the
     /// encoding assigns no character to (no high half holds U+0000).
+    #[coverage(off)] // runs at compile time only, in the constants below
     const fn high_half(cells: [u16; 128]) -> [Option<char>; 128] {
         let mut t = [None; 128];
         let mut i = 0;
@@ -3371,10 +3372,7 @@ pub(crate) fn cell_decode<'a>(
 /// non-UTF-8 source reaches the pivot as "<src> to UTF-8", except
 /// ISO-2022-JP, whose transcoder goes the long way round.
 pub(crate) fn pivot_chain(src_enc: crate::value::Encoding) -> String {
-    match econv_path(src_enc, crate::value::Encoding::UTF8) {
-        Some(chain) => chain_names(&chain),
-        None => format!("{} to UTF-8", src_enc.name()),
-    }
+    conversion_chain(src_enc, crate::value::Encoding::UTF8)
 }
 
 /// `opts` with the source an error message should name pinned to

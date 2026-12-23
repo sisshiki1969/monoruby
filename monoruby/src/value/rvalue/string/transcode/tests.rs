@@ -37,6 +37,9 @@ mod tests {
         );
         is("CP50220", "UTF-8", "CP50220 to cp51932 to UTF-8");
         assert_eq!(path("UTF-8", "UTF-8"), None);
+        // No transcoder at all: nothing to walk to.
+        assert_eq!(path("UTF-8", "UTF-7"), None);
+        assert_eq!(path("UTF-7", "EUC-JP"), None);
 
         let whole = |m: &str, a: &str, b: &str| name_whole_chain(m, enc(a), enc(b));
         assert_eq!(
@@ -59,6 +62,16 @@ mod tests {
                 "U+00E9 to EUC-JP in conversion from UTF8-MAC to UTF-8 to EUC-JP to \
                  stateless-ISO-2022-JP to ISO-2022-JP"
             )
+        );
+        // What was refused is one word; anything else is not this
+        // kind of message.
+        assert_eq!(
+            whole(
+                "no such thing from CP51932 to UTF-8",
+                "CP51932",
+                "Shift_JIS"
+            ),
+            None
         );
         // One hop, a hop that is not on the path, another kind of message.
         assert_eq!(
@@ -93,6 +106,11 @@ mod tests {
         assert_eq!(
             m("U+2600 to US-ASCII in conversion from UTF8-DoCoMo to UTF-8 to US-ASCII"),
             "U+2600 to US-ASCII in conversion from UTF8-DoCoMo to UTF-8 to US-ASCII"
+        );
+        // ... and as the source of the hop into it.
+        assert_eq!(
+            m("\"\\xC3\\xA9\" to SJIS-DoCoMo in conversion from UTF8-DoCoMo to SJIS-DoCoMo"),
+            "\"\\xC3\\xA9\" from UTF8-DOCOMO to SJIS-DOCOMO"
         );
         // One hop written out in full (4.0.6's wording) is the short form.
         assert_eq!(

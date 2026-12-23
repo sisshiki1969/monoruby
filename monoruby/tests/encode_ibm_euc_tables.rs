@@ -151,3 +151,37 @@ fn conversion_path_in_messages_and_convpath() {
         "##,
     );
 }
+
+/// The attributes of the error, next to its message: the hop that
+/// refused, by the names its transcoder carries, and the character in
+/// the encoding that hop reads.
+#[test]
+fn conversion_error_names_the_hop_that_refused() {
+    run_test_once(
+        r##"
+        attrs = ->(&b) {
+          begin
+            b.call; nil
+          rescue Encoding::UndefinedConversionError => e
+            [e.message, e.source_encoding_name, e.destination_encoding_name, e.error_char.unpack1("H*"),
+             e.error_char.encoding.to_s, e.source_encoding.to_s, e.destination_encoding.to_s]
+          end
+        }
+        res = []
+        # The hop between DoCoMo's two encodings spells its source in upper case.
+        res << attrs.() { "\u00e9".encode("UTF8-DoCoMo").encode("SJIS-DoCoMo") }
+        res << attrs.() { "\u00e9".encode("UTF8-KDDI").encode("SJIS-KDDI") }
+        # A carrier emoji with no Unicode meaning, refused on the way out of UTF8-*.
+        %w[SJIS-DoCoMo SJIS-KDDI SJIS-SoftBank UTF8-DoCoMo].each do |c|
+          s = "\u{1f600}".encode(c)
+          %w[UTF-8 EUC-JP UTF8-MAC UTF-16LE].each { |d| res << attrs.() { s.encode(d) } }
+        end
+        # An undefined cell of the source, named with the whole path.
+        res << attrs.() { "\x8f\xb0\xa1".dup.force_encoding("EUC-JIS-2004").encode("Shift_JIS") }
+        res << attrs.() { "\xa9\xdf".dup.force_encoding("CP51932").encode("ISO-2022-JP") }
+        res << attrs.() { ec = Encoding::Converter.new("UTF-8", "ISO-2022-JP-KDDI"); ec.convert("\u00e9") }
+        res << attrs.() { ec = Encoding::Converter.new("EUC-JIS-2004", "UTF-16LE"); ec.convert("\x8f\xb0\xa1".b) }
+        res
+        "##,
+    );
+}

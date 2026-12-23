@@ -128,6 +128,36 @@ fn newly_registered_encodings_match_cruby() {
     );
 }
 
+/// `unquote_error_bytes` reads back what `quote_error_bytes` wrote,
+/// the mnemonics included: an error message's leading quoted run is
+/// where `error_char` comes from when the failing hop does not read
+/// UTF-8 (#2668).
+#[test]
+fn quoted_error_bytes_read_back() {
+    use crate::value::transcode::quote_error_bytes;
+    let all: Vec<u8> = (0u8..=255).collect();
+    for bytes in [
+        &all[..],
+        b"\x8f\xab\xb1",
+        b"\x07\x08\t\n\x0b\x0c\r\x1b",
+        b"a\"b\\c",
+        b"",
+    ] {
+        let msg = format!(
+            "{} to UTF-8 in conversion from X to UTF-8 to Y",
+            quote_error_bytes(bytes)
+        );
+        assert_eq!(super::unquote_error_bytes(&msg).as_deref(), Some(bytes));
+    }
+    // Not a quoted run, or one that does not end.
+    assert_eq!(
+        super::unquote_error_bytes("U+00E9 from UTF-8 to EUC-JP"),
+        None
+    );
+    assert_eq!(super::unquote_error_bytes("\"\\xC3"), None);
+    assert_eq!(super::unquote_error_bytes("\"\\xZZ\""), None);
+}
+
 #[test]
 fn the_euc_jp_family_keeps_its_own_names() {
     // `eucJP-ms`, `CP51932` and `EUC-JIS-2004` share EUC-JP's byte
