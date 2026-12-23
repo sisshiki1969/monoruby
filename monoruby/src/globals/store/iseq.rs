@@ -242,6 +242,15 @@ pub struct ISeqInfo {
     ///
     pub(crate) eval_body: bool,
     ///
+    /// Whether this ISeq is the block of the `each` arm of a `for` over
+    /// a literal Integer Range (`BytecodeGen::gen_for`): the copy of the
+    /// loop's body that runs when the counted loop does not stand for
+    /// `Range#each`. A `for` written in it, or in a block inside it, is
+    /// compiled to `each` alone, which keeps a nest of such loops from
+    /// doubling its innermost body at every level.
+    ///
+    pub(crate) for_each_arm: bool,
+    ///
     /// Name of this function.
     ///
     name: Option<IdentId>,
@@ -556,6 +565,7 @@ impl ISeqInfo {
             outer,
             is_eval: false,
             eval_body: false,
+            for_each_arm: false,
             name,
             bytecode: None,
             loc,

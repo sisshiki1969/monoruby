@@ -1771,6 +1771,37 @@ impl Globals {
         true
     }
 
+    /// The main thread has run to its end with a signal still pending:
+    /// its handler ran after the last poll point the program reached (a
+    /// native method with none in it, a blocking syscall the signal just
+    /// missed). Convert it now, before the exit sequence, as CRuby checks
+    /// its interrupts on entering `rb_ec_cleanup`: a trap handler runs,
+    /// and a signal with the default disposition becomes the
+    /// `SignalException` the process then dies of — instead of an exit
+    /// with status 0 that the sender of a `SIGTERM` does not expect
+    /// (#2816).
+    fn deliver_signals_at_exit(
+        &mut self,
+        executor: &mut Executor,
+        res: Result<Value>,
+    ) -> Result<Value> {
+        let Ok(v) = res else {
+            return res;
+        };
+        if !crate::codegen::signal_table::has_pending_signals() {
+            return Ok(v);
+        }
+        // A trap handler is Ruby: the result is in a Rust local only.
+        let root_len = executor.temp_len();
+        executor.temp_push(v);
+        let delivered = crate::executor::execute_gc(executor, self);
+        executor.temp_clear(root_len);
+        match delivered {
+            Some(_) => Ok(v),
+            None => Err(executor.take_error()),
+        }
+    }
+
     /// End a `fork { ... }` child once its block has returned or raised.
     /// The block's end is the end of the child's main thread, so the
     /// child goes through the process exit sequence — the `at_exit`
@@ -1782,6 +1813,7 @@ impl Globals {
     /// signal*, so the parent's `$?` sees a signal death), and a status
     /// the handlers choose overrides the block's.
     pub(crate) fn exit_forked_child(&mut self, executor: &mut Executor, res: Result<Value>) -> ! {
+        let res = self.deliver_signals_at_exit(executor, res);
         // Root the error's Values across the handlers (see
         // `run_with_prelude`), and expose the exception as `$!`.
         let root_len = executor.temp_len();
@@ -1858,6 +1890,7 @@ impl Globals {
             }
             executor.exec_main_script(self, code, path)
         })();
+        let res = self.deliver_signals_at_exit(&mut executor, res);
         // The compiled program is at its largest here: everything the
         // script's `def`s produced is in the store, and nothing has been
         // released. `Kernel#exit` leaves through `std::process::exit`, so

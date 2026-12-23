@@ -3353,17 +3353,24 @@ pub(super) enum AsmInst {
     },
 
     ///
-    /// Specialized argument setup for a forwarding call `g(x.., ...)`.
+    /// Specialized argument setup for a forwarding call `g(x.., ...)`
+    /// and for a plain trailing-splat call `g(x.., *ary)`.
     ///
-    /// `f`'s `...` rest is already an `Array` at `args + lead_num`, with
-    /// `lead_num` ordinary leading args at `args .. args+lead_num`. When
-    /// the runtime array length equals `g`'s required arity minus
-    /// `lead_num` (a compile-time constant), copy the leading args and
-    /// then the array elements straight into the callee frame with no
-    /// `Array` re-parse. Any guard miss (`args+lead_num` not an `Array`,
-    /// length mismatch, or a non-nil forwarded kw-rest) is a clean
-    /// side-exit to the generic `jit_generic_set_arguments` path *before*
-    /// any callee-frame write, so no rollback is needed.
+    /// `f`'s `...` rest (or the splat operand) is already an `Array` at
+    /// `args + lead_num`, with `lead_num` ordinary leading args at
+    /// `args .. args+lead_num`. When the runtime array length is one `g`
+    /// takes (`FuncInfo::splat_layout`: its required arity minus
+    /// `lead_num` exactly for a req-only callee, anything its optional
+    /// parameters or its `*rest` cover otherwise), copy the leading args
+    /// and then the array elements straight into the callee frame with
+    /// no `Array` re-parse; optional parameters past the elements get
+    /// the `None` sentinel, the surplus becomes the rest `Array`, keyword
+    /// parameters stay unbound. Any guard miss (`args+lead_num` not an
+    /// `Array`, a length `g` does not take, a `ruby2_keywords` Hash as
+    /// the last element, or a non-nil forwarded kw-rest) goes to the
+    /// runtime binder — the forwarding helper for a forwarding site,
+    /// `jit_generic_set_arguments` otherwise — which binds the whole
+    /// frame again, so no rollback is needed.
     ///
     /// ### out
     /// - rax: None for error.

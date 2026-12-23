@@ -5152,6 +5152,10 @@ fn strip_selector_offsets_str(
     left: bool,
     right: bool,
 ) -> Result<(usize, usize)> {
+    if inner.as_bytes().is_empty() {
+        empty_receiver_sets(vm, globals, inner.encoding(), args)?;
+        return Ok((0, 0));
+    }
     check_selector_encodings(globals, inner, args)?;
     // The units to trim, as (offset, bytes). They have to be the same
     // units the membership test below works in, or the two walks slide
@@ -5273,6 +5277,41 @@ fn check_tr_arg_encodings(
                 recv.encoding(),
                 set.encoding(),
             ));
+        }
+    }
+    Ok(())
+}
+
+///
+/// The sets of `squeeze` / `count` / `strip` when the receiver is empty. There is
+/// nothing to walk, but `rb_str_squeeze_bang` and `rb_str_count` still
+/// convert, check and parse each set, and `rb_enc_check` against an
+/// empty String answers the *set's* encoding (the receiver's when the
+/// set is empty, or is 7-bit and the receiver ASCII-compatible): no set
+/// is incompatible, each is read in its own encoding, and a bad one is
+/// still an error — `"".squeeze("あ".encode("EUC-JP"))` is "", and
+/// `"".count("z-a".encode("UTF-16LE"))` is the invalid range (#2803).
+///
+fn empty_receiver_sets(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    recv_enc: crate::value::Encoding,
+    args: &[Value],
+) -> Result<()> {
+    for arg in args.iter() {
+        let set_val = arg.coerce_to_rstring(vm, globals)?.as_val();
+        let set = set_val.as_rstring_inner();
+        let enc = if set.as_bytes().is_empty()
+            || (recv_enc.is_ascii_compatible() && set.is_ascii_only())
+        {
+            recv_enc
+        } else {
+            set.encoding()
+        };
+        if matches!(enc, crate::value::Encoding::Utf8(_)) || enc.is_utf8_compatible() {
+            Charset::parse(&tr_set_view(vm, globals, set_val)?)?;
+        } else {
+            CpCharset::parse(&set_codepoints(enc, set)?)?;
         }
     }
     Ok(())
@@ -9896,6 +9935,20 @@ fn line_spans(
     rs_arg: Option<Value>,
     chomp: bool,
 ) -> Result<(Value, Vec<std::ops::Range<usize>>, Option<LinesSep>)> {
+    // `rb_str_enumerate_lines` looks at the separator only so far as to
+    // see whether it is nil, which makes the receiver one line whatever
+    // it holds, and then leaves an empty receiver: nothing is converted,
+    // checked against the receiver or — the default separator, for a
+    // receiver in a wide or dummy encoding — transcoded into the
+    // receiver's encoding. `"".lines(1)` is [], and so is `lines` on an
+    // empty UTF-7 String, which has no converter to ask (#2814).
+    let slurps = match rs_arg {
+        None => globals.rs().is_nil(),
+        Some(arg) => arg.is_nil(),
+    };
+    if !slurps && receiver.as_rstring_inner().as_bytes().is_empty() {
+        return Ok((receiver, vec![], None));
+    }
     // A separator that is not a String (or nil) yet is converted with
     // the receiver already frozen (`rb_str_new_frozen` first).
     let receiver = match rs_arg {
@@ -9907,7 +9960,9 @@ fn line_spans(
     // one line; the byte-oriented ones (UTF-7, …) fail converting the
     // separator into the string's encoding.
     let enc = receiver.as_rstring_inner().encoding();
-    if let crate::value::Encoding::Other(_) = enc {
+    if let crate::value::Encoding::Other(_) = enc
+        && !slurps
+    {
         match enc.name() {
             "UTF-16" | "UTF-32" => {
                 let len = receiver.as_rstring_inner().len();
@@ -13449,6 +13504,10 @@ fn count(
     }
     let self_ = lfp.self_val();
     let inner = self_.as_rstring_inner();
+    if inner.as_bytes().is_empty() {
+        empty_receiver_sets(vm, globals, inner.encoding(), args)?;
+        return Ok(Value::integer(0));
+    }
     check_selector_encodings(globals, inner, args)?;
     if let Some(b) = single_ascii_byte_set(args, inner) {
         // An ASCII-only or valid UTF-8 receiver: never a broken one.
@@ -13570,6 +13629,12 @@ fn squeeze_compute(
     bang: bool,
 ) -> Result<RStringInner> {
     let inner = self_val.as_rstring_inner();
+    if inner.as_bytes().is_empty() && !args.is_empty() {
+        let enc = inner.encoding();
+        empty_receiver_sets(vm, globals, enc, args)?;
+        sets_read(vm, globals, self_val, bang)?;
+        return Ok(RStringInner::from_encoding_scanned(&[], enc));
+    }
     check_selector_encodings(globals, &inner, args)?;
     if let Some(b) = single_ascii_byte_set(args, &inner) {
         // An ASCII-only or valid UTF-8 receiver: never a broken one.

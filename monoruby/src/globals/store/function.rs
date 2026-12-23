@@ -6,7 +6,9 @@ pub(crate) const FUNCDATA_META: u64 = std::mem::offset_of!(FuncData, meta) as _;
 pub(crate) const FUNCDATA_PC: u64 = std::mem::offset_of!(FuncData, pc) as _;
 pub(crate) const FUNCDATA_OFS: u64 = std::mem::offset_of!(FuncData, ofs) as _;
 pub(crate) const FUNCDATA_MIN: u64 = std::mem::offset_of!(FuncData, min) as _;
-//pub(crate) const FUNCDATA_MAX: u64 = std::mem::offset_of!(FuncData, max) as _;
+pub(crate) const FUNCDATA_MAX: u64 = std::mem::offset_of!(FuncData, max) as _;
+pub(crate) const FUNCDATA_INL_MIN: u64 = std::mem::offset_of!(FuncData, inl_min) as _;
+pub(crate) const FUNCDATA_INL_FILL: u64 = std::mem::offset_of!(FuncData, inl_fill) as _;
 
 pub(crate) const META_FUNCID: u64 = std::mem::offset_of!(Meta, func_id) as _;
 pub(crate) const META_REGNUM: u64 = std::mem::offset_of!(Meta, reg_num) as _;
@@ -63,7 +65,17 @@ pub(crate) struct FuncData {
     ofs: u16,
     min: u16,
     max: u16,
-    _padding: u32,
+    /// The fewest positional arguments the interpreter binds in line
+    /// for a call site that passes positional arguments only
+    /// (`vm_call`): the required count of a method or native function
+    /// that has no rest, post, required-keyword or `**` parameter,
+    /// `u16::MAX` (no count reaches it) for every other function. The
+    /// most is `max`.
+    inl_min: u16,
+    /// For such a function, the last parameter slot the in-line binding
+    /// leaves unset (`None`): the optional positionals not passed and
+    /// every keyword.
+    inl_fill: u16,
 }
 
 impl FuncData {
@@ -975,6 +987,39 @@ pub(crate) struct ForwardedLayout {
     pub kw_rest: Option<SlotId>,
 }
 
+///
+/// Callee-frame layout of a call whose last positional argument is a
+/// splat `Array` of a length only known at run time. See
+/// `FuncInfo::splat_layout`.
+///
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SplatLayout {
+    /// The fewest elements the splat must supply: the required
+    /// parameters the leading arguments do not cover.
+    pub min: usize,
+    /// The most elements the required and optional parameters take.
+    /// Anything past it goes to `rest`.
+    pub max: usize,
+    /// The callee's `*rest`: its positional slot, and whether an empty
+    /// one is the `None` sentinel instead of an empty `Array` (a
+    /// variadic native).
+    pub rest: Option<(u16, bool)>,
+    /// The callee's keyword parameters (first register, count). The
+    /// site passes no keyword, so every one is left unbound for the
+    /// callee prologue to default.
+    pub kw: (SlotId, usize),
+    /// The callee's bare `**kwrest` slot, initialized to `nil`.
+    pub kw_rest: Option<SlotId>,
+}
+
+impl SplatLayout {
+    /// Does the callee take a fixed number of elements and nothing
+    /// else? Then the bind is a copy of that many values.
+    pub(crate) fn is_exact(&self) -> bool {
+        self.min == self.max && self.rest.is_none() && self.kw.1 == 0 && self.kw_rest.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FuncInfo {
     /// function data.
@@ -1022,6 +1067,12 @@ impl FuncInfo {
         let name = name.into();
         let min = params.req_num() as u16;
         let max = params.max_positional_args() as u16;
+        let inline_bind = !meta.is_block_style()
+            && params.is_rest().is_none()
+            && params.post_num() == 0
+            && params.kw_rest.is_none()
+            && !params.forbid_keyword()
+            && params.required_kw_num() == 0;
         let mut data = FuncData {
             codeptr: None,
             pc: None,
@@ -1029,7 +1080,8 @@ impl FuncInfo {
             ofs: 0,
             min,
             max,
-            _padding: 0,
+            inl_min: if inline_bind { min } else { u16::MAX },
+            inl_fill: max + params.kw_names.len() as u16,
         };
         // The stack reservation (`ofs`) must cover the *whole* callee
         // frame — `reg_num` slots — not just the positional args. For a
@@ -1496,6 +1548,31 @@ impl FuncInfo {
                     src_offset: bound - lead_num,
                     len: n - bound,
                 }),
+            kw_rest: self.kw_rest(),
+        }
+    }
+
+    ///
+    /// The layout of a bind of `lead_num` leading arguments followed by
+    /// one splat `Array`, for a callee without post parameters or
+    /// required keywords, at a site that passes no keyword (the gate in
+    /// `jitgen/compile/method_call.rs` also guarantees
+    /// `reqopt >= lead_num`).
+    ///
+    /// The leading arguments fill the first positional slots, so an
+    /// `Array` of `len` elements binds without a look at the call site
+    /// when `min <= len` and either `len <= max` or the callee has a
+    /// `*rest`: its first `min(len, max)` elements go to the next
+    /// required and optional slots, the optional slots it does not
+    /// reach get the `None` sentinel, and the surplus becomes the rest
+    /// `Array`.
+    ///
+    pub(crate) fn splat_layout(&self, lead_num: usize) -> SplatLayout {
+        SplatLayout {
+            min: self.req_num().saturating_sub(lead_num),
+            max: self.reqopt_num() - lead_num,
+            rest: self.rest_pos().map(|pos| (pos, self.native_rest_optional())),
+            kw: (self.kw_reg_pos(), self.kw_names().len()),
             kw_rest: self.kw_rest(),
         }
     }

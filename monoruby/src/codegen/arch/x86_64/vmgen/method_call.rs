@@ -318,6 +318,14 @@ impl Codegen {
             };
             self.jit.select_page(1);
             self.jit.bind_label(generic);
+            // The second in-line binding (`JitModule::vm_bind_args`):
+            // optional parameters, defaulted keywords, a `&block`
+            // parameter, a block handed another count of values.
+            let bind = self.vm_bind_args.clone();
+            monoasm! { &mut self.jit,
+                call bind;
+                jeq  exit;
+            }
             self.call_prep();
             self.generic_handle_arguments(runtime::vm_handle_arguments);
             self.vm_handle_error_no_reload();

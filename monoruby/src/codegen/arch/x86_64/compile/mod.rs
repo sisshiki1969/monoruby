@@ -295,15 +295,18 @@ impl Codegen {
                 let offset = store[callee_fid].get_offset();
                 // D1 source-routed: the whole bind is a compile-time
                 // constant (see `forwarded_deferred_layout`). Eager: the
-                // gate guarantees a plain req-only callee with
-                // `req_num() >= lead_num`, so the length guard is exact.
+                // length is the operand's at run time (`splat_layout`); a
+                // plain req-only callee takes exactly `req_num() - lead_num`
+                // elements, which the lowering guards on.
                 let layout = deferred_src.map(|(_, len)| {
                     store[callee_fid].forwarded_deferred_layout(lead_num, len as usize)
                 });
                 let expected_len = match &layout {
                     Some(l) => l.from_src,
-                    None => store[callee_fid].req_num() - lead_num,
+                    None => store[callee_fid].req_num().saturating_sub(lead_num),
                 };
+                let splat = store[callee_fid].splat_layout(lead_num);
+                let forwarding = store[callid].forwarding;
                 // K1: pair the routed caller slots with the callee's kw
                 // register base.
                 let kw_route = kw_route.map(|route| (store[callee_fid].kw_reg_pos(), route));
@@ -319,6 +322,8 @@ impl Codegen {
                     kwrest_guard,
                     deferred_src,
                     kw_route,
+                    splat,
+                    forwarding,
                 );
             }
         }

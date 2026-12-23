@@ -20,7 +20,7 @@ struct CacheEntry {
 struct Cache([CacheEntry; CACHE_SIZE]);
 
 extern "C" fn no_method_name(vm: &mut Executor) -> Option<Value> {
-    let err = MonorubyErr::argumenterr("no method name given.");
+    let err = MonorubyErr::argumenterr("no method name given");
     vm.set_error(err);
     None
 }
@@ -888,20 +888,11 @@ impl Codegen {
         self.emit_cont_frame_pc(call_site_pc, None);
         // resolve arg0 -> FuncId in x0
         if no_splat {
-            if pos_num < 1 {
-                let error = error.clone();
-                monoasm_arm64!(&mut self.jit,
-                    mov x0, x19;
-                    str x30, [sp, #-16]!;
-                    mov x9, (no_method_name as *const () as u64);
-                    blr x9;
-                    ldr x30, [sp], #16;
-                    b error;
-                );
-            } else {
-                self.a64_frame_load(11, lfp, conv(args) as u32); // x11 = arg0
-                self.object_send_inner(recv, callid, cache_addr, &missing, error);
-            }
+            // The generator (`builtins::object_send`) declines a site with
+            // no argument to take the name from.
+            assert!(pos_num >= 1);
+            self.a64_frame_load(11, lfp, conv(args) as u32); // x11 = arg0
+            self.object_send_inner(recv, callid, cache_addr, &missing, error);
         } else {
             self.object_send_splat_arg0(args, error);
             self.object_send_inner(recv, callid, cache_addr, &missing, error);
@@ -1384,18 +1375,20 @@ impl Codegen {
     }
 
     /// Lower the *eager* (non-deferred) `SetArgumentsForwarded` fast path: the
-    /// `...` rest `Array` was materialized in `f`'s rest slot and is forwarded
-    /// into a req-only callee. Port of the x86
+    /// `...` rest `Array` was materialized in `f`'s rest slot (or is the
+    /// operand of a plain `g(x.., *ary)`). Port of the x86
     /// `jit_set_arguments_forwarded`'s non-deferred branch — copy `recv`/lead
     /// from `f`'s own slots, then, if the rest slot really holds an `Array` of
-    /// exactly `expected_len` elements (and no keyword is forwarded), two-copy
-    /// its elements straight into the callee arg slots, skipping the runtime
-    /// helper entirely. Any guard miss (not an Array, wrong length, or a live
-    /// forwarded keyword) falls through to the proven
-    /// `jit_forwarded_set_arguments` helper. Scratch: x9 (+ x10, used internally
-    /// by `a64_frame_load/store`/`a64_field_load` for large offsets), x11 = the
-    /// rest array, x12 = value, x13 = callee LFP base, x14 = element base,
-    /// x15 = length.
+    /// a length the callee takes (`splat`; exactly `splat.min` elements for a
+    /// req-only callee) and no keyword is forwarded, copy its elements
+    /// straight into the callee arg slots, skipping the runtime helper
+    /// entirely. Any guard miss (not an Array, a length the callee does not
+    /// take, a `ruby2_keywords` Hash as the last element, or a live forwarded
+    /// keyword) goes to the runtime binder: `jit_forwarded_set_arguments` for
+    /// a *forwarding* site, the generic one otherwise. Scratch: x9 (+ x10,
+    /// used internally by `a64_frame_load/store`/`a64_field_load` for large
+    /// offsets), x11 = the rest array, x12 = value, x13 = callee LFP base,
+    /// x14 = element base, x15 = length.
     pub(super) fn a64_set_arguments_forwarded_eager(
         &mut self,
         callid: CallSiteId,
@@ -1404,7 +1397,8 @@ impl Codegen {
         recv: SlotId,
         args: SlotId,
         lead_num: usize,
-        expected_len: usize,
+        splat: SplatLayout,
+        forwarding: bool,
         kwrest_guard: Option<SlotId>,
     ) {
         const CLFP: u32 = 13;
@@ -1454,12 +1448,6 @@ impl Codegen {
             ldr x(BASE), [x(ARR), #(RVALUE_OFFSET_HEAP_PTR as u32)];
         );
         self.jit.bind_label(got);
-        // speculative length guard (expected_len is a compile-time constant).
-        monoasm_arm64!(&mut self.jit,
-            mov x9, (expected_len as u64);
-            cmp x(LEN), x9;
-        );
-        self.jit.bcond_label(monoasm::Cond::Ne, &fallback);
         // only fast-path when no keyword is actually forwarded (nil kwrest).
         if let Some(kw) = kwrest_guard {
             self.a64_frame_load(VAL, lfp, conv(kw) as u32);
@@ -1469,42 +1457,227 @@ impl Codegen {
             );
             self.jit.bcond_label(monoasm::Cond::Ne, &fallback);
         }
-        if expected_len != 0 {
-            // A last element that is a `ruby2_keywords` Hash is keywords
-            // in flight, whatever the call site looks like: the runtime
-            // hands the callee an unflagged copy (or the keywords).
-            let plain = self.jit.label();
-            self.a64_field_load(VAL, BASE, (8 * (expected_len - 1)) as u32);
+        if splat.is_exact() {
+            let expected_len = splat.min;
+            // speculative length guard (expected_len is a compile-time constant).
             monoasm_arm64!(&mut self.jit,
-                mov x9, #7;
-                and x9, x(VAL), x9;
-                cbnz x9, plain;
-                ldrb w9, [x(VAL), #(RVALUE_OFFSET_TY as u32)];
-                cmp x9, #(ObjTy::HASH.get() as u32);
+                mov x9, (expected_len as u64);
+                cmp x(LEN), x9;
             );
-            self.jit.bcond_label(monoasm::Cond::Ne, &plain);
-            monoasm_arm64!(&mut self.jit,
-                ldrb w9, [x(VAL), #((RVALUE_OFFSET_TY + 1) as u32)];
-                mov x10, #(HASH_R2K_BIT as u32);
-                and x9, x9, x10;
-                cbnz x9, fallback;
-            );
-            self.jit.bind_label(plain);
-        }
-        // copy the `expected_len` elements into the callee arg slots.
-        for j in 0..expected_len {
-            self.a64_field_load(VAL, BASE, (8 * j) as u32);
-            self.a64_frame_store(VAL, CLFP, (LFP_ARG0 + 8 * (lead_num + j) as i32) as u32);
+            self.jit.bcond_label(monoasm::Cond::Ne, &fallback);
+            if expected_len != 0 {
+                // A last element that is a `ruby2_keywords` Hash is keywords
+                // in flight, whatever the call site looks like: the runtime
+                // hands the callee an unflagged copy (or the keywords).
+                let plain = self.jit.label();
+                self.a64_field_load(VAL, BASE, (8 * (expected_len - 1)) as u32);
+                monoasm_arm64!(&mut self.jit,
+                    mov x9, #7;
+                    and x9, x(VAL), x9;
+                    cbnz x9, plain;
+                    ldrb w9, [x(VAL), #(RVALUE_OFFSET_TY as u32)];
+                    cmp x9, #(ObjTy::HASH.get() as u32);
+                );
+                self.jit.bcond_label(monoasm::Cond::Ne, &plain);
+                monoasm_arm64!(&mut self.jit,
+                    ldrb w9, [x(VAL), #((RVALUE_OFFSET_TY + 1) as u32)];
+                    mov x10, #(HASH_R2K_BIT as u32);
+                    and x9, x9, x10;
+                    cbnz x9, fallback;
+                );
+                self.jit.bind_label(plain);
+            }
+            // copy the `expected_len` elements into the callee arg slots.
+            for j in 0..expected_len {
+                self.a64_field_load(VAL, BASE, (8 * j) as u32);
+                self.a64_frame_store(VAL, CLFP, (LFP_ARG0 + 8 * (lead_num + j) as i32) as u32);
+            }
+        } else {
+            self.a64_bind_splat_of_any_length(offset, lead_num, &splat, &fallback);
         }
         monoasm_arm64!(&mut self.jit,
             mov x0, (NIL_VALUE as u64);           // success sentinel
             b done;
         );
-        // guard miss: the proven specialized forwarding helper (handles the
-        // subtle keyword / shape cases and re-parses the call site).
+        // guard miss: the binder the site had without the in-line fill — the
+        // specialized forwarding helper for a forwarding site (it handles the
+        // subtle keyword / shape cases, re-parses the call site, and hands a
+        // `ruby2_keywords` Hash to a rest-taking callee as it is), the
+        // generic one for a plain trailing splat.
         self.jit.bind_label(fallback);
-        self.jit_set_arguments_forwarded_helper(callid, fid, offset);
+        if forwarding {
+            self.jit_set_arguments_forwarded_helper(callid, fid, offset);
+        } else {
+            self.a64_set_arguments(callid, fid, offset);
+        }
         self.jit.bind_label(done);
+    }
+
+    /// The run-time-length half of `a64_set_arguments_forwarded_eager`: bind a
+    /// splat `Array` to a callee with optional parameters, a `*rest` or
+    /// keyword parameters the site passes nothing to (`SplatLayout`). Twin of
+    /// the x86 `bind_splat_of_any_length`.
+    ///
+    /// Every check comes before the first write past the leading arguments,
+    /// so *fallback* finds nothing to undo.
+    ///
+    /// ### in
+    /// - x13: callee LFP base, x14: the Array's first element, x15: its length
+    ///
+    /// ### destroy
+    /// - x0, x1, x2 and, when the callee has a `*rest`, every caller-save
+    ///   register (the lowering temps x9..x15 included)
+    fn a64_bind_splat_of_any_length(
+        &mut self,
+        offset: usize,
+        lead_num: usize,
+        splat: &SplatLayout,
+        fallback: &DestLabel,
+    ) {
+        const CLFP: u32 = 13;
+        const VAL: u32 = 12;
+        // The number of elements for the fixed slots (x11 held the Array,
+        // which is not read again).
+        const N: u32 = 11;
+        const BASE: u32 = 14;
+        const LEN: u32 = 15;
+        let SplatLayout { min, max, rest, kw, kw_rest } = *splat;
+        let fallback = fallback.clone();
+        let plain = self.jit.label();
+        let copy = self.jit.label();
+        let copied = self.jit.label();
+        if min != 0 {
+            monoasm_arm64!(&mut self.jit,
+                mov x9, (min as u64);
+                cmp x(LEN), x9;
+            );
+            self.jit.bcond_label(monoasm::Cond::Lt, &fallback);
+        }
+        if rest.is_none() {
+            monoasm_arm64!(&mut self.jit,
+                mov x9, (max as u64);
+                cmp x(LEN), x9;
+            );
+            self.jit.bcond_label(monoasm::Cond::Gt, &fallback);
+        }
+        // A last element that is a `ruby2_keywords` Hash is keywords in
+        // flight: the runtime's.
+        monoasm_arm64!(&mut self.jit,
+            cbz x(LEN), plain;
+            add x9, x(BASE), x(LEN), lsl #(3);
+            ldur x(VAL), [x9, #(-8)];
+            mov x9, #7;
+            and x9, x(VAL), x9;
+            cbnz x9, plain;
+            ldrb w9, [x(VAL), #(RVALUE_OFFSET_TY as u32)];
+            cmp x9, #(ObjTy::HASH.get() as u32);
+        );
+        self.jit.bcond_label(monoasm::Cond::Ne, &plain);
+        monoasm_arm64!(&mut self.jit,
+            ldrb w9, [x(VAL), #((RVALUE_OFFSET_TY + 1) as u32)];
+            mov x10, #(HASH_R2K_BIT as u32);
+            and x9, x9, x10;
+            cbnz x9, fallback;
+        );
+        self.jit.bind_label(plain);
+        monoasm_arm64!(&mut self.jit,
+            mov x(N), x(LEN);
+        );
+        if rest.is_some() {
+            let fits = self.jit.label();
+            monoasm_arm64!(&mut self.jit,
+                mov x9, (max as u64);
+                cmp x(N), x9;
+            );
+            self.jit.bcond_label(monoasm::Cond::Le, &fits);
+            monoasm_arm64!(&mut self.jit,
+                mov x(N), x9;
+            );
+            self.jit.bind_label(fits);
+        }
+        // src (x14) ascends, dst (x1, the callee's slots) descends
+        self.a64_addr_sub(1, CLFP, (LFP_ARG0 + 8 * lead_num as i32) as u32);
+        monoasm_arm64!(&mut self.jit,
+            mov x2, x(N);
+            cbz x2, copied;
+        copy:
+            ldr x(VAL), [x(BASE)];
+            str x(VAL), [x1];
+            add x(BASE), x(BASE), #(8);
+            sub x1, x1, #(8);
+            sub x2, x2, #(1);
+            cbnz x2, copy;
+        copied:
+        );
+        if max != min {
+            // The optional parameters the Array does not reach: `None`, for
+            // the callee's prologue to default.
+            let fill = self.jit.label();
+            let filled = self.jit.label();
+            monoasm_arm64!(&mut self.jit,
+                mov x9, (max as u64);
+                sub x2, x9, x(N);
+                cbz x2, filled;
+                mov x(VAL), (0u64);
+            fill:
+                str x(VAL), [x1];
+                sub x1, x1, #(8);
+                sub x2, x2, #(1);
+                cbnz x2, fill;
+            filled:
+            );
+        }
+        if let Some((pos, variadic)) = rest {
+            // The surplus, as the rest `Array`. Its elements stay reachable
+            // through the operand while it is built. `sp` is lowered past
+            // the whole callee frame for the call, as the helper path does;
+            // the call clobbers x13, which is derived again.
+            let none = self.jit.label();
+            let store = self.jit.label();
+            monoasm_arm64!(&mut self.jit,
+                sub x1, x(LEN), x(N);
+            );
+            if variadic {
+                monoasm_arm64!(&mut self.jit,
+                    cbz x1, none;
+                );
+            }
+            monoasm_arm64!(&mut self.jit,
+                mov x0, x(BASE);
+                str x30, [sp, #-16]!;                 // save LR
+            );
+            self.a64_sp_sub(offset as u32);
+            monoasm_arm64!(&mut self.jit,
+                mov x9, (crate::runtime::splat_rest_array as *const () as u64);
+                blr x9;
+            );
+            self.a64_sp_add(offset as u32);
+            monoasm_arm64!(&mut self.jit,
+                ldr x30, [sp], #16;                   // restore LR
+                sub x13, sp, #(RSP_LOCAL_FRAME as u32);
+                mov x(VAL), x0;
+            );
+            if variadic {
+                monoasm_arm64!(&mut self.jit,
+                    b store;
+                none:
+                    mov x(VAL), (0u64);
+                store:
+                );
+            }
+            self.a64_frame_store(VAL, CLFP, (LFP_ARG0 + 8 * pos as i32) as u32);
+        }
+        if kw.1 != 0 {
+            monoasm_arm64!(&mut self.jit, mov x(VAL), (0u64););
+            for i in 0..kw.1 {
+                let ofs = (LFP_SELF + 8 * (kw.0.0 as i32 + i as i32)) as u32;
+                self.a64_frame_store(VAL, CLFP, ofs);
+            }
+        }
+        if let Some(slot) = kw_rest {
+            monoasm_arm64!(&mut self.jit, mov x(VAL), (NIL_VALUE as u64););
+            self.a64_frame_store(VAL, CLFP, (LFP_SELF + 8 * slot.0 as i32) as u32);
+        }
     }
 
     /// Lower `SetArgumentsForwardedHelper`: same asm shape as
