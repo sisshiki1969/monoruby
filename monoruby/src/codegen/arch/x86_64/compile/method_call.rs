@@ -1743,7 +1743,8 @@ impl Codegen {
     /// (`splat`: exactly `expected_len` = `g`'s required arity −
     /// `lead_num` for a req-only callee, a range or a lower bound for
     /// one with optional parameters or a `*rest`) and the forwarded
-    /// kw-rest is nil, copy the leading args and then the array elements
+    /// kw-rest is nil (for the `**h` of a plain `g(x.., *ary, **h)`:
+    /// nil or an empty Hash), copy the leading args and then the array elements
     /// straight into the callee frame with no `Array` re-parse. A miss
     /// of any guard is a jump to the runtime binder (the forwarding
     /// helper for a *forwarding* site, `jit_generic_set_arguments` for
@@ -1915,10 +1916,29 @@ impl Codegen {
         got:
         }
         if let Some(kw) = kwrest_guard {
-            monoasm! { &mut self.jit,
-                // only fast-path when no keywords are actually forwarded
-                cmpq [rbp - (jrbp_local(kw))], (NIL_VALUE);
-                jne  fallback;
+            if forwarding {
+                monoasm! { &mut self.jit,
+                    // only fast-path when no keywords are actually forwarded
+                    cmpq [rbp - (jrbp_local(kw))], (NIL_VALUE);
+                    jne  fallback;
+                }
+            } else {
+                // The `**h` of a plain `g(x.., *ary, **h)`: its method
+                // made `h` itself, so "no keywords" is an empty Hash
+                // (the in-line form with no pair) as well as nil.
+                let none = self.jit.label();
+                monoasm! { &mut self.jit,
+                    movq r8, [rbp - (jrbp_local(kw))];
+                    cmpq r8, (NIL_VALUE);
+                    je   none;
+                    testq r8, 0b111;
+                    jnz  fallback;
+                    cmpb [r8 + (RVALUE_OFFSET_TY)], (ObjTy::HASH.get());
+                    jne  fallback;
+                    testb [r8 + ((RVALUE_OFFSET_TY + 1) as i32)], (HASH_REP_MASK as i32);
+                    jnz  fallback;
+                none:
+                }
             }
         }
         if splat.is_exact() {

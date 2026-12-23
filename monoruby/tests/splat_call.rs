@@ -8,7 +8,10 @@
 //! surplus becomes the rest Array, keyword parameters stay unbound. What
 //! it does not take — an operand that is no Array, a length the callee
 //! raises for, a `ruby2_keywords` Hash at the end, keywords at the site —
-//! is the runtime binder's.
+//! is the runtime binder's. A site whose one keyword source is a `**h`
+//! (`g(*args, **opts)`) is bound in line as well while `h` is nil or an
+//! empty Hash, which is what a delegator hands on when it was given no
+//! keyword.
 //!
 //! Every site here is one method, called with every operand in turn, so
 //! the compiled code meets lengths and kinds it was not compiled from.
@@ -20,7 +23,10 @@ use monoruby::tests::*;
 /// Callees of every parameter shape, and one calling method per callee and
 /// kind of site: `s_` a lone splat, `l_` a leading argument and a splat,
 /// `b_` a splat and a block, `f_` / `g_` a forwarding method without and
-/// with a leading argument. `Sub*` reach the callees through an implicit
+/// with a leading argument, `h_` / `hl_` / `hb_` a splat and a `**h`
+/// (alone, after a leading argument, with a block argument), `d_` a
+/// method that looks at its `*a` and passes it on with its `**k`.
+/// `Sub*` reach the callees through an implicit
 /// `super`: of a rest parameter alone, with a keyword parameter (whose
 /// keyword the super call passes on, #2817), with a `**kwrest`, and of a
 /// `ruby2_keywords` method.
@@ -59,6 +65,10 @@ const PRELUDE: &str = r##"
       eval "def b_#{n}(v) = OBJ.#{n}(*v) { :blk }"
       eval "def f_#{n}(...) = OBJ.#{n}(...)"
       eval "def g_#{n}(...) = OBJ.#{n}(0, ...)"
+      eval "def h_#{n}(v, h) = OBJ.#{n}(*v, **h)"
+      eval "def hl_#{n}(v, h) = OBJ.#{n}(0, *v, **h)"
+      eval "def hb_#{n}(v, h, &b) = OBJ.#{n}(*v, **h, &b)"
+      eval "def d_#{n}(*a, **k) = (a.size; OBJ.#{n}(*a, **k))"
     end
     class Sub < O
       (NAMES - %i(ar dm dm2)).each do |n|
@@ -91,6 +101,10 @@ const PRELUDE: &str = r##"
     ]
     FLAGGED = [cap(k: 1), cap(1, k: 1), cap(1, 2, k: 1), cap(1, 2, 3, z: 1)]
     ARGS = OPS.select { |v| v.is_a?(Array) }
+    class ToH; def to_hash = { k: 4 }; def inspect = "#<ToH>"; end
+    EMPTIED = { a: 1, b: 2, c: 3, d: 4, e: 5 }.tap(&:clear)
+    NONE = [nil, {}, {}.freeze, EMPTIED, Hash.new(5)]
+    SOME = [{ k: 1 }, { k: 1, z: 2 }, { "s" => 1 }, ToH.new, 5]
     def try
       yield
     rescue => e
@@ -301,6 +315,105 @@ fn rest_array_is_fresh_at_every_call() {
         "##);
 }
 
+/// `g(*v, **h)`: a `**h` that carries nothing (nil, an empty Hash of
+/// either representation, one with a default) and one that does, a Hash
+/// or not. The attribute reader is left out: with a splat and keywords
+/// CRuby counts its arguments in its own way (#2988).
+#[test]
+fn splat_and_hash_splat_every_callee_shape() {
+    hot(r##"
+        NAMES.map do |n|
+          next n if n == :ar
+          m, l, b = method(:"h_#{n}"), method(:"hl_#{n}"), method(:"hb_#{n}")
+          [
+            n,
+            sig(NONE.map { |h| (OPS + FLAGGED).map { |v| try { m.call(v, h) } } }),
+            sig(SOME.map { |h| (OPS + FLAGGED).map { |v| try { m.call(v, h) } } }),
+            sig((NONE + SOME).map { |h| ARGS.map { |v| try { l.call(v, h) } } }),
+            sig((NONE + SOME).map { |h| ARGS.map { |v| try { b.call(v, h) { :blk } } } }),
+            sig((NONE + SOME).map { |h| ARGS.map { |v| try { b.call(v, h) } } }),
+          ]
+        end.inspect
+        "##);
+}
+
+/// A method that reads its `*a` and passes it on with its `**k`, called
+/// without keywords, with some, and with a flagged Hash at the end.
+#[test]
+fn delegator_that_reads_its_rest() {
+    hot(r##"
+        NAMES.map do |n|
+          next n if n == :ar
+          m = method(:"d_#{n}")
+          [
+            n,
+            sig((ARGS + FLAGGED).map { |v| try { m.call(*v) } }),
+            sig(ARGS.map { |v| try { m.call(*v, k: 1) } }),
+            sig(ARGS.map { |v| try { m.call(*v, **{}) } }),
+            sig(ARGS.map { |v| try { m.call(*v, "s" => 1, z: 2) } }),
+          ]
+        end.inspect
+        "##);
+}
+
+#[test]
+fn splat_and_hash_splat_spelled_out() {
+    hot(r##"
+        [
+          h_m2([1, 2], nil),
+          h_m2([1, 2], {}),
+          h_mo([1], {}),
+          h_mo([{ k: 1 }], {}),
+          h_mk([{ k: 1 }], {}),
+          h_mk([1], { k: 2 }),
+          h_mkr([1], {}),
+          h_mkr([1], { z: 2 }),
+          h_mrk([1, 2], EMPTIED),
+          h_mrk([1, 2], Hash.new(5)),
+          h_mrk([1, 2], ToH.new),
+          h_mr([], nil),
+          h_mr([], { k: 1 }),
+          hl_maor([1, 2, 3], {}),
+          hb_mb([1], {}) { 7 },
+          d_mo(1),
+          d_mo(1, 2),
+          d_mk(1),
+          d_mk(1, k: 2),
+          d_mrk(1, 2, k: 3, z: 4),
+          d_mar(1, { a: 1 }),
+          try { h_m2([1], {}) },
+          try { h_m2([1, 2], { k: 1 }) },
+          try { h_mreq([1], {}) },
+          try { h_mo([1], 5) },
+          try { d_m1 },
+          try { d_m1(1, k: 1) },
+        ]
+        "##);
+}
+
+/// One site, compiled while its `**h` carried nothing, meets one that
+/// does, and the other way round.
+#[test]
+fn hash_splat_changes_between_calls() {
+    once(
+        r##"
+        res = []
+        h = {}
+        300.times { |i| res << h_mrk([i], h) if i % 100 == 0; h_mrk([i], h) }
+        h[:k] = 1
+        res << h_mrk([1], h) << h_mk([1], h) << tryc { h_mo([1], h) }
+        h[:z] = 2
+        res << h_mrk([1], h) << tryc { h_mk([1], h) }
+        h.clear
+        res << h_mrk([1], h) << h_mk([1], h) << h_mo([1], h)
+        g = { k: 5 }
+        300.times { |i| res << d_mk(i, **g) if i % 100 == 0; d_mk(i, **g) }
+        res << d_mk(1) << d_mk(1, **{}) << d_mrk(1, 2) << d_mrk(k: 1)
+        res.inspect
+        "##,
+    );
+}
+
 /// Sites compiled for one callee meet another: a redefinition with other
 /// parameters, a singleton method, a subclass's override.
 #[test]
@@ -308,7 +421,7 @@ fn callee_changes_after_warm_up() {
     once(
         r##"
         ops = [[], [1], [1, 2], [1, 2, 3], [1, { a: 1 }], nil, 5]
-        run = -> { ops.map { |v| [tryc { s_mo(v) }, tryc { l_mo(v) }, tryc { f_mo(*v) }, tryc { SUB.mo(*v) }] } }
+        run = -> { ops.map { |v| [tryc { s_mo(v) }, tryc { l_mo(v) }, tryc { f_mo(*v) }, tryc { SUB.mo(*v) }, tryc { h_mo(v, {}) }, tryc { h_mo(v, { k: 2 }) }, tryc { d_mo(*v) }] } }
         res = []
         200.times { res[0] = run.() }
         class O; def mo(a, *r) = [:rest, a, r]; end
