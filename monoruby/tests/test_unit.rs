@@ -12,7 +12,9 @@ fn monoruby(code: &str) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_monoruby"))
         .env_remove("RUBYOPT")
         .env_remove("RUBYLIB")
-        .args(["-W0", "-e", code])
+        // test-unit reads the option; it guesses colors from the
+        // environment otherwise, and GitHub Actions gets them.
+        .args(["-W0", "-e", code, "--", "--no-use-color"])
         .output()
         .expect("failed to spawn monoruby");
     format!(
