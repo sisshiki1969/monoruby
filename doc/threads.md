@@ -730,6 +730,11 @@ fd で待てないカーネル待ち — `flock` / FIFO の `open` / `fcntl(F_SE
   FFI / 拡張の呼び出しは再発行しない(`NativeOp::retries_eintr`)。
   戻ってきた `EINTR` は C 側の流儀に任せ、戻った後で配送する。
   `waitpid` は既存の `EINTR` ループ(poll point → 再試行)がそのまま使える。
+- **main のシグナルは送り直す**: main が「保留シグナルを見る → syscall に入る」の間に
+  シグナルを受けると、その syscall には `EINTR` が来ない。保留が残っているあいだ
+  main のカーネルスレッドに同じ `SIGVTALRM` を送り続けて治す
+  (`scheduler/kicker.rs`: Linux はカーネルのタイマー、他はスレッド。
+  `doc/signal.md` §7.2)。
 - **fd 待ちは park**: §7 の `blocking_io_region`(fd 待ち)は park 経路の
   まま。読み取りバッファを GVL の内外で分けて
   `read(2)` 自体を GVL 外に出す設計は採っていない — park が GVL を手放す

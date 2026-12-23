@@ -1183,7 +1183,8 @@ pub(super) fn system_wait(
 /// which is a hook answering `nil` (nothing was reaped) or a Status that
 /// carries an errno rather than a child. The scheduler's `#process_wait`
 /// takes the wait when there is one; otherwise `waitpid(2)` runs with the
-/// GVL released, since it lasts as long as the child does.
+/// GVL released, since it lasts as long as the child does, and is issued
+/// again after a signal that did not raise.
 pub(crate) fn wait_popen_child(
     vm: &mut Executor,
     globals: &mut Globals,
@@ -1195,7 +1196,28 @@ pub(crate) fn wait_popen_child(
             Hooked::Reaped(_, raw, status) => Some((raw, status)),
         });
     }
-    let raw = crate::scheduler::without_gvl(vm, move || crate::value::rvalue::io::reap_child(pid));
+    let mut raw: i32 = 0;
+    loop {
+        let (ret, err) = crate::scheduler::without_gvl(vm, || {
+            // SAFETY: waitpid on our own child, into a stack slot.
+            let ret = unsafe { libc::waitpid(pid as libc::pid_t, &mut raw, 0) };
+            (ret, std::io::Error::last_os_error())
+        });
+        if ret >= 0 {
+            break;
+        }
+        if err.raw_os_error() != Some(libc::EINTR) {
+            // Reaped by someone else: no status to report.
+            raw = 0;
+            break;
+        }
+        // A signal: the poll point converts it, inside the wait, as
+        // `rb_waitpid` checks interrupts. One that raises leaves the
+        // child unreaped, as there.
+        if crate::executor::execute_gc(vm, globals).is_none() {
+            return Err(vm.take_error());
+        }
+    }
     Ok(Some((raw, new_status(vm, globals, raw, pid as i32)?)))
 }
 

@@ -2742,6 +2742,8 @@ pub(crate) fn blocking_io_region<T>(
         } else {
             None
         };
+        #[cfg(test)]
+        crate::scheduler::native::before_block_hook(crate::scheduler::native::BlockSite::IoCall);
         let res = f(&globals.store);
         #[cfg(feature = "prof")]
         crate::prof::wait_end(wait, crate::prof::Wait::Io);
