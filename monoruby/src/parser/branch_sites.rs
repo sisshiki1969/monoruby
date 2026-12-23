@@ -71,7 +71,7 @@ pub(crate) fn branch_bases(code: &[u8], first_lineno: i64) -> Vec<BranchBase> {
     let options = prism::Options::default()
         .version(prism::Version::CRuby4_0)
         .build();
-    let result = prism::parse_with_options(code, &options);
+    let result = super::with_prism_stack(code.len(), || prism::parse_with_options(code, &options));
     let mut line_tops = vec![0usize];
     for (i, b) in code.iter().enumerate() {
         if *b == b'\n' {

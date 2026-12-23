@@ -37,6 +37,10 @@ monoruby/                   # Workspace root
 │   │   │                   #   deferred: the prism tree kept alive + unlowered def bodies)
 │   │   ├── alloc.rs        # Custom GC allocator (mark-and-sweep)
 │   │   ├── poll_flag.rs    # Safepoint poll word (GC/preempt/signal byte lanes)
+│   │   ├── machine_stack.rs # How much of the machine stack is left: `check()` turns a
+│   │   │                   #   native recursion (nested data, nested source) into
+│   │   │                   #   SystemStackError; `with_room` runs C that cannot check
+│   │   │                   #   (prism, naraku) on a mapped stack
 │   │   ├── coverage.rs     # `Coverage`'s counters: bodies compiled while it is set up
 │   │   │                   #   carry `Cover` instructions (doc/coverage.md)
 │   │   ├── environ.rs      # Process environment: `environ` / getenv(3) read as bytes
