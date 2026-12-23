@@ -125,6 +125,10 @@ pub(super) struct WellKnown {
     /// class's resolved hooks against these to recognize the no-op case
     /// and skip the copy-hook dispatch. Set once during builtin init.
     default_copy_hooks: Option<[FuncId; 3]>,
+    /// The builtin `Array#initialize_copy` (`replace`). To a fresh shallow
+    /// copy it does nothing either, so a class that resolves the hook to
+    /// it counts as using the default ones.
+    array_initialize_copy: Option<FuncId>,
     /// What `to_s` resolved to, once the builtins had finished defining
     /// themselves, on each class whose instances an interpolation formats
     /// without a dispatch (`TO_S_SHORTCUT_CLASSES`). `None` until then:
@@ -179,6 +183,7 @@ impl WellKnown {
             symbol_to_proc_fid: None,
             symbol_to_proc_memo: std::cell::Cell::new((u32::MAX, true)),
             default_copy_hooks: None,
+            array_initialize_copy: None,
             builtin_to_s: None,
             enum_direct_sources: [None; 3],
             symbol_string_methods: None,
@@ -764,6 +769,11 @@ impl Store {
         self.well_known.default_copy_hooks = Some([copy, dup, clone]);
     }
 
+    /// Record the FuncId of the builtin `Array#initialize_copy`.
+    pub(crate) fn set_array_initialize_copy(&mut self, copy: FuncId) {
+        self.well_known.array_initialize_copy = Some(copy);
+    }
+
     ///
     /// `class_id` (its whole ancestor chain) uses the *default*
     /// `initialize_copy` / `initialize_dup` / `initialize_clone` builtins,
@@ -771,31 +781,61 @@ impl Store {
     /// `#clone` can return the raw shallow copy without dispatching the
     /// (no-op) copy hook — a hot-path win for `String#dup` and friends.
     ///
+    /// The builtin `Array#initialize_copy` counts as a default: it is
+    /// `replace`, which leaves a shallow copy of its argument as it is.
+    /// `Array#dup` / `#clone` ask this before copying without a hook.
+    ///
     /// Memoized per class_version (same pattern as `no_to_str`): any
     /// method (re)definition bumps class_version and invalidates the memo.
     /// `version` must be the current class_version.
     ///
+    #[inline]
     pub(crate) fn uses_default_copy_hooks(&self, class_id: ClassId, version: u32) -> bool {
-        if self[class_id].default_copy_at() == Some(version) {
-            return true;
-        }
+        self[class_id].default_copy_at() == Some(version)
+            || self.resolve_default_copy_hooks(class_id, version)
+    }
+
+    /// [`Self::uses_default_copy_hooks`] past its memo.
+    #[inline(never)]
+    fn resolve_default_copy_hooks(&self, class_id: ClassId, version: u32) -> bool {
         let Some([copy, dup, clone]) = self.well_known.default_copy_hooks else {
             return false;
         };
-        let resolves_to = |name: IdentId, default: FuncId| {
-            self.search_method_by_class_id(class_id, name)
-                .and_then(|e| e.func_id())
-                == Some(default)
-        };
-        if resolves_to(IdentId::INITIALIZE_COPY, copy)
-            && resolves_to(IdentId::INITIALIZE_DUP, dup)
-            && resolves_to(IdentId::INITIALIZE_CLONE, clone)
+        let [(_, copy_fid), (_, dup_fid), (_, clone_fid)] = self.copy_hook_facts(class_id, version);
+        if (copy_fid == Some(copy)
+            || (copy_fid.is_some() && copy_fid == self.well_known.array_initialize_copy))
+            && dup_fid == Some(dup)
+            && clone_fid == Some(clone)
         {
             self[class_id].set_default_copy_at(version);
             true
         } else {
             false
         }
+    }
+
+    /// The three method resolutions [`Self::uses_default_copy_hooks`]
+    /// answers from, as they stand for `class_id`. Compiled code that
+    /// copies without a hook on a `true` records them
+    /// (`JitContext::assume_default_copy_hooks`), so the class-version
+    /// salvage re-asks each and a later definition of a hook retires the
+    /// code.
+    pub(crate) fn copy_hook_facts(
+        &self,
+        class_id: ClassId,
+        version: u32,
+    ) -> [(IdentId, Option<FuncId>); 3] {
+        [
+            IdentId::INITIALIZE_COPY,
+            IdentId::INITIALIZE_DUP,
+            IdentId::INITIALIZE_CLONE,
+        ]
+        .map(|m| {
+            let fid = self
+                .lookup_method(class_id, m, RefinementSetId::EMPTY, version)
+                .and_then(|e| e.func_id());
+            (m, fid)
+        })
     }
 
     /// Record the builtin iterators `Enumerator#with_index` / `#with_object`
