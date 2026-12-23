@@ -95,6 +95,7 @@ mod deadlock;
 mod deferred_def;
 mod deferred_unwind;
 mod define_method_arity;
+mod delegator;
 mod digest;
 mod digest_safe_nav_ensure_locals;
 mod dup_uncopyable;

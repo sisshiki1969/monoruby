@@ -191,6 +191,39 @@ impl<'pr> Lowerer<'pr> {
         Ok(())
     }
 
+    ///
+    /// Make the call at *loc* a forwarding one when it is a delegator's
+    /// passing call (`delegator::sites`): `g(x, *a, **k, &b)` becomes what
+    /// `g(x, ...)` is, the `*a` and the `**k` left to bytecodegen's
+    /// `handle_forward`, which reads the method's own rest and keyword
+    /// rest. The block is passed where the call wrote `&b`; a `super(..)`
+    /// passes the method's block whether it says so or not.
+    ///
+    pub(super) fn pass_on(
+        &mut self,
+        loc: &prism::Location<'pr>,
+        arglist: &mut crate::ast::ArgList,
+        is_super: bool,
+    ) {
+        if !self.delegate_sites.contains(&super::super::delegator::site(loc)) {
+            return;
+        }
+        let splat = arglist.args.pop();
+        debug_assert!(matches!(splat.map(|n| n.kind), Some(NodeKind::Splat(_))));
+        debug_assert!(arglist.kw_args.is_empty() && arglist.hash_splat.len() == 1);
+        arglist.hash_splat.clear();
+        arglist.hash_splat_after.clear();
+        arglist.forward_no_block =
+            !is_super && arglist.block.is_none() && !arglist.delegate_block;
+        arglist.block = None;
+        arglist.delegate_block = false;
+        arglist.forwarding = true;
+        arglist.splat = arglist
+            .args
+            .iter()
+            .any(|a| matches!(a.kind, NodeKind::Splat(_)));
+    }
+
     pub(super) fn lower_call(&mut self, node: &prism::CallNode<'pr>, loc: Loc) -> Result<Node, MonorubyErr> {
         let receiver_opt = node.receiver();
         // What runs between reading the receiver and the call: see
@@ -411,6 +444,7 @@ impl<'pr> Lowerer<'pr> {
         arglist.forwarding = forwarding;
         arglist.splat = has_splat;
         arglist.delegate_block = delegate_block;
+        self.pass_on(&node.location(), &mut arglist, false);
 
         Ok(match receiver_opt {
             Some(recv) => {

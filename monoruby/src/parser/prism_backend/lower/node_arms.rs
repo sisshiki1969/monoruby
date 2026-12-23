@@ -866,6 +866,7 @@ impl<'pr> Lowerer<'pr> {
                     CallBlock::Delegate => arglist.delegate_block = true,
                 }
             }
+            self.pass_on(&node.location(), &mut arglist, true);
             Node {
                 kind: NodeKind::Super(Some(Box::new(arglist))),
                 loc,
@@ -1084,6 +1085,7 @@ impl<'pr> Lowerer<'pr> {
                         lvar: LvarCollector::new(),
                         loc: body_loc,
                         is_lambda: false,
+                        delegator: false,
                     }),
                 },
                 loc,

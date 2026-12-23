@@ -68,6 +68,7 @@ kw Hash は次を**除き** Ruby から決して観測されない:
 | 4 | `super` 暗黙転送（単一 splat 任意位置） | 実装済み |
 | 5 | VM/汎用ティアの lazy `(...)` 呼出規約 | 実装済み |
 | 6 | 転送を跨いだ trivial fold / frameless 展開 | 実装済み |
+| 7 | 委譲 `def f(*a, **k, &b) = g(*a, **k, &b)` を `(...)` としてコンパイル | 実装済み |
 
 `f → g` の引数設定は `codegen/jitgen/compile/method_call.rs::set_arguments`
 の 4 段階層に集約されている:
@@ -419,6 +420,82 @@ specialization 深度上限を使い切った深い呼び出し位置では成�
 深い位置でも D1 が効くのは、forwarding hop が specialization 深度上限を
 消費しないため（`forward_exempt`）。
 
+### 3.8 委譲 — `def f(*a, **k, &b) = g(*a, **k, &b)`（#2856）
+
+`(...)` が使える前から書かれている委譲は `*args, **opts, &blk` を受けて
+そのまま渡す形をしている。意味は `(...)` と同じなのに、素朴にコンパイル
+すると rest Array と空の keyword Hash を毎回作り、呼び出しは汎用の束縛
+（splat と `**hash` の再解釈）を通るので、`(...)` の 8 倍かかっていた
+（`def d(*a, **k) = mo(*a, **k)` が 1,114 Ir、`def d(...) = mo(...)` が
+140 Ir）。そこでこの形の `def` を**構文の段階で見分け、`(...)` と同じ
+バイトコードにする**。§3.1〜§3.7 の仕組みはそのまま効く。
+
+**形** — `parser/prism_backend/delegator.rs::sites` が prism の木の上で
+判定する。
+
+- 仮引数が、必須引数（0 個以上）、`*rest`、`**kwrest`、あれば `&blk` の順で
+  あり、省略可能・post・キーワード仮引数を持たない（無名の `*` / `**` / `&`
+  も同じ扱い）。
+- 本体がこの 3 つに触れるのは、メソッド呼び出しか引数つき `super(..)` の
+  末尾の `*rest`、唯一の `**kwrest`、`&blk` としてだけで、`*rest` と
+  `**kwrest` は必ず組で現れる。その呼び出しはほかにキーワードを持たない
+  （`g(*a, k: 1, **k)` や `g(*a)` だけ、`g(**k)` だけは対象外）。添字
+  （`x[*a, **k]`）と属性代入は対象外。
+- 本体にブロックリテラル・lambda リテラル・`for`・引数なしの `super`・
+  特異クラスの本体（`class << obj`）が無い。
+
+最後の条件が仮引数のスロットを外から見えなくする。フレームを閉じ込める
+ものが無ければ、名前でスロットに届く手段は `Binding` と文字列 `eval`
+だけで、それらは先にスロットへ実物を置く（後述）。渡す呼び出しは 1 つの
+本体に何個あってもよく（`cond ? g(*a, **k) : h(*a, **k)`）、レシーバや
+先行する引数は任意の式でよい（`@t.find(x, *a, **k)`、`new(*a, **k).call`）。
+
+**変換** — `lower_def_inner` が `BlockInfo::delegator` を立て、渡す呼び出しの
+範囲（`(start, end)`。`new(*a, **k).call` は 2 つの呼び出しが同じ位置から
+始まるので開始位置だけでは区別できない）を `Lowerer::delegate_sites` に
+入れる。`Lowerer::pass_on` がその呼び出しの `ArgList` から末尾の splat と
+`**k` を取り除いて `forwarding = true` にする。以降は `...` の呼び出しと
+同じ `handle_forward` を通る。定義側は `ParamsInfo::delegator` になり、
+
+| 述語 | 意味 | 使う場所 |
+|---|---|---|
+| `ParamsInfo::forwarding()` | `(...)` と**書かれている** | `parameters` / `inspect` / `binding` のローカル変数一覧 / 未使用ブロックの警告 |
+| `ParamsInfo::forwards()` | `(...)` として**コンパイルされている**（`forwarding() \|\| delegator`） | `CheckKwRest` の省略、`forwarding_trampoline_rest`、常に specialize する判定、generic send の除外 |
+
+と使い分ける。`Method#parameters` は `[[:rest, :a], [:keyrest, :k],
+[:block, :b]]` のままで、`arity` も変わらない。
+
+**ブロック** — `(...)` はブロックを必ず渡すが、委譲は `&blk` と書いた
+呼び出しでだけ渡す。`def f(*a, **k) = g(*a, **k)` や、`&b` を受けても
+渡さない呼び出しは `ArgList::forward_no_block` になり、`handle_forward` が
+ブロック引数を付けない call site を作る。
+
+**フレームが捕まるとき** — 委譲のフレームでは `**k` のスロットが nil
+（`CheckKwRest` を省くため）、`*a` のスロットが lazy マーカー（§3.6）で
+あり得る。本体は名前で読めないが、`binding` / `eval` / TracePoint の
+`binding` はフレームを捕まえて名前で読ませるので、
+`runtime::materialize_lazy_forwarding` が cfp チェーンを辿るときに、委譲の
+フレームの `**k` が nil なら空の Hash を置く
+（`ParamsInfo::delegator_kw_rest`）。マーカーの実体化は `(...)` と共通。
+`tracepoint::frame_binding` は `:call` のフレーム自身についてもこれを呼ぶ。
+
+**効果**（1 呼び出しあたりの Ir、release、cachegrind。master 92f3ff4 → 委譲、
+括弧内は同じ本体を `(...)` で書いたもの）:
+
+| 形 | master | 委譲 | `(...)` | YJIT |
+|---|---|---|---|---|
+| `def d(*a, **k) = mo(*a, **k)` | 1,114 | 138 | 140 | 1,510 |
+| `def d(*a, **k, &b) = mo(*a, **k, &b)` をブロックつきで | 1,143 | 253 | 248 | 1,566 |
+| rest を取る callee へ | 1,240 | 393 | 395 | 1,870 |
+| `Tgt.new(*a, **k)` | 2,383 | 528 | 531 | 1,837 |
+| `send(n, *a, **k, &b)` | 2,252 | 836 | 828 | 1,948 |
+| `public_send(n, *a, **k, &b)` | 2,323 | 910 | 901 | 2,109 |
+| `method_missing(n, *a, **k, &b)` から `send` | 3,275 | 1,839 | 1,834 | 2,973 |
+| `Method#call` 経由（インラインされない） | 1,576 | 705 | 710 | 2,283 |
+
+形から外れる委譲（`def d(*a, **k) = (x = a; mo(*a, **k))` など）は従来どおり
+で 1,113 のまま。
+
 ## 4. フォールバック条件（汎用パス据置）
 
 - **named keyword パラメータを持つ callee** への転送 / `super`
@@ -438,6 +515,8 @@ specialization 深度上限を使い切った深い呼び出し位置では成�
 | 箇所 | 内容 |
 |---|---|
 | `globals/store.rs`（`ParamKind::Forwarding`） | `...` の脱糖 |
+| `parser/prism_backend/delegator.rs` / `lower/call.rs::pass_on` | 委譲の判定と、渡す呼び出しの `...` 化（§3.8） |
+| `globals/store/iseq.rs::ParamsInfo::{forwards, delegator_kw_rest}` | 「`(...)` としてコンパイルされている」の述語 |
 | `bytecodegen/method_call/arguments.rs` | `handle_forward` / `handle_super_forward` |
 | `bytecodegen/encode.rs::forwarding_no_escape` | lazy 規約の本体側ゲート（前計算） |
 | `globals/store/function.rs` | `is_simple_call` / `forwarding_trampoline_rest` / `lazy_forwarding_rest` / `forwarded_deferred_layout` |
@@ -460,6 +539,10 @@ specialization 深度上限を使い切った深い呼び出し位置では成�
   `forwarding_specialized_*`（inline / heap / zero-arity / arity 不一致
   フォールバック / kwargs フォールバック / block 透過）/ `forwarding_leading_*`。
 - `monoruby/tests/kwargs_forward.rs` — K1（`X.new(...)` 形のリテラル keyword）。
+- `monoruby/tests/delegator.rs` — §3.8。渡る値、コンパイル済みの call site、
+  ブロックを渡す / 渡さない、インラインされない入り方、`binding` / `eval` /
+  TracePoint から名前で読む、`parameters` / `arity`、形から外れる本体。
+  判定そのものは `parser/prism_backend/tests.rs::delegators_are_recognized`。
 - `monoruby/tests/forwarded_block_yield.rs` — block 透過・`break`・非局所
   `return`・二段ホップ。
 - `monoruby/tests/ruby2_keywords.rs` — 汎用パス据置の担保。

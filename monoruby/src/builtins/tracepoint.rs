@@ -960,10 +960,11 @@ pub(crate) fn frame_binding(
         return Value::nil();
     }
     // Code eval'd against the Binding can reach raw parameter slots on
-    // the captured frame's outer chain (`Kernel#binding`).
-    if let Some(callee) = callee {
-        crate::codegen::runtime::materialize_lazy_forwarding(globals, callee);
-    }
+    // the captured frame's outer chain (`Kernel#binding`), and the frame
+    // an event stopped may itself be one that keeps its rest and keyword
+    // rest unbuilt (`ParamsInfo::forwards`): `tp.binding` in the `:call`
+    // of a delegator reads them by name.
+    crate::codegen::runtime::materialize_lazy_forwarding(globals, callee.unwrap_or(frame));
     let binding = Binding::from_outer(frame.lfp(), pc);
     vm.rekey_promoted_deferrals();
     // As `Kernel#binding`: the frame's `&blk` must be readable through

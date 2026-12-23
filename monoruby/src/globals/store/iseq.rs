@@ -1294,6 +1294,11 @@ pub(crate) struct ParamsInfo {
     pub kw_rest: Option<SlotId>,
     pub block_param: Option<IdentId>,
     forwarding: bool,
+    /// `def f(*a, **k, &b) = g(*a, **k, &b)`: a method that only passes
+    /// its rest, keyword rest and block on, compiled as `def f(...) =
+    /// g(...)` is (`ast::BlockInfo::delegator`). The parameters keep
+    /// their names; see [`Self::forwards`].
+    delegator: bool,
     /// `true` when the sole parameter is the implicit `it` (Ruby 3.4).
     /// `#parameters` then reports it without a name.
     it_param: bool,
@@ -1389,9 +1394,14 @@ impl ParamsInfo {
             kw_rest,
             block_param,
             forwarding,
+            delegator: false,
             it_param,
             forbid_keyword,
         }
+    }
+
+    pub(crate) fn set_delegator(&mut self) {
+        self.delegator = true;
     }
 
     /// `**nil` — the definition explicitly forbids keyword arguments.
@@ -1424,6 +1434,7 @@ impl ParamsInfo {
             kw_rest: None,
             block_param: None,
             forwarding: false,
+            delegator: false,
             it_param: false,
             forbid_keyword: false,
         }
@@ -1461,6 +1472,7 @@ impl ParamsInfo {
             },
             block_param: None,
             forwarding: false,
+            delegator: false,
             it_param: false,
             forbid_keyword: false,
         }
@@ -1565,8 +1577,33 @@ impl ParamsInfo {
         self.rest_is_implicit
     }
 
+    /// Written `(...)`. What the method *is* for the compiler is
+    /// [`Self::forwards`]; this is how it reads (`parameters`, `inspect`,
+    /// whether `...` may be written in code eval'd in its scope).
     pub fn forwarding(&self) -> bool {
         self.forwarding
+    }
+
+    ///
+    /// The method passes its rest, its keyword rest and perhaps its block
+    /// on, and does nothing else with them: `(...)`, or a delegator
+    /// written out (`*a, **k, &b`).
+    ///
+    /// Its keyword rest is `nil`, not an empty Hash, when it is given no
+    /// keyword (no `CheckKwRest`), and its rest may be the marker of the
+    /// lazy calling convention (`Store::lazy_forwarding_rest`): only the
+    /// forwarding calls read the two, and they know. Whatever could read
+    /// them by name puts the objects there first
+    /// (`runtime::materialize_lazy_forwarding`).
+    ///
+    pub fn forwards(&self) -> bool {
+        self.forwarding || self.delegator
+    }
+
+    /// See [`Self::forwards`]: the keyword rest of a delegator written
+    /// out, which has a name to be read by.
+    pub(crate) fn delegator_kw_rest(&self) -> Option<SlotId> {
+        self.delegator.then_some(self.kw_rest).flatten()
     }
 
     ///

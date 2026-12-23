@@ -1090,9 +1090,10 @@ impl<'a> BytecodeGen<'a> {
         // as a forwarding hash-splat, and every hash-splat consumer treats
         // nil as "no keyword arguments" (see `hash_splat_and_kw_rest` /
         // the JIT `CheckKwRest` D1 note), so skip the per-call empty-Hash
-        // materialization for it.
+        // materialization for it. So is the `**k` of a delegator written
+        // out (`ParamsInfo::forwards`).
         if let Some(kw_rest) = info.params.kw_rest
-            && !info.params.forwarding()
+            && !info.params.forwards()
         {
             let local = BcLocal(kw_rest.0 - 1).into();
             self.emit_check_kw_rest(local);

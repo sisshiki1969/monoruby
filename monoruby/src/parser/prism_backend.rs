@@ -42,6 +42,7 @@ use crate::globals::{ExternalContext, MonorubyErr};
 use crate::id_table::IdentId;
 use ruby_prism::Visit as _;
 
+mod delegator;
 mod diagnostics;
 mod lower;
 mod pragmas;
