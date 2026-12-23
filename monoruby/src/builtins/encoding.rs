@@ -4532,7 +4532,14 @@ fn undefined_as_the_conversion_words_it(
         let in_src = if read_as == src_enc || (read_as == E::UTF8 && src_enc.is_utf8_compatible()) {
             stream.error_bytes.clone()
         } else {
-            transcode_bytes_with_opts(&stream.error_bytes, read_as, src_enc, &plain, store).ok()?
+            // Half-width kana are full-width ones once CP50220 has
+            // written them: not the character that was refused.
+            transcode_bytes_with_opts(&stream.error_bytes, read_as, src_enc, &plain, store)
+                .ok()
+                .filter(|own| {
+                    transcode_bytes_with_opts(own, src_enc, read_as, &plain, store)
+                        .map_or(true, |back| back == stream.error_bytes)
+                })?
         };
         transcode_bytes_with_opts(&in_src, src_enc, dst_enc, &plain, store)
             .err()
@@ -4610,7 +4617,18 @@ fn store_conversion_outcome(
             error_bytes: meta.error_bytes.clone(),
             readagain_bytes: meta.readagain_bytes.clone(),
         };
-        if matches!(result, StreamConvertResult::UndefinedConversion) {
+        if matches!(result, StreamConvertResult::UndefinedConversion)
+            && meta.decode_stage
+            && let Some(((stage_src, stage_dst), message)) =
+                source_cell_refusal(&meta.error_bytes, src_enc, dst_enc)
+        {
+            ConverterError {
+                message,
+                stage_src,
+                stage_dst,
+                ..stream
+            }
+        } else if matches!(result, StreamConvertResult::UndefinedConversion) {
             undefined_as_the_conversion_words_it(store, &stream, src_enc, dst_enc).unwrap_or(stream)
         } else {
             stream
@@ -5890,7 +5908,10 @@ fn parse_enc_err_pair(msg: &str) -> Option<(String, String)> {
             // does; the hop's own transcoder can spell its source
             // another way, and DoCoMo's two do: `UTF8-DOCOMO` next to
             // `SJIS-DOCOMO`, `UTF8-DoCoMo` next to anything else.
+            // CP5022x's writes `cp51932`, which the next reads as
+            // `CP51932` (#2994).
             let src = match (hops[i], hop_dst.trim()) {
+                ("cp51932", _) => "CP51932",
                 ("UTF8-DoCoMo", "SJIS-DOCOMO") => "UTF8-DOCOMO",
                 ("UTF8-DOCOMO", dst) if dst != "SJIS-DOCOMO" => "UTF8-DoCoMo",
                 (src, _) => src,

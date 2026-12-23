@@ -103,6 +103,7 @@ mod dup_uncopyable;
 mod encode_big5_family;
 mod encode_cjk_sweep;
 mod encode_cp5022x;
+mod encode_error_hops;
 mod encode_first_failure;
 mod encode_fallback_carrier_binary;
 mod encode_ibm_euc_tables;
