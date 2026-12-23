@@ -498,6 +498,16 @@ pub struct Executor {
     /// overwrites it, so it never carries stale state into a later
     /// dispatch.
     method_missing_style: MethodMissingStyle,
+    /// The name of the failed call and the refinements it was looked up
+    /// under, kept with `method_missing_style` and consumed with it: the
+    /// default `method_missing` words a refused private / protected call
+    /// by looking the name up again, which has to find the method the
+    /// call found — one a refinement of that scope supplies too (#2907).
+    /// `None` for a call that consulted no refinement. The name is there
+    /// because a `method_missing` that answers leaves this unconsumed:
+    /// a later `send(:method_missing, :other)` is then no call of that
+    /// scope.
+    method_missing_refinements: Option<(IdentId, RefinementSetId)>,
     /// The name of the method currently being dispatched through an
     /// *invoker* (`send`, `Method#call`, a Rust-side `invoke_method_*`),
     /// i.e. a call that leaves no callsite PC in the callee's cont-frame
@@ -662,6 +672,7 @@ impl std::default::Default for Executor {
             hook_sites: Vec::new(),
             temp_stack: vec![],
             method_missing_style: MethodMissingStyle::Plain,
+            method_missing_refinements: None,
             invoked_as: None,
             require_level: 0,
             top_wrapper: None,

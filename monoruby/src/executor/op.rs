@@ -802,7 +802,16 @@ impl Executor {
         rhs: Value,
     ) -> Result<Value> {
         let err = MonorubyErr::method_not_found(globals, IdentId::_EQ, lhs);
-        self.invoke_method_missing_for(globals, lhs, IdentId::_EQ, &[rhs], None, None, err)
+        self.invoke_method_missing_for(
+            globals,
+            lhs,
+            IdentId::_EQ,
+            &[rhs],
+            None,
+            None,
+            err,
+            RefinementSetId::EMPTY,
+        )
     }
 
     ///

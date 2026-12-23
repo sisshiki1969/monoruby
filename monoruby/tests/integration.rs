@@ -295,6 +295,7 @@ mod redefine;
 mod redo_side_exit;
 mod refinement_funcall;
 mod refinement_inline;
+mod refinement_refused_call;
 mod regexp_ascii_engine;
 mod regexp_binary_subject;
 mod regexp_byte_run;
