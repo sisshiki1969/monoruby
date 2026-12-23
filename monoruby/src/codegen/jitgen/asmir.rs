@@ -4993,8 +4993,8 @@ impl AsmInst {
             Self::I64ToBoth(_, _, x) => vec![*x],
             Self::FprToStack(x, _) => vec![*x],
             // The home fpr rides along so the recursive `max_virt_fpreg_id`
-            // scan sizes the *owner's* spill region for a stage-2 promoted
-            // home (the scan attributes every id in a subtree to each
+            // scan sizes the *owner's* spill region for a home issued
+            // under its call (the scan attributes every id in a subtree to each
             // enclosing frame — over-reservation by design).
             Self::StoreOuterFprHomeF { src, home } => {
                 let mut v = match src {
