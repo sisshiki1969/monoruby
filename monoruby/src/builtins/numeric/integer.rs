@@ -300,13 +300,22 @@ const FOR_COUNTED_OPS: [IdentId; 3] = [IdentId::_ADD, IdentId::_GT, IdentId::_GE
 /// - __for_counted_q -> bool
 ///
 /// Whether the counted loop `BytecodeGen::gen_counted_for` compiles
-/// `for v in self..e` to stands for `(self..e).each` (#2796):
-/// `Range#each` is the builtin one, and so are `Integer#+`, `#>` and
-/// `#>=`, which the loop counts with and CRuby's `Range#each` does not
-/// call. Asked once, where the loop is entered.
+/// `for v in a..self` to stands for `(a..self).each` (#2796, #2810):
+/// asked of the end of the Range, once, where the loop is entered. With
+/// an Integer end it does while `Range#each` is the builtin one, and so
+/// are `Integer#+`, `#>` and `#>=`, which the loop counts with and
+/// CRuby's `Range#each` does not call. A Float answers the same unless
+/// it is a NaN (`Float#__for_counted_q`, builtins/float.rb), and every
+/// other object says no (`BasicObject#__for_counted_q`): the Range
+/// itself then says what such an end means.
 ///
 #[monoruby_builtin]
-fn for_counted_q(_: &mut Executor, globals: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
+pub(super) fn for_counted_q(
+    _: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
     let store = &globals.store;
     let b = store.range_each_is_builtin(RANGE_CLASS, Globals::class_version())
         && FOR_COUNTED_OPS
@@ -320,7 +329,7 @@ fn for_counted_q(_: &mut Executor, globals: &mut Globals, _: Lfp, _: BytecodePtr
 /// Integer) are recorded as the unit's assumptions, so a later
 /// definition that changes one fails the unit's class-version guard for
 /// good (`doc/jit_invalidation.md`).
-fn integer_for_counted_q(
+pub(super) fn integer_for_counted_q(
     state: &mut AbstractState,
     _: &mut AsmIr,
     ctx: &JitContext,
