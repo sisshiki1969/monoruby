@@ -2308,12 +2308,16 @@ fn file_size_(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/i/size.html]
 #[monoruby_builtin]
-fn size(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let self_ = lfp.self_val();
-    let io = self_.as_io_inner();
+fn size(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let mut self_ = lfp.self_val();
+    let io = self_.as_io_inner_mut();
     // fstat(2) on the open descriptor: works after the path was unlinked
     // and raises IOError (via `fileno`) on a closed stream.
     let fd = io.fileno()?;
+    // `rb_file_size`: what is written but still buffered counts (#2664).
+    if io.is_writable() {
+        io.flush(&globals.store)?;
+    }
     Ok(Value::integer(fstat_size(fd)?))
 }
 

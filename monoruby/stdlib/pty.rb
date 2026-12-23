@@ -56,7 +56,9 @@ module PTY
         IO.new(slave_fd).close
       end
       r = File.new(master_fd, "r", path: name)
-      w = File.new(r.fcntl(Fcntl::F_DUPFD_CLOEXEC, 0), "w", path: name)
+      # fcntl(2)'s `F_DUPFD_CLOEXEC`, which CRuby's Fcntl does not carry.
+      dupfd_cloexec = RUBY_PLATFORM.include?("darwin") ? 67 : 1030
+      w = File.new(r.fcntl(dupfd_cloexec, 0), "w", path: name)
       w.sync = true
       res = [r, w, pid]
       return res unless block_given?
@@ -96,6 +98,13 @@ module PTY
       Kernel.raise exc
     end
   end
+
+  # `spawn` and `getpty` are module functions in CRuby: a class that
+  # includes PTY has them as private methods.
+  private
+
+  def spawn(...) = PTY.spawn(...)
+  def getpty(...) = PTY.spawn(...)
 end
 
 require "fcntl"
