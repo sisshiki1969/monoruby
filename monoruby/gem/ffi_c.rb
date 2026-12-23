@@ -186,6 +186,7 @@ module FFI
       def native_type
         @converter.native_type
       end
+      alias type native_type
 
       def to_native(value, ctx = nil)
         @converter.to_native(value, ctx)
@@ -206,20 +207,6 @@ module FFI
         super("struct(#{struct_class.name})",
               struct_class.size,
               struct_class.respond_to?(:alignment) ? struct_class.alignment : 8)
-      end
-    end
-
-    # Type::Array – inline fixed-length array of `elem_type` repeated `length`
-    # times. Used for layout entries like `:filters, [:pointer, 10]`.
-    class Array < Type
-      attr_reader :elem_type, :length
-
-      def initialize(elem_type, length)
-        @elem_type = elem_type
-        @length    = length
-        super("array(#{elem_type.name}, #{length})",
-              elem_type.size * length,
-              elem_type.alignment)
       end
     end
 
@@ -273,6 +260,28 @@ module FFI
       end
       NAMES.fetch(type.to_sym) { raise TypeError, "unknown type '#{type}'" }
     end
+  end
+
+  # FFI::ArrayType – inline fixed-length array of `elem_type` repeated
+  # `length` times. Used for layout entries like `:filters, [:pointer, 10]`.
+  # `FFI::Type::Array` is the same class, as in ffi_c.so.
+  class ArrayType < Type
+    attr_reader :elem_type, :length
+
+    def initialize(elem_type, length)
+      unless elem_type.is_a?(FFI::Type)
+        raise TypeError, "wrong argument type #{elem_type.class} (expected FFI::Type)"
+      end
+      @elem_type = elem_type
+      @length    = length
+      super("array(#{elem_type.name}, #{length})",
+            elem_type.size * length,
+            elem_type.alignment)
+    end
+  end
+
+  class Type
+    Array = ::FFI::ArrayType
   end
 
   # =========================================================================
@@ -555,6 +564,13 @@ module FFI
     # The size of the memory in bytes.
     alias total size
 
+    # Copy `size` bytes from the memory `src` points to (the gem's
+    # `StructLayout::InnerStruct#put` assigns a struct with it).
+    def __copy_from__(src, size)
+      Fiddle.___write_bytes(@address, Fiddle.___read_bytes(src.address, size)) if size > 0
+      self
+    end
+
     # Fill the memory with zeros.
     def clear
       put_bytes(0, "\0".b * @size) if @size > 0 && @address != 0
@@ -617,6 +633,14 @@ module FFI
 
     def to_ptr; self; end
 
+    # Makes this Pointer a view of `size` bytes inside the memory `owner`
+    # holds, which stays alive as long as the Pointer does.
+    def __view!(owner, size)
+      @__parent = owner
+      @size = size
+      self
+    end
+
     def +(offset)
       FFI::Pointer.new(@address + offset)
     end
@@ -630,7 +654,7 @@ module FFI
     end
 
     def slice(offset, length)
-      FFI::Pointer.new(@address + offset)
+      FFI::Pointer.new(@address + offset).__view!(self, length)
     end
 
     def autorelease=(flag); end  # stub – managed externally
@@ -914,6 +938,23 @@ module FFI
       return result if @returns_string
       convert_result(@return_type, result)
     end
+
+    # A Function made from a proc frees its closure with the proc; one made
+    # from an address has nothing to free. ffi_c.so answers true for both.
+    def autorelease?
+      @__autorelease != false
+    end
+    alias autorelease autorelease?
+
+    def autorelease=(flag)
+      @__autorelease = flag ? true : false
+    end
+
+    # The FFI::FunctionType of this Function.
+    def type
+      @__function_type ||= FFI::FunctionType.new(@return_type, @param_types)
+    end
+    private :type
 
     def arity
       @param_types.length
@@ -1268,12 +1309,75 @@ module FFI
   # FFI::Struct / FFI::Union – basic struct layout support
   # =========================================================================
 
+  # Reading and writing one C value in memory, for the three things that
+  # do it: a struct (`Struct#[]`), a field of a layout (`Field#get`) and an
+  # inline array (`InlineArray#[]`). `Struct#[]` reads a C scalar itself,
+  # in front of this: it runs once per field access of every binding.
+  module FieldAccess
+    private
+
+    # The value of type `type` at `addr`, a struct field or an element of an
+    # inline array, as ffi_c.so reads it. `memory` is what owns the bytes: a
+    # nested struct is a view into them and keeps it alive.
+    def __field_get(type, addr, memory)
+      if type.is_a?(FFI::Type::Struct)
+        # Borrowed, not owned: the parent owns the lifetime.
+        sub = type.struct_class.allocate
+        sub.address  = addr
+        sub.size     = type.size
+        sub.owned    = false
+        sub._backing = memory
+        sub
+      else
+        # A `:string` field reads as a String (nil for NULL), a pointer as
+        # an FFI::Pointer, a bool as true / false, a mapped type through its
+        # `from_native`.
+        native = type.is_a?(FFI::Type::Mapped) ? type.native_type : type
+        FFI.__from_native(type, Fiddle.___read(addr, native.type_code))
+      end
+    end
+
+    def __field_put(type, addr, value)
+      if type.is_a?(FFI::Type::Struct)
+        # Copy the source struct's bytes into the slot. The source must be
+        # of the same struct class (or a subclass).
+        unless value.is_a?(type.struct_class)
+          raise TypeError, "wrong value type (expected #{type.struct_class})"
+        end
+        Fiddle.___write_bytes(addr, Fiddle.___read_bytes(value.address, type.size))
+      else
+        if type.is_a?(FFI::Type::Mapped)
+          value = type.to_native(value, nil)
+          type = type.native_type
+        end
+        if type.equal?(FFI::Type::BOOL)
+          value = value ? 1 : 0
+        elsif type.equal?(FFI::Type::STRING)
+          raise ArgumentError, "Cannot set :string fields"
+        elsif value.nil? && type.type_code == TYPE_VOIDP
+          value = 0
+        elsif value.is_a?(FFI::Pointer)
+          value = value.address
+        elsif type.is_a?(FFI::FunctionType) && (value.is_a?(Proc) || value.is_a?(Method))
+          # A callable in a callback field: a closure kept on the callable,
+          # as for a callback argument.
+          value = FFI.__callback_for(type, value).address
+        elsif value.respond_to?(:to_ptr)
+          value = value.to_ptr.address
+        end
+        Fiddle.___write(addr, type.type_code, value)
+      end
+    end
+  end
+
   class StructLayout
     attr_reader :size, :alignment, :fields
 
     # Base field class – mirrors FFI::StructLayout::Field from ffi_c.so.
     # Constructor: Field.new(name, offset, type)
     class Field
+      include FFI::FieldAccess
+
       attr_reader :name, :offset, :type
 
       def initialize(name, offset, type)
@@ -1289,6 +1393,19 @@ module FFI
       def alignment
         @type.alignment
       end
+
+      # The field's value in the memory `ptr` points to, and its setter:
+      # what `Struct#[]` / `#[]=` do with the struct's own pointer. The
+      # gem's Ruby half defines these two for Enum, InnerStruct and Mapped
+      # fields, on top of the ones here.
+      def get(ptr)
+        __field_get(@type, ptr.address + @offset, ptr)
+      end
+
+      def put(ptr, value)
+        __field_put(@type, ptr.address + @offset, value)
+        self
+      end
     end
 
     # Primitive numeric fields (int8 … float64)
@@ -1297,10 +1414,34 @@ module FFI
     class Pointer < Field; end
     # char* / string fields
     class String  < Field; end
-    # Function pointer fields
-    class Function < Field; end
-    # Inline array fields
-    class Array   < Field; end
+
+    # Function pointer fields: read as an FFI::Function (at address 0 for
+    # NULL), written from nil, an FFI::Function / Pointer or a callable.
+    class Function < Field
+      def get(ptr)
+        __field_get(@type, ptr.address + @offset, ptr)
+      end
+
+      def put(ptr, value)
+        __field_put(@type, ptr.address + @offset, value)
+        self
+      end
+    end
+
+    # Inline array fields: read as a view over the struct's memory
+    # (FFI::Struct::InlineArray, CharArray for a char array), written only
+    # from a String into a char array.
+    class Array < Field
+      def get(ptr)
+        FFI.__array_field_get(self, ptr)
+      end
+
+      def put(ptr, value)
+        FFI.__array_field_put(@type, ptr.address + @offset, value)
+        self
+      end
+    end
+
     # Enum fields – also defined with get/put in struct_layout.rb loaded by gem
     class Enum    < Field; end
     # Nested struct fields – also defined with get/put in struct_layout.rb
@@ -1324,18 +1465,66 @@ module FFI
       @by_name[name]
     end
 
-    def field_names
+    # The names of the fields, in the order of the layout.
+    def members
       @fields.map(&:name)
+    end
+    alias field_names members
+
+    # The fields, in the order of the layout.
+    def to_a
+      @fields.dup
+    end
+
+    # What the gem's builder calls on the layout of a Union. ffi_c.so
+    # rebuilds the libffi type there, for passing the union by value, which
+    # this stand-in does not do.
+    def __union!
+      self
     end
   end
 
+  # Whether an array of `elem` reads as a CharArray: ffi_c.so's test is the
+  # element's native type, INT8 or UINT8.
+  def self.__char_array?(elem)
+    elem.equal?(Type::INT8) || elem.equal?(Type::UINT8)
+  end
+
+  # An inline array field as the view ffi_c.so's `StructLayout::Array#get`
+  # makes of it.
+  def self.__array_field_get(field, memory)
+    if __char_array?(field.type.elem_type)
+      StructLayout::CharArray.new(memory, field)
+    else
+      Struct::InlineArray.new(memory, field)
+    end
+  end
+
+  # `StructLayout::Array#put`: a String into a char array, with its NUL
+  # when there is room for it, and nothing else.
+  def self.__array_field_put(type, addr, value)
+    unless __char_array?(type.elem_type) && value.is_a?(::String)
+      raise NotImplementedError, "cannot set array field"
+    end
+    count = value.bytesize
+    if count > type.length
+      raise IndexError, "String is longer (#{count} bytes) than the char array (#{type.length} bytes)"
+    end
+    Fiddle.___write_bytes(addr, count < type.length ? value.b << 0 : value)
+  end
+
   class Struct < AbstractMemory
-    # Writers used by `Struct.new` and `Struct#read_field` to populate a
+    include FFI::FieldAccess
+
+    # Writers used by `Struct.new` and `FieldAccess#__field_get` to populate a
     # fresh allocate'd instance in pieces. AbstractMemory already exposes
     # `address` / `size` readers. `_backing` keeps the IO::Buffer that owns
     # an owned struct's memory alive (and lets #free release it early).
     attr_writer :address, :size
     attr_accessor :owned, :_backing
+    # The Pointer `#pointer` answers: the one the struct was made over, or
+    # one made on first use.
+    attr_writer :__pointer
 
     class << self
       attr_reader :layout
@@ -1414,6 +1603,9 @@ module FFI
           obj.address = ptr.respond_to?(:to_i) ? ptr.to_i : 0
           obj.size    = size
           obj.owned   = false
+          # The struct is a view of that memory: keep it alive, and
+          # answer it from #pointer as ffi_c.so does.
+          obj.__pointer = ptr if ptr.is_a?(FFI::Pointer)
         end
         obj
       end
@@ -1429,23 +1621,43 @@ module FFI
     end
 
     def [](name)
-      field = self.class.layout[name]
-      raise ArgumentError, "unknown field: #{name}" unless field
-      read_field(field)
+      field = (@__layout || self.class.layout)[name]
+      raise ArgumentError, "No such field '#{name}'" unless field
+      type = field.type
+      if type.is_a?(FFI::Type::Builtin)
+        # The common case, a C scalar, without the detour.
+        FFI.__from_native(type, Fiddle.___read(@address + field.offset, type.type_code))
+      elsif type.is_a?(FFI::Type::Array)
+        FFI.__array_field_get(field, self)
+      else
+        __field_get(type, @address + field.offset, self)
+      end
     end
 
     def []=(name, value)
-      field = self.class.layout[name]
-      raise ArgumentError, "unknown field: #{name}" unless field
-      write_field(field, value)
+      field = (@__layout || self.class.layout)[name]
+      raise ArgumentError, "No such field '#{name}'" unless field
+      type = field.type
+      if type.is_a?(FFI::Type::Array)
+        FFI.__array_field_put(type, @address + field.offset, value)
+      else
+        __field_put(type, @address + field.offset, value)
+      end
     end
 
+    # The memory of the struct: the Pointer it was made over, or a view of
+    # the memory it allocated, the same object on every call.
     def pointer
-      FFI::Pointer.new(@address)
+      @__pointer ||= FFI::Pointer.new(@address).__view!(self, @size)
     end
 
     def to_ptr
       pointer
+    end
+
+    # The layout of this struct: its class's, unless #layout= gave it one.
+    def layout
+      @__layout || self.class.layout
     end
 
     def members
@@ -1460,6 +1672,14 @@ module FFI
       members.each_with_object({}) { |m, h| h[m] = self[m] }
     end
 
+    # The byte order of the memory (no argument), or this struct over the
+    # same memory read in the byte order asked for. Only the native order
+    # is implemented, as for FFI::Pointer#order.
+    def order(*args)
+      return pointer.order if args.empty?
+      self.class.new(pointer.order(*args))
+    end
+
     def free
       if @owned && @address != 0
         if @_backing
@@ -1467,75 +1687,127 @@ module FFI
           @_backing = nil
         end
         @address = 0
+        @__pointer = nil
       end
     end
 
     private
 
-    def read_field(field)
-      type = field.type
-      addr = @address + field.offset
-      case type
-      when FFI::Type::Struct
-        # Inline struct field: return a Struct instance pointing into our
-        # backing memory. Borrowed (not owned) so the parent owns the
-        # lifetime.
-        sub = type.struct_class.allocate
-        sub.address = addr
-        sub.size    = type.size
-        sub.owned   = false
-        sub
-      when FFI::Type::Array
-        # Inline fixed-length array field: return an Array of the field's
-        # element type read element-by-element.
-        elem  = type.elem_type
-        ecode = elem.type_code
-        esize = elem.size
-        Array.new(type.length) { |i| Fiddle.___read(addr + i * esize, ecode) }
-      else
-        # A `:string` field reads as a String (nil for NULL), a pointer as
-        # an FFI::Pointer, a bool as true / false, a mapped type through its
-        # `from_native`, as ffi_c.so's Struct#[] does.
-        native = type.is_a?(FFI::Type::Mapped) ? type.native_type : type
-        FFI.__from_native(type, Fiddle.___read(addr, native.type_code))
-      end
+    # A copy has memory of its own, with the same bytes.
+    def initialize_copy(other)
+      bytes = Fiddle.___read_bytes(other.address, @size)
+      @_backing = $__ffi_gc_buffer.new(@size)
+      @address = @_backing.__address
+      @owned = true
+      @__pointer = nil
+      Fiddle.___write_bytes(@address, bytes) if @size > 0
     end
 
-    def write_field(field, value)
-      type = field.type
-      addr = @address + field.offset
-      case type
-      when FFI::Type::Struct
-        # Copy the source struct's bytes into our slot. Source must be the
-        # same struct class (or a subclass).
-        unless value.is_a?(type.struct_class)
-          raise TypeError,
-            "wrong value type (expected #{type.struct_class})"
-        end
-        Fiddle.___write_bytes(addr, Fiddle.___read_bytes(value.address, type.size))
-      when FFI::Type::Array
-        ary = value.to_ary
-        elem  = type.elem_type
-        ecode = elem.type_code
-        esize = elem.size
-        ary.first(type.length).each_with_index do |v, i|
-          Fiddle.___write(addr + i * esize, ecode, v)
-        end
-      else
-        if type.is_a?(FFI::Type::Mapped)
-          value = type.to_native(value, nil)
-          type = type.native_type
-        end
-        value = value ? 1 : 0 if type.equal?(FFI::Type::BOOL)
-        if value.nil? && type.type_code == FFI::TYPE_VOIDP
-          value = 0
-        elsif value.is_a?(FFI::Pointer)
-          value = value.address
-        elsif value.respond_to?(:to_ptr)
-          value = value.to_ptr.address
-        end
-        Fiddle.___write(addr, type.type_code, value)
+    def layout=(layout)
+      @size = layout.size
+      @__layout = layout
+    end
+
+    def pointer=(pointer)
+      unless pointer.is_a?(FFI::AbstractMemory) && !pointer.is_a?(FFI::Struct)
+        raise TypeError, "wrong argument type #{pointer.class} (expected Pointer or Buffer)"
       end
+      @address = pointer.address
+      @owned = false
+      @_backing = nil
+      @__pointer = pointer
+    end
+  end
+
+  class Struct
+    # An inline array field of a struct: a view over the struct's memory,
+    # read and written an element at a time. ffi_c.so's class of the name.
+    class InlineArray
+      include FFI::FieldAccess
+      include Enumerable
+
+      def initialize(memory, field)
+        type = field.type
+        unless type.is_a?(FFI::ArrayType)
+          raise TypeError, "wrong argument type #{type.class} (expected FFI::ArrayType)"
+        end
+        # The struct or the Pointer the bytes belong to, kept alive.
+        @__memory = memory
+        @__base   = memory.address + field.offset
+        @__elem   = type.elem_type
+        @__esize  = @__elem.size
+        @__length = type.length
+        @__bytes  = type.size
+      end
+
+      def size
+        @__length
+      end
+
+      def [](index)
+        __field_get(@__elem, __element(index), @__memory)
+      end
+
+      def []=(index, value)
+        addr = __element(index)
+        if @__elem.is_a?(FFI::Type::Struct)
+          unless value.is_a?(FFI::Struct)
+            raise TypeError, "argument not an instance of struct"
+          end
+          Fiddle.___write_bytes(addr, Fiddle.___read_bytes(value.address, @__esize))
+        else
+          __field_put(@__elem, addr, value)
+        end
+        value
+      end
+
+      def each
+        raise LocalJumpError, "no block given" unless block_given?
+        i = 0
+        while i < @__length
+          yield self[i]
+          i += 1
+        end
+        self
+      end
+
+      def to_a
+        ::Array.new(@__length) { |i| self[i] }
+      end
+
+      # The memory of the array, as a Pointer into the struct's.
+      def to_ptr
+        FFI::Pointer.new(@__base).__view!(@__memory, @__bytes)
+      end
+
+      private
+
+      # The address of element `index`, which ffi_c.so reads with NUM2INT.
+      def __element(index)
+        unless index.is_a?(::Integer)
+          unless index.respond_to?(:to_int)
+            raise TypeError, "no implicit conversion of #{index.class} into Integer"
+          end
+          index = index.to_int
+        end
+        if index < 0 || index >= @__length
+          raise IndexError, "index #{index} out of bounds"
+        end
+        @__base + index * @__esize
+      end
+    end
+  end
+
+  class StructLayout
+    # An inline array of `char` / `uchar`: an InlineArray that also reads
+    # as the C string in it.
+    class CharArray < FFI::Struct::InlineArray
+      def to_s
+        bytes = Fiddle.___read_bytes(@__base, @__length)
+        nul = bytes.index("\0")
+        nul ? bytes[0, nul] : bytes
+      end
+      alias to_str to_s
     end
   end
 
@@ -1558,6 +1830,10 @@ module FFI
       @struct_class = struct_class
     end
 
+    def layout
+      @struct_class.layout
+    end
+
     def size
       @struct_class.size
     end
@@ -1568,36 +1844,18 @@ module FFI
     alias align alignment
   end
 
+  # The gem's `ffi/union.rb` gives a Union its builder, and the layout the
+  # builder makes (every field at offset 0, `StructLayout#__union!`) is
+  # all there is to one.
   class Union < Struct
-    class << self
-      def layout(*spec)
-        # No-arg call is the accessor form (matches the gem's
-        # Struct.layout). The DSL form passes an even-sized spec.
-        return @layout if spec.empty?
-
-        fields = []
-        max_size  = 0
-        max_align = 1
-
-        spec.each_slice(2) do |name, type_sym|
-          type = FFI::Type.find(type_sym)
-          fields << StructLayout::Field.new(name, 0, type)
-          max_size  = [max_size, type.size].max
-          max_align = [max_align, type.alignment].max
-        end
-
-        total = (max_size + max_align - 1) & ~(max_align - 1)
-        @layout = StructLayout.new(fields, total, max_align)
-
-        fields.each do |field|
-          define_method(field.name) { self[field.name] }
-          define_method(:"#{field.name}=") { |v| self[field.name] = v }
-        end
-
-        @layout
-      end
-    end
   end
+
+  # ffi_c.so's `custom_typedefs`, a module function: the private instance
+  # method beside the singleton one the gem's `ffi/types.rb` defines.
+  def custom_typedefs
+    FFI.__send__(:custom_typedefs)
+  end
+  private :custom_typedefs
 
   # =========================================================================
   # FFI::TypeDefs – populated from Type::NAMES
