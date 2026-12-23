@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-b23e2443.js";
+            window.path_to_searchindex_js = "searchindex-52286d75.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -2528,6 +2528,7 @@ rest/kwrest 確保を省き、呼び出し元フレームのスロット窓か�
 <tr><td>4</td><td><code>super</code> 暗黙転送（単一 splat 任意位置）</td><td>実装済み</td></tr>
 <tr><td>5</td><td>VM/汎用ティアの lazy <code>(...)</code> 呼出規約</td><td>実装済み</td></tr>
 <tr><td>6</td><td>転送を跨いだ trivial fold / frameless 展開</td><td>実装済み</td></tr>
+<tr><td>7</td><td>委譲 <code>def f(*a, **k, &amp;b) = g(*a, **k, &amp;b)</code> を <code>(...)</code> としてコンパイル</td><td>実装済み</td></tr>
 </tbody>
 </table>
 </div>
@@ -2838,6 +2839,84 @@ specialization 深度上限を使い切った深い呼び出し位置では成�
 など）は Ruby の <code>Class#new</code> を通り、そこでの <code>(...)</code> 転送は D1 が畳む。
 深い位置でも D1 が効くのは、forwarding hop が specialization 深度上限を
 消費しないため（<code>forward_exempt</code>）。</p>
+<h3 id="38-委譲--def-fa-k-b--ga-k-b2856"><a class="header" href="#38-委譲--def-fa-k-b--ga-k-b2856">3.8 委譲 — <code>def f(*a, **k, &amp;b) = g(*a, **k, &amp;b)</code>（#2856）</a></h3>
+<p><code>(...)</code> が使える前から書かれている委譲は <code>*args, **opts, &amp;blk</code> を受けて
+そのまま渡す形をしている。意味は <code>(...)</code> と同じなのに、素朴にコンパイル
+すると rest Array と空の keyword Hash を毎回作り、呼び出しは汎用の束縛
+（splat と <code>**hash</code> の再解釈）を通るので、<code>(...)</code> の 8 倍かかっていた
+（<code>def d(*a, **k) = mo(*a, **k)</code> が 1,114 Ir、<code>def d(...) = mo(...)</code> が
+140 Ir）。そこでこの形の <code>def</code> を<strong>構文の段階で見分け、<code>(...)</code> と同じ
+バイトコードにする</strong>。§3.1〜§3.7 の仕組みはそのまま効く。</p>
+<p><strong>形</strong> — <code>parser/prism_backend/delegator.rs::sites</code> が prism の木の上で
+判定する。</p>
+<ul>
+<li>仮引数が、必須引数（0 個以上）、<code>*rest</code>、<code>**kwrest</code>、あれば <code>&amp;blk</code> の順で
+あり、省略可能・post・キーワード仮引数を持たない（無名の <code>*</code> / <code>**</code> / <code>&amp;</code>
+も同じ扱い）。</li>
+<li>本体がこの 3 つに触れるのは、メソッド呼び出しか引数つき <code>super(..)</code> の
+末尾の <code>*rest</code>、唯一の <code>**kwrest</code>、<code>&amp;blk</code> としてだけで、<code>*rest</code> と
+<code>**kwrest</code> は必ず組で現れる。その呼び出しはほかにキーワードを持たない
+（<code>g(*a, k: 1, **k)</code> や <code>g(*a)</code> だけ、<code>g(**k)</code> だけは対象外）。添字
+（<code>x[*a, **k]</code>）と属性代入は対象外。</li>
+<li>本体にブロックリテラル・lambda リテラル・<code>for</code>・引数なしの <code>super</code>・
+特異クラスの本体（<code>class &lt;&lt; obj</code>）が無い。</li>
+</ul>
+<p>最後の条件が仮引数のスロットを外から見えなくする。フレームを閉じ込める
+ものが無ければ、名前でスロットに届く手段は <code>Binding</code> と文字列 <code>eval</code>
+だけで、それらは先にスロットへ実物を置く（後述）。渡す呼び出しは 1 つの
+本体に何個あってもよく（<code>cond ? g(*a, **k) : h(*a, **k)</code>）、レシーバや
+先行する引数は任意の式でよい（<code>@t.find(x, *a, **k)</code>、<code>new(*a, **k).call</code>）。</p>
+<p><strong>変換</strong> — <code>lower_def_inner</code> が <code>BlockInfo::delegator</code> を立て、渡す呼び出しの
+範囲（<code>(start, end)</code>。<code>new(*a, **k).call</code> は 2 つの呼び出しが同じ位置から
+始まるので開始位置だけでは区別できない）を <code>Lowerer::delegate_sites</code> に
+入れる。<code>Lowerer::pass_on</code> がその呼び出しの <code>ArgList</code> から末尾の splat と
+<code>**k</code> を取り除いて <code>forwarding = true</code> にする。以降は <code>...</code> の呼び出しと
+同じ <code>handle_forward</code> を通る。定義側は <code>ParamsInfo::delegator</code> になり、</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>述語</th><th>意味</th><th>使う場所</th></tr>
+</thead>
+<tbody>
+<tr><td><code>ParamsInfo::forwarding()</code></td><td><code>(...)</code> と<strong>書かれている</strong></td><td><code>parameters</code> / <code>inspect</code> / <code>binding</code> のローカル変数一覧 / 未使用ブロックの警告</td></tr>
+<tr><td><code>ParamsInfo::forwards()</code></td><td><code>(...)</code> として<strong>コンパイルされている</strong>（<code>forwarding() || delegator</code>）</td><td><code>CheckKwRest</code> の省略、<code>forwarding_trampoline_rest</code>、常に specialize する判定、generic send の除外</td></tr>
+</tbody>
+</table>
+</div>
+<p>と使い分ける。<code>Method#parameters</code> は <code>[[:rest, :a], [:keyrest, :k], [:block, :b]]</code> のままで、<code>arity</code> も変わらない。</p>
+<p><strong>ブロック</strong> — <code>(...)</code> はブロックを必ず渡すが、委譲は <code>&amp;blk</code> と書いた
+呼び出しでだけ渡す。<code>def f(*a, **k) = g(*a, **k)</code> や、<code>&amp;b</code> を受けても
+渡さない呼び出しは <code>ArgList::forward_no_block</code> になり、<code>handle_forward</code> が
+ブロック引数を付けない call site を作る。</p>
+<p><strong>フレームが捕まるとき</strong> — 委譲のフレームでは <code>**k</code> のスロットが nil
+（<code>CheckKwRest</code> を省くため）、<code>*a</code> のスロットが lazy マーカー（§3.6）で
+あり得る。本体は名前で読めないが、<code>binding</code> / <code>eval</code> / TracePoint の
+<code>binding</code> はフレームを捕まえて名前で読ませるので、
+<code>runtime::materialize_lazy_forwarding</code> が cfp チェーンを辿るときに、委譲の
+フレームの <code>**k</code> が nil なら空の Hash を置く
+（<code>ParamsInfo::delegator_kw_rest</code>）。マーカーの実体化は <code>(...)</code> と共通。
+<code>tracepoint::frame_binding</code> は <code>:call</code> のフレーム自身についてもこれを呼ぶ。</p>
+<p><strong>効果</strong>（1 呼び出しあたりの Ir、release、cachegrind。master 92f3ff4 → 委譲、
+括弧内は同じ本体を <code>(...)</code> で書いたもの）:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>形</th><th>master</th><th>委譲</th><th><code>(...)</code></th><th>YJIT</th></tr>
+</thead>
+<tbody>
+<tr><td><code>def d(*a, **k) = mo(*a, **k)</code></td><td>1,114</td><td>138</td><td>140</td><td>1,510</td></tr>
+<tr><td><code>def d(*a, **k, &amp;b) = mo(*a, **k, &amp;b)</code> をブロックつきで</td><td>1,143</td><td>253</td><td>248</td><td>1,566</td></tr>
+<tr><td>rest を取る callee へ</td><td>1,240</td><td>393</td><td>395</td><td>1,870</td></tr>
+<tr><td><code>Tgt.new(*a, **k)</code></td><td>2,383</td><td>528</td><td>531</td><td>1,837</td></tr>
+<tr><td><code>send(n, *a, **k, &amp;b)</code></td><td>2,252</td><td>836</td><td>828</td><td>1,948</td></tr>
+<tr><td><code>public_send(n, *a, **k, &amp;b)</code></td><td>2,323</td><td>910</td><td>901</td><td>2,109</td></tr>
+<tr><td><code>method_missing(n, *a, **k, &amp;b)</code> から <code>send</code></td><td>3,275</td><td>1,839</td><td>1,834</td><td>2,973</td></tr>
+<tr><td><code>Method#call</code> 経由（インラインされない）</td><td>1,576</td><td>705</td><td>710</td><td>2,283</td></tr>
+</tbody>
+</table>
+</div>
+<p>形から外れる委譲（<code>def d(*a, **k) = (x = a; mo(*a, **k))</code> など）は従来どおり
+で 1,113 のまま。</p>
 <h2 id="4-フォールバック条件汎用パス据置"><a class="header" href="#4-フォールバック条件汎用パス据置">4. フォールバック条件（汎用パス据置）</a></h2>
 <ul>
 <li><strong>named keyword パラメータを持つ callee</strong> への転送 / <code>super</code>
@@ -2860,6 +2939,8 @@ specialization 深度上限を使い切った深い呼び出し位置では成�
 </thead>
 <tbody>
 <tr><td><code>globals/store.rs</code>（<code>ParamKind::Forwarding</code>）</td><td><code>...</code> の脱糖</td></tr>
+<tr><td><code>parser/prism_backend/delegator.rs</code> / <code>lower/call.rs::pass_on</code></td><td>委譲の判定と、渡す呼び出しの <code>...</code> 化（§3.8）</td></tr>
+<tr><td><code>globals/store/iseq.rs::ParamsInfo::{forwards, delegator_kw_rest}</code></td><td>「<code>(...)</code> としてコンパイルされている」の述語</td></tr>
 <tr><td><code>bytecodegen/method_call/arguments.rs</code></td><td><code>handle_forward</code> / <code>handle_super_forward</code></td></tr>
 <tr><td><code>bytecodegen/encode.rs::forwarding_no_escape</code></td><td>lazy 規約の本体側ゲート（前計算）</td></tr>
 <tr><td><code>globals/store/function.rs</code></td><td><code>is_simple_call</code> / <code>forwarding_trampoline_rest</code> / <code>lazy_forwarding_rest</code> / <code>forwarded_deferred_layout</code></td></tr>
@@ -2884,6 +2965,10 @@ specialization 深度上限を使い切った深い呼び出し位置では成�
 <code>forwarding_specialized_*</code>（inline / heap / zero-arity / arity 不一致
 フォールバック / kwargs フォールバック / block 透過）/ <code>forwarding_leading_*</code>。</li>
 <li><code>monoruby/tests/kwargs_forward.rs</code> — K1（<code>X.new(...)</code> 形のリテラル keyword）。</li>
+<li><code>monoruby/tests/delegator.rs</code> — §3.8。渡る値、コンパイル済みの call site、
+ブロックを渡す / 渡さない、インラインされない入り方、<code>binding</code> / <code>eval</code> /
+TracePoint から名前で読む、<code>parameters</code> / <code>arity</code>、形から外れる本体。
+判定そのものは <code>parser/prism_backend/tests.rs::delegators_are_recognized</code>。</li>
 <li><code>monoruby/tests/forwarded_block_yield.rs</code> — block 透過・<code>break</code>・非局所
 <code>return</code>・二段ホップ。</li>
 <li><code>monoruby/tests/ruby2_keywords.rs</code> — 汎用パス据置の担保。</li>
@@ -9486,6 +9571,7 @@ move work off the callee’s entry rather than onto it.</p>
 <p>JIT の 2 つは「クラスが変換されない」という前提をコードに焼き込むので、<code>no_conversion</code> が見た 4 つのメソッド解決を <code>JitContext::assume_no_conversion</code> で記録し、クラスバージョンのガードを置く。あとから <code>to_ary</code> や <code>method_missing</code> が定義されると、サルベージ（<code>doc/jit_invalidation.md</code> §3）がその解決を問い直して再コンパイルになる。オブジェクトが特異クラスを得る場合は <code>doc/singleton_class_facts.md</code> の仕組みがクラスの証明ごと取り消す。</p>
 <h3 id="末尾が-splat-のメソッド呼び出し"><a class="header" href="#末尾が-splat-のメソッド呼び出し">末尾が splat のメソッド呼び出し</a></h3>
 <p><code>g(*v)</code>、<code>g(x, *v)</code>、転送の <code>g(...)</code>、暗黙の <code>super</code> のように、最後の位置引数が splat でキーワードを渡さない呼び出しは、呼び出し先に post 仮引数が無ければ JIT が機械語で束縛する（<code>AsmInst::SetArgumentsForwarded</code>、配置は <code>FuncInfo::splat_layout</code>）。<code>v</code> が Array で、その要素数を呼び出し先が受け取れ（必須仮引数の数以上、<code>*rest</code> が無ければ必須 + 省略可能の数以下）、最後の要素が <code>ruby2_keywords</code> の Hash でないとき、要素を必須・省略可能の仮引数へコピーし、届かなかった省略可能仮引数は未設定のまま残し（デフォルト式は呼び出し先の prologue が実行する）、余りを <code>*rest</code> の Array にする。キーワード仮引数（必須のものが無いこと）は未設定、<code>**kwrest</code> は nil になる。ネイティブメソッドも同じフレームの規約なので対象になる。それ以外（Array でない対象、受け取れない要素数、フラグつきの Hash）はランタイムの束縛に進む。詳細は <code>doc/arg_forwarding_jit.md</code> §3.1。</p>
+<p><code>def f(*a, **k, &amp;b) = g(*a, **k, &amp;b)</code> のように <code>*rest</code> と <code>**kwrest</code>（と <code>&amp;blk</code>）を受けてそのまま渡すだけのメソッドは、構文の段階で <code>def f(...) = g(...)</code> と同じバイトコードになり（<code>parser/prism_backend/delegator.rs</code>）、上の束縛に乗る。<code>parameters</code> と <code>arity</code> は書かれたとおりのまま。詳細は <code>doc/arg_forwarding_jit.md</code> §3.8。</p>
 <p>転送側の呼び出しがキーワードを自分で渡す場合（<code>def m(*a, k: 1) = super</code> の暗黙の <code>super</code> は <code>k:</code> を渡す）だけは転送用のヘルパー（<code>jit_forwarded_set_arguments</code>）が束縛する。<code>g(...)</code> が必ず持つ <code>**kwrest</code> のレジスタはこれに当たらない（機械語側のガードが nil かどうかを見る）ので、判定は「リテラルのキーワード引数があるか」（<code>kw_args()</code>）で行う。キーワード窓の大きさ（<code>kw_len()</code>）で判定すると、インライン化されない <code>g(...)</code> がすべてヘルパーに回る（#2853）。</p>
 <h3 id="sendname-args--sendname-args-blk"><a class="header" href="#sendname-args--sendname-args-blk"><code>send(:name, *args)</code> / <code>send(name, *args, &amp;blk)</code></a></h3>
 <p><code>send</code> / <code>__send__</code> の呼び出しは、名前より後ろが「通常の位置引数、そのあとに splat が高々 1 個（末尾）、ブロック引数があってもよい、キーワードなし」の形（<code>CallSiteInfo::send_twin_shape</code>）なら、JIT が呼び出し先そのものの呼び出しとしてコンパイルする。名前がリテラルの Symbol ならバイトコード生成時に、変数ならインタプリタがその呼び出しで見た名前ごとに、名前を除いた引数を持つ「双子」の呼び出しサイトを用意しておき（<code>CallSiteInfo::send_direct</code>、<code>Store::note_symbol_send</code>）、JIT は <code>send</code> が組み込みのままであることを確かめたうえで双子のほうをコンパイルする。双子は末尾 splat つきの普通の呼び出しサイトなので、Array は上の経路で機械語のまま束縛される。<code>def method_missing(name, *args, &amp;blk) = @target.send(name, *args, &amp;blk)</code> のような委譲がこの形になる。リテラルのブロックつき、キーワードつき、名前自体が splat に含まれる <code>send(*args)</code>、<code>public_send</code> は対象外で、組み込みの <code>send</code> を呼ぶ。</p>
