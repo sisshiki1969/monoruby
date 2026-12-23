@@ -106,6 +106,7 @@ mod encode_same_encoding;
 mod encode_xml_invalid;
 mod encoding_locale;
 mod ensure_end_deferral_gate;
+mod enum_internal_block_value;
 mod enum_yield_blockarg;
 mod enumerable;
 mod enumerable_generic_each;
