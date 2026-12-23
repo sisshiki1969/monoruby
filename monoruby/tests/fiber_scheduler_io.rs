@@ -52,6 +52,9 @@ fn tcpserver_accept_waits_through_the_fiber_scheduler() {
         g = Fiber.new(blocking: false) { server.accept }
         g.resume
         client = TCPSocket.new("127.0.0.1", server.addr[1])
+        # The scheduler answers "ready" without a look at the socket, so
+        # the connection has to be in the accept queue first (#2973).
+        IO.select([server], nil, nil, 5)
         p g.resume.class
         client.close
         Fiber.set_scheduler(nil)
