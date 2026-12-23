@@ -133,6 +133,12 @@ value_cstr(VALUE self, VALUE s)
     return rb_str_new_cstr(rb_string_value_cstr(&s) ? "ok" : "null");
 }
 
+static VALUE
+buf_cat_ascii(VALUE self, VALUE str, VALUE text)
+{
+    return rb_str_buf_cat_ascii(str, StringValueCStr(text));
+}
+
 /* Array */
 
 static VALUE
@@ -460,6 +466,7 @@ Init_capi_datatypes(void)
     rb_define_module_function(m, "export_to_enc", export_to_enc, 2);
     rb_define_module_function(m, "sprintf_value", sprintf_value, 3);
     rb_define_module_function(m, "value_cstr", value_cstr, 1);
+    rb_define_module_function(m, "buf_cat_ascii", buf_cat_ascii, 2);
     rb_define_module_function(m, "ary_misc", ary_misc, 2);
     rb_define_module_function(m, "rotate", rotate, 2);
     rb_define_module_function(m, "modify", modify, 1);
