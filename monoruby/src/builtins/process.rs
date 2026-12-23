@@ -2484,6 +2484,20 @@ fn id_switch(
         let err = std::io::Error::from_raw_os_error(libc::EPERM);
         return Err(MonorubyErr::errno_plain(&globals.store, &err));
     };
+    id_switch_to(vm, globals, kind, (to, back, was), block)
+}
+
+/// The part of `switch` that only a process whose real, effective and
+/// saved ids are not all the same reaches, which the test run is not
+/// (compared with CRuby by hand, as root).
+#[coverage(off)]
+fn id_switch_to(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    kind: IdKind,
+    (to, back, was): (u32, u32, u32),
+    block: Option<BlockHandler>,
+) -> Result<Value> {
     kind.set(globals, KEEP_ID, to, KEEP_ID)?;
     let Some(bh) = block else {
         return Ok(Value::integer(was as i64));

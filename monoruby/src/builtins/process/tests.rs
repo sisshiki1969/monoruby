@@ -988,7 +988,7 @@ fn process_uid_gid_sys_methods() {
         er = ->(&blk) { begin; blk.call; rescue Exception => e; [e.class, e.message]; end }
         r = [u, g, s].map { |m| [m.methods(false).sort, m.private_instance_methods(false).sort] }
         [[u, Process.uid, Process.euid], [g, Process.gid, Process.egid]].each do |m, rid, eid|
-          r << [m.re_exchangeable?, m.sid_available?, m.from_name(7)]
+          r << [m.re_exchangeable?, m.sid_available?, m.from_name(7), m.from_name(7.9)]
           r << er.call { m.from_name("no_such_name_zz") } << er.call { m.from_name(:root) }
           r << er.call { m.from_name(nil) } << er.call { m.from_name("ro\0ot") }
           r << er.call { m.from_name(2**40) } << er.call { m.from_name(-2**31 - 1) }
