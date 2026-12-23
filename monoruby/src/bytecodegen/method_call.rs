@@ -241,7 +241,6 @@ impl<'a> BytecodeGen<'a> {
         // `CallSiteInfo::send_direct`.
         let send_direct_name = if !safe_nav
             && (method == IdentId::get_id("send") || method == IdentId::get_id("__send__"))
-            && !arglist.forwarding
             && !arglist.delegate_block
             && arglist.kw_args.is_empty()
             && arglist.hash_splat.is_empty()
@@ -280,14 +279,24 @@ impl<'a> BytecodeGen<'a> {
         // needs them contiguous from `args + 1`: plain positionals, then
         // at most one splat (`send(:foo, x, *rest)`, the shape the JIT
         // binds in line), and a `&blk` if there is one. No keywords, and
-        // no literal block.
+        // no literal block. `send(:foo, x, ...)` passes on what its
+        // method was given, and its twin is the forwarding call
+        // `foo(x, ...)`: the splat is the forwarded rest, the one
+        // keyword source the forwarded `**kwrest`
+        // (`CallSiteInfo::send_twin_shape`).
+        let trailing_splat = callid.pos_num >= 2 && callid.splat_pos == [callid.pos_num - 1];
         if let Some(name) = send_direct_name
-            && callid.kw.is_none()
             && callid.block_fid.is_none()
-            && (callid.splat_pos.is_empty()
-                || (callid.pos_num >= 2 && callid.splat_pos == [callid.pos_num - 1]))
-            && !callid.forwarding
             && callid.pos_num >= 1
+            && if callid.forwarding {
+                trailing_splat
+                    && callid
+                        .kw
+                        .as_ref()
+                        .is_some_and(|kw| kw.kw_args.is_empty() && kw.hash_splat_pos.len() == 1)
+            } else {
+                callid.kw.is_none() && (callid.splat_pos.is_empty() || trailing_splat)
+            }
         {
             callid.send_direct_name = Some(name);
         }

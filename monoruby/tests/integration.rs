@@ -327,6 +327,7 @@ mod rubyspec_unreached_files;
 mod runtime_malloc_trim;
 mod scrub_block_and_replacement;
 mod self_ivar_base;
+mod send_forwarding;
 mod send_splat;
 mod set;
 mod set_subclass_compat_exception_messages;
