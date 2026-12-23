@@ -131,26 +131,51 @@ if [ "${#MISSING_GEMS[@]}" -gt 0 ]; then
   rm -f "$HOME/.monoruby/library_path" "$HOME/.monoruby/gem_path"
 fi
 
+# The dynamically loaded extensions (doc/native_extension_loading.md), built
+# once for the whole script: the tests that load one (tests/sqlite3.rs,
+# gem_tests' nokogiri / zstd / markly / bcrypt) and the phases after the
+# tests, which want them next to the binary. `target/ext/<triple>/debug` is
+# where `monoruby_test_support::build_extension` builds them when a test
+# asks; with MONORUBY_TEST_EXT_PREBUILT set it takes what is there instead
+# of running a `cargo build` of its own in every test process. Without the
+# instrumentation flags (they are not measured), and in a target dir of
+# their own (the outer cargo holds the main one's lock while tests run).
+phase "build extensions (for the tests and the later phases)"
+EXT_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
+EXT_DIR="$PWD/target/ext/$EXT_TRIPLE/debug"
+env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u LLVM_PROFILE_FILE -u CARGO_INCREMENTAL \
+  cargo build -p sqlite3_native -p zstd_native -p nokogiri_native -p markly_native -p bcrypt_native \
+  --target "$EXT_TRIPLE" --target-dir "$PWD/target/ext"
+export MONORUBY_TEST_EXT_PREBUILT=1
+
 phase "nextest (unit + integration tests)"
 cov_clean
 cov_nextest "${NEXTEST_FEATURES[@]}"
 
-# Build the binary the remaining phases run. It uses the same feature list as
-# nextest (see above), so under GC_STRESS=1 the benchmark / optcarrot /
-# ruby-bench / ruby-spec phases are stressed too — expect them to take hours
-# rather than seconds. Without GC_STRESS the lists are identical, so cargo
-# reuses the nextest build instead of recompiling the lib.
-phase "build benchmark binary"
-cov_build "${BENCH_FEATURES[@]}"
+# The binary the remaining phases run. The tests have built it already
+# (tests/*.rs spawn it, so it is a dependency of the integration test
+# binary), with the same feature list, and that one is used as it is.
+# Building it again was not the no-op it looks like: `cargo run` / `cargo
+# build --bin` resolve the dependencies' features for that one binary rather
+# than for the workspace's tests, so the interpreter was compiled a second
+# time (2.5 to 3 minutes of each CI job). It is built here only when the
+# lists differ or the tests left none.
+phase "benchmark binary"
+if [ "${BENCH_FEATURES[*]}" = "${NEXTEST_FEATURES[*]}" ] && [ -x "$MONORUBY" ]; then
+  echo "using the binary the tests were built with: $MONORUBY"
+else
+  cov_build "${BENCH_FEATURES[@]}"
+fi
+"$MONORUBY" --version
 
-# The dynamically loaded extensions (doc/native_extension_loading.md) go
-# next to the binary, where `require "<name>.so"` looks first. Built into the
-# same target dir as the binary — under llvm-cov that is target/llvm-cov-target
-# — without the instrumentation flags (they are not measured).
-phase "build extensions next to the benchmark binary"
-env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u LLVM_PROFILE_FILE \
-  cargo build -p sqlite3_native -p zstd_native -p nokogiri_native -p markly_native -p bcrypt_native \
-  --target-dir "$(dirname "$(dirname "$MONORUBY")")"
+# The extensions go next to the binary, where `require "<name>.so"` looks
+# first: the ones built above.
+for ext in sqlite3 zstd nokogiri markly bcrypt; do
+  for lib in "$EXT_DIR/lib${ext}_native.so" "$EXT_DIR/lib${ext}_native.dylib"; do
+    if [ -f "$lib" ]; then cp "$lib" "$(dirname "$MONORUBY")/"; fi
+  done
+  ls "$(dirname "$MONORUBY")"/lib${ext}_native.* > /dev/null
+done
 
 # The gem-install checks of the C API layer: the fixture gem built and
 # installed on both interpreters, a host-installed gem's extension rebuilt
@@ -190,13 +215,18 @@ diff -s monoruby.log ruby.log
 if [ "$GC_STRESS_ON" = "1" ]; then
   phase "benchmarks: plb2 nqueen / sudoku [skipped: GC_STRESS=1]"
 else
+  # Smaller than the benchmarks' own sizes (n = 15, 200 rounds), like
+  # app_aobench below: this is a diff of the output, and at the full size
+  # the phase took 2m40 of the CI job, most of it the reference CRuby
+  # (nqueen 15 alone is ~80 s where the host Ruby has no YJIT). 13 queens
+  # and 20 rounds compile the same loops and methods, fewer times over.
   phase "benchmarks: plb2 nqueen / sudoku"
   echo "checking plb2.."
-  $MONORUBY benchmark/plb2/nqueen.rb > monoruby.log
-  "${RUBY[@]}" benchmark/plb2/nqueen.rb > ruby.log
+  $MONORUBY benchmark/plb2/nqueen.rb 13 > monoruby.log
+  "${RUBY[@]}" benchmark/plb2/nqueen.rb 13 > ruby.log
   diff -s monoruby.log ruby.log
-  $MONORUBY benchmark/plb2/sudoku.rb > monoruby.log
-  "${RUBY[@]}" benchmark/plb2/sudoku.rb > ruby.log
+  $MONORUBY benchmark/plb2/sudoku.rb 20 > monoruby.log
+  "${RUBY[@]}" benchmark/plb2/sudoku.rb 20 > ruby.log
   diff -s monoruby.log ruby.log
 fi
 #$MONORUBY benchmark/plb2/matmul.rb > monoruby.log

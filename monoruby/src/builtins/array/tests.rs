@@ -2772,6 +2772,56 @@ fn join_conversion_order() {
     );
 }
 
+/// An element that is neither a String nor an Array goes through
+/// `rb_obj_as_string`: its `to_s` is called as `rb_funcall` calls it (a
+/// private one is reachable, and so is one that only `method_missing`
+/// answers, whatever `respond_to_missing?` says), and an answer that is
+/// not a String is replaced by the default `#<Class:0x…>` rendering — a
+/// BINARY String, unless the class name is not ASCII.
+#[test]
+fn join_to_s_is_a_function_call() {
+    run_test_with_prelude(
+        r##"
+        res = [
+          [mm].join, [1, mm].join("-"), [mm, [mm, [mm]]].join("-"), [mm] * ",",
+          [priv, 1].join("/"), [rm].join,
+          [five].join, ["あ", five].join, [mm5].join, [JoinToSÉ.new].join, ["a", JoinToSÉ.new].join,
+          [mm_str].join, [mm_ary].join("-"),
+        ].map { |s| [s.gsub(/0x\h+/, "0x"), s.encoding.to_s] }
+        res << (([BasicObject.new].join) rescue [$!.class, $!.message])
+        res << (([undefd].join) rescue [$!.class, $!.message.gsub(/0x\h+/, "0x")])
+        res << (([raiser, 1].join) rescue [$!.class, $!.message])
+        res
+        "##,
+        r##"
+        mm = BasicObject.new
+        def mm.method_missing(name, *) = name == :to_s ? "mm" : super
+        priv = Object.new
+        class << priv; private def to_s = "priv"; end
+        rm = Object.new
+        class << rm
+          undef to_s
+          def respond_to_missing?(name, priv) = false
+          def method_missing(name, *) = name == :to_s ? "rm" : super
+        end
+        five = Object.new
+        def five.to_s = 5
+        mm5 = BasicObject.new
+        def mm5.method_missing(name, *) = name == :to_s ? 5 : super
+        class JoinToSÉ; def to_s = nil; end
+        # `to_str` and `to_ary` come first, through `method_missing` too.
+        mm_str = BasicObject.new
+        def mm_str.method_missing(name, *) = name == :to_str ? "str" : name == :to_s ? "s" : super
+        mm_ary = BasicObject.new
+        def mm_ary.method_missing(name, *) = name == :to_ary ? [1, 2] : name == :to_s ? "s" : super
+        undefd = Object.new
+        class << undefd; undef to_s; end
+        raiser = BasicObject.new
+        def raiser.method_missing(name, *) = ::Kernel.raise(::ArgumentError, "boom #{name}")
+        "##,
+    );
+}
+
 #[test]
 fn join_takes_an_empty_piece_as_no_piece_at_all() {
     // `enc_compatible_latter`'s two empty-string rules: an empty

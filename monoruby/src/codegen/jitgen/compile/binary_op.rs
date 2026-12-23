@@ -2227,6 +2227,9 @@ impl<'a> JitContext<'a> {
         is_func_call: bool,
     ) {
         state.write_back_slots(ir, &[lhs, rhs]);
+        // The helper is a C call: no local may be left in a caller-saved
+        // register across it (#2610).
+        state.flush_gp(ir);
         let error = ir.new_error(state);
         ir.generic_binop(
             state,
