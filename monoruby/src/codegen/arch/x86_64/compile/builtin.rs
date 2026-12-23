@@ -9,10 +9,10 @@
 use super::*;
 
 impl Codegen {
-    /// `BasicObject#object_id`: `i64_to_value(self_id)`; self id in rdi → rax.
+    /// `BasicObject#object_id`: `object_id_value(self)`; self in rdi → rax.
     pub(crate) fn emit_object_id(&mut self) {
         monoasm! { &mut self.jit,
-            movq rax, (crate::executor::op::i64_to_value);
+            movq rax, (crate::executor::op::object_id_value);
             call rax;
         }
     }

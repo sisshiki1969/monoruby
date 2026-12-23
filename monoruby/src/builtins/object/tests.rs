@@ -978,3 +978,22 @@ fn method_missing_with_block() {
             "#,
     );
 }
+
+#[test]
+fn object_id_of_true_and_false() {
+    // #2761: CRuby's `Qtrue` / `Qfalse`, not monoruby's own tags. The
+    // receivers of the second line are unproven for the JIT's inline form.
+    run_test(
+        r##"
+        res = [true.object_id, false.object_id, nil.object_id, 1.object_id, true.__id__, false.__id__]
+        res += [true, false, nil, 1, -1].map { |x| x.object_id }
+        res += [true, false, nil, 1].map { |x| x.__id__ }
+        res
+        "##,
+    );
+    run_test_once(
+        r##"
+        [0, 20, 4, 3, 28].map { |id| ObjectSpace._id2ref(id) rescue $!.class }
+        "##,
+    );
+}

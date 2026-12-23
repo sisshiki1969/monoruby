@@ -85,7 +85,7 @@ pub(super) fn init(globals: &mut Globals) {
 /// Internal: the immediate `ObjectSpace._id2ref` resolves an id to.
 ///
 /// The `#object_id` of an immediate is its own bit pattern (see
-/// `Value::id`), so such an id needs decoding rather than a heap search,
+/// `Value::object_id`), so such an id needs decoding rather than a heap search,
 /// as CRuby's `id2ref` decodes a special constant. Answers `[value]`
 /// for an immediate, nil when the id would be a heap object's (a cell
 /// address, low three bits clear), and raises CRuby's RangeError for a
@@ -115,14 +115,19 @@ fn id2ref_immediate(
         },
         _ => return not_an_id(),
     };
+    // `true` and `false` answer CRuby's ids, not their own words
+    // (`Value::object_id`).
+    for b in [true, false] {
+        if bits == Value::bool(b).object_id() {
+            return Ok(Value::array1(Value::bool(b)));
+        }
+    }
     if bits & 0b111 == 0 {
         return Ok(Value::nil());
     }
     let is_immediate = bits & 0b1 == 1 // Fixnum
         || bits & 0b11 == 0b10 // Flonum
-        || bits == NIL_VALUE
-        || bits == TRUE_VALUE
-        || bits == FALSE_VALUE;
+        || bits == NIL_VALUE;
     if is_immediate {
         return Ok(Value::array1(Value::from_u64(bits)));
     }
