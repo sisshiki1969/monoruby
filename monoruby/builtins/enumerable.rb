@@ -657,7 +657,7 @@ module Enumerable
   private :__tally_into
 
   def chunk(&blk)
-    return to_enum(:chunk) unless blk
+    return __sized_enum(:chunk, :__enum_size) unless blk
     # Streams: the Enumerator body walks the source on the caller's
     # stack (no fiber since #1041), so an infinite source works and only
     # as much of it as the consumer asks for is evaluated. A chunk is
@@ -756,41 +756,104 @@ module Enumerable
     end
   end
 
+  # `enum_zip`. Arguments that are all Arrays (`to_ary` is asked of each
+  # up to the first that has none) are read by position, row by row. With
+  # any other argument each one becomes `arg.to_enum(:each)` and gives a
+  # value per row through `next`, nil once it has ended (`zip_i`): only
+  # as much of an argument is run as there are rows, so one without an
+  # end is fine (#2876). The receiver is walked once, by `each`.
   def zip(*others)
-    result = []
-    arr = self.to_a
-    others_arrays = others.map do |other|
-      ary = __check_ary(other)
-      if !ary.nil?
-        ary
-      elsif other.respond_to?(:each)
-        other.to_enum(:each).to_a
-      else
-        raise TypeError, "wrong argument type #{other.class} (must respond to :each)"
+    n = others.size
+    allary = true
+    i = 0
+    while i < n
+      ary = __check_ary(others[i])
+      if ary.nil?
+        allary = false
+        break
+      end
+      others[i] = ary
+      i += 1
+    end
+    unless allary
+      i = 0
+      while i < n
+        o = others[i]
+        raise TypeError, "wrong argument type #{o.class} (must respond to :each)" unless o.respond_to?(:each)
+        others[i] = __zip_source(o)
+        i += 1
       end
     end
-    alone = others_arrays.empty?
+    result = block_given? ? nil : []
     asked = lam = false
-    arr.each_with_index do |x, i|
+    idx = 0
+    __gather_each do |x|
       entry = [x]
-      others_arrays.each do |oa|
-        entry << oa[i]
-      end
-      if block_given?
-        # `enum_yield_array`: the lone element of an entry of one, the
-        # entry itself otherwise, which a lambda binds as a block does.
-        if alone
-          yield x
-        elsif (asked ? lam : (asked = true; lam = __block_lambda?))
-          yield(*__lambda_args(entry))
-        else
-          yield entry
+      j = 0
+      if allary
+        while j < n
+          entry << others[j][idx]
+          j += 1
         end
       else
-        result << entry
+        while j < n
+          src = others[j]
+          if src.nil?
+            entry << nil
+          elsif ::Array === src
+            # An Enumerator that has ended stays ended.
+            if idx < src.size
+              entry << src[idx]
+            else
+              others[j] = nil
+              entry << nil
+            end
+          else
+            entry << __zip_next(others, j)
+          end
+          j += 1
+        end
       end
+      idx += 1
+      if result
+        result << entry
+      elsif n == 0
+        # `enum_yield_array`: the lone element of an entry of one, the
+        # entry itself otherwise, which a lambda binds as a block does.
+        yield x
+      elsif (asked ? lam : (asked = true; lam = __block_lambda?))
+        yield(*__lambda_args(entry))
+      else
+        yield entry
+      end
+      nil
     end
-    block_given? ? nil : result
+    result
+  end
+
+  # What `zip` takes an argument's values from when not all of them are
+  # Arrays: `o.to_enum(:each)`, to be asked `next`. Two kinds of argument
+  # need no Enumerator (`next` costs a switch of stacks per value), since
+  # walking them runs no code of the program's: an Array whose `each` is
+  # Array's, which is read by position as it is, and a Range of Integers
+  # whose `each` is Range's, which cannot change and is read from its
+  # `to_a`.
+  private def __zip_source(o)
+    if ::Array === o
+      return o if o.__send__(:__each_is_array_each)
+    elsif ::Range === o
+      return o.to_a if ::Integer === o.begin && ::Integer === o.end && o.__send__(:__builtin_each_q)
+    end
+    o.to_enum(:each)
+  end
+
+  # The next value of argument *j* of `zip`, an Enumerator; nil, and no
+  # Enumerator any more, once it has ended.
+  private def __zip_next(others, j)
+    others[j].next
+  rescue ::StopIteration
+    others[j] = nil
+    nil
   end
 
   def group_by

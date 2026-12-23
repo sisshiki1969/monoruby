@@ -556,7 +556,7 @@ class Enumerator
     end
 
     def with_object(obj, &block)
-      return to_enum(__frame_this_func, obj) unless block
+      return __sized_enum(__frame_this_func, :size, obj) unless block
       super
     end
     __define_twin :each_with_object, :with_object
