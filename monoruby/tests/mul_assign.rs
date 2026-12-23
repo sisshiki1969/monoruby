@@ -472,3 +472,32 @@ fn massign_basic_object_passes_through() {
         "#,
     ]);
 }
+
+// #2864: a parenthesized group that is the only target of the
+// assignment is still a multiple assignment, so the group takes the
+// first element of the right-hand side.
+#[test]
+fn lone_nested_target() {
+    run_test(
+        r#"
+        res = []
+        ((a, b)) = [1, 2]
+        (((f, g))) = [3, 4]
+        ((c, d)) = [[1, 2], 3]
+        ((h, *i)) = [[1, 2, 3], 4]
+        res << [a, b, f, g, c, d, h, i]
+        x = (((j, k)) = [[5, 6]])
+        res << [x, j, k]
+        ((n, o)) = 1, 2
+        ((q, (r, s))) = [[1, [2, 3]]]
+        res << [n, o, q, r, s]
+        z = [0, 0]
+        ((z[0], @a)) = [[3, 4]]
+        ((ee, ff)), gg = [1, 2], 3
+        ((*hh)) = [[1, 2]]
+        res << [z, @a, ee, ff, gg, hh, defined?((((aa, bb)) = 1)), aa]
+        [[[1, 2]]].each { |e| ((cc, dd)) = e; res << [cc, dd] }
+        res
+        "#,
+    );
+}
