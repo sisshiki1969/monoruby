@@ -65,36 +65,94 @@ const FIXTURES: [&str; 17] = [
 /// The C++ extension source, built by the C++ compiler on both sides.
 const CXX_FIXTURE: &str = "capi_cxx";
 
-/// The fixtures built against monoruby's headers, in one directory (to
-/// be put on `$LOAD_PATH`). `None` when there is no C compiler. Built
-/// once per test binary: the tests run in parallel.
-fn build_for_monoruby() -> Option<PathBuf> {
-    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    DIR.get_or_init(build_for_monoruby_once).clone()
+/// Whether the C compiler runs at all: every test here is skipped
+/// without one.
+fn have_cc() -> bool {
+    Command::new(cc())
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
-fn build_for_monoruby_once() -> Option<PathBuf> {
+/// `-I` for the layer's headers. The install root comes after the source
+/// tree: it has what build.rs writes into the installed copy only
+/// (`ruby/monoruby_platform.h`).
+fn layer_includes(cmd: &mut Command) {
     let root = manifest_dir().join("..");
+    cmd.arg("-I")
+        .arg(root.join("monoruby_capi/include"))
+        .arg("-I")
+        .arg(root.join("monoruby_ext_sys/include"))
+        .arg("-I")
+        .arg(Path::new(env!("MONORUBY_INSTALL_ROOT")).join("include"));
+}
+
+/// The layer itself (`capi.c`, `st.c`) as object files, to link into each
+/// fixture: every extension carries its own copy of the layer, but the
+/// 13,000 lines need compiling only once. They used to be compiled again
+/// for each of the seventeen fixtures, in each test process (nextest runs
+/// one per test): 150 compilations of `capi.c` a run, 400 seconds of the
+/// CI job's test slots. Warnings are errors here, and nowhere else: the
+/// archive build.rs makes for `extconf.rb` builds has them off.
+///
+/// `None` when there is no C compiler. Once per process; the object is
+/// written under a name of this process's own and renamed into place, so
+/// that a test process linking it at the same moment reads a whole file.
+fn layer_objects() -> Option<Vec<PathBuf>> {
+    static OBJECTS: std::sync::OnceLock<Option<Vec<PathBuf>>> = std::sync::OnceLock::new();
+    OBJECTS
+        .get_or_init(|| {
+            if !have_cc() {
+                return None;
+            }
+            let dir = out_dir("layer");
+            let mut objects = vec![];
+            for src in ["capi", "st"] {
+                let object = dir.join(format!("{src}.o"));
+                let tmp = dir.join(format!("{src}.{}.o", std::process::id()));
+                let mut cmd = Command::new(cc());
+                cmd.args(["-c", "-fPIC", "-O1", "-Wall", "-Werror"]);
+                layer_includes(&mut cmd);
+                let status = cmd
+                    .arg("-o")
+                    .arg(&tmp)
+                    .arg(manifest_dir().join(format!("../monoruby_capi/src/{src}.c")))
+                    .status()
+                    .ok()?;
+                assert!(status.success(), "compiling {src}.c failed");
+                std::fs::rename(&tmp, &object).unwrap();
+                objects.push(object);
+            }
+            Some(objects)
+        })
+        .clone()
+}
+
+/// The fixtures `names` built against monoruby's headers, in one
+/// directory (to be put on `$LOAD_PATH`). `None` when there is no C
+/// compiler. Each is built once per test binary: the tests run in
+/// parallel, and several of them want `capi_hello`.
+fn build_for_monoruby(names: &[&str]) -> Option<PathBuf> {
+    static BUILT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let objects = layer_objects()?;
     let dir = out_dir("monoruby");
-    for name in FIXTURES {
-        let status = Command::new(cc())
-            .args(["-shared", "-fPIC", "-O1", "-Wall", "-Werror"])
-            .arg("-I")
-            .arg(root.join("monoruby_capi/include"))
-            .arg("-I")
-            .arg(root.join("monoruby_ext_sys/include"))
-            // After the source tree: what build.rs writes into the
-            // installed copy only (`ruby/monoruby_platform.h`).
-            .arg("-I")
-            .arg(Path::new(env!("MONORUBY_INSTALL_ROOT")).join("include"))
+    let mut built = BUILT.lock().unwrap_or_else(|e| e.into_inner());
+    for name in names {
+        if built.iter().any(|n| n == name) {
+            continue;
+        }
+        let mut cmd = Command::new(cc());
+        cmd.args(["-shared", "-fPIC", "-O1", "-Wall", "-Werror"]);
+        layer_includes(&mut cmd);
+        let status = cmd
             .arg("-o")
             .arg(dir.join(format!("{name}.so")))
             .arg(manifest_dir().join(format!("tests/capi/{name}.c")))
-            .arg(root.join("monoruby_capi/src/capi.c"))
-            .arg(root.join("monoruby_capi/src/st.c"))
+            .args(&objects)
             .status()
             .ok()?;
         assert!(status.success(), "building {name}.c against monoruby_capi failed");
+        built.push(name.to_string());
     }
     Some(dir)
 }
@@ -107,22 +165,26 @@ fn ruby_config(key: &str) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// The same source built against the host CRuby, as `extconf.rb` would.
-fn build_for_cruby() -> PathBuf {
-    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    DIR.get_or_init(build_for_cruby_once).clone()
-}
-
-fn build_for_cruby_once() -> PathBuf {
+/// The fixtures `names` built against the host CRuby, as `extconf.rb`
+/// would. Each once per test binary, like the monoruby side.
+fn build_for_cruby(names: &[&str]) -> PathBuf {
+    static BUILT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let dir = out_dir("cruby");
+    let mut built = BUILT.lock().unwrap_or_else(|e| e.into_inner());
+    if names.iter().all(|name| built.iter().any(|n| n == name)) {
+        return dir;
+    }
     let dlext = ruby_config("DLEXT");
-    for name in FIXTURES {
+    let includes = [ruby_config("rubyhdrdir"), ruby_config("rubyarchhdrdir")];
+    for name in names {
+        if built.iter().any(|n| n == name) {
+            continue;
+        }
         let mut cmd = Command::new(cc());
-        cmd.args(["-shared", "-fPIC", "-O1", "-w"])
-            .arg("-I")
-            .arg(ruby_config("rubyhdrdir"))
-            .arg("-I")
-            .arg(ruby_config("rubyarchhdrdir"));
+        cmd.args(["-shared", "-fPIC", "-O1", "-w"]);
+        for include in &includes {
+            cmd.arg("-I").arg(include);
+        }
         if cfg!(target_os = "macos") {
             cmd.args(["-undefined", "dynamic_lookup"]);
         }
@@ -133,6 +195,7 @@ fn build_for_cruby_once() -> PathBuf {
             .status()
             .unwrap();
         assert!(status.success(), "building {name}.c against CRuby failed");
+        built.push(name.to_string());
     }
     dir
 }
@@ -156,11 +219,11 @@ fn monoruby(lib: &Path) -> Command {
 
 #[test]
 fn capi_extension_matches_cruby() {
-    let Some(mr_dir) = build_for_monoruby() else {
+    let Some(mr_dir) = build_for_monoruby(&FIXTURES) else {
         eprintln!("skipped: no C compiler");
         return;
     };
-    let cr_dir = build_for_cruby();
+    let cr_dir = build_for_cruby(&FIXTURES);
     for name in FIXTURES {
         compare(name, &mr_dir, &cr_dir);
     }
@@ -199,32 +262,11 @@ fn build_cxx_for_monoruby() -> Option<PathBuf> {
     if !have_cxx() {
         return None;
     }
-    let root = manifest_dir().join("..");
+    let objects = layer_objects()?;
     let dir = out_dir("monoruby_cxx");
-    let include = |cmd: &mut Command| {
-        cmd.arg("-I")
-            .arg(root.join("monoruby_capi/include"))
-            .arg("-I")
-            .arg(root.join("monoruby_ext_sys/include"));
-    };
-    let mut objects = vec![];
-    for src in ["capi.c", "st.c"] {
-        let object = dir.join(src.replace(".c", ".o"));
-        let mut cmd = Command::new(cc());
-        cmd.args(["-c", "-fPIC", "-O1"]);
-        include(&mut cmd);
-        let status = cmd
-            .arg("-o")
-            .arg(&object)
-            .arg(root.join("monoruby_capi/src").join(src))
-            .status()
-            .ok()?;
-        assert!(status.success(), "compiling {src} failed");
-        objects.push(object);
-    }
     let mut cmd = Command::new(cxx());
     cmd.args(["-shared", "-fPIC", "-O1", "-Wall", "-Werror"]);
-    include(&mut cmd);
+    layer_includes(&mut cmd);
     let status = cmd
         .arg("-o")
         .arg(dir.join(format!("{CXX_FIXTURE}.so")))
@@ -276,11 +318,11 @@ fn capi_cxx_extension_matches_cruby() {
 /// and run with the wrong value layout.
 #[test]
 fn capi_cruby_build_is_refused() {
-    if build_for_monoruby().is_none() {
+    if !have_cc() {
         eprintln!("skipped: no C compiler");
         return;
     }
-    let cr_dir = build_for_cruby();
+    let cr_dir = build_for_cruby(&["capi_hello"]);
     let out = run(monoruby(&cr_dir).args([
         "-e",
         r#"begin; require "capi_hello"; rescue LoadError => e; p e.message.include?("monoruby's C API headers"); end
@@ -300,7 +342,7 @@ p defined?(CapiHello)"#,
 /// C++ runtime does to gosu's), so an opened library would stay visible.
 #[test]
 fn capi_cruby_build_is_not_opened() {
-    if build_for_monoruby().is_none() {
+    if !have_cc() {
         eprintln!("skipped: no C compiler");
         return;
     }
@@ -348,7 +390,7 @@ p maps.include?("libruby"), maps.include?({dir:?})"#,
 /// required once only.
 #[test]
 fn capi_extension_by_path() {
-    let Some(mr_dir) = build_for_monoruby() else {
+    let Some(mr_dir) = build_for_monoruby(&["capi_hello"]) else {
         eprintln!("skipped: no C compiler");
         return;
     };
@@ -367,23 +409,19 @@ fn capi_extension_by_path() {
 /// and, unless `layer` is false, the layer's `capi.c`. `None` when there
 /// is no C compiler.
 fn build_errors(name: &str, defines: &[&str], layer: bool) -> Option<PathBuf> {
-    let root = manifest_dir().join("..");
+    let objects = if layer { layer_objects()? } else { vec![] };
     let dir = out_dir(&format!("errors/{name}"));
     let mut cmd = Command::new(cc());
-    cmd.args(["-shared", "-fPIC", "-O1", "-Wall", "-Werror"])
-        .arg("-I")
-        .arg(root.join("monoruby_capi/include"))
-        .arg("-I")
-        .arg(root.join("monoruby_ext_sys/include"))
+    cmd.args(["-shared", "-fPIC", "-O1", "-Wall", "-Werror"]);
+    layer_includes(&mut cmd);
+    let status = cmd
         .args(defines.iter().map(|d| format!("-D{d}")))
         .arg("-o")
         .arg(dir.join(format!("{name}.so")))
-        .arg(manifest_dir().join("tests/capi/capi_errors.c"));
-    if layer {
-        cmd.arg(root.join("monoruby_capi/src/capi.c"))
-            .arg(root.join("monoruby_capi/src/st.c"));
-    }
-    let status = cmd.status().ok()?;
+        .arg(manifest_dir().join("tests/capi/capi_errors.c"))
+        .args(&objects)
+        .status()
+        .ok()?;
     assert!(status.success(), "building {name} failed");
     Some(dir)
 }
@@ -489,7 +527,10 @@ LoadError: SO returned 5 from Init_capi_status
 /// (`Globals::built_override_of_stand_in`).
 #[test]
 fn capi_extension_replaces_a_stand_in_of_its_name() {
-    let root = manifest_dir().join("..");
+    let Some(objects) = layer_objects() else {
+        eprintln!("skipped: no C compiler");
+        return;
+    };
     let base = out_dir("stand_in");
     let src = base.join("strscan.c");
     std::fs::write(
@@ -502,24 +543,16 @@ fn capi_extension_replaces_a_stand_in_of_its_name() {
     let bare = base.join("bare");
     for dir in [&with_rb, &bare] {
         std::fs::create_dir_all(dir).unwrap();
-        let Ok(status) = Command::new(cc())
-            .args(["-shared", "-fPIC", "-O1", "-Wall", "-Werror"])
-            .arg("-I")
-            .arg(root.join("monoruby_capi/include"))
-            .arg("-I")
-            .arg(root.join("monoruby_ext_sys/include"))
-            .arg("-I")
-            .arg(Path::new(env!("MONORUBY_INSTALL_ROOT")).join("include"))
+        let mut cmd = Command::new(cc());
+        cmd.args(["-shared", "-fPIC", "-O1", "-Wall", "-Werror"]);
+        layer_includes(&mut cmd);
+        let status = cmd
             .arg("-o")
             .arg(dir.join("strscan.so"))
             .arg(&src)
-            .arg(root.join("monoruby_capi/src/capi.c"))
-            .arg(root.join("monoruby_capi/src/st.c"))
+            .args(&objects)
             .status()
-        else {
-            eprintln!("skipped: no C compiler");
-            return;
-        };
+            .unwrap();
         assert!(status.success(), "building strscan.c against monoruby_capi failed");
     }
     std::fs::write(
