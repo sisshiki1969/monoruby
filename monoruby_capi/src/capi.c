@@ -1154,6 +1154,10 @@ rb_sys_fail_str(VALUE msg)
 void
 rb_notimplement(void)
 {
+    /* CRuby names the method that is running. */
+    ID mid = rb_frame_this_func();
+    if (mid)
+        rb_raise(rb_eNotImpError, "%s() function is unimplemented on this machine", rb_id2name(mid));
     rb_raise(rb_eNotImpError, "function is unimplemented on this machine");
 }
 
@@ -2568,6 +2572,10 @@ define_cfunc(VALUE klass, const char *name, VALUE (*func)(ANYARGS), int argc, ui
          strcmp(name, "initialize_clone") == 0 || strcmp(name, "initialize_dup") == 0 ||
          strcmp(name, "respond_to_missing?") == 0))
         flags |= MR_METHOD_PRIVATE;
+    /* `rb_define_method(.., rb_f_notimplement, ..)`: CRuby's
+     * VM_METHOD_TYPE_NOTIMPLEMENTED, which respond_to? answers false for. */
+    if (func == (VALUE (*)(ANYARGS))rb_f_notimplement)
+        flags |= MR_METHOD_NOTIMPLEMENTED;
     api->define_method_data(ctx(), M(klass), name, capi_dispatch, m,
                             argc < 0 ? MR_ARGC_VARIADIC : argc, flags);
     if (api->error_pending(ctx())) {

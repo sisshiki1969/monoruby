@@ -101,6 +101,9 @@ typedef enum MrErrorKind {
 
 #define MR_METHOD_PRIVATE   1u
 #define MR_METHOD_SINGLETON 2u
+/* A function this platform does not have (CRuby's rb_f_notimplement):
+ * respond_to? and method_defined? answer false for the method. */
+#define MR_METHOD_NOTIMPLEMENTED 4u
 #define MR_CLASS_NATIVE     1u
 
 /* `obj_respond_to`'s `include_all`: bit 0 is CRuby's `priv`; bit 1 asks

@@ -1859,6 +1859,11 @@ fn define_ext_method(
     } else {
         builtin(name, t, argc as usize)
     };
+    let def = if flags & MR_METHOD_NOTIMPLEMENTED != 0 {
+        def.not_implemented()
+    } else {
+        def
+    };
     let fid = match (singleton, private) {
         (false, false) => globals.define_builtin(class_id, def),
         (false, true) => globals.define_builtin(class_id, def.private()),

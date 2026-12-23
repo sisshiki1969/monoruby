@@ -171,5 +171,30 @@ str_sub = Class.new(String)
 p R.alloc_funcs(Class.new, str_sub)
 p R.instance_exec([3])
 
+# rb_f_notimplement: the method is there and raises, but `respond_to?`
+# and `method_defined?` say no, and it has no parameters.
+lack = R::Lacking.new
+p R::Lacking.instance_methods(false).sort, R::Lacking.private_instance_methods(false).sort
+p [:absent, :absent2, :absent_priv].map { |n|
+  [lack.respond_to?(n), lack.respond_to?(n, true), R::Lacking.method_defined?(n),
+   R::Lacking.public_method_defined?(n), R::Lacking.private_method_defined?(n),
+   R::Lacking.instance_method(n).arity, lack.method(n).parameters]
+}
+p [R::Lacking.respond_to?(:absent_s), R::Lacking.method(:absent_s).arity,
+   R.respond_to?(:absent_f), R.method(:absent_f).arity, R.singleton_methods.include?(:absent_f)]
+p [[:absent, 1], [:absent2, 1, 2], [:absent_priv]].map { |n, *a|
+  begin
+    lack.send(n, *a)
+  rescue NotImplementedError => e
+    [e.class, e.message]
+  end
+}
+begin
+  R.absent_f
+rescue NotImplementedError => e
+  p [e.class, e.message]
+end
+p R.boundp(R::Lacking, :absent).first(2), R.boundp(R::Lacking, :nothing)
+
 R.end_proc($stdout)
 puts "main done"

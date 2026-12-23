@@ -3082,8 +3082,14 @@ impl Store {
         func_name: IdentId,
         inherit: bool,
     ) -> Option<Visibility> {
+        // A function the platform lacks is not "defined" for this
+        // question (CRuby's `rb_method_boundp`), though it is listed and
+        // can be called.
+        let implemented =
+            |fid: FuncId, visi: Visibility| (!self[fid].is_not_implemented()).then_some(visi);
         if !inherit {
-            return Some(self.classes.get_method(class_id, func_name)?.1);
+            let (fid, visi, _) = self.classes.get_method(class_id, func_name)?;
+            return implemented(fid, visi);
         }
         // For a Module receiver (not a Class), the lookup must NOT walk
         // into `Object`/`Kernel` even though monoruby's class store
@@ -3095,11 +3101,15 @@ impl Store {
         // that "stop at the first real Class" rule, so reuse it here.
         let module = self.classes[class_id].get_module();
         if module.as_val().ty() == Some(ObjTy::CLASS) {
-            return Some(self.check_method_for_class(class_id, func_name)?.visibility);
+            let entry = self.check_method_for_class(class_id, func_name)?;
+            return match entry.func_id() {
+                Some(fid) => implemented(fid, entry.visibility),
+                None => Some(entry.visibility),
+            };
         }
         for ancestor in self.ancestors(class_id) {
-            if let Some((_, visi, _)) = self.classes.get_method(ancestor.id(), func_name) {
-                return Some(visi);
+            if let Some((fid, visi, _)) = self.classes.get_method(ancestor.id(), func_name) {
+                return implemented(fid, visi);
             }
         }
         None

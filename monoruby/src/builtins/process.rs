@@ -254,13 +254,26 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_module_func(sys_mod, "setegid", sys_setegid, 1);
     globals.define_builtin_module_func(sys_mod, "setreuid", sys_setreuid, 2);
     globals.define_builtin_module_func(sys_mod, "setregid", sys_setregid, 2);
-    globals.define_builtin_module_func(sys_mod, "setresuid", sys_setresuid, 3);
-    globals.define_builtin_module_func(sys_mod, "setresgid", sys_setresgid, 3);
-    // As on Linux, where CRuby defines the three as unimplemented.
-    for name in ["setruid", "setrgid", "issetugid"] {
+    #[cfg(target_os = "linux")]
+    {
+        globals.define_builtin_module_func(sys_mod, "setresuid", sys_setresuid, 3);
+        globals.define_builtin_module_func(sys_mod, "setresgid", sys_setresgid, 3);
+    }
+    // As on Linux, where CRuby defines the three as unimplemented
+    // (`rb_f_notimplement`): they raise, and `respond_to?` says false.
+    // Elsewhere `setresuid` / `setresgid` are too.
+    let unimplemented: &[&str] = if cfg!(target_os = "linux") {
+        &["setruid", "setrgid", "issetugid"]
+    } else {
+        &["setruid", "setrgid", "issetugid", "setresuid", "setresgid"]
+    };
+    for name in unimplemented.iter().copied() {
         globals.define_builtin(
             sys_mod,
-            builtin(name, sys_unimplemented, 0).rest().module_function(),
+            builtin(name, sys_unimplemented, 0)
+                .rest()
+                .module_function()
+                .not_implemented(),
         );
     }
     // `Process.exit` / `Process.abort` / `Process.exec` share their
@@ -2622,11 +2635,6 @@ sys_setter!(sys_setregid, IdKind::Group, [r, e], libc::setregid(r, e));
 sys_setter!(sys_setresuid, IdKind::User, [r, e, s], libc::setresuid(r, e, s));
 #[cfg(target_os = "linux")]
 sys_setter!(sys_setresgid, IdKind::Group, [r, e, s], libc::setresgid(r, e, s));
-
-#[cfg(not(target_os = "linux"))]
-use sys_unimplemented as sys_setresuid;
-#[cfg(not(target_os = "linux"))]
-use sys_unimplemented as sys_setresgid;
 
 /// A function of `Process::Sys` this platform does not have.
 #[monoruby_builtin]

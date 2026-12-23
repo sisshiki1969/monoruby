@@ -927,6 +927,13 @@ ruby/spec の `library/stringscanner` / `stringio` / `zlib` で計 300 件余り
   `rb_funcallv_kw` 系と `rb_class_new_instance_kw`、`rb_f_sprintf`、
   `rb_f_notimplement`、`FL_TEST` / `FL_SET`。`rb_rescue` の rescue 関数の
   中では `rb_errinfo` がその例外を返す（zlib の `GzipReader` が読む）。
+  `rb_f_notimplement` を本体にして定義したメソッドは CRuby の
+  `VM_METHOD_TYPE_NOTIMPLEMENTED` に当たる: メソッドは存在し、呼ぶと
+  NotImplementedError になるが、`respond_to?` と `method_defined?` は false
+  を返し、arity は 0（`define_cfunc` が `MR_METHOD_NOTIMPLEMENTED` を立て、
+  コア側は `BuiltinDef::not_implemented` / `FuncInfo::is_not_implemented`）。
+  コア自身では Linux の `Process::Sys.setruid` / `setrgid` / `issetugid`
+  がそうなっている（#2929）。
 - **速度**: 最初に動いた版は strscan のループで 44 秒（stub 0.22 秒）、
   `StringIO#read` で 150 秒かかった。効いた順に:
   1. **GVL 再取得の `cpuid`**: `Gvl::on_acquired` は取得のたびに

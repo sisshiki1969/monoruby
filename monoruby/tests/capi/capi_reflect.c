@@ -504,6 +504,13 @@ Init_capi_reflect(void)
     rb_warn("from Init_ %d", 0);
     rb_define_module_function(m, "backtrace", r_backtrace, 0);
     rb_define_module_function(m, "end_proc", r_end_proc, 1);
+    /* Functions "this platform lacks": defined, but not responded to. */
+    VALUE lacking = rb_define_class_under(m, "Lacking", rb_cObject);
+    rb_define_method(lacking, "absent", rb_f_notimplement, -1);
+    rb_define_method(lacking, "absent2", rb_f_notimplement, 2);
+    rb_define_private_method(lacking, "absent_priv", rb_f_notimplement, 0);
+    rb_define_singleton_method(lacking, "absent_s", rb_f_notimplement, 1);
+    rb_define_module_function(m, "absent_f", rb_f_notimplement, -1);
     rb_define_module_function(m, "aseq", r_aseq, 3);
     rb_define_module_function(m, "range_beg_len", r_range_beg_len, 3);
     rb_define_module_function(m, "path2class", r_path2class, 1);
