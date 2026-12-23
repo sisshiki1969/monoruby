@@ -1598,13 +1598,16 @@ impl Codegen {
     ///
     /// `f`'s `...` rest is already an `Array` at slot `args + lead_num`,
     /// with `lead_num` ordinary leading args at `args .. args+lead_num`.
-    /// If, at runtime, that value is an `Array` whose length equals
-    /// `expected_len` (= `g`'s required arity − `lead_num`, a
-    /// compile-time constant) and the forwarded kw-rest is nil, copy the
-    /// leading args and then the array elements straight into the callee
-    /// frame with no `Array` re-parse. Every guard runs *before* any
-    /// callee-frame write, so a miss is a clean jump to the generic
-    /// `jit_generic_set_arguments` path with nothing to roll back.
+    /// If, at runtime, that value is an `Array` of a length `g` takes
+    /// (`splat`: exactly `expected_len` = `g`'s required arity −
+    /// `lead_num` for a req-only callee, a range or a lower bound for
+    /// one with optional parameters or a `*rest`) and the forwarded
+    /// kw-rest is nil, copy the leading args and then the array elements
+    /// straight into the callee frame with no `Array` re-parse. A miss
+    /// of any guard is a jump to the runtime binder (the forwarding
+    /// helper for a *forwarding* site, `jit_generic_set_arguments` for
+    /// a plain `g(x.., *ary)`), which binds the whole frame again, so
+    /// there is nothing to roll back.
     ///
     /// ### out
     /// - rax: NIL_VALUE on success (non-zero), None(0) for error.
@@ -1627,6 +1630,8 @@ impl Codegen {
         kwrest_guard: Option<SlotId>,
         deferred_src: Option<(SlotId, u16)>,
         kw_route: Option<(SlotId, Box<[Option<SlotId>]>)>,
+        splat: SplatLayout,
+        forwarding: bool,
     ) {
         if let Some((src, _len)) = deferred_src {
             let layout = layout.expect("a source-routed forward always carries its layout");
@@ -1767,9 +1772,6 @@ impl Codegen {
             movq rax, [rcx + (RVALUE_OFFSET_HEAP_LEN)];
             movq rsi, [rcx + (RVALUE_OFFSET_HEAP_PTR)];
         got:
-            // speculative length guard (expected_len baked as immediate)
-            cmpq rax, (expected_len);
-            jne  fallback;
         }
         if let Some(kw) = kwrest_guard {
             monoasm! { &mut self.jit,
@@ -1778,37 +1780,48 @@ impl Codegen {
                 jne  fallback;
             }
         }
-        if expected_len != 0 {
-            // A last element that is a `ruby2_keywords` Hash is keywords
-            // in flight, whatever the call site looks like: the runtime
-            // hands the callee an unflagged copy (or the keywords).
-            let plain = self.jit.label();
+        if splat.is_exact() {
             monoasm! { &mut self.jit,
-                movq r8, [rsi + ((8 * (expected_len - 1)) as i32)];
-                testq r8, 0b111;
-                jnz  plain;
-                cmpb [r8 + (RVALUE_OFFSET_TY)], (ObjTy::HASH.get());
-                jne  plain;
-                testb [r8 + ((RVALUE_OFFSET_TY + 1) as i32)], (HASH_R2K_BIT as i32);
-                jnz  fallback;
-            plain:
+                // speculative length guard (expected_len baked as immediate)
+                cmpq rax, (expected_len);
+                jne  fallback;
             }
+            if expected_len != 0 {
+                // A last element that is a `ruby2_keywords` Hash is keywords
+                // in flight, whatever the call site looks like: the runtime
+                // hands the callee an unflagged copy (or the keywords).
+                let plain = self.jit.label();
+                monoasm! { &mut self.jit,
+                    movq r8, [rsi + ((8 * (expected_len - 1)) as i32)];
+                    testq r8, 0b111;
+                    jnz  plain;
+                    cmpb [r8 + (RVALUE_OFFSET_TY)], (ObjTy::HASH.get());
+                    jne  plain;
+                    testb [r8 + ((RVALUE_OFFSET_TY + 1) as i32)], (HASH_R2K_BIT as i32);
+                    jnz  fallback;
+                plain:
+                }
+            }
+            monoasm! { &mut self.jit,
+                // two-pointer copy of the `...` array into callee slots
+                // [lead_num ..]: src ascends, dst (callee LFP) descends
+                lea  rdx, [rsp - (RSP_LOCAL_FRAME + LFP_ARG0 + (8 * lead_num) as i32)];
+                movq r8, (expected_len);
+                testq r8, r8;
+                jz   done;
+            loop0:
+                movq rax, [rsi];
+                movq [rdx], rax;
+                addq rsi, 8;
+                subq rdx, 8;
+                subq r8, 1;
+                jnz  loop0;
+            done:
+            }
+        } else {
+            self.bind_splat_of_any_length(offset, lead_num, &splat, &fallback);
         }
         monoasm! { &mut self.jit,
-            // two-pointer copy of the `...` array into callee slots
-            // [lead_num ..]: src ascends, dst (callee LFP) descends
-            lea  rdx, [rsp - (RSP_LOCAL_FRAME + LFP_ARG0 + (8 * lead_num) as i32)];
-            movq r8, (expected_len);
-            testq r8, r8;
-            jz   done;
-        loop0:
-            movq rax, [rsi];
-            movq [rdx], rax;
-            addq rsi, 8;
-            subq rdx, 8;
-            subq r8, 1;
-            jnz  loop0;
-        done:
             movq rax, (NIL_VALUE);   // success sentinel for handle_error
             jmp  exit;
         }
@@ -1816,13 +1829,163 @@ impl Codegen {
         monoasm! { &mut self.jit,
         fallback:
         }
-        self.jit_set_arguments(callid, fid, offset);
+        // What the in-line bind leaves — an operand that is no `Array`, a
+        // length the callee does not take (the runtime raises), keywords
+        // in flight — goes to the binder the site had without it: a
+        // forwarding site (`g(...)`, zsuper) to the forwarding one, which
+        // hands a `ruby2_keywords` Hash to a rest-taking callee as it is.
+        if forwarding {
+            self.jit_set_arguments_forwarded_helper(callid, fid, offset);
+        } else {
+            self.jit_set_arguments(callid, fid, offset);
+        }
         monoasm! { &mut self.jit,
             jmp  exit;
         }
         self.jit.select_page(0);
         monoasm! { &mut self.jit,
         exit:
+        }
+    }
+
+    ///
+    /// The run-time-length half of `jit_set_arguments_forwarded`: bind
+    /// a splat `Array` to a callee with optional parameters, a `*rest`
+    /// or keyword parameters the site passes nothing to (`SplatLayout`).
+    ///
+    /// Every check comes before the first write past the leading
+    /// arguments, so *fallback* finds nothing to undo.
+    ///
+    /// ### in
+    /// - rax: the Array's length
+    /// - rsi: its first element
+    ///
+    /// ### destroy
+    /// - caller save registers
+    ///
+    fn bind_splat_of_any_length(
+        &mut self,
+        offset: usize,
+        lead_num: usize,
+        splat: &SplatLayout,
+        fallback: &DestLabel,
+    ) {
+        let SplatLayout { min, max, rest, kw, kw_rest } = *splat;
+        let fallback = fallback.clone();
+        let plain = self.jit.label();
+        let copy = self.jit.label();
+        let copied = self.jit.label();
+        if min != 0 {
+            monoasm! { &mut self.jit,
+                cmpq rax, (min);
+                jlt  fallback;
+            }
+        }
+        if rest.is_none() {
+            monoasm! { &mut self.jit,
+                cmpq rax, (max);
+                jgt  fallback;
+            }
+        }
+        monoasm! { &mut self.jit,
+            // A last element that is a `ruby2_keywords` Hash is keywords
+            // in flight: the runtime's.
+            testq rax, rax;
+            jz   plain;
+            movq r8, [rsi + rax * 8 - 8];
+            testq r8, 0b111;
+            jnz  plain;
+            cmpb [r8 + (RVALUE_OFFSET_TY)], (ObjTy::HASH.get());
+            jne  plain;
+            testb [r8 + ((RVALUE_OFFSET_TY + 1) as i32)], (HASH_R2K_BIT as i32);
+            jnz  fallback;
+        plain:
+            // rdi: the number of elements for the fixed slots
+            movq rdi, rax;
+        }
+        if rest.is_some() {
+            monoasm! { &mut self.jit,
+                movq r8, (max);
+                cmpq rdi, r8;
+                cmovgtq rdi, r8;
+            }
+        }
+        monoasm! { &mut self.jit,
+            // src (rsi) ascends, dst (rdx, the callee's slots) descends
+            lea  rdx, [rsp - (RSP_LOCAL_FRAME + LFP_ARG0 + (8 * lead_num) as i32)];
+            movq r8, rdi;
+            testq r8, r8;
+            jz   copied;
+        copy:
+            movq r9, [rsi];
+            movq [rdx], r9;
+            addq rsi, 8;
+            subq rdx, 8;
+            subq r8, 1;
+            jnz  copy;
+        copied:
+        }
+        if max != min {
+            // The optional parameters the Array does not reach: `None`,
+            // for the callee's prologue to default.
+            let fill = self.jit.label();
+            let filled = self.jit.label();
+            monoasm! { &mut self.jit,
+                movq r8, (max);
+                subq r8, rdi;
+                jz   filled;
+            fill:
+                movq [rdx], 0;
+                subq rdx, 8;
+                subq r8, 1;
+                jnz  fill;
+            filled:
+            }
+        }
+        if let Some((pos, variadic)) = rest {
+            // The surplus, as the rest `Array`. Its elements stay
+            // reachable through the operand while it is built.
+            let ofs = RSP_LOCAL_FRAME + LFP_ARG0 + 8 * pos as i32;
+            let none = self.jit.label();
+            let stored = self.jit.label();
+            monoasm! { &mut self.jit,
+                subq rax, rdi;
+            }
+            if variadic {
+                monoasm! { &mut self.jit,
+                    jz   none;
+                }
+            }
+            monoasm! { &mut self.jit,
+                movq rdi, rsi;
+                movq rsi, rax;
+                subq rsp, (offset);
+                movq rax, (runtime::splat_rest_array);
+                call rax;
+                addq rsp, (offset);
+                movq [rsp - (ofs)], rax;
+            }
+            if variadic {
+                monoasm! { &mut self.jit,
+                    jmp  stored;
+                none:
+                    movq [rsp - (ofs)], 0;
+                stored:
+                }
+            }
+        }
+        for i in 0..kw.1 {
+            let ofs = RSP_LOCAL_FRAME + LFP_SELF + 8 * (kw.0.0 as i32 + i as i32);
+            monoasm! { &mut self.jit,
+                movq [rsp - (ofs)], 0;
+            }
+        }
+        if let Some(slot) = kw_rest {
+            let ofs = RSP_LOCAL_FRAME + LFP_SELF + 8 * slot.0 as i32;
+            monoasm! { &mut self.jit,
+                movq rax, (NIL_VALUE);
+                movq [rsp - (ofs)], rax;
+            }
         }
     }
 

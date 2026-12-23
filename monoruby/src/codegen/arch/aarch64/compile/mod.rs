@@ -5600,17 +5600,19 @@ impl Codegen {
                             offset, recv, args, lead_num, src, layout, kw_route,
                         );
                     }
-                    // Eager (rest Array materialized): the callee is req-only
-                    // (the front-end routes optional-taking eager forwards to
-                    // SetArgumentsForwardedHelper), so `expected_len` is the
-                    // fixed req count minus the leading args. Inline the
-                    // array-copy fast path with a helper fallback.
+                    // Eager (rest Array materialized, or the operand of a
+                    // plain trailing splat): the length is the operand's
+                    // at run time (`splat_layout`; a req-only callee takes
+                    // exactly the fixed req count minus the leading args).
+                    // Inline the array-copy fast path with a runtime
+                    // fallback.
                     None => {
                         // The eager path never routes keywords (a
                         // kw-declaring callee is only admitted with an
                         // active deferral).
                         assert!(kw_route.is_none());
-                        let expected_len = store[callee_fid].req_num() - lead_num;
+                        let splat = store[callee_fid].splat_layout(lead_num);
+                        let forwarding = store[callid].forwarding;
                         self.a64_set_arguments_forwarded_eager(
                             callid,
                             callee_fid,
@@ -5618,7 +5620,8 @@ impl Codegen {
                             recv,
                             args,
                             lead_num,
-                            expected_len,
+                            splat,
+                            forwarding,
                             kwrest_guard,
                         );
                     }

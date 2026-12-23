@@ -2648,6 +2648,15 @@ pub(crate) extern "C" fn create_array(src: *mut Value, len: usize) -> Value {
     Value::array_from_iter(slice.iter().rev().copied())
 }
 
+/// The rest Array of a splat bound in line: *len* values upward from *src*.
+pub(crate) extern "C" fn splat_rest_array(src: *const Value, len: usize) -> Value {
+    if len == 0 {
+        return Value::array_empty();
+    }
+    // SAFETY: the caller passes a live window of the splatted Array's buffer.
+    Value::array_from_slice(unsafe { std::slice::from_raw_parts(src, len) })
+}
+
 #[repr(C)]
 pub(super) struct RestKwData {
     name: Option<IdentId>,
