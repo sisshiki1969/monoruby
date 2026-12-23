@@ -4972,29 +4972,6 @@ pub(crate) fn replacement_in(
     crate::value::RStringInner::from_encoding_scanned(bytes, enc)
 }
 
-/// The read-again bytes an `:invalid_byte_sequence` outcome left in
-/// the converter, taken out of it: they are the head of whatever the
-/// next call converts, as CRuby keeps them at the head of its input
-/// buffer — unless `#putback` handed them back to the caller first.
-/// Some pairs carry state across calls, which a single-shot
-/// transcode has no way to keep: the endianness-less dummies carry
-/// a BOM, read once on the source side and written once on the
-/// destination side, and a `UTF8-MAC` source holds its trailing
-/// cluster back. ISO-2022-JP carries its designation across calls,
-/// and an escape sequence split between two of them is held rather
-/// than substituted — which the single-shot transcoder, seeing one
-/// whole input, cannot know (#1576, #1609).
-pub(crate) fn converter_is_stateful(
-    src: crate::value::Encoding,
-    dst: crate::value::Encoding,
-) -> bool {
-    dummy_wide_target(src).is_some()
-        || dummy_wide_target(dst).is_some()
-        || src == crate::value::Encoding::Utf8(crate::value::UTF8_MAC)
-        || jis_wrapper(src).is_some()
-        || jis_wrapper(dst).is_some()
-}
-
 /// The bytes at the end of `input` that begin a character the next
 /// chunk may finish — what a converter holds back rather than
 /// converts, in replacement mode as on every other path (#1592).
@@ -5782,12 +5759,17 @@ fn mac_source_stream(
             opts,
             store,
         );
-        // The destination filling up among the good bytes comes first.
-        if matches!(kind_before, StreamConvertResult::DestinationBufferFull) {
+        // The destination filling up among the good bytes comes first,
+        // and so does a character of them with no place in it (#2941).
+        if matches!(
+            kind_before,
+            StreamConvertResult::DestinationBufferFull | StreamConvertResult::UndefinedConversion
+        ) {
             return (kind_before, consumed, out, meta_before);
         }
         let (kind, mut meta) = bad_source_outcome(src_enc, src_bytes, !partial_input);
-        if !matches!(kind, StreamConvertResult::InvalidByteSequence) {
+        meta.iso_state_out = meta_before.iso_state_out;
+        if matches!(kind, StreamConvertResult::SourceBufferEmpty) {
             // A chunk that merely ends inside a character: nothing
             // has been disproved, and the cluster in front of the
             // tail waits with it for the next chunk.
@@ -5825,12 +5807,29 @@ fn mac_source_stream(
         E::UTF8,
         dst_enc,
         max_dst_bytes,
-        false,
+        // Whether an ISO-2022-JP writer closes behind this chunk.
+        partial_input,
         opts,
         store,
     );
     let consumed = if pivot_consumed == composed.len() {
         cut
+    } else if matches!(result, StreamConvertResult::UndefinedConversion) {
+        // The error can stand on a character inside a cluster, which
+        // is read up to there: `"e\u0301\u0618"` has two characters
+        // with no place in Shift_JIS.
+        let at = mac_src_offset_for_pivot(head, pivot_consumed);
+        let done = crate::value::mac_to_utf8(&head[..at]).len();
+        let inside = &composed[done..pivot_consumed];
+        if inside.is_empty() {
+            at
+        } else {
+            head[at..]
+                .char_indices()
+                .map(|(i, c)| at + i + c.len_utf8())
+                .find(|end| crate::value::mac_to_utf8(&head[at..*end]) == inside)
+                .unwrap_or(at)
+        }
     } else {
         mac_src_offset_for_pivot(head, pivot_consumed)
     };
@@ -5975,19 +5974,18 @@ fn cesu_source_stream(
     }
     let Some(pivot) = crate::value::cesu8_to_utf8(bytes) else {
         let good = cesu8_good_prefix(bytes);
-        let (kind_before, consumed, out, meta_before) = cesu_source_stream(
-            &bytes[..good],
-            dst_enc,
-            max_dst_bytes,
-            partial_input,
-            opts,
-            store,
-        );
-        // The destination filling up among the good bytes comes first.
-        if matches!(kind_before, StreamConvertResult::DestinationBufferFull) {
+        let (kind_before, consumed, out, meta_before) =
+            cesu_source_stream(&bytes[..good], dst_enc, max_dst_bytes, true, opts, store);
+        // The destination filling up among the good bytes comes first,
+        // and so does one of them it has no place for.
+        if matches!(
+            kind_before,
+            StreamConvertResult::DestinationBufferFull | StreamConvertResult::UndefinedConversion
+        ) {
             return (kind_before, consumed, out, meta_before);
         }
-        let (kind, meta) = bad_source_outcome(src_enc, bytes, !partial_input);
+        let (kind, mut meta) = bad_source_outcome(src_enc, bytes, !partial_input);
+        meta.iso_state_out = meta_before.iso_state_out;
         // The run is consumed along with the byte read to disprove
         // it, which is held for `#putback` (#1617).
         let through = through_bad_run(good, &kind, &meta, bytes.len());
@@ -7247,7 +7245,13 @@ pub(crate) fn stream_convert(
                     // that stops among the bytes *before* the
                     // malformed run reports itself and leaves the
                     // run for the next call to trip over (#1609).
-                    if matches!(kind, StreamConvertResult::DestinationBufferFull) {
+                    // So does a character with no place in the
+                    // destination (#2941).
+                    if matches!(
+                        kind,
+                        StreamConvertResult::DestinationBufferFull
+                            | StreamConvertResult::UndefinedConversion
+                    ) {
                         let through = if consumed == head.len() {
                             stop.at
                         } else {
@@ -7255,7 +7259,22 @@ pub(crate) fn stream_convert(
                                 src_bytes, src_enc, w.inner, consumed, opts, store,
                             )
                         };
-                        meta.iso_state_out = (w.read)(&src_bytes[..through], opts.iso_state)
+                        // What the cap read ahead is counted in
+                        // stateless bytes, as below (#1619).
+                        let read_to = if meta.dst_full_extra == 0 {
+                            through
+                        } else {
+                            pivot_prefix_consumed_in(
+                                src_bytes,
+                                src_enc,
+                                w.inner,
+                                consumed + meta.dst_full_extra,
+                                opts,
+                                store,
+                            )
+                        };
+                        meta.dst_full_extra = read_to.saturating_sub(through);
+                        meta.iso_state_out = (w.read)(&src_bytes[..read_to], opts.iso_state)
                             .map(|(_, left)| left)
                             .unwrap_or(opts.iso_state);
                         return (kind, through, out, meta);
@@ -7641,8 +7660,9 @@ pub(crate) fn stream_convert(
                             },
                         );
                     }
-                    let through = at + m.error_bytes.len() + m.readagain_bytes.len();
-                    (k, through.min(src_bytes.len()), out, m)
+                    // A cell the chunk ends inside stays for the next.
+                    let through = through_bad_run(at, &k, &m, src_bytes.len());
+                    (k, through, out, m)
                 }
             };
         }
@@ -7804,8 +7824,11 @@ pub(crate) fn stream_convert(
     if is_utf16_or_32(src_enc) {
         // A unit the chunk ends inside is not malformed until the
         // input has ended, so `invalid: :replace` leaves it for the
-        // next chunk rather than replacing it now.
-        let held = if opts.invalid_replace && partial_input {
+        // next chunk rather than replacing it now. A group of UTF-32 is
+        // read whole before it is judged, so there it is no error
+        // either.
+        let grouped = matches!(src_enc, E::Utf32Le | E::Utf32Be);
+        let held = if partial_input && (opts.invalid_replace || grouped) {
             incomplete_tail_len(src_enc, src_bytes)
         } else {
             0
@@ -7816,15 +7839,25 @@ pub(crate) fn stream_convert(
             // The units before the bad one still convert: CRuby writes
             // them to the destination and *then* reports the error.
             let at = utf16_32_first_error(src_bytes, src_enc).unwrap_or(0);
-            let (_, _, out, _) = stream_convert(
+            let (head, consumed, out, meta) = stream_convert(
                 &src_bytes[..at],
                 src_enc,
                 dst_enc,
                 max_dst_bytes,
-                false,
+                true,
                 opts,
                 store,
             );
+            // A character among them with no place in the destination,
+            // or one the destination has no room for, comes first in
+            // the stream, and is what CRuby reports.
+            if matches!(
+                head,
+                StreamConvertResult::UndefinedConversion
+                    | StreamConvertResult::DestinationBufferFull
+            ) {
+                return (head, consumed, out, meta);
+            }
             let (kind, meta) = bad_source_outcome(src_enc, src_bytes, !partial_input);
             // The run is consumed along with the unit read to
             // disprove it, which is held for `#putback` (#1617).
@@ -8059,6 +8092,18 @@ pub(crate) fn stream_convert(
                 } else {
                     pivot_prefix_consumed(src_bytes, src_enc, pivot_consumed, opts, store)
                 };
+                // The character a cap read ahead is counted in the
+                // pivot's bytes, as below.
+                let mut meta = meta;
+                if meta.dst_full_extra > 0 {
+                    let end = (pivot_consumed + meta.dst_full_extra).min(head.text.len());
+                    let through = if end == head.text.len() {
+                        stop
+                    } else {
+                        pivot_prefix_consumed(src_bytes, src_enc, end, opts, store)
+                    };
+                    meta.dst_full_extra = through.saturating_sub(consumed);
+                }
                 return (res, consumed, out, meta);
             }
             if d.unmapped_at == Some(stop) {
@@ -8453,12 +8498,21 @@ pub(crate) fn stream_convert(
                         }
                         break;
                     }
-                    DecoderResult::Malformed(..) => {
+                    DecoderResult::Malformed(bad, extra) => {
                         if !opts.invalid_replace {
                             let (kind, meta) = bad_source_outcome(src_enc, src_bytes, last);
-                            // Consumed through the malformed run; what
-                            // follows it is the caller's to retry.
-                            let through_error = src_bytes.len() - rest.len() + read;
+                            // Consumed through the malformed run and
+                            // the bytes read to disprove it, which are
+                            // the converter's to read again; what
+                            // follows is the caller's to retry.
+                            let through_read = src_bytes.len() - rest.len() + read;
+                            let at = through_read.saturating_sub(bad as usize + extra as usize);
+                            let through_error =
+                                if matches!(kind, StreamConvertResult::InvalidByteSequence) {
+                                    through_bad_run(at, &kind, &meta, src_bytes.len())
+                                } else {
+                                    through_read
+                                };
                             return (kind, through_error, out, meta);
                         }
                         out.extend_from_slice(repl.as_bytes());

@@ -51,8 +51,18 @@ impl Decorators {
     pub(super) fn of(conv: &ConverterInner, dst: Encoding) -> Option<Self> {
         let flags = conv.flags().decorators();
         // `UNDEF_HEX_CHARREF` asked for on its own is answered the
-        // same way, with nothing to decorate.
-        if flags == 0 && !conv.flags().undef_hex_charref() {
+        // same way, with nothing to decorate, and so are `invalid:
+        // :replace` and `undef: :replace`: the stream reports each
+        // error and the loop writes the converter's replacement,
+        // whichever branch of the stream the pair runs through
+        // (#2941). Between two ISO-2022-JP encodings the stream keeps
+        // doing it itself: the loop has one designation to carry from
+        // run to run, and there it would need the reader's and the
+        // writer's.
+        let replaces = (conv.flags().invalid_replace() || conv.flags().undef_replace())
+            && !(jis_wrapper(conv.src()).is_some() && jis_wrapper(dst).is_some());
+        let answers = conv.flags().undef_hex_charref() || replaces;
+        if flags == 0 && !answers {
             return None;
         }
         let layout = match dst {
@@ -77,6 +87,13 @@ impl Decorators {
             _ => Layout::Bytes,
         };
         Some(Self { flags, layout })
+    }
+
+    /// Whether there is anything to decorate with. A converter that
+    /// only replaces has nothing: its loop writes what the stream
+    /// wrote.
+    pub(super) fn decorates(&self) -> bool {
+        self.flags != 0
     }
 
     fn has(&self, bit: i64) -> bool {
@@ -186,6 +203,10 @@ impl Decorators {
         out: &mut Vec<u8>,
         inserted: bool,
     ) {
+        if !self.decorates() {
+            out.extend_from_slice(bytes);
+            return;
+        }
         match self.layout {
             Layout::Bytes => {
                 if inserted {
@@ -343,8 +364,13 @@ fn hex_charref(meta: &ErrMeta, src: Encoding, dst: Encoding, store: &Store) -> O
 /// the input ends with this call: a run that reaches its end then
 /// writes what the decorators end with.
 ///
-/// The count is of `input`, as `stream_convert`'s is. There is no
-/// destination cap: the caller holds back what its own does not take.
+/// The count is of `input`, as `stream_convert`'s is.
+///
+/// `max_dst_bytes` is for a converter that only replaces, which stops
+/// where the stream alone would: at the character the destination has
+/// no room for. What is written past it is the end of a replacement,
+/// for the caller to hold. A converter with decorators is given no cap
+/// and the caller holds back what its own does not take.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn decorated_stream(
     conv: &mut ConverterInner,
@@ -352,11 +378,13 @@ pub(super) fn decorated_stream(
     input: &[u8],
     src: Encoding,
     dst: Encoding,
+    max_dst_bytes: Option<usize>,
     partial_input: bool,
     close: bool,
     opts: &TranscodeOpts,
     store: &Store,
 ) -> (StreamConvertResult, usize, Vec<u8>, ErrMeta) {
+    debug_assert!(max_dst_bytes.is_none() || !deco.decorates());
     let mut st = conv.decorators();
     let hex = conv.flags().undef_hex_charref();
     let mut strict = opts.clone();
@@ -376,23 +404,83 @@ pub(super) fn decorated_stream(
     } else {
         opts
     };
-    // `input[pos..]` is what is left to read.
+    // `held` and then `input[pos..]` is what is left to read. `held` is
+    // what the decoder had read and not written when it met bytes that
+    // are no character: the last character of a `UTF8-MAC` source, in
+    // case a mark followed.
     let mut pos = 0usize;
-    let mut out = vec![];
+    let mut held: Vec<u8> = vec![];
+    // How much of the input a run is given. The first gets all of it;
+    // once an error has cut one short the next ones get about as much
+    // as that one got through, and more again while nothing is wrong,
+    // or a long text with many replacements would be decoded to its end
+    // for each of them.
+    const SHORTEST_RUN: usize = if cfg!(test) { 4 } else { 64 };
+    // Two ISO-2022-JP encodings have to be given it all: a run hands on
+    // one designation, and the next would need the reader's and the
+    // writer's.
+    let two_designations = jis_wrapper(src).is_some() && jis_wrapper(dst).is_some();
+    let mut run = usize::MAX;
+    let mut out: Vec<u8> = vec![];
     let mut src = src;
     loop {
         // A dummy `UTF-16` / `UTF-32` source is the dummy up to its
         // BOM, and what the BOM named from there on.
         let settled = dummy_wide_source(src, &input[pos..]).map(|(wide, _)| wide);
-        let (result, consumed, converted, mut meta) =
-            stream_convert(&input[pos..], src, dst, None, partial_input, &strict, store);
+        let end = pos.saturating_add(run).min(input.len());
+        let last = end == input.len();
+        let left = if held.is_empty() {
+            Cow::Borrowed(&input[pos..end])
+        } else {
+            Cow::Owned([held.as_slice(), &input[pos..end]].concat())
+        };
+        let (result, consumed, converted, mut meta) = stream_convert(
+            &left,
+            src,
+            dst,
+            max_dst_bytes.map(|max| max.saturating_sub(out.len())),
+            partial_input || !last,
+            &strict,
+            store,
+        );
         if let Some(wide) = settled
             && consumed > 0
         {
             src = wide;
         }
+        // The character a capped destination stopped at is converted,
+        // so it is not held any more though it does not count as
+        // consumed.
+        let (consumed, consumed_of_held) = if meta.dst_full_out.is_empty() {
+            (consumed, consumed)
+        } else {
+            let through = consumed + meta.dst_full_extra;
+            let from = consumed.max(held.len());
+            meta.dst_full_extra = through.saturating_sub(from);
+            (from, through)
+        };
+        let consumed = if consumed_of_held < held.len() {
+            // What is still held is the converter's to keep: it is not
+            // in the caller's source any more.
+            meta.hold_src.extend_from_slice(&held[consumed_of_held..]);
+            0
+        } else {
+            consumed - held.len()
+        };
+        let unread = held.len() + input.len() - pos;
         strict.iso_state = meta.iso_state_out;
         deco.feed(&mut st, &converted, &mut out, false);
+        if !last
+            && matches!(
+                result,
+                StreamConvertResult::Finished | StreamConvertResult::SourceBufferEmpty
+            )
+        {
+            held = meta.hold_src;
+            pos += consumed;
+            run = run.saturating_mul(4);
+            continue;
+        }
         // What goes in for the error, as an option set whose
         // replacement it is.
         let insertion = match result {
@@ -414,7 +502,11 @@ pub(super) fn decorated_stream(
             _ => None,
         };
         let Some(insertion) = insertion else {
-            if close && matches!(result, StreamConvertResult::Finished) && !st.closed {
+            if close
+                && deco.decorates()
+                && matches!(result, StreamConvertResult::Finished)
+                && !st.closed
+            {
                 // What the conversion's last step writes at the end:
                 // the escape back to ASCII of an ISO-2022-JP writer
                 // (the stream's own, or the one `close` adds), the
@@ -435,42 +527,22 @@ pub(super) fn decorated_stream(
             meta.iso_state_out = strict.iso_state;
             return (result, pos + consumed, out, meta);
         };
-        // What the decoder was holding when it met bytes that are no
-        // character (the last character of a `UTF8-MAC` source, in
-        // case a mark followed) is ahead of them, and complete.
-        if matches!(
-            result,
-            StreamConvertResult::InvalidByteSequence | StreamConvertResult::IncompleteInput
-        ) && !meta.hold_src.is_empty()
-        {
-            let held_src = std::mem::take(&mut meta.hold_src);
-            conv.set_decorators(st);
-            let inner_opts = TranscodeOpts {
-                iso_state: strict.iso_state,
-                ..opts.clone()
-            };
-            let (inner, _, text, inner_meta) = decorated_stream(
-                conv,
-                deco,
-                &held_src,
+        // The insertion goes in ahead of what the decoder is holding
+        // when there is another step to insert in front of (CRuby's
+        // `rb_econv_insert_output`), and behind it otherwise. What is
+        // held is read again before the rest.
+        held = std::mem::take(&mut meta.hold_src);
+        if !held.is_empty() && !mac_replacement_leads(dst) {
+            let (_, _, text, _) = stream_convert(
+                &std::mem::take(&mut held),
                 src,
                 dst,
+                None,
                 false,
-                false,
-                &inner_opts,
+                &strict,
                 store,
             );
-            st = conv.decorators();
-            out.extend_from_slice(&text);
-            strict.iso_state = inner_meta.iso_state_out;
-            if !matches!(inner, StreamConvertResult::Finished) {
-                // It has no place in the destination, and nothing
-                // replaces it: that is the answer, with the bytes
-                // behind it still to read.
-                let bad = meta.error_bytes.len() + meta.readagain_bytes.len();
-                let at = (pos + consumed).saturating_sub(bad);
-                return (inner, at, out, inner_meta);
-            }
+            deco.feed(&mut st, &text, &mut out, false);
         }
         // CRuby inserts in front of the hop that writes the escape
         // sequences, so the insertion is written in the designation
@@ -499,12 +571,28 @@ pub(super) fn decorated_stream(
             // The read-again bytes are read again.
             (pos + consumed).saturating_sub(meta.readagain_bytes.len())
         };
-        if next <= pos && pos < input.len() {
+        if max_dst_bytes.is_some_and(|max| out.len() > max) {
+            // The replacement is what the destination has no room for.
+            // The read-again bytes stay the converter's.
+            conv.set_decorators(st);
+            let meta = ErrMeta {
+                iso_state_out: strict.iso_state,
+                hold_src: held,
+                dst_full_extra: (pos + consumed).saturating_sub(next),
+                ..ErrMeta::default()
+            };
+            return (StreamConvertResult::DestinationBufferFull, next, out, meta);
+        }
+        if held.len() + input.len() - next >= unread && unread > 0 {
             // An error that took nothing cannot be stepped over; it
             // is the answer.
             conv.set_decorators(st);
             meta.iso_state_out = strict.iso_state;
+            meta.hold_src = held;
             return (result, pos, out, meta);
+        }
+        if !two_designations {
+            run = SHORTEST_RUN.max(2 * next.saturating_sub(pos));
         }
         pos = next;
     }

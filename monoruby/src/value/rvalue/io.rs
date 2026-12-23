@@ -1139,6 +1139,12 @@ impl IoInner {
         }
     }
 
+    /// Whether this is a `popen` with both ends open to the child
+    /// (`"r+"`): CRuby keeps its write half as an IO of its own.
+    pub fn is_duplex_pipe(&self) -> bool {
+        matches!(&self.kind, IoKind::Popen(p) if p.reader.is_some() && p.writer.is_some())
+    }
+
     /// Whether the stream may be written to.
     pub fn is_writable(&self) -> bool {
         match &self.kind {

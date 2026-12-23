@@ -3770,44 +3770,12 @@ fn convert_chunk(
     // Honour the configured replacement + `invalid:`/`undef:
     // :replace` flags (a user-set `#replacement=` too).
     let opts = converter_transcode_opts(&globals.store, &mut conv);
-    // Some pairs carry state across calls, which a single-shot
-    // transcode has no way to keep: the endianness-less dummies carry
-    // a BOM, read once on the source side and written once on the
-    // destination side, and a `UTF8-MAC` source holds its trailing
-    // cluster back. Those go the streamed way whatever the flags say
-    // (#1576).
-    let stateful = converter_is_stateful(src, dst);
     // The destination's stream: a dummy writes its BOM, once, and then
     // the big-endian form CRuby writes.
     let dst_stream = dummy_wide_target(dst).unwrap_or(dst);
-    // Decorators run over the converted text, replacements apart, so
-    // a converter with one always goes the streamed way (#2682).
+    // Decorators run over the converted text, replacements apart
+    // (#2682), and so does a converter that replaces (#2941).
     let deco = Decorators::of(&conv, dst_stream);
-    if (opts.invalid_replace || opts.undef_replace) && !stateful && deco.is_none() {
-        // Replacement mode cannot error on content — the single-shot
-        // transcoder suffices — but a chunk that ends inside a
-        // character is still held for the next one to finish, as it
-        // is on every other path (#1592).
-        let mut input: Vec<u8> = conv.pending().to_vec();
-        input.extend(conv.take_readagain());
-        input.extend_from_slice(&bytes);
-        let tail = incomplete_tail_len(src, &input);
-        let head = &input[..input.len() - tail];
-        let out = transcode_bytes_with_opts(head, src, dst, &opts, &globals.store)?;
-        conv.set_pending(input[input.len() - tail..].to_vec());
-        let meta = ErrMeta::default();
-        store_conversion_outcome(
-            &globals.store,
-            &mut conv,
-            StreamConvertResult::SourceBufferEmpty,
-            &meta,
-            src,
-            dst,
-        );
-        return Ok(Value::string_from_inner(
-            crate::value::RStringInner::from_encoding_scanned(&out, dst),
-        ));
-    }
     // Streamed conversion: prepend bytes buffered by a previous
     // partial call, convert with `partial_input` semantics (a
     // trailing incomplete character is buffered, not an error), and
@@ -3836,6 +3804,7 @@ fn convert_chunk(
             &input,
             src_stream,
             dst_stream,
+            None,
             true,
             false,
             &opts,
@@ -4013,21 +3982,11 @@ fn finish_stream(vm: &mut Executor, globals: &mut Globals, mut conv: Converter) 
                 &pending,
                 src_stream,
                 dst_stream,
+                None,
                 false,
                 false,
                 &opts,
                 &globals.store,
-            )
-        } else if opts.invalid_replace && !converter_is_stateful(src_stream, dst_stream) {
-            // In replacement mode what is still half a character is
-            // replaced, not reported (#1592).
-            let out =
-                transcode_bytes_with_opts(&pending, src_stream, dst_stream, &opts, &globals.store)?;
-            (
-                StreamConvertResult::Finished,
-                pending.len(),
-                out,
-                ErrMeta::default(),
             )
         } else {
             stream_convert(
@@ -4310,6 +4269,22 @@ fn store_conversion_outcome(
             | StreamConvertResult::UndefinedConversion
             | StreamConvertResult::IncompleteInput
     );
+    // The hop off a dummy UTF-16 / UTF-32 is named after the dummy, not
+    // after the byte order its BOM settled.
+    let renamed = match (&meta.stage, dummy_wide_target(src_enc)) {
+        (Some((from, to)), Some(_))
+            if from
+                .strip_prefix(src_enc.name())
+                .is_some_and(|order| matches!(order, "BE" | "LE")) =>
+        {
+            Some(ErrMeta {
+                stage: Some((src_enc.name().to_string(), to.clone())),
+                ..meta.clone()
+            })
+        }
+        _ => None,
+    };
+    let meta = renamed.as_ref().unwrap_or(meta);
     let error = is_error.then(|| {
         let decode_stage =
             !matches!(result, StreamConvertResult::UndefinedConversion) || meta.decode_stage;
@@ -4696,6 +4671,7 @@ fn converter_primitive_convert(
         } else {
             0
         };
+        let stream_cap = max_dst_bytes.map(|m| m.saturating_sub(bom_owed));
         match &deco {
             Some(deco) => decorated_stream(
                 &mut conv,
@@ -4703,6 +4679,7 @@ fn converter_primitive_convert(
                 &src_bytes,
                 src_stream,
                 dst_stream,
+                if deco.decorates() { None } else { stream_cap },
                 partial_input,
                 !partial_input,
                 &conv_opts,
@@ -4712,13 +4689,16 @@ fn converter_primitive_convert(
                 &src_bytes,
                 src_stream,
                 dst_stream,
-                max_dst_bytes.map(|m| m.saturating_sub(bom_owed)),
+                stream_cap,
                 partial_input,
                 &conv_opts,
                 &globals.store,
             ),
         }
     };
+    // From here on only a converter that converted ahead of its
+    // destination is different.
+    let deco = deco.filter(Decorators::decorates);
     if !already_finished {
         conv.set_iso_state(meta.iso_state_out);
         converter_note_late_bom(&mut conv, src_enc, &src_bytes, src_consumed);
@@ -4782,7 +4762,10 @@ fn converter_primitive_convert(
     // `:destination_buffer_full` in its place, and an error among it
     // waits for the call that has written everything before it.
     let converted = result;
-    let (result, meta) = if deco.is_some() && !bom_overflow.is_empty() {
+    // So does the one stream that knows no cap (a replacement between
+    // two ISO-2022-JP encodings): what it wrote past it is not lost.
+    let ahead = deco.is_some() || !matches!(result, StreamConvertResult::DestinationBufferFull);
+    let (result, meta) = if ahead && !bom_overflow.is_empty() {
         conv.set_pending_out(bom_overflow.clone());
         let hold_src = meta.hold_src.clone();
         if matches!(
@@ -4912,8 +4895,11 @@ fn converter_primitive_convert(
         // buffered instead, or it is lost. An error result buffers
         // nothing either way: the converter cannot make progress on
         // those bytes without the caller's intervention.
+        //
+        // What an earlier call had taken out of `src` does not go back
+        // into it either: it stays the converter's.
         let split = if !src_arg.is_nil() {
-            src_consumed + read_ahead
+            (src_consumed + read_ahead).max(src_bytes.len() - new_src_bytes.len())
         } else if matches!(converted, StreamConvertResult::DestinationBufferFull) {
             src_bytes.len()
         } else {
@@ -4945,6 +4931,9 @@ fn converter_primitive_convert(
             let new_src = crate::value::RStringInner::from_encoding_scanned(&leftover, src_tag);
             src_arg.replace_with_inner(new_src);
         }
+        if !buffered.is_empty() {
+            conv.reopen();
+        }
         conv.set_pending(buffered);
     } else {
         // Clear src and stash the unconverted tail (if any) in
@@ -4962,6 +4951,18 @@ fn converter_primitive_convert(
             src_arg.replace_with_inner(cleared);
         }
         conv.set_pending(pending_after);
+    }
+
+    // An ISO-2022-JP writer a cap stopped has its end still to come,
+    // and one an error stopped in a designation the escape that ends
+    // it. (Between two of them the state is the reader's.)
+    if !already_finished
+        && (matches!(result, StreamConvertResult::DestinationBufferFull)
+            || (!matches!(result, StreamConvertResult::Finished) && meta.iso_state_out.is_some()))
+        && jis_wrapper(dst_stream).is_some()
+        && jis_wrapper(src_stream).is_none()
+    {
+        conv.reopen();
     }
 
     // Mutate dst: truncate to dst_offset, append converted bytes,
@@ -5114,17 +5115,31 @@ fn converter_eq(
     Ok(Value::bool(same))
 }
 
+/// CRuby's `rb_econv_asciicompat_encoding`: the ASCII-compatible
+/// encoding a converter (and a write stream) goes through on the way to
+/// `enc` — the source of the one transcoder CRuby registers as an
+/// "asciicompat encoder" for it. `None` for every other encoding.
+pub(crate) fn asciicompat_encoding_of(enc: crate::value::Encoding) -> Option<&'static str> {
+    Some(match enc.name() {
+        "UTF-16BE" | "UTF-16LE" | "UTF-32BE" | "UTF-32LE" | "UTF-16" | "UTF-32" | "CESU-8" => {
+            "UTF-8"
+        }
+        "ISO-2022-JP" => "stateless-ISO-2022-JP",
+        "ISO-2022-JP-KDDI" => "stateless-ISO-2022-JP-KDDI",
+        "CP50220" | "CP50221" => "CP51932",
+        "IBM037" => "ISO-8859-1",
+        _ => return None,
+    })
+}
+
 ///
 /// ### Encoding::Converter.asciicompat_encoding
 /// - asciicompat_encoding(enc) -> Encoding | nil
 ///
 /// Maps a non-ASCII-compatible / dummy encoding to its
 /// ASCII-compatible counterpart (the encoding CRuby would internally
-/// pivot through). Returns `nil` for encodings that are already
-/// ASCII-compatible. monoruby covers the spec-exercised cases —
-/// UTF-16/32 → UTF-8, ISO-2022-JP → stateless-ISO-2022-JP — and
-/// returns `nil` for everything else (matching CRuby's default for
-/// unknown / ASCII-compat inputs).
+/// pivot through): [`asciicompat_encoding_of`]. `nil` for every other
+/// encoding, and for a name that is no encoding's.
 ///
 #[monoruby_builtin]
 fn converter_asciicompat_encoding(
@@ -5134,8 +5149,8 @@ fn converter_asciicompat_encoding(
     _: BytecodePtr,
     arg: Value,
 ) -> Result<Value> {
-    // Accept Encoding objects as well as String / Symbol names. We
-    // need the canonical name so we can dispatch on it.
+    // Accept Encoding objects as well as String / Symbol names; a name
+    // is looked up as CRuby's `enc_arg` does, so an alias counts.
     let enc_name: String = if is_encoding_object(globals, arg) {
         globals
             .store
@@ -5145,19 +5160,23 @@ fn converter_asciicompat_encoding(
     } else {
         arg.coerce_to_string(vm, globals)?
     };
-    let target = match enc_name.as_str() {
-        "UTF-16BE" | "UTF-16LE" | "UTF-32BE" | "UTF-32LE" | "UTF-16" | "UTF-32" => Some("UTF_8"),
-        "ISO-2022-JP" => Some("STATELESS_ISO_2022_JP"),
-        _ => None,
-    };
-    let Some(const_name) = target else {
+    let Some(partner) = crate::value::Encoding::try_from_str(&enc_name)
+        .ok()
+        .and_then(asciicompat_encoding_of)
+    else {
         return Ok(Value::nil());
     };
-    let enc_class = encoding_class(globals);
-    Ok(globals
-        .store
-        .get_constant_noautoload(enc_class, IdentId::get_id(const_name))
-        .unwrap_or(Value::nil()))
+    vm.invoke_method_inner(
+        globals,
+        IdentId::get_id("find"),
+        globals
+            .store
+            .get_constant_noautoload(OBJECT_CLASS, IdentId::ENCODING)
+            .unwrap(),
+        &[Value::string_from_str(partner)],
+        None,
+        None,
+    )
 }
 
 ///
