@@ -51,6 +51,12 @@ pub(super) fn init(globals: &mut Globals) {
     // (builtins/range.rb), which add the blockless Enumerator and the
     // non-Integer walk. Each answers `nil` when its fast path does not
     // apply, and the Ruby side falls through to `Enumerable`.
+    globals.define_builtin(
+        RANGE_CLASS,
+        builtin("__builtin_each_q", builtin_each_q, 0)
+            .private()
+            .inline(inline_gen2!(range_builtin_each_q)),
+    );
     globals.define_builtin_func(RANGE_CLASS, "__builtin_map", map, 0);
     globals.define_builtin_func(RANGE_CLASS, "__builtin_flat_map", flat_map, 0);
     globals.define_builtin(RANGE_CLASS, builtin("entries", toa, 0).aliases(&["to_a"]));
@@ -258,8 +264,9 @@ fn range_end(
 }
 
 ///
-/// `Range#__first(n)` (internal): the `first(n)` form of `Range#first`
-/// (builtins/range.rb), which has refused a beginless Range already.
+/// `Range#__first(n, builtin_each)` (internal): the `first(n)` form of
+/// `Range#first` (builtins/range.rb), which has refused a beginless
+/// Range already and says whether `each` is the builtin one.
 ///
 #[monoruby_builtin]
 fn first(
@@ -268,6 +275,7 @@ fn first(
     lfp: Lfp,
     _: BytecodePtr,
     arg0: Value,
+    builtin_each: Value,
 ) -> Result<Value> {
     let self_ = lfp.self_val();
     let range = self_.as_range();
@@ -286,9 +294,9 @@ fn first(
     if n > 0x0fff_ffff && !crate::builtins::kernel::array_capa_available(n) {
         return Err(crate::builtins::string::no_memory_error(vm, globals));
     }
-    // A subclass may have its own `each`, which is what `range_first`
-    // walks.
-    if self_.class() == RANGE_CLASS
+    // `range_first` walks `each`, which a program may have redefined
+    // or a subclass overridden: *builtin_each* is `__builtin_each_q`.
+    if builtin_each.as_bool()
         && let Some((start, end)) = range.try_fixnum()
     {
         let vec: Vec<Value> = (start..end).take(n).map(Value::integer).collect();
@@ -726,11 +734,76 @@ fn teq(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr, arg0: Value)
     Ok(Value::bool(b))
 }
 
+/// `each` on *range* is the builtin `Range#each`
+/// (`Store::range_each_is_builtin`): what lets a method that is a walk
+/// of `each` in CRuby count over the endpoints instead.
+fn each_is_builtin(globals: &Globals, range: Value) -> bool {
+    globals
+        .store
+        .range_each_is_builtin(range.class(), Globals::class_version())
+}
+
+///
+/// ### Range#__builtin_each_q
+///
+/// - __builtin_each_q -> bool
+///
+/// Whether `each` on this Range is still the builtin `Range#each`, for
+/// the methods of `builtins/range.rb` that walk the Range themselves
+/// where CRuby calls `each` (#2694).
+#[monoruby_builtin]
+fn builtin_each_q(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    Ok(Value::bool(each_is_builtin(globals, lfp.self_val())))
+}
+
+/// `__builtin_each_q` in compiled code, where the receiver's class is
+/// known: the answer itself. The resolution of `each` it stands on is
+/// recorded as the unit's assumption, so a later definition of `each`
+/// that changes it fails the unit's class-version guard for good
+/// (`doc/jit_invalidation.md`).
+fn range_builtin_each_q(
+    state: &mut AbstractState,
+    _: &mut AsmIr,
+    ctx: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    recv_class: Option<CachedClass>,
+    _: Option<CachedClass>,
+) -> bool {
+    let callsite = &store[callid];
+    if !callsite.is_simple() {
+        return false;
+    }
+    let Some(class) = recv_class else {
+        return false;
+    };
+    let found = store
+        .lookup_method(
+            class.id(),
+            IdentId::EACH,
+            RefinementSetId::EMPTY,
+            ctx.class_version(),
+        )
+        .and_then(|e| e.func_id());
+    ctx.assume_funcall_resolution(class, IdentId::EACH, found);
+    state.def_C(
+        callsite.dst,
+        Immediate::bool(store.is_builtin_range_each(found)),
+    );
+    true
+}
+
 ///
 /// The Integer fast path behind `Range#map` / `#collect`: a counted loop
 /// over the two Fixnum endpoints, with no `<=>` / `succ` dispatch per
 /// element. `nil` means "not this shape" — `builtins/range.rb` then hands
-/// the call to `Enumerable#map`, which walks `Range#each`.
+/// the call to `Enumerable#map`, which walks `Range#each`. It is called
+/// only for a Range whose `each` is the builtin one.
 #[monoruby_builtin]
 fn map(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let bh = lfp.expect_block()?;
