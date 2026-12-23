@@ -3607,7 +3607,15 @@ pub(super) fn tos(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    let self_val = lfp.self_val();
+    module_to_s(vm, globals, lfp.self_val())
+}
+
+/// `Module#to_s` of *self_val* (CRuby's `rb_mod_to_s`).
+pub(super) fn module_to_s(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    self_val: Value,
+) -> Result<Value> {
     if let Some(module) = self_val.is_class_or_module() {
         if let Some(attached) = module.is_singleton() {
             return singleton_tos(vm, globals, module.id(), attached);

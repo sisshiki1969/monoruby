@@ -8895,6 +8895,144 @@ fn split_of_an_empty_receiver_by_a_wide_separator() {
     );
 }
 
+#[test]
+fn sets_of_another_encoding_on_a_seven_bit_receiver() {
+    // #2834: `rb_enc_check` of a 7-bit receiver and a set answers the
+    // set's encoding, and the set is read in it: its ASCII members, a
+    // range that runs up from one and a `^` still say what matches,
+    // and the second byte of a Shift_JIS character is no `a`.
+    run_test_once(
+        r##"
+        res = []
+        d = ->(v) { v.is_a?(String) ? [v.encoding.name, v.unpack1("H*")] : v }
+        t = ->(&b) { begin; d[b.call]; rescue => e; [e.class.name, e.message.b.unpack1("H*")]; end }
+        recvs = %w[EUC-JP ASCII-8BIT UTF-8 US-ASCII].flat_map do |e|
+          ["aab", "  a-b  "].map { |s| s.dup.force_encoding(e) }
+        end
+        sets = ["あ", "^あ", "a-あ", "ん-あ", "あa", "é"].flat_map do |s|
+          [s, s.encode("EUC-JP"), s.dup.force_encoding("Shift_JIS"), s.b]
+        end
+        recvs.each do |r|
+          sets.each do |set|
+            res << t.() { r.count(set) } << t.() { r.squeeze(set) } << t.() { r.delete(set) }
+            res << t.() { r.strip(set) } << t.() { r.count("a-z", set) }
+          end
+          res << t.() { r.dup.squeeze!("あ") } << t.() { r.dup.delete!("^あ") } << t.() { r.lstrip("^あ") }
+        end
+        # a receiver with a character of its own is still not compatible
+        res << t.() { "あ".encode("EUC-JP").count("あ") } << t.() { "\xE9".b.delete("é") }
+        # and a set in an encoding that is not ASCII-compatible never is
+        res << t.() { "aab".encode("EUC-JP").count("あ".encode("UTF-16LE")) }
+        res
+        "##,
+    );
+}
+
+#[test]
+fn lines_of_a_receiver_that_is_not_ascii_compatible() {
+    // #2828: the separator is checked against the receiver first; the
+    // default one is transcoded into the receiver's encoding; UTF-16 and
+    // UTF-32 are split on code units, never inside one; the dummy
+    // encodings are bytes.
+    run_test_once(
+        r##"
+        res = []
+        encs = true
+        h = ->(s, a) { encs &&= a.all? { |l| l.encoding == s.encoding }; a.map { |l| l.unpack1("H*") }.join(",") }
+        t = ->(s, &b) { begin; h[s, b.call]; rescue => e; [e.class.name, e.message]; end }
+        texts = ["a\nb\n", "a\r\nb\r\n", "a\n\n\nb\n\nc", "\n\na\n", "a\rb\r", "あ\nい", "\r\n\r\n\nx\n\r\n"]
+        seps = ["\n", "X", "\r\n", "\n\n"]
+        %w[UTF-16LE UTF-32BE].each do |e|
+          texts.each do |tx|
+            s = tx.encode(e)
+            [false, true].each do |ch|
+              res << t.(s) { s.lines(chomp: ch) } << t.(s) { s.lines("", chomp: ch) }
+              seps.each do |sep|
+                res << t.(s) { s.lines(sep.encode(e), chomp: ch) }
+                res << t.(s) { l = []; s.each_line(sep.encode(e), chomp: ch) { |x| l << x }; l }
+              end
+            end
+            res << t.(s) { s.lines(nil) } << t.(s) { s.lines("\n") } << t.(s) { s.lines("") }
+            res << t.(s) { s.lines(1) } << t.(s) { s.lines(:a) } << t.(s) { s.lines("a".b) }
+          end
+          # an odd byte at the end is no character, and stays with the last line
+          s = ("a\nb\n".encode(e).b + "\n").force_encoding(e)
+          res << t.(s) { s.lines } << t.(s) { s.lines("", chomp: true) }
+        end
+        # the dummy encodings: bytes, with the default separator transcoded into them
+        %w[UTF-16 UTF-7 ISO-2022-JP IBM037].each do |e|
+          ["a\nb\n", "a\r\nb\r\n", "a\n\n\nb", "aXb%b"].each do |tx|
+            [tx.dup.force_encoding(e), (tx.encode(e) rescue nil)].compact.uniq.each do |s|
+              [false, true].each do |ch|
+                res << t.(s) { s.lines(chomp: ch) } << t.(s) { s.lines("", chomp: ch) }
+                ["\n", "X"].each do |sep|
+                  res << t.(s) { s.lines(sep.dup.force_encoding(e), chomp: ch) }
+                  res << t.(s) { s.lines(sep, chomp: ch) }
+                end
+              end
+              res << t.(s) { s.lines(1) } << t.(s) { s.lines(nil) }
+            end
+          end
+          s = "".dup.force_encoding(e)
+          res << t.(s) { s.lines } << t.(s) { s.lines(1) }
+        end
+        # a separator the receiver is not compatible with, whatever the two hold
+        ["a\nb", "あ\nb"].each do |tx|
+          %w[UTF-8 EUC-JP US-ASCII ASCII-8BIT].each do |e|
+            s = (tx.encode(e) rescue tx.dup.force_encoding(e))
+            ["a", "\n", "あ"].each do |sep|
+              res << t.(s) { s.lines(sep.encode("UTF-16LE")) } << t.(s) { s.lines(sep.dup.force_encoding("UTF-7")) }
+              res << t.(s) { s.lines(sep.dup.force_encoding("ISO-2022-JP")) }
+              res << t.(s) { s.lines(sep.dup.force_encoding("EUC-JP")) } << t.(s) { s.lines(sep.b) }
+            end
+            res << t.(s) { s.lines("".encode("UTF-16LE")) } << t.(s) { s.lines("".dup.force_encoding("UTF-7")) }
+          end
+        end
+        res << encs
+        "##,
+    );
+}
+
+#[test]
+fn encode_with_a_decorator_between_encodings_that_are_not_ascii_compatible() {
+    // #2829: CRuby takes the receiver to UTF-8 first, so that is the
+    // source a missing converter is reported for, and a dummy encoding
+    // to itself with a newline decorator is a conversion.
+    run_test_once(
+        r##"
+        res = []
+        d = ->(v) { [v.encoding.name, v.unpack1("H*")] }
+        t = ->(&b) { begin; d[b.call]; rescue => e; [e.class.name, e.message.b.unpack1("H*")]; end }
+        encs = %w[UTF-16LE UTF-32BE UTF-16 UTF-7 ISO-2022-JP IBM037 UTF-8]
+        opts = [{ crlf_newline: true }, { universal_newline: true }, { xml: :text }, { xml: :attr },
+                { crlf_newline: true, xml: :text }, {}]
+        ["a\r\nb<&>\"\n", "あ\n"].each do |tx|
+          encs.each do |se|
+            src = (tx.encode(se) rescue tx.dup.force_encoding(se))
+            encs.each do |de|
+              opts.each do |o|
+                # CRuby misplaces the opening quote when the text starts with
+                # a character the destination has to spell as a reference
+                next if o[:xml] == :attr && !tx.ascii_only?
+                res << t.() { src.encode(de, **o) }
+              end
+              res << t.() { src.dup.encode!(de, cr_newline: true) }
+              res << t.() { src.b.encode(de, se, lf_newline: true) }
+            end
+            opts.each { |o| res << t.() { src.encode(**o) } }
+          end
+        end
+        # next to `xml:`, a newline decorator runs too
+        ["UTF-8", "US-ASCII", "Shift_JIS", "UTF-16LE"].each do |de|
+          res << t.() { "a\n<".encode(de, xml: :text, crlf_newline: true) }
+          res << t.() { "a\r\n\"".encode(de, xml: :attr, universal_newline: true) }
+          res << t.() { "a\n<".encode("UTF-16BE").encode(de, xml: :attr, cr_newline: true) }
+        end
+        res
+        "##,
+    );
+}
+
 /// `to_i` with no radix parses a short decimal number straight from the
 /// bytes; everything that is not one (an underscore, a `0d` prefix, more
 /// than 18 digits, a byte that is not ASCII) is the general parser's.

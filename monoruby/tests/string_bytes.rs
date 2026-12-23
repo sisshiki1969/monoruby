@@ -220,6 +220,91 @@ fn string_shl_str_shared_argument() {
 }
 
 #[test]
+fn string_shl_str_every_copy_width() {
+    // The copy picks its moves by the piece's length: single bytes, two
+    // overlapping 8-byte moves, 16-byte blocks with an overlapping tail,
+    // `memcpy`. Every length across those boundaries, into an inline and a
+    // spilled receiver with room to spare, at several offsets. The bytes past
+    // the end belong to nobody, but the ones before the piece must survive.
+    run_test(
+        r##"
+        def app(s, piece)
+          s << piece
+        end
+        src = (0...150).map { |i| (33 + i * 7 % 90).chr }.join
+        res = []
+        (0..140).each do |n|
+          piece = src[0, n] + ""
+          piece.ascii_only?
+          [0, 1, 7, 20, 40].each do |off|
+            s = String.new(capacity: off + n > 32 ? 400 : 0, encoding: Encoding::UTF_8)
+            s << src[0, off]
+            r = app(s, piece)
+            res << [n, off] unless r.equal?(s) && s.bytes == (src[0, off] + src[0, n]).bytes
+            app(s, piece)
+            res << [n, off, 2] unless s == src[0, off] + piece * 2
+          end
+        end
+        res
+        "##,
+    );
+}
+
+#[test]
+fn string_shl_str_copy_keeps_live_floats() {
+    // The 16-byte moves and the `memcpy` call clobber FP registers; floats
+    // live across the append must come back intact.
+    run_test(
+        r##"
+        def app(s, piece, n)
+          a = 0.5
+          b = 1.25
+          c = 3.0
+          i = 0
+          while i < n
+            a = a + b
+            s << piece
+            c = c * 1.5 - a
+            b = b + 0.125
+            i += 1
+          end
+          [a, b, c, s.bytesize]
+        end
+        [3, 12, 40, 100].map do |len|
+          piece = "z" * len
+          piece.ascii_only?
+          r = nil
+          25.times { r = app(String.new(capacity: 5000), piece, 30) }
+          r
+        end
+        "##,
+    );
+}
+
+#[test]
+fn string_shl_str_self_append_spilled() {
+    // `s << s` in place at each copy width: the capacity is there, so
+    // nothing reallocates and source and destination share one buffer.
+    run_test(
+        r##"
+        def dbl1(s)
+          s << s
+        end
+        [1, 5, 8, 13, 16, 30, 33, 64, 65, 200].map do |n|
+          src = (0...n).map { |i| (48 + i % 70).chr }.join
+          r = nil
+          25.times do
+            s = String.new(capacity: 1000)
+            s << src
+            r = dbl1(s)
+          end
+          [n, r == src * 2, r.bytesize]
+        end
+        "##,
+    );
+}
+
+#[test]
 fn string_shl_str_self_append() {
     // `s << s`: source [0, len) and destination [len, 2*len) never overlap,
     // and the length is snapshotted before the copy.

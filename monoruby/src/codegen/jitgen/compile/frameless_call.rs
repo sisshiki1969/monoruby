@@ -392,7 +392,7 @@ fn callee_shape_ok(store: &Store, func_id: FuncId, iseq_id: ISeqId, keywords: bo
 /// (`JitContext::frameless_block_param`): a frameless body makes no call
 /// that could reach its window otherwise (`binding`, `eval`).
 ///
-pub(super) fn block_param_assigned(store: &Store, iseq_id: ISeqId) -> bool {
+pub(in crate::codegen::jitgen) fn block_param_assigned(store: &Store, iseq_id: ISeqId) -> bool {
     /// Does *iseq_id*, *depth* blocks inside the method, write the
     /// method's *slot*?
     fn writes(store: &Store, iseq_id: ISeqId, depth: usize, slot: SlotId) -> bool {
