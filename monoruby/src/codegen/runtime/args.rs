@@ -1257,7 +1257,20 @@ fn set_callee_frame_arguments(
     //   - any other callee receives an *unflagged copy* as the trailing
     //     positional (the chain ends).
     let r2k_promote = !globals[callid].kw_may_exists();
-    let callee_takes_kw = !globals[callee_fid].no_keyword();
+    // Whether the callee binds the flagged Hash `last` as its keywords.
+    // A `**nil` callee does so only for an empty one (which it drops):
+    // one with keywords in it is refused when there is a rest parameter,
+    // and stays a positional argument when there is none (#2793).
+    let callee_takes_kw = |globals: &Globals, last: Value| {
+        let callee = &globals[callee_fid];
+        if !callee.forbid_keyword() || last.as_hashmap_inner().is_empty() {
+            Ok(!callee.no_keyword())
+        } else if callee.is_rest() {
+            Err(MonorubyErr::argumenterr("no keywords accepted"))
+        } else {
+            Ok(false)
+        }
+    };
     let callee_r2k = globals[callee_fid].ruby2_keywords();
     let mut r2k_kw: Option<Value> = None;
     fn r2k_hash(v: Value) -> bool {
@@ -1287,7 +1300,7 @@ fn set_callee_frame_arguments(
     {
         let slice: &[Value] = ary.as_ref();
         if r2k_promote && let [head @ .., last] = slice && r2k_hash(*last) {
-            if callee_takes_kw {
+            if callee_takes_kw(globals, *last)? {
                 r2k_kw = Some(*last);
                 fill_positional_args1(callee_lfp, &globals[callee_fid], head)?;
             } else if callee_r2k {
@@ -1335,7 +1348,7 @@ fn set_callee_frame_arguments(
             && let Some(&last) = buf.last()
             && r2k_hash(last)
         {
-            if callee_takes_kw {
+            if callee_takes_kw(globals, last)? {
                 r2k_kw = Some(last);
                 buf.pop();
             } else if !callee_r2k {

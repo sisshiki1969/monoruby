@@ -187,3 +187,32 @@ fn flagged_hash_through_a_splat_into_a_callee_without_keywords() {
         "#,
     );
 }
+
+/// #2793: a `**nil` callee takes no keywords, so a flagged Hash with
+/// keywords in it is refused when a rest parameter would hold it, and
+/// stays a positional argument (unflagged) when there is none.
+#[test]
+fn flagged_hash_splatted_into_a_nokey_callee() {
+    run_test(
+        r#"
+        def mn(a, **nil) = [a]
+        def mn2(*a, **nil) = a
+        def mn3(a, b, **nil) = [a, b, Hash.ruby2_keywords_hash?(b)]
+        def mn4(a, b = 5, **nil) = [a, b]
+        def mn5(a, *r, **nil) = [a, r]
+        ruby2_keywords def r2k(*a) = a
+        fl = r2k(1, k: 9)
+        fe = r2k(1, **{})
+        res = []
+        [
+          -> { mn(*fl) }, -> { mn2(*fl) }, -> { mn3(*fl) }, -> { mn4(*fl) }, -> { mn5(*fl) },
+          -> { mn(*fe) }, -> { mn2(*fe) }, -> { mn4(*fe) }, -> { mn5(*fe) },
+          -> { mn2(0, *fl) }, -> { mn3(*fl, 2) }, -> { mn(1, k: 9) }, -> { mn(1, **{k: 9}) },
+        ].each do |f|
+          res << (f.call rescue [$!.class, $!.message])
+        end
+        res << fl << Hash.ruby2_keywords_hash?(fl.last)
+        res
+        "#,
+    );
+}
