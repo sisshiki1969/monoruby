@@ -484,12 +484,14 @@ and taking the global basic-op cliff. With `refined_names` it is neither:
 > - **Per-scope precision in the JIT** — since added. `BasicOpTable` keeps
 >   the union it always did ("this pair is no longer unconditionally
 >   sound", which is what the runtime guards want) but records the reason
->   alongside it, so `assume_basic_op` can ask two questions: a global
+>   alongside it, so `basic_op_assumable` can ask two questions: a global
 >   redefinition binds everywhere and is never inlined, while a refinement
 >   is checked against the *compiling scope's* set
 >   (`Store::basic_op_refined_in_scope`). `refine`-ing an operator no
 >   longer costs anything outside the scopes that `using` it — `fib(29)`
->   0.034 → 0.009, back to baseline. The VM's asm guard is a global word
+>   0.034 → 0.009, back to baseline. The VM's asm guard is now one bit per
+>   operator (`Codegen::bop_flags`, which replaced
+>   `remove_vm_bop_optimization` and its dispatch-table swap), still global
 >   with no call-site context and stays coarse; correctness there rests on
 >   the dispatch it falls through to, which is refinement-aware.
 > - **The inline-generator half**, which is still ungated.

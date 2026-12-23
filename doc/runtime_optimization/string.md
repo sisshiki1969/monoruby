@@ -60,12 +60,21 @@ CRuby の `STR_SHARED` に相当する仕組みがあり、**あふれた SmallV
   （見ているバイト列を新しい所有バッファに写す）を通る。これが CoW の
   「write」側。JIT 向けには同じものが `detach()` / `runtime::str_detach` と
   して出ている。
+  追記の直前は `owned_mut_for_append` / `detach_for_append`
+  （`runtime::str_detach_for_append`）を使い、伸びる余地のある容量で写して
+  直後の再確保を省く。
 - `string_substring(parent, start, end)` が共有するのは **`len > 32` かつ
-  親が既に共有かヒープあふれのとき**だけ。inline に収まる複製は最大 32
-  バイトで、root の確保 + GC エッジより安い。
-- `ensure_shared_root(parent)` の 3 ケース: (1) 親が既に sharer → その root
-  を返す（**root の連鎖は決して作らない**）、(2) 親が frozen → 親自身が
-  root（chilled は該当しない）、(3) 可変でヒープあふれ → バッファを
+  親が既に共有かヒープあふれのとき**だけ（`shares_buffer`）。inline に収まる
+  複製は最大 32 バイトで、root の確保 + GC エッジより安い。
+- 文字列**全体**の複製（`dup` / `clone` / `String.new(src)` / `replace` など）は
+  `string_copy_inner` が決める。frozen な元は 32 バイト超、可変な元は
+  `STRING_SHARE_COPY_MIN`（1,024 バイト）以上で共有し、それより短ければ
+  バイト列を写す。可変な元を共有すると隠れ root と後の detach の費用が
+  かかり、短い複製ではその分が勝るためである（#2710）。
+- `ensure_shared_root(parent, grow)` の 3 ケース: (1) 親が既に sharer → その
+  root を返す（**root の連鎖は決して作らない**）、(2) 親が frozen → 親自身が
+  root（chilled は該当しない。バッファに C へ渡すときの NUL を置く 1 バイトの
+  空きが無いものは (3) に回る、#2410）、(3) 可変でヒープあふれ → バッファを
   `mem::take` して**隠れた frozen root String** を新設し、親を最初の sharer に
   する。確保をまたぐ瞬間だけ親は空文字列として妥当な状態にあり、
   `parent.write_barrier(root)` が String が持ちうる唯一の外向き参照を記録する。
@@ -73,9 +82,14 @@ CRuby の `STR_SHARED` に相当する仕組みがあり、**あふれた SmallV
   スナップショット。ブロックがレシーバを書き換えても match のビューは
   有効なまま。frozen ならそれ自身、共有／あふれなら frozen root（レシーバが
   窓なら frozen なサブビュー）、短い inline なら frozen な複製。
-- `check_string_not_modified`（CRuby の `str_mod_check`）は**バイト長だけ**
-  で判定する。monoruby は同じ長さの in-place 編集でも CoW detach で再確保
-  するので、ポインタ比較だと過剰に発火する。
+- `StrSnapshot`（CRuby の `str_mod_check`）は、ブロックや Ruby のコールバックの
+  前後でレシーバが変わっていないかを、長さ、バッファのアドレス、
+  エンコーディングの順に比べる。バッファを共有していない写しを取ったときは
+  バイト列も比べるので、アドレスの動かない同じ長さの編集も
+  `RuntimeError: string modified` になる（ruby/ruby#20626 の規則）。写しは
+  64 バイトまでは inline に、それより長ければ `string_snapshot` で持つ。
+  `encode` の `fallback:` だけは長さのみを見る `check_string_not_modified` を
+  使う。
 
 共有ビューを作る側: `String#[]` / `slice` / `chomp` / `strip` 系 / `scan` /
 `byteslice` / `lines` / `each_line`、`MatchData#[]` / `pre_match` /
@@ -92,7 +106,9 @@ clone が安価で独立していることを固定する。
 
 ### 1.3 順序・等価・ハッシュ・C 連携
 
-- `PartialEq` は `as_bytes()` の比較（memcmp）。`Hash` はバイト内容のハッシュで、
+- `PartialEq` は `as_bytes()` の比較（memcmp）に加えて、エンコーディングが
+  比較可能かを見る（`rb_str_eql`、#1569）。`Hash` はバイト内容のハッシュで、
+  ASCII のみでない内容にはエンコーディングも混ぜる。
   **String にダイジェストはキャッシュされない**（§7）。
 - `Ord` は手書きの prefix 比較で、ループ内の長さ差分岐を避ける。
 - `nul_terminated_buf_ptr`: CoW を先に detach し（C 側が書くかもしれない）、
@@ -108,16 +124,20 @@ clone が安価で独立していることを固定する。
 
 - `CodeRange { Unknown=0, SevenBit=1, Valid=2, Broken=3 }` は `repr(u8)` で
   判別値を固定している（JIT が直接書く）。
-- `Encoding` は `repr(u8)`: `Ascii8(0), Utf8(1), UsAscii(2), Utf16Le(3),
-  Utf16Be(4), Utf32Le(5), Utf32Be(6), Iso8859(u8), EucJp, Sjis(u8),
-  Iso2022Jp, Other(u8), NamedByte(u8)`。先頭 7 つはペイロード無しで、
-  JIT の `<<` 高速経路の `<= 6` 判定はこれに対応する。`Other` は UTF-7 /
-  CP50220/1 / BOM 付き UTF-16/32（ASCII 非互換、コーデック無し、名前だけ
-  保持）、`NamedByte` は Big5 / GBK / GB18030 / EUC-KR / Windows-125x /
-  IBM* / KOI8 / TIS-620 / Emacs-Mule など約 38 の ASCII 互換コードページで、
-  格納と反復は ASCII-8BIT として振る舞う。
+- `Encoding` は `repr(u8)` で、判別値は宣言順に `Ascii8`(0)、`Utf8(u8)`(1)、
+  `UsAscii`(2)、`Utf16Le`(3)、`Utf16Be`(4)、`Utf32Le`(5)、`Utf32Be`(6)、
+  `Iso8859(u8)`、`EucJp(u8)`、`Sjis(u8)`、`Iso2022Jp`、`Other(u8)`、
+  `NamedByte(u8)`。JIT の `<<` 高速経路の `<= 6` 判定は先頭 7 つに対応する。
+  そのうち `Utf8` だけがペイロードを持ち（UTF-8 と UTF8-MAC / 携帯 3 社の
+  UTF8-* を区別する）、`<<` はそこも比べる。`Other` は UTF-7 /
+  CP50220/1 / BOM 付き UTF-16/32（ASCII 非互換、名前を保持）、`NamedByte` は
+  Big5 / GBK / GB18030 / EUC-KR / Windows-125x / IBM* / KOI8 / TIS-620 /
+  Emacs-Mule など約 60 の ASCII 互換エンコーディング（`NAMED_BYTE_ENCODINGS`）。
+  単バイトのものは格納と反復が ASCII-8BIT と同じで、CJK の 2 バイト系と
+  Emacs-Mule、CESU-8 は `mbc_walker` の文字境界で反復と検証を行う（#1473）。
 - `cr` は**遅延**: `code_range()` が最初の問い合わせで分類して `Cell` に
-  入れ、`set_encoding` が無効化する。`Encoding::classify` は空なら SevenBit、
+  入れ、別のエンコーディングへの `set_encoding` が無効化する（同じ
+  エンコーディングなら保つ）。`Encoding::classify` は空なら SevenBit、
   ASCII 互換で全バイト < 0x80 なら SevenBit（短絡）、あとはエンコーディング
   ごと（UTF-8 は `str::from_utf8`、UTF-16/32 はバイト数の偶奇、EUC-JP / SJIS
   は `*_char_width`、ISO-2022-JP は `encoding_rs`）。
@@ -135,23 +155,27 @@ clone が安価で独立していることを固定する。
   畳み込みで O(N) に戻る。`extend_from_slice_checked` /
   `extend_from_slice_merge_cr`（`pack` の `buffer:`）も同じで、
   `extend_from_slice_no_validate`（`append_as_bytes`）は意図的に畳まない。
-- 部分文字列への伝播 `propagated_cr`: SevenBit は無条件、Valid は
-  単バイト系なら無条件、UTF-8 は両端が文字境界のとき、UTF-16/32 は 2/4
-  バイト整合のとき。UsAscii / EucJp / Sjis / Iso2022Jp と Broken / Unknown の
+- 部分文字列への伝播 `propagated_cr`: 親が SevenBit なら無条件に SevenBit。
+  Valid は、単バイト系では常に、UTF-8 では両端が文字境界のとき、切り出した
+  範囲に高位バイトがあるかを見て SevenBit か Valid に決める。UTF-16/32 は 2/4
+  バイト整合のとき Valid。BINARY は、分類がその場の走査と同じ仕事なので
+  Unknown のまま残し、聞かれたときに分類する。UsAscii / EucJp / Sjis / Iso2022Jp と Broken / Unknown の
   親は Unknown に落とす。
 - `set_byte` は ASCII バイトを置くときだけ SevenBit キャッシュを保つ
   （JIT の `setbyte` が同じ規則を再現する）。
 - `char_length` はバイト指向のエンコーディングと、SevenBit がキャッシュ
   された UTF-8 / EUC-JP / SJIS で O(1)。UTF-8 の Valid は非継続バイトを数え、
   Broken は `iter_char_bytes` を歩く。
-- `regex_view` / `from_mapped_utf8` / `needs_byte_mapping`: UTF-8 専用の
-  `regex` クレートをバイト指向エンコーディングにかけるための
-  バイト ↔ `U+00XX` 代理写像（[regexp.md](regexp.md)）。
+- `regex_view` / `from_mapped_utf8` / `needs_byte_mapping`: `&str` を前提に
+  書かれた処理（`tr`、`succ` など）と、正規表現エンジンにコーデックの無い
+  エンコーディングのための、バイト ↔ `U+00XX` 代理写像
+  （[regexp.md](regexp.md)）。
 - `compatible_encoding` / `Encoding::compatible` は `rb_enc_compatible` の
   移植で、キャッシュ済みの `cr` を消費して再走査しない。
 
-多バイトエンコーディングの文字境界は、EUC-JP / Shift_JIS / Emacs-Mule が
-`precise_mbclen` を持ち、`CharByteIter` はそれを通る。
+多バイトエンコーディングの文字境界は、EUC-JP / Shift_JIS / Emacs-Mule と CJK の
+2 バイト系（EUC-KR、Big5、GBK、GB18030 など）が `precise_mbclen` を持ち
+（`mbc_walker`）、`CharByteIter` はそれを通る。
 
 ---
 
@@ -231,8 +255,12 @@ chilled な String を返す。`--debug-frozen-string-literal` はリテラル�
 動機。chilled（デバッグ時は出自も）は各複製に伝播する。
 
 VM の `vm_literal` は `Value::value_deep_copy` への call。JIT の
-`TraceIr::Literal` → `DeepCopyLit` → `emit_deep_copy_lit` で完全にインライン
-確保されるのは **Array リテラルだけ**で、String は `deepcopy_literal` の
+`TraceIr::Literal` → `DeepCopyLit` → `emit_deep_copy_lit` は、即値だけの短い
+Array リテラルと、**32 バイトに収まる String リテラル**
+（`emit_inline_string_lit`）をインラインで確保する。String はセルを 1 つ取り、
+ヘッダをテンプレートから読んで GC 用のビットを落とし、長さ、バイト列
+（8 バイトずつの即値）、エンコーディング、`cr` を直接書く。それより長い
+リテラルと、`--debug-frozen-string-literal` のときは `deepcopy_literal` の
 call になる。`FrozenLiteral` は純粋なレジスタロード。
 
 ### 3.5 `"lit".freeze` の畳み込み（CRuby の `opt_str_freeze`）
@@ -380,7 +408,7 @@ JIT の `TraceIr::ConcatStr` → `AsmInst::ConcatStr` → `LInst::CallRuntime`
 - `encode` / `encode!` は、変換が要らない場合に変換器を開かずコピーを返す
   （CRuby の `str_transcode0` と同じ条件: オプション無しで、変換元と変換先が
   同じか、両方 ASCII 互換でレシーバが 7 ビット）。`converts_nothing` が判定し、
-  `RStringInner::copy_under` がバイト列を新しいエンコーディングのもとへ複製
+  `RStringInner::retag_under` がバイト列を新しいエンコーディングのもとへ複製
   する（`cr` は同じエンコーディングならそのまま、ASCII 互換同士の SevenBit も
   引き継ぐ）。そこへ着くまでの解決も名前を経由しない: `Encoding` オブジェクトは
   `Globals::encoding_of_object` で、レシーバのエンコーディングは値そのもので、
@@ -407,18 +435,33 @@ JIT の `TraceIr::ConcatStr` → `AsmInst::ConcatStr` → `LInst::CallRuntime`
 
 | メソッド | 生成器 | 出るもの |
 |---|---|---|
-| `==` / `===` / `eql?` | `string_eq_gen` | 無し — 定数畳み込み |
-| `!=`（基本演算） | `string_ne_gen` | 無し — 定数畳み込み |
+| `==` / `===` / `eql?` | `string_eq_gen` | 定数畳み込み、またはフレーム無しの葉 `string_eq_leaf` |
+| `!=`（基本演算） | `string_ne_gen` | 同上（`string_ne_leaf`）。`BasicObject#!=` の生成器から呼ばれる |
+| `<=>` | `string_cmp3_gen` | `string_cmp_values` の call（レシーバがちょうど `String` のとき） |
 | `<<` | `string_shl_gen` | `emit_string_shl` |
 | `bytesize` | `string_bytesize` | 純 LIR `StringLenFixnum` |
 | `getbyte` | `string_getbyte` | `emit_string_getbyte` |
 | `setbyte` | `string_setbyte` | `emit_string_setbyte` |
+| `length` / `size` / `empty?` / `to_sym` / `intern` | `string_length_gen` / `string_empty_gen` / `string_to_sym_gen` | レシーバがコンパイル時に分かる（frozen リテラルや畳み込まれた定数）ときだけ定数。それ以外は普通の builtin 呼び出し |
+| `ord` / `hash` / `encoding` / `ascii_only?` / `valid_encoding?` | `string_*_gen` | フレーム無しの葉関数の call |
+| `casecmp` / `start_with?` / `end_with?`（引数 1 個） | `string_*_gen` | 同上 |
 
-これ以外の String メソッドはインライン化されていない。特に `length` /
-`empty?` / `==` のバイト比較 emitter は無く、`String#length` と
-`String#empty?` は普通の builtin である。
+葉関数は `string_leaf_gen` が出す `f(vm, globals, recv, arg)` の直接 call で、
+Ruby のコードを実行せず例外も出さない。答えられない場合（空文字列の `ord`、
+String でない引数など）は 0 を返し、生成コードが deopt してインタプリタが
+普通に呼び出す。断り続けるサイトには `RecompileReason::ImpureHelper` で印が付き、
+再コンパイル後は普通の呼び出しになる。`encoding` は、その `Encoding`
+オブジェクトを一度も引いていない間だけ断る。
 
-### 5.2 `==` / `!=`: コンパイル時の定数畳み込み
+これ以外の String メソッドはインライン化されていない。`==` のバイト比較を
+その場に展開する emitter も無い。
+
+### 5.2 `==` / `!=`: 定数畳み込みと葉呼び出し
+
+片側がコンパイル時に分かる素の String（frozen リテラル、畳み込まれた定数、
+`when "lit"`）なら `string_eq_baked_gen` が先に扱う。両側とも分かれば結果は
+定数、片側だけなら、もう一方が String であることをガードして `string_eq_leaf` を
+フレーム無しで呼ぶ。両側とも変数の String なら普通の builtin 呼び出しになる。
 
 右辺のクラスがコンパイル時に分かっていて、それが `String` でも `to_str` を
 持つクラスでもなければ（`store.no_to_str(rhs_class, class_version)`）、比較
@@ -483,7 +526,7 @@ Unknown を書く。
 
 **String 引数経路**: 引数が `ObjTy::STRING` のヒープオブジェクト、レシーバが
 frozen / chilled でない。タグが等しいときは両方**ペイロード無し**
-（`<= 6`）、**不一致**のときは両方 ASCII 互換（`<= 2`）で断片が SevenBit
+（`<= 6`、`Utf8` はペイロードバイトも一致）、**不一致**のときは両方 ASCII 互換（`<= 2`）で断片が SevenBit
 キャッシュ済み — これは `Encoding.compatible?` がレシーバの中身によらず
 レシーバのエンコーディングに解決するケース（コメントは「erubi のバッファの
 形」と呼ぶ）。レシーバ自身の `cr` は問わない: CRuby の `rb_str_buf_append`
@@ -494,9 +537,9 @@ C 拡張の `rb_str_modify` はレシーバの `cr` を捨てるので、StringI
 分類し直すと 1 回ごとに O(バッファ長) になる — #2622）。断片の `cr` が単に未キャッシュ
 なら fallback するが、ヘルパが分類してキャッシュするので、同じ断片は
 **2 回目の追記から**インラインになる。**共有レシーバは out-of-line の
-`str_detach` + 再試行**で fallback ではない（「共有は `dup` ごとの出来事で、
+`str_detach_for_append` + 再試行**で fallback ではない（「共有は `dup` ごとの出来事で、
 高速経路を永久に離れる理由ではない」）。**引数**は共有でも overlay 経由で
-正しく読める。両側の inline / heap 選択、容量検査、バイトコピーループ
+正しく読める。両側の inline / heap 選択、容量検査、1 バイトずつのコピーループ
 （`s << s` は重ならない: 元 `[0,len)`、先 `[len,2len)`）、生きているスロット
 （inline なら `capa`、あふれなら `heap_len`）への長さ書き戻し。
 **cr の畳み込みはレジスタ内で** `RStringInner::extend` と同じ: `sub 1` で
@@ -535,20 +578,21 @@ inline（≤ 3 ペア）Hash のキーとして許され、リテラルキーも
 - `include Comparable` は `between?` / `clamp` を得るため**だけ**。順序演算子
   は native のままで、クラス自身のメソッドがモジュールより勝つので
   `<` / `<=` / `>` / `>=` は遅い `<=>` 経由に落ちない。
-- `to_s` / `to_str`、`insert`、`prepend`、`chop` / `chop!`、`delete_suffix` /
-  `!`、`partition` / `rpartition`、`codepoints` / `each_codepoint`、`clear`
-  （`bytesplice` 経由）、`upto`。
-- `concat` / `append` は `rb_str_concat_multi` の実装で、引数が 2 つ以上なら
-  先にバッファに集めてからつなぐので、レシーバをエイリアスする引数は
-  入口の値で寄与する（`str.concat str, str` は 4 倍でなく 3 倍）。
+- `String.new`（`Class#new` と同じ本体で、`String.method(:new)` が `String` の
+  メソッドになる）、`to_s` / `to_str`、`insert`、`clear`（`bytesplice` 経由）、
+  `upto`。これら以外は Rust の builtin で、`concat`、`prepend`、`chop`、
+  `delete_suffix`、`partition` / `rpartition`、`codepoints` なども
+  `builtins/string.rs` にある。
 - `each_byte` は**明示的に性能上の選択**で、`bytes.each(&block)` でなく素の
   `while` ループ。前者は bytesize 個の Array と Proc を呼び出しごとに作って
   いた。ここでは JIT が `bytesize` / `getbyte` / `yield` をインライン化し、
   「バイトあたり約 3 倍速い」。
 - `upto` は CRuby の 2 つの特例（全桁数字の端点は整数として、1 文字 ASCII の
   端点はバイトで反復）を再現する。
-- `-@` / `dedup` は `frozen? ? self : dup.freeze`。**重複排除テーブル無し**。
-  `+@` は chilled に Ruby レベルの述語が無いため Rust に残っている。
+
+`-@` / `dedup` は Rust の `string_uminus` で、素の String は fstring プールを
+通して重複排除する（§3.1、§3.5）。サブクラスのインスタンスとインスタンス変数を
+持つものは対象外で、frozen ならそれ自身、そうでなければ frozen な複製を返す。
 
 ---
 
@@ -558,7 +602,7 @@ inline（≤ 3 ペア）Hash のキーとして許され、リテラルキーも
 |---|---|---|
 | 埋め込み文字列 | `RSTRING_EMBED`、64 ビットで約 24 バイト | **32 バイト**。fork した `SmallVec<[u8; 32]>` が 64 バイトの RValue セル内 |
 | 共有文字列 | `STR_SHARED` + RString の `shared` フィールド | あふれた SmallVec のフィールドに重ねた `SharedContent`、`capacity == isize::MAX` でタグ。**読み取り専用の JIT 命令が共有検査を要らないよう**に設計 |
-| 共有の方針 | 積極的（`rb_str_new_shared`、`RSTRING_EMBED_LEN_MAX` 超の `rb_str_substr`） | `len > 32` **かつ**親が既に共有かヒープあふれのときだけ |
+| 共有の方針 | 積極的（`rb_str_new_shared`、`RSTRING_EMBED_LEN_MAX` 超の `rb_str_substr`） | 部分文字列は `len > 32` **かつ**親が既に共有かヒープあふれのときだけ。全体の複製は、可変な元なら 1,024 バイト以上（§1.2） |
 | root | 共有の親自身が共有でありうる（連鎖、`rb_str_shared_root` で解決） | 隠れた **frozen** root。sharer は連鎖しない。frozen な親は自分自身が root |
 | CoW | `rb_str_modify` → `str_make_independent` | `owned_mut()` / `uniquify()` の単一入口 |
 | `rb_fstring` の重複排除 | pragma のリテラル**と**実行時の `-"str"` / `String#-@` / Hash キーに適用 | 同じ範囲。リテラルと `-str` は GC root のプール `Store::frozen_str_pool`（`(bytes, encoding)` キー）、Hash の String キーのコピーは弱いテーブル `rvalue::fstring`（§3.1）で、互いに同一オブジェクトになる |
@@ -568,11 +612,11 @@ inline（≤ 3 ペア）Hash のキーとして許され、リテラルキーも
 | Hash キーのバケッティング | `any_hash` はサブクラスでも内容をハッシュ、`rb_any_cmp` は `String` ちょうどのときだけバイト比較 | 同じ分割: `string_digest` は無条件に内容、`string_key_eq` / `is_plain_rstring_inner` がバイト比較をクラス一致でゲート |
 | `opt_str_freeze` | あり | あり — `StringFreeze` 命令（§3.5） |
 | `opt_str_uminus` | あり | **無し** |
-| エンコーディング | 約 100 種の本物のコーデック | native コーデックは **UTF-8, US-ASCII, ASCII-8BIT, UTF-16LE/BE, UTF-32LE/BE, ISO-8859-1..16, EUC-JP, Shift_JIS / CP932 / Windows-31J, ISO-2022-JP（`encoding_rs`）**。他は名前だけ保持（`Other` = ASCII 非互換のダミー、`NamedByte` = 約 38 の ASCII 互換コードページで、格納と文字反復は ASCII-8BIT として振る舞い `#name` / `#inspect` / ASCII 互換性だけが違う） |
+| エンコーディング | 約 100 種の本物のコーデック | 変換は `encoding_rs` のコーデックと、CRuby から生成した表（`value/rvalue/string/transcode/`）による補正。文字境界は UTF-8 / UTF-16 / UTF-32 / EUC-JP / Shift_JIS 系と CJK の 2 バイト系・Emacs-Mule・CESU-8 が自前で持つ（`mbc_walker`）。残りの `NamedByte`（単バイトのコードページ）と `Other`（ASCII 非互換のダミー）は、格納と文字反復が ASCII-8BIT と同じ |
 | EUC-JP / Shift_JIS の文字反復 | 完全な `mbclen` | `classify` / `char_length` / `CharByteIter` / `#scrub` が同じ三値 `precise_mbclen`（`eucjp_precise_len` / `sjis_precise_len`、Emacs-Mule も同形）を通る。継続バイトまで見るので、先頭バイトだけで幅を決めて次のバイトを飲み込むことはない。`#scrub` の不正部分は CRuby の `enc_str_scrub` と同じ**連**単位（`8F A1` は 1 個の置換） |
-| 非 UTF-8 上の正規表現 | onigmo の多エンコーディング | バイト → `U+00XX` 代理写像で UTF-8 専用の `regex` クレートに掛ける（`regex_view` / `from_mapped_utf8`）。EUC-JP / SJIS はバイト単位の近似 |
+| 非 UTF-8 上の正規表現 | onigmo の多エンコーディング | コーデックのあるエンコーディングは、元のバイト列をそのコーデックで再コンパイルしたパターンに掛ける。無いものだけバイト → `U+00XX` 代理写像（`regex_view` / `from_mapped_utf8`）を使う（[regexp.md](regexp.md)） |
 | 宣言エンコーディング下の不正バイト | 許容、coderange BROKEN | 同じ（`content` は不透明なバイトバッファ、`ty` は情報のみ） |
-| `str_mod_check` | ポインタ + 長さ | 長さのみ（同じ長さの in-place 編集でも再確保するため） |
+| `str_mod_check` | ポインタ + 長さ（4.0.9） | ポインタ + 長さ + エンコーディング、必要ならバイト列（`StrSnapshot`、§1.2）。アドレスの動かない同じ長さの編集も検出する |
 | `#tr` の否定集合 + 多バイト置換 | 受信側の coderange が 7BIT と**キャッシュ済み**なら置換文字の下位 1 バイトだけを書く（`"abc".tr("^x", "う")` → `"FFF"`。`#length` を先に呼んだかどうかで答えが変わる） | 常に文字全体を書く（`"ううう"`）。CRuby の coderange キャッシュを観測可能な状態として模倣しないという判断（#1492、`tests/tr_wide_replacement.rs`） |
 
 ---

@@ -258,12 +258,17 @@ UTF-8 エンジンはそうではなく、2 本目のコンパイルと照合状
 ### 1.2 `RegexpInner`
 
 ```
-regex: Arc<Regex>            // 共有されるコンパイル済みパターン
+regex: Arc<CachedRegex>      // 共有されるコンパイル済みパターン
 source: Arc<[u8]>            // CRuby から見える #source の生バイト列（\u{} 展開前）
-encoding: OnigmoEncoding     // エンジンが実際に使うエンコーディング（UTF8 / ASCII のみ）
+encoding: OnigmoEncoding     // `regex` のエンコーディング（UTF8 / ASCII のみ）
 declared_encoding: Encoding  // Regexp#encoding
 fixed_encoding: bool         // Regexp#fixed_encoding?
 initialized: bool            // Regexp.allocate の placeholder だけ false
+noencoding: bool             // `/…/n`・`Regexp::NOENCODING` で書かれた
+native: OnceCell<Arc<Regex>> // 最初に出会った native コーデックでのコンパイル結果（§1.4）
+native_enc                   // ↑ のコーデック
+ascii_state                  // 遅延で決める「ソースが他のエンコーディングで別の読みになるか」
+timeout: u64                 // Regexp.new(timeout:)。0 ならグローバルに従う
 ```
 
 重いフィールドは両方 `Arc` なので `clone` は参照カウント 2 回。`PartialEq` は
@@ -313,16 +318,18 @@ naraku は libc の `malloc` を直接呼ぶので、コンパイル済みパタ
 ### 1.4 第 2 のキャッシュ（native エンコーディング）
 
 `RegexpInner::native_regex` は `NATIVE_CACHE`（生ソースバイト列 + オプション
-+ コーデックがキー）を持ち、被照合文字列が EUC-JP / Windows-31J / ISO-8859-* /
-KOI8 / Windows-125x のとき、そのコーデックでパターンを再コンパイルする。
-こちらは `read()` の高速経路が先にある。コーデック対応表 `onigmo_encoding_for`
-は多バイトの `NamedByte` コーデック（Big5 / GB18030 / EUC-KR）を意図的に
-外している — monoruby の文字イテレータが Onigmo の境界と食い違うため。
++ コーデックがキー）を持ち、被照合文字列が 8 ビット内容を持つバイト指向
+エンコーディング（BINARY、EUC-JP、Shift_JIS / Windows-31J、ISO-8859-*、KOI8、
+Windows-125x など）か UTF-16 / UTF-32 のとき、そのコーデックでパターンを
+再コンパイルする（判定は `native_codec_for`）。直前の結果は Regexp 自身の
+`native` にも 1 件持つので、同じエンコーディングを続けて照合する間は表を
+引かない。コーデック対応表 `onigmo_encoding_for` には多バイトの `NamedByte`
+（EUC-KR / EUC-TW / Big5 系 / GB18030 / GBK / CP949 / Emacs-Mule / CESU-8）も
+ある。文字の境界は `mbc_walker` がエンジンと同じように切る。
 CRuby が固有のコーデックを持たず `ENC_REPLICATE` で定義しているコードページ
 （IBM437 などの DOS / Mac 系は ASCII-8BIT、TIS-620 / Windows-874 は
 ISO-8859-11、Windows-1255 / 1256 は ISO-8859-8 / -6 の複製）は、複製元の
-コーデックに対応づける（#1959）。これでバイト指向エンコーディングのうち
-コーデックが無いのは CESU-8 だけになる（#1975）。
+コーデックに対応づける（#1959）。
 これが CRuby の `rb_reg_prepare_re` のエンコーディング別再コンパイル
 キャッシュに相当する（§5）。
 
@@ -344,7 +351,11 @@ ISO-8859-11、Windows-1255 / 1256 は ISO-8859-8 / -6 の複製）は、複製�
   （`normalize_onigmo_message`）。
 - `pre_validate_regex`: Onigmo が黙って受けてしまう入力に CRuby の文言で
   `RegexpError` を出す（末尾の `\`、桁ゼロの `\x`、閉じていない `\p{`）。
-- `expand_unicode_braces`: Onigmo の `\u` は 4 桁ちょうどしか受けないので
+- `reg_preprocess`: CRuby の `rb_reg_preprocess` にあたる走査。`\u` を展開し、
+  非 ASCII 文字を綴るバイトエスケープを 1 文字の生バイトにし、コメントを
+  落とし、エンコーディングを固定する要素を見つける。UTF-8 のエンジンには
+  この結果を渡す。
+- `expand_unicode_braces`: `reg_preprocess` が受け付けなかったソースの代替。
   `\u{XXXX}` / `\u{XX YY}` を `\uHHHH`（BMP）か生 UTF-8（補助面）に書き換え、
   `\uXYZ` 形のエラーは CRuby の文言で出す。`\u` を含まなければ即座に抜ける。
 - `resolve_declared_encoding` 系: CRuby のエンコーディング解決の梯子
@@ -373,22 +384,20 @@ bytecodegen はリテラルを `Executor` の届かないところでコンパ�
   そのまま返す**、`to_regexp` に応える 1 個 → その regexp。それ以外は
   `parts.join("|")` して 1 回コンパイル（キャッシュが効きうる）。
   エンコーディング合成の状態機械 `UnionEnc` / `ArgEnc` がある。
-- `Regexp.linear_time?` は**エンジンに訊く**（`onig_check_linear_time`）。
-  コンパイル済みプログラムを走査して、match cache がメモ化を跨げない構成
-  —— 後方参照、部分式呼び出し（`\g<…>`）、absent operator、push に落ちる
-  look-around 内のキャプチャ、入れ子の repeat —— を探す。ソースの構文走査
-  ではないので、`/.(?=(a))/` は false で `/.(?<=(a))/` は true になる
-  （ソースだけ読んでもこの差は出ない）。
+- `Regexp.linear_time?` は**エンジンに訊く**（`nk_program_linear_time`）。
+  プログラム全体をコンパイルして、memoization が効かない構成（後方参照、
+  再帰する部分式呼び出し、不在演算子など）があるかを見る。答えは CRuby より
+  広く true になる（§5。例: `/.(?=(a))/` は CRuby で false、monoruby で true）。
 - `Regexp.timeout` / `timeout=` は**強制される**。regexp 自身の timeout →
   グローバル → 無し の順（CRuby と同じ順）で deadline を引き、越えたら
-  `Regexp::TimeoutError`。deadline は `onig_set_interrupt_func` フックが
-  読むスレッドローカルで、ガードがスコープを抜けると元に戻る。
+  `Regexp::TimeoutError`。deadline は naraku の割り込み点
+  （`interrupt_check`）が読むスレッドローカルで、ガードがスコープを抜けると元に戻る。
 
 ### 1.8 bytecodegen でのリテラル
 
 - パーサ（`prism_backend.rs`）は `NodeKind::RegExp(parts, flags, is_const)` を
-  作る。フラグ抽出 `regex_flags_from_closing` は `i m x n u e s` だけを残し、
-  **`o` を落とす**（§5）。
+  作る。フラグ抽出 `regex_flags_from_closing` は `i m x n u e s` だけを残す。
+  `o` は補間リテラルでだけ意味を持ち、`regex_once` が別に扱う（下）。
 - **非補間リテラル**（`is_const`）: `const_regexp` が bytecode 生成時に
   **1 回だけ**コンパイルし、結果の `Value` を frozen にして `emit_literal` に
   渡す。`REGEXP_CLASS.is_always_frozen()` が真なので命令は
@@ -406,6 +415,9 @@ bytecodegen はリテラルを `Executor` の届かないところでコンパ�
   `with_option_kcode_source` に渡す。つまり**補間 regexp は評価のたびに
   組み直されるが、補間結果が同じなら Onigmo のコンパイルは `REGEX_CACHE` が
   省く**。VM / JIT の lowering は素の実行時呼び出し。
+- **`/…#{}…/o`**: `regex_once` がサイトごとの隠しグローバル
+  （`/regexp_once_N`）を作り、`<cache> || (<cache> = /#{…}/)` に書き換える。
+  2 回目以降は補間もせず、最初に作った同じ Regexp を返す。
 - 条件式の裸のリテラル（`if /pat/`）はパーサが `regex =~ $_` に脱糖する。
   `/(?<name>…)/ =~ str` の名前付きキャプチャのローカル束縛は、パーサが
   `Regexp.last_match(:name)` の代入列に書き換える。
@@ -451,8 +463,8 @@ GC: `Lfp::mark_contents` は非ゼロのときだけ mark。`c.as_array()[SVAR_B
 `$1..$N`（`IdentId` から桁を読む）、`$_` は全部、格納された 1 つの
 `MatchData` から**導出する読み手**で、別の格納は無い。`$~` が設定される
 までは `None`（`defined?` が nil）を返し、`$~` 自身は常に `Some`。
-`stdlib/stringio.rb` が `rb_lastline_set` を真似るための
-`__set_lastline_in_caller` もある。
+C 拡張（`StringIO#gets` など）は C API 層の `rb_lastline_get` /
+`rb_lastline_set` で `$_` を読み書きする。
 
 ### 2.3 `MatchDataInner` — RValue のセルに収める
 
@@ -460,8 +472,14 @@ GC: `Lfp::mark_contents` は非ゼロのときだけ mark。`c.as_array()[SVAR_B
 regex:    Option<Regexp>        // 8
 heystack: Value                 // 8   (String のスナップショット)
 matches:  SmallVec<[Span; 2]>   // 24
-                                 = 40 ≤ RValue の 48 バイト
+substring / char_cached / walk_owned: bool   // 1 × 3
+                                 ≤ RValue の 48 バイト
 ```
+
+`substring` は String パターンの検索結果（Regexp は要求時に作る）、`char_cached`
+は文字単位の span を `matches` の後ろに計算済みか、`walk_owned` は `gsub` の
+走査が作った MatchData をまだ誰もオブジェクトとして取り出していないこと
+（次の一致に使い回せる）を表す。
 
 `Span = (u32, u32)` で `NO_MATCH = (u32::MAX, u32::MAX)` が不参加グループ。
 `usize` 対の半分の幅で、inline 容量 2 は「全体一致のみ」と「キャプチャ 1 つ」
@@ -505,7 +523,7 @@ matches:  SmallVec<[Span; 2]>   // 24
 - `RegexpInner::match_pred`: 真偽だけの照合で、**`$~` に触れず `MatchData`
   も作らない**。`Regexp#match?`、`String#match?`、`Array#grep` /
   `Enumerable#grep`（grep は `$~` を乱してはいけない、CRuby 準拠）。
-- `strscan_match`: `onig_match` / `onig_search` を再利用 region に、`$~`
+- `strscan_match`: `match_at_with_region` / `search_with_region` を再利用 region に、`$~`
   無し（§3.6）。
 - `String#match` / `Regexp#match` は**保存したばかりの `$~` を返り値として
   再利用**し、別の haystack ビュー上に 2 個目の `MatchData` を作らない
@@ -516,7 +534,7 @@ matches:  SmallVec<[Span; 2]>   // 24
 確保する。`Regexp#=~` → `find_one` → `captures` → `captures_from_pos` →
 無条件の `save_capture_special_variables`。bytecodegen にも JIT にも
 **`$~` の死活解析は無い**ので、JIT されたループ内の `if str =~ /x/` は
-1 反復あたり `MatchData` 1 個（+ `onig_region_new` / `free` 1 回）を確保する。
+1 反復あたり `MatchData` 1 個を確保する。
 `Regexp#===`（`teq`）も `find_one` を通るので `case s when /x/` はテストごと
 に `MatchData` を確保する — CRuby も同じだが、CRuby は busy でない
 `MatchData` オブジェクトを再利用する（§5）。
@@ -578,13 +596,20 @@ mark が erubi で 291 → 5）。
 
 ### 3.1 `regex_view` の継ぎ目
 
+エンジンに渡す被照合は `Subject`（`value/rvalue/regexp.rs`）で、2 通りある。
+8 ビット内容を持つバイト指向エンコーディング（と UTF-16 / UTF-32）の文字列を
+Regexp で照合するときは、**自身の生バイト**を native コーデックで照合する
+（`native_subject`、§1.4、#1377）。それ以外は `&str` で、次の `regex_view` を
+通す。String パターン（エスケープして作った regexp）は代理像の側で組むので、
+こちらを通る。
+
 `RStringInner::regex_view` はエンジン向けに UTF-8 として妥当な `Cow<str>` を
 返す: UTF-8 / US-ASCII / ASCII のみの内容なら `check_utf8` 経由の**借用**
 ビュー、8 ビット内容を持つバイト指向エンコーディングなら各バイト `b` を
 `U+00bb` にした**所有の代理像**（元の 1 バイト ↔ ビューの 1 文字）。述語
 `needs_byte_mapping` は**宣言された**エンコーディングで決め、バイト列が
 たまたま UTF-8 として妥当かどうかは見ない。逆写像は `from_mapped_utf8`。
-全 `String` 正規表現メソッドが `mapped` フラグを持ち回って結果を戻す。
+代理像を使う経路は `mapped` フラグを持ち回って結果を戻す。
 `check_utf8` はキャッシュ済み `CodeRange` が `SevenBit` か `Utf8 + Valid`
 なら O(n) の再検証を飛ばす。
 
@@ -592,7 +617,7 @@ mark が erubi で 291 → 5）。
 
 [string.md](string.md) §2 の `cr` が regexp 経路を安くしている当のもの:
 `is_ascii_only()` が「文字添字 == バイト添字」の全ショートカットをゲートし、
-`char_length()` は SevenBit で O(1)、`Regexp#match` は
+`char_length()` は SevenBit で O(1)、`Regexp#match` / `#=~` / `#===` は
 `code_range() != SevenBit` で native コーデック経路が要るかを決め、
 `String#match` / `#match?` は ASCII のみのレシーバで `chars().count()` を
 飛ばす。
@@ -641,7 +666,7 @@ mark が erubi で 291 → 5）。
 | `Regexp#=~` | nil 引数は `$~` を消して nil（エンジン呼び出し無し）。1 回の `from_utf8` 検証後 `from_utf8_unchecked` でバイト列を借り、CoW スナップショットのために被照合を stash。**バイト**オフセットを返す |
 | `Regexp#===` | nil / Regexp / 非文字列様の引数は照合せず false。Symbol → String、他は `to_str` |
 | `Regexp#match?` | `match_pred`。`MatchData` 無し、`$~` 無し |
-| `Regexp#match` | まずエンコーディング検証。非 SevenBit でコーデックのある被照合は **native コーデックのバイト経路**（`.` が宣言エンコーディングに従う）、それ以外は借用 UTF-8 経路で、保存したばかりの `$~` を返す |
+| `Regexp#match` | まずエンコーディング検証。非 SevenBit でコーデックのある被照合は **native コーデックのバイト経路**（`.` が宣言エンコーディングに従う）、それ以外は借用 UTF-8 経路で、保存したばかりの `$~` を返す。`#=~` / `#===` / `#match?` も同じ分岐を持つ |
 | `String#=~` | Regexp 右辺が高速経路で**文字**添字を返す。String 右辺は `TypeError`、他は `to_str` の前に `rhs =~ self` を逆 dispatch |
 | `String#match` | 両引数を借用の前に変換（ユーザーの `to_str` がレシーバを変えうる）。文字 → バイト位置は ASCII のみで O(1)、末尾超えは CRuby どおり clamp |
 | `String#match?` | `match_pred`。範囲外の位置は clamp せず拒否 |
@@ -669,11 +694,12 @@ Rust 側の `String#__strscan_match`:
 - `thread_local! STRSCAN_REGION: RefCell<naraku_regex::Region>` — **スレッド
   全体で 1 つの再利用 region** なので、グループ無しのヒットは確保ゼロ。
 - String パターンはリテラルバイト列: アンカー時 `starts_with`、それ以外は
-  `windows().position()` — Onigmo に入らない。
+  `windows().position()` — エンジンに入らない。
 - Regexp パターンはエンジンビューがバッファそのもの（`is_ascii_only() ||
-  (Utf8 && valid)`）のときだけバイトバッファ上で**その場**照合し、それ以外は
+  (Utf8 && valid)`）か、エンコーディングに native コーデックがある
+  （`strscan_match_bytes`）ときにバイトバッファ上で**その場**照合し、それ以外は
   `false` を返して Ruby 側がコピーに対する `String#match` に落ちる。
-- アンカーは suffix に対する `onig_match`（`strscan_match`）で、高速経路では
+- アンカーは suffix の先頭での照合（`match_at_with_region`）で、高速経路では
   **`\A(?:…)` の包み regexp を決して作らない**。
 - 返り値は確保を意識している: 走査位置から始まるグループ無しの全体一致は
   素の Fixnum、それ以外は平坦な `[b0, e0, b1, e1, …]` Array。
@@ -685,21 +711,22 @@ Rust 側の `String#__strscan_match`:
 
 ## 4. エンジンとエンコーディングの相互作用
 
-- 主経路でエンジンに渡るのは **UTF-8 か ASCII だけ**。より豊かな宣言
-  エンコーディングは `declared_encoding` に残り、`#encoding` /
-  `#fixed_encoding?` / `Regexp.union` の互換判定に使われ、走査自体は
-  UTF-8 / 代理ビュー上で走る。
-- 例外は非 SevenBit でコーデックのある被照合に対する `Regexp#match`:
-  `onigmo_encoding_for` → `native_regex`（`NATIVE_CACHE`）→
-  `captures_bytes_from_pos` → `MatchDataInner::from_captures_bytes`。Onigmo が
-  多エンコーディング照合をするのはここだけ。
+- UTF-8 / US-ASCII / ASCII だけの内容の被照合は、UTF-8（か ASCII）で
+  コンパイルした `regex` で照合する。宣言エンコーディングは
+  `declared_encoding` に残り、`#encoding` / `#fixed_encoding?` /
+  `Regexp.union` の互換判定に使われる。
+- それ以外でコーデックのある被照合は、生バイトを native コーデックで照合する
+  （`native_regex`）。`Regexp#match` / `#=~` / `#===`、`String#match` /
+  `#match?` は `captures_bytes_from_pos` / `match_pred_bytes`、`scan` / `split` /
+  `sub` / `gsub` / `[]` / `slice!` / `index` などは `Subject::bytes` を通る
+  （`native_subject`、#1377）。
 - 互換ゲートは CRuby の `rb_reg_prepare_enc` を写す: `check_match_encoding`
   の 3 規則、`regexp_encoding_mismatch`、`check_subject_match_encoding`、
   `warn_binary_regexp_match`（「historical binary regexp match /.../n
   against X string」）、`Regexp#match` の `ArgumentError: invalid byte
   sequence`、String 側の `check_pattern_encoding_compat` 等。
-- 代理写像は多バイトのバイト指向エンコーディングに対する CRuby のエンコー
-  ディング別文字走査の**バイト単位の近似**である。
+- コーデックの無い場合と String パターンの場合に残る代理写像は、多バイトの
+  エンコーディングに対する CRuby の文字走査の**バイト単位の近似**である。
 - 結果のエンコーディング: `sub` / `gsub` の出力はレシーバのエンコーディングに
   再タグされ（置換機構は既定で UTF-8 を組む）、
   `Regexp#source` は `fixed_encoding?` に従い、補間 regexp は修飾子で固定
@@ -711,14 +738,14 @@ Rust 側の `String#__strscan_match`:
 
 | 項目 | CRuby | monoruby |
 |---|---|---|
-| **`/o`（once）** | 補間リテラルを 1 回だけコンパイルして再利用 | `o` を**パーサが落とす**ので `/#{x}/o` は評価ごとに組み直す。`REGEX_CACHE` のヒットで再構築はハッシュ探索で済むが、`Regexp` オブジェクトの同一性は違う。ruby/spec の regexp 関連で唯一の失敗タグ（`spec/tags/language/regexp/modifiers_tags.txt` の "supports /o (once)"） |
+| `/o`（once） | 補間リテラルを 1 回だけコンパイルして再利用 | 同じ。サイトごとの隠しグローバルに最初の Regexp を置く（`regex_once`、§1.8） |
 | 非補間リテラル | 1 回コンパイル、frozen、共有 | 同じだがさらに早く、*bytecodegen* 時にコンパイルして `FrozenLiteral` で出す。コンパイルエラーは実行時 `RegexpError` でなく**ロード時の構文エラー** |
 | エンコーディング別の再コンパイル | `rb_reg_prepare_re` が regexp オブジェクト上にキャッシュ | **プロセス全体**の 2 つのキャッシュ（`REGEX_CACHE` / `NATIVE_CACHE`）。どちらも弱参照の表で、パターンは最後の Regexp と一緒に解放される（§1.3）。`Arc<Regex>` でスレッド間共有 |
-| エンジンが見るエンコーディング | 被照合の実エンコーディングで Onigmo が動く | 既定で UTF-8 / ASCII。`Regexp#match` + 非 SevenBit + 対応コーデックだけ native 経路。多バイト `NamedByte`（Big5 / GB18030 / EUC-KR/TW）は意図的に除外。他はバイト ↔ `U+00XX` の代理空間 |
+| エンジンが見るエンコーディング | 被照合の実エンコーディングで Onigmo が動く | ASCII だけか UTF-8 の内容なら UTF-8 / ASCII。それ以外は被照合のコーデックで生バイトを照合する（§4）。コーデックが無いときと String パターンはバイト ↔ `U+00XX` の代理空間 |
 | `$~` の格納 | MFP の `vm_svar` | 同じ設計を意図的に写す: LEP の `LFP_SVAR`、遅延確保の `[$~, $_]`、ブロック / lambda が `outer` を辿る。追加で `is_internal_builtin`（monoruby の Ruby 実装コアメソッド用。CRuby はそれらを C で書くので相当物が無い） |
 | `Regexp#match?` の `MatchData` 回避 | あり（`rb_reg_match_p`） | あり（`match_pred`）。CRuby より広く `Array#grep` / `Enumerable#grep` も使う |
-| `MatchData` オブジェクトの再利用 | `rb_reg_search0` が backref スロットの busy でない `MatchData` を再利用 | **常に新規確保**。40 バイトのペイロード、`SmallVec<[Span; 2]>` の inline 容量、コピー無しの CoW haystack スナップショットで緩和 |
-| `onig_region` の再利用 | 照合ごとに再利用 | `captures_from_pos` は照合ごとに `Region`（`SmallVec`、グループ 3 つまではスタック上）を作る。再利用は StringScanner のプリミティブ（スレッドローカル `Region`）**のみ**。naraku の照合状態はパターンごとに 1 つを使い回す |
+| `MatchData` オブジェクトの再利用 | `rb_reg_search0` が backref スロットの busy でない `MatchData` を再利用 | `gsub` + ブロックの走査だけは、取り出されていない `MatchData` を次の一致に使い回す（`walk_owned`）。ほかは**常に新規確保**。`SmallVec<[Span; 2]>` の inline 容量、コピー無しの CoW haystack スナップショットで緩和 |
+| `onig_region` の再利用 | 照合ごとに再利用 | `scan` / `split` / `sub` / `gsub` / `slice!` などはスレッドごとのプールから借りる（`ScratchRegion`）。StringScanner のプリミティブも専用のスレッドローカル `Region` を使い回す。`captures_from_pos`（`Regexp#match` など）は照合ごとに `Region`（`SmallVec`、グループ 3 つまではスタック上）を作る。naraku の照合状態はパターンごとに 1 つを使い回す |
 | リテラル接頭辞の最適探索 / `ONIG_OPTION_FIND_NOT_EMPTY` | 使う | 使わない。代わりに `scan` / `replace_repeat` / `replace_all_block_inner` / `scan_block_loop` で**手動走査**（クレートの `captures_iter` は CRuby が yield するはずのゼロ幅一致を落とすため） |
 | `Regexp.timeout` | 強制（ReDoS 中断） | 同じ。naraku の割り込み点（`interrupt_check`）がスレッドローカルの deadline を見て、`Regexp::TimeoutError` を上げる |
 | 照合の線形時間保証（match cache） | あり（3.2 以降）。`onig_check_linear_time` が分類 | naraku の memoization。CRuby より広く線形になる（再帰しない部分式呼び出し、先読み内の捕獲、入れ子の大きい有界反復も `Regexp.linear_time?` が true） |
@@ -737,16 +764,13 @@ Rust 側の `String#__strscan_match`:
 1. C 拡張に渡す `regex_t` のキャッシュ（`ext.rs` の `CAPI_REGEX_CACHE`）は
    解放しない（拡張がポインタを保持し続けるため）。正規表現 JIT のコード領域
    （64 MB まで）も、パターンが解放されても回収しない。
-2. `captures_from_pos` は照合ごとに `Region` を確保する。再利用は
-   StringScanner だけ。
+2. `captures_from_pos` は照合ごとに `Region` を作る（グループが 4 つ以上なら
+   ヒープを確保する）。
 3. `$~` の死活解析が無いので `str =~ /x/` と `case … when /x/` は結果を
    使わなくても評価ごとに `MatchData` を確保する。
 4. naraku の memoization が効かないパターン（後方参照、再帰する部分式
    呼び出し、不在演算子など）は `Regexp.linear_time?` が false を返す。
    それを縛るには `Regexp.timeout` を使う。
-5. `Regexp#multiline?` は未実装。
-6. 非 UTF-8 レシーバに対する Regexp 付き `String#slice!`、同一エンコーディング
-   の多バイト `tr` / `count` 集合は追記予定として `string.rs` に記録がある。
 
 ---
 
@@ -755,8 +779,8 @@ Rust 側の `String#__strscan_match`:
 | 場所 | 内容 |
 |---|---|
 | `value/rvalue/regexp.rs` の `regex_cache_tests` | キャッシュの契約（Ruby だけのビットがキャッシュを分割しない、等） |
-| `builtins/regexp.rs` のテスト | `regexp_match_pred_does_not_set_special_vars`、`gsub_block_without_a_match_probes_first`、`regexp_hash_ignores_encoding`、`initialize` の raise |
-| `builtins/string.rs` の `gsub_many_matches_linear` | `splice_all` の線形性 |
+| `builtins/regexp/tests.rs` | `regexp_match_pred_does_not_set_special_vars`、`gsub_block_without_a_match_probes_first`、`regexp_hash_ignores_encoding`、`initialize` の raise |
+| `builtins/string/tests.rs` の `gsub_many_matches_linear` | `splice_all` の線形性 |
 | `builtins/fiber.rs` / `builtins/thread.rs` の svar テスト | `root_svar` の分離 |
 | [`../stack_frame.md`](../stack_frame.md) | `LFP_SVAR` スロットと LEP の所有規則 |
 | [`../gc.md`](../gc.md) | `sp_match_regex` / `sp_match_haystack` の root |

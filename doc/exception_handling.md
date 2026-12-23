@@ -5,8 +5,7 @@ design differs from CRuby. The through-line is **laziness**: monoruby stores
 the minimum at raise time and defers the expensive work (exception-object
 materialization, backtrace string formatting) until something actually asks
 for it. This keeps the raise path — including the control-flow "pseudo
-exceptions" (`return` from a block, `break`, `throw`, `retry`, and internal
-`StopIteration`) that reuse the same machinery — cheap.
+exceptions" (`return` from a block, `break`, `throw`, `retry`) that reuse the same machinery — cheap.
 
 Primary sources:
 
@@ -19,7 +18,7 @@ Primary sources:
 - `../monoruby/src/globals/store/iseq.rs` — the per-method exception table
   (`get_exception_dest`, `covering_ensure`, `errinfo_restore_slots`,
   `nonlocal_exit_needs_vm_unwind`).
-- `../monoruby/src/builtins/exception.rs`, `../monoruby/builtins/startup.rb`
+- `../monoruby/src/builtins/exception.rs`, `../monoruby/builtins/exception.rb`
   — the Ruby-visible `Exception` API (`#backtrace`, `#backtrace_locations`,
   `#set_backtrace`, `#cause`, …).
 
@@ -32,7 +31,7 @@ Primary sources:
         │  vm.set_error(MonorubyErr)                (executor/error.rs)
         ▼
    error sentinel returned  ──►  entry_raise  ──►  handle_error(vm, globals, meta, pc)
-                                                        │   (jit_module.rs:85)
+                                                        │   (jit_module.rs)
         ┌───────────────────────────────────────────────┤
         │  For the *current* frame:                      │
         │   1. dispatch control-flow kinds early         │
@@ -71,24 +70,26 @@ catch point, and defers string formatting to `#backtrace`.
 
 ## 2. `MonorubyErr` — the in-flight error
 
-`MonorubyErr` (`error.rs:9`) is the value held in `Executor.exception` while an
+`MonorubyErr` is the value held in `Executor.exception` while an
 error is propagating. It is a Rust struct, **not** a Ruby object:
 
 | field            | purpose                                                                 |
 | ---------------- | ----------------------------------------------------------------------- |
 | `kind`           | `MonorubyErrKind` — the error class / control-flow tag (see §3)         |
 | `message`        | the message string                                                      |
-| `trace`          | `Vec<(Option<(Loc, SourceInfoRef)>, Option<FuncId>)>` — the backtrace, built incrementally as cheap tuples (no strings) |
+| `trace`          | `Vec<TraceEntry>`, `TraceEntry = (Option<(Loc, SourceInfoRef)>, Option<FuncId>, Option<ClassId>)` — the backtrace, built incrementally as cheap tuples (no strings); the class is the label hint of the frame's `self` |
+| `raise_traced`   | `:raise` has been announced for this exception (`doc/tracepoint.md`)     |
 | `original`       | when re-raising an existing exception object (`raise exc`), that `Value`, so identity + ivars survive |
 | `explicit_cause` | an explicit `cause:` keyword (`Some(nil)` for `cause: nil`)             |
 | `payload`        | kind-specific extra data surfaced as hidden ivars on materialization (e.g. `LocalJumpError#exit_value`, `StopIteration#result`) |
+| `raw_message`, `default_message_class`, `name_span`, … | how `#message` is rendered: the exact bytes and encoding, the class whose name stands in for a message never given, where the name is in a NameError's message |
 
 The exception object (`RVALUE` of class `RuntimeError`, etc.) is **not**
 created here. It is materialized lazily by `take_ex_obj` (§8) only when a
 `rescue` actually binds it or the top level needs to print it. Deferring
 `Value` allocation is the first half of the laziness story.
 
-`MonorubyErr::mark` (`error.rs:91`) participates in GC: while an error is in
+`MonorubyErr::mark` participates in GC: while an error is in
 flight it is not a Ruby object, so the GC cannot reach the `Value`s it smuggles
 (`original`, `explicit_cause`, `payload`, and the receiver/tag/value payloads
 of a few kinds) through the normal object graph — `mark` roots them explicitly.
@@ -97,7 +98,7 @@ of a few kinds) through the normal object graph — `mark` roots them explicitly
 
 ## 3. Two families of `MonorubyErrKind`
 
-`MonorubyErrKind` (`error.rs:1111` and above) mixes **two conceptually
+`MonorubyErrKind` (`globals/error.rs`) mixes **two conceptually
 different things** into one enum, because monoruby routes both through the same
 unwinder:
 
@@ -106,7 +107,7 @@ unwinder:
 `Runtime`, `NotMethod`, `Name`, `Type`, `Index`, `Key`, `Frozen`, `Load`,
 `Range`, `DivideByZero`, `StopIteration`, `SystemExit`, `IO`, `Arguments`,
 `Syntax`, `Other(ClassId)` (any user-defined subclass), … Each maps to a Ruby
-exception class via `from_class_id` (`error.rs:1143`) / a class id, and each
+exception class via `from_class_id` / a class id, and each
 may carry structured data (e.g. `NotMethod { name, receiver }`) that becomes
 hidden ivars on the materialized object.
 
@@ -122,12 +123,14 @@ same way CRuby uses its `throw`/catch-table `TAG_*` mechanism:
 | `Throw(tag, val)`          | `Kernel#throw` / `Kernel#catch`             | intercepted only by a matching `catch`, never by `rescue`         |
 | `Retry`                    | `retry` in a rescue clause                  | redirected to the begin-region start                              |
 | `Redo`                     | `redo` in a loop                            | redirected to the loop body start                                 |
+| `FiberKill`                | `Fiber#kill`                                | runs every `ensure`, skipped by every `rescue`; ends at the fiber boundary |
+| `JitReenter`               | none (a capture reached a compiled frame inside a frameless helper) | the same instruction is run again in the interpreter |
 | `Fatal`                    | a Rust `panic!` caught at an `extern "C"` boundary | uncatchable — propagates straight to the top level         |
 
 The crucial property, exploited for performance, is that **`handle_error`
 dispatches every control-flow kind *before* it touches `err.trace`**
-(`jit_module.rs:118`–`238`, all ahead of the `push_error_location` at
-`jit_module.rs:242`). A `MethodReturn` / `Throw` / `BlockBreak` therefore
+(all of its control-flow arms come ahead of the `push_error_location`
+call). A `MethodReturn` / `Throw` / `BlockBreak` therefore
 never accumulates a backtrace tuple and never materializes an exception object.
 `return` from a block and `break` are as cheap as they can be while still
 threading through `ensure` bodies correctly.
@@ -144,12 +147,12 @@ folds it into one Rust enum.
 
 ## 4. The unwinder: `handle_error`
 
-`handle_error` (`jit_module.rs:85`) is the heart of the mechanism. For the
+`handle_error` is the heart of the mechanism. For the
 current frame's `FuncKind`:
 
 **ISeq (Ruby) frames:**
 
-1. **Retry/Redo** (`jit_module.rs:106`) — take the error and `goto` the
+1. **Retry/Redo** — take the error and `goto` the
    begin-region / loop start encoded in the instruction. No trace, no object.
    Only the interpreter raises `Redo`: compiled code lowers the `Redo`
    instruction to a side exit whose resume pc is the `redo` target (the
@@ -158,11 +161,11 @@ current frame's `FuncKind`:
    compiled like any other and its liveness tables count every local as
    live (`SlotAnalysis::all_live`). `Retry` occurs only in handler blocks,
    which are never compiled.
-2. **MethodReturn** (`jit_module.rs:118`) — if this frame is the target `lfp`,
+2. **MethodReturn** — if this frame is the target `lfp`,
    return the value here; if an `ensure` sits in the way, defer the unwind
    across it; otherwise keep propagating. `$!` is restored from the
    region-entry save on the way out (`restore_errinfo_on_exit`).
-3. **Throw** (`jit_module.rs:157`) — run any intervening `ensure`, else keep
+3. **Throw** / **FiberKill** — run any intervening `ensure`, else keep
    propagating (a matching `Kernel#catch` frame consumes it).
 
    These three non-local-exit arms ask `covering_ensure(pc)`, not
@@ -174,16 +177,16 @@ current frame's `FuncKind`:
    ensure-bearing region chains the rest by itself — its `EnsureEnd`
    re-delivers the exit from a pc outside that region, where the next one out
    is now innermost.
-4. **BlockBreak** (`jit_module.rs:173`) — at the block's defining frame, if the
+4. **BlockBreak** — at the block's defining frame, if the
    in-progress call site is the one that received this block, resume it with
    the break value (CRuby's `BREAK` catch table); otherwise degrade to
    `LocalJumpError` ("break from proc-closure").
-5. **Incremental trace capture** (`jit_module.rs:242`) —
-   `push_error_location(loc, sourceinfo, fid)` appends this frame's cheap
-   tuple. Only *real* exceptions reach here.
-6. **Fatal** (`jit_module.rs:247`) — never caught; skip `rescue`/`ensure`,
+5. **Incremental trace capture** —
+   `push_error_location(loc, sourceinfo, fid, self)` appends this frame's cheap
+   tuple (and the `:raise` TracePoint event is raised on the first frame). Only *real* exceptions reach here.
+6. **Fatal** — never caught; skip `rescue`/`ensure`,
    propagate to the top.
-7. **Exception table lookup** (`jit_module.rs:251`) — `get_exception_dest(pc)`
+7. **Exception table lookup** — `get_exception_dest(pc)`
    returns `(rescue_pc, ensure_pc, err_slot)` for the innermost region
    covering `pc`:
    - **rescue** → call `complete_backtrace_for_rescue` (§7), materialize the
@@ -193,14 +196,13 @@ current frame's `FuncKind`:
    - **neither** → `return ErrorReturn::return_err()`, unwinding one frame; the
      caller re-enters `handle_error`.
 
-**Builtin (native) frames** (`jit_module.rs:265`): only the control-flow kinds
-that can pass through a builtin are handled (`MethodReturn`, `Throw`,
-`BlockBreak`); a real exception records an *internal* trace frame
-(`push_internal_error_location`, no source location — printed as `<internal>`)
-and unwinds. Builtins have no Ruby-level `rescue`.
+**Builtin (native) frames**: the control-flow kinds pass through
+(`Throw`, `FiberKill`, `BlockBreak`) or stop at their target
+(`MethodReturn`); a real exception records the native frame at its call site
+(`push_builtin_trace`, §7) and unwinds. Builtins have no Ruby-level `rescue`.
 
 The exception table itself is built by bytecodegen and stored per method
-(`iseq.rs:504`). Entries nest innermost-first, so `get_exception_dest` returns
+(`globals/store/iseq.rs`). Entries nest innermost-first, so `get_exception_dest` returns
 the tightest enclosing region — right for a raise, which the tightest `rescue`
 catches, but not for a non-local exit, which wants the tightest `ensure` (see
 arm 2 above).
@@ -223,8 +225,8 @@ and is set when a `rescue` catches (`set_errinfo`, `executor/error.rs`). Because
 control can leave a frame while it is *suspended inside a rescue clause* (a
 `return`/`break` jumping out mid-handler), the region-entry value of `$!` is
 saved into a bytecode slot, and `restore_errinfo_on_exit`
-(`jit_module.rs:72`) replays those saves (outermost wins) when such a frame is
-exited. `errinfo_restore_slots` (`iseq.rs:543`) enumerates the relevant slots.
+(`jit_module.rs`) replays those saves (outermost wins) when such a frame is
+exited. `errinfo_restore_slots` enumerates the relevant slots.
 
 Only the generic unwind replays them, so a frame owing one cannot take the
 JIT's specialized teardown — `ISeqInfo::nonlocal_exit_needs_vm_unwind` pairs
@@ -240,7 +242,7 @@ plain `begin`..`rescue` the exit merely passes through) contributes nothing: a
 `ensure` complicates unwinding because the ensure body must run *with an empty
 error slot* (so it can itself `raise`/`return`), yet the original in-flight
 error must be re-raised afterwards unless the body overrides it. monoruby models
-this with a **deferred-unwind stack** (`executor.rs:1102`–`1153`):
+this with a **deferred-unwind stack** (`Executor::deferred_unwind`, `executor/error.rs`):
 
 - `defer_unwind(lfp)` moves the in-flight error out of `exception` and stashes
   it keyed by frame, then `goto`es the ensure body.
@@ -614,12 +616,12 @@ raise time). The incremental capture never sees these, because unwinding stops
 at the rescuing frame. CRuby includes them (its eager snapshot walked the whole
 stack). monoruby fills them in at the **catch point** with
 `Executor::complete_backtrace_for_rescue` (`executor/error.rs:complete_backtrace_for_rescue`,
-called from `jit_module.rs:256` just before `take_ex_obj`):
+called from `handle_error` just before `take_ex_obj`):
 
 ```rust
 // Walk the rescuing frame's callers via each inner frame's saved
 // call-site pc — the same mechanism as Kernel#caller — appending the
-// cheap (loc, sourceinfo, fid) tuples. No strings; formatting stays lazy.
+// cheap trace tuples. No strings; formatting stays lazy.
 ```
 
 Why the catch point, and not lazily at `#backtrace` time? Because it is the
@@ -686,7 +688,7 @@ calling frame, where an invoker boundary used to leave the line of the
 | scenario                              | backtrace cost in monoruby                          |
 | ------------------------------------- | --------------------------------------------------- |
 | `return` from block, `break`, `throw` | **none** — dispatched before trace capture (§3b)    |
-| `StopIteration` caught by `loop`      | a few tuple pushes only — `loop` catches at the Rust level (`err.is_stop_iteration()`, `kernel.rs:908`), so it never hits a bytecode `rescue`, so `complete_backtrace_for_rescue` and `take_ex_obj` are **never called** |
+| `StopIteration` caught by `loop`      | as the row below: `Kernel#loop` is written in Ruby (`builtins/kernel.rb`) and catches it with an ordinary `rescue`, so that its `break` / `return` exits are compiled inline instead of unwinding through a native frame |
 | exception caught by a Ruby `rescue`   | raise→rescue tuples + one caller-stack walk (tuples only); strings only if `#backtrace` is called |
 | uncaught exception (top level)        | full tuple trace; formatted once by the reporter    |
 
@@ -737,9 +739,9 @@ are kept CRuby-compatible.
 ## 9. Fatal errors
 
 A Rust `panic!` caught at an `extern "C"` trampoline becomes
-`MonorubyErrKind::Fatal`. `is_fatal()` (`error.rs:1137`) makes `handle_error`
+`MonorubyErrKind::Fatal`. `is_fatal()` makes `handle_error`
 skip **both** `rescue` and `ensure` and propagate straight to the top
-(`jit_module.rs:247`), because VM/interpreter state may be inconsistent after a
+because VM/interpreter state may be inconsistent after a
 panic. This matches CRuby's uncatchable `fatal` — not interceptable even by
 `rescue Exception`.
 
@@ -748,7 +750,7 @@ panic. This matches CRuby's uncatchable `fatal` — not interceptable even by
 ## 10. Top-level reporting
 
 An exception that reaches the top uncaught is printed by the reporter in
-`error.rs` (`show_error_message_and_all_loc`, `error.rs:167`): the message line
+`error.rs` (`show_error_message_and_all_loc`): the message line
 plus each caller frame as `\tfrom <file>:<line>:in '<method>'`, honouring
 `--backtrace-limit=N` (extra frames collapse into `\t ... K levels...`). The
 compact single-location form (`show_error_message_and_loc`) is used where CRuby
@@ -762,15 +764,16 @@ prints only the origin (e.g. `SyntaxError`, which also gets a source excerpt).
 | ------------------------------------ | ---------------------------------------------------- |
 | in-flight error type + kinds         | `../monoruby/src/globals/error.rs`                   |
 | unwinder                             | `../monoruby/src/codegen/jit_module.rs` (`handle_error`) |
-| set/take error, `$!`, ensure defer   | `../monoruby/src/executor.rs`                        |
+| set/take error, `$!`, ensure defer   | `../monoruby/src/executor/error.rs`                  |
 | catch-time caller walk               | `../monoruby/src/executor/error.rs` (`complete_backtrace_for_rescue`) |
 | object materialization + cause       | `../monoruby/src/executor/error.rs` (`take_ex_obj`, `chain_cause`) |
 | per-method exception table           | `../monoruby/src/globals/store/iseq.rs`              |
 | JIT-spliced non-local exits (§6.3)   | `../monoruby/src/codegen/jitgen/context.rs` (`try_splice_exit`), `jitgen/compile.rs` (`emit_spliced_exit`), `jitgen/compile/method_call.rs` (`emit_spliced_landing`) |
 | frame-label rendering                | `../monoruby/src/globals/store.rs` (`func_description`) |
 | Ruby `Exception` API (Rust side)     | `../monoruby/src/builtins/exception.rs`              |
-| Ruby `Exception` API (Ruby side)     | `../monoruby/builtins/startup.rb`                    |
-| `Kernel#raise` / `#loop` / `#caller` | `../monoruby/src/builtins/kernel.rs`                 |
+| Ruby `Exception` API (Ruby side)     | `../monoruby/builtins/exception.rb`                  |
+| `Kernel#raise` / `#caller`           | `../monoruby/src/builtins/kernel.rs`                 |
+| `Kernel#loop`                        | `../monoruby/builtins/kernel.rb`                     |
 | differential tests                   | `../monoruby/tests/backtrace.rs`, `tests/exception_api.rs` |
 | spliced-exit regression tests        | `../monoruby/tests/nonlocal_exit_ensure.rs`, `tests/nonlocal_exit_intermediate_ensure.rs`, `tests/nonlocal_exit_rescue.rs` |
 | `EnsureEnd` gate tests (§6.1)        | `../monoruby/tests/ensure_end_deferral_gate.rs` |
@@ -790,8 +793,7 @@ format, uncatchable fatals) while diverging in **when** work happens:
 - **Caller frames are completed once, at the catch point** — the last coherent
   moment — not eagerly at raise and not unsafely late at `#backtrace`.
 - **Control-flow constructs pay nothing for backtraces** because they are
-  dispatched before trace capture, and internal `StopIteration` (via `loop`) is
-  caught at the Rust level below the bytecode-`rescue` path.
+  dispatched before trace capture.
 
 The net effect is CRuby-equivalent observable behavior with the backtrace cost
 concentrated on exactly the exceptions that are genuinely caught and inspected.

@@ -393,8 +393,9 @@ D1 注釈があると転送後の位置引数の個数が静的に確定する
 forwarding callsite に対しても、
 
 - **trivial method fold**（`ISeqHint::ConstReturn` / `SelfReturn`）— 呼び出し
-  自体が消える。call を消すこと自体が転送の consume なので、`ir.set_deferred_rest()`
-  を立てて caller 側スキップを維持する（さもないと誰も見ない Array を作る）。
+  自体が消える。転送された rest は省略されたオブジェクト
+  （`VirtualSrc::CallerSlots`）のままなので、読む相手の call が消えれば
+  Array は一度も作られない。
 
 が効く。`recv.new(args)` は bytecodegen が付ける `initialize` twin call
 site（`CallSiteInfo::class_new_init`）経由で、frameless callee として本体を

@@ -29,6 +29,7 @@ Hash の表現は `RValue` ヘッダの型別メタデータバイト（`Metadat
 | 3 | `ruby2_keywords` フラグ |
 | 4-5 | inline hash の反復深度（飽和カウンタ。boxed は `BoxedHash::iter_lev`） |
 | 6 | inline hash が `compare_by_identity` |
+| 7 | Set が `initialize` を通った（`SET_INIT_BIT`。Hash では立たない） |
 
 ゼロバイト（`Header::new` の既定値）がそのまま空の inline hash として妥当で、
 `dup` / `clone`（`Header::newborn`）はこのバイトを保存するので、表現はヘッダと
