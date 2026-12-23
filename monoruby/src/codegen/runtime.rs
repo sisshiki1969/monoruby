@@ -393,9 +393,7 @@ pub(crate) extern "C" fn jit_generic_send_check(
     let caller = class_of(vm.cfp().lfp().self_val());
     // A protected method this class of caller may call on this class of
     // receiver, if the site has resolved the pair (`ProtectedTarget`).
-    let protected_target = |globals: &Globals| {
-        globals[callid].protected_target_for(class_of(recv), caller, version)
-    };
+    let protected = globals[callid].protected_target_for(class_of(recv), caller, version);
     // What the compiled probe keys the table with (`get_class`).
     let key = recv.class_for_ic();
     // Such a target is entered in the table of this class of caller, and
@@ -408,7 +406,7 @@ pub(crate) extern "C" fn jit_generic_send_check(
     } else {
         0
     };
-    let (tag, fid) = if let Some(fid) = protected_target(globals) {
+    let (tag, fid) = if let Some(fid) = protected {
         (protected_tag, fid)
     } else if let Some(fid) = generic_send_resolve(vm, globals, callid, recv, key, version) {
         (key.u32(), fid)
@@ -419,10 +417,15 @@ pub(crate) extern "C" fn jit_generic_send_check(
             return 0;
         }
         let fid = FuncId::new(res as u32);
-        match (res >> 32) as u32 {
-            0 if protected_target(globals) == Some(fid) => (protected_tag, fid),
-            tag => (tag, fid),
+        let mut tag = (res >> 32) as u32;
+        // The answer depended on the frame: for a protected method it is
+        // the site's to repeat now.
+        if tag == 0
+            && globals[callid].protected_target_for(class_of(recv), caller, version) == Some(fid)
+        {
+            tag = protected_tag;
         }
+        (tag, fid)
     };
     if globals.store[fid].possibly_capture_without_block() {
         return 0;
