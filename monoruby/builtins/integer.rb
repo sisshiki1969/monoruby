@@ -37,9 +37,20 @@ class Integer
   # `&block` parameter would materialize a Proc per call).
   # The sizes of the Enumerators a block-less `upto` / `downto` make
   # (`int_upto_size`, `int_downto_size`).
-  private def __upto_size(limit) = self <= limit ? limit - self + 1 : 0
+  # `ruby_num_interval_step_size(self, limit, 1 / -1, false)`: a Float
+  # limit is counted in doubles and any other Numeric with its own
+  # arithmetic, both down to an Integer (`1.upto(4.5).size` is 4, #2708).
+  private def __upto_size(limit)
+    return self <= limit ? limit - self + 1 : 0 if limit.is_a?(Integer)
+    return __step_size(limit, 1) if limit.is_a?(Float)
+    self > limit ? 0 : (limit - self).div(1) + 1
+  end
 
-  private def __downto_size(limit) = self >= limit ? self - limit + 1 : 0
+  private def __downto_size(limit)
+    return self >= limit ? self - limit + 1 : 0 if limit.is_a?(Integer)
+    return __step_size(limit, -1) if limit.is_a?(Float)
+    self < limit ? 0 : (limit - self).div(-1) + 1
+  end
 
   def upto(limit)
     unless block_given?

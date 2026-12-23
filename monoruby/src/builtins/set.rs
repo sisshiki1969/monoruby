@@ -1292,6 +1292,25 @@ fn sets_intersect(
     })
 }
 
+/// The Enumerator a block-less Set iterator answers: as long as the set
+/// is at the time it is asked (CRuby's `set_enum_size`, #2708).
+fn sized_enumerator(
+    vm: &mut Executor,
+    self_val: Value,
+    method: &str,
+    pc: BytecodePtr,
+) -> Result<Value> {
+    vm.generate_enumerator_inner(
+        ENUMERATOR_CLASS,
+        IdentId::get_id(method),
+        self_val,
+        vec![],
+        None,
+        pc,
+        EnumSize::Method(IdentId::get_id("size")),
+    )
+}
+
 ///
 /// ### Set#delete_if
 ///
@@ -1303,8 +1322,7 @@ fn sets_intersect(
 fn delete_if(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
     let bh = match lfp.block() {
         None => {
-            let id = IdentId::get_id("delete_if");
-            return vm.generate_enumerator(id, lfp.self_val(), lfp.iter().collect(), pc);
+            return sized_enumerator(vm, lfp.self_val(), "delete_if", pc);
         }
         Some(block) => block,
     };
@@ -1323,8 +1341,7 @@ fn delete_if(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr
 fn keep_if(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
     let bh = match lfp.block() {
         None => {
-            let id = IdentId::get_id("keep_if");
-            return vm.generate_enumerator(id, lfp.self_val(), lfp.iter().collect(), pc);
+            return sized_enumerator(vm, lfp.self_val(), "keep_if", pc);
         }
         Some(block) => block,
     };
@@ -1345,8 +1362,7 @@ fn keep_if(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) 
 fn select_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
     let bh = match lfp.block() {
         None => {
-            let id = IdentId::get_id("select!");
-            return vm.generate_enumerator(id, lfp.self_val(), lfp.iter().collect(), pc);
+            return sized_enumerator(vm, lfp.self_val(), "select!", pc);
         }
         Some(block) => block,
     };
@@ -1368,8 +1384,7 @@ fn select_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) 
 fn reject_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
     let bh = match lfp.block() {
         None => {
-            let id = IdentId::get_id("reject!");
-            return vm.generate_enumerator(id, lfp.self_val(), lfp.iter().collect(), pc);
+            return sized_enumerator(vm, lfp.self_val(), "reject!", pc);
         }
         Some(block) => block,
     };
@@ -1393,8 +1408,7 @@ fn reject_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) 
 fn collect_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
     let bh = match lfp.block() {
         None => {
-            let id = IdentId::get_id("collect!");
-            return vm.generate_enumerator(id, lfp.self_val(), lfp.iter().collect(), pc);
+            return sized_enumerator(vm, lfp.self_val(), "collect!", pc);
         }
         Some(block) => block,
     };
@@ -1574,8 +1588,7 @@ fn join(
 fn classify(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
     let bh = match lfp.block() {
         None => {
-            let id = IdentId::get_id("classify");
-            return vm.generate_enumerator(id, lfp.self_val(), vec![], pc);
+            return sized_enumerator(vm, lfp.self_val(), "classify", pc);
         }
         Some(block) => block,
     };
@@ -1628,8 +1641,7 @@ fn classify(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr)
 fn divide(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
     let bh = match lfp.block() {
         None => {
-            let id = IdentId::get_id("divide");
-            return vm.generate_enumerator(id, lfp.self_val(), vec![], pc);
+            return sized_enumerator(vm, lfp.self_val(), "divide", pc);
         }
         Some(block) => block,
     };
