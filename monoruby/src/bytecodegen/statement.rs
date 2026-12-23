@@ -49,11 +49,13 @@ impl<'a> BytecodeGen<'a> {
     ///
     /// CRuby's `for` is a call of `each` with a block. The loop is
     /// compiled twice here, and a test where it is entered picks one
-    /// (`Integer#__for_counted_q`, a constant in compiled code): the
-    /// counted loop — a compare, the body in line and an increment —
-    /// while `Range#each` is the builtin one and so are the operators of
-    /// Integer the loop counts with; otherwise the Range and a call of
-    /// its `each` with the body as a block (#2796). The second copy of
+    /// (`__for_counted_q` asked of *end*; for an Integer a constant in
+    /// compiled code, behind the guard for its class): the counted loop
+    /// — a compare, the body in line and an increment — while *end* is
+    /// an Integer or a Float that is a number, `Range#each` is the
+    /// builtin one and so are the operators of Integer the loop counts
+    /// with; otherwise the Range and a call of its `each` with the body
+    /// as a block (#2796, #2810). The second copy of
     /// the body costs its compilation and nothing at run time; a `for`
     /// inside it is compiled to `each` alone (`ISeqInfo::for_each_arm`).
     ///
@@ -113,9 +115,10 @@ impl<'a> BytecodeGen<'a> {
         let tmp: BcReg = self.push_expr(start)?.into();
         let end: BcReg = self.push_expr(end)?.into();
 
-        // Does the counted loop stand for `each` of this Range?
+        // Does the counted loop stand for `each` of this Range? Asked
+        // of the end, so that an end that is no number says no.
         let dst = self.push().into();
-        let mut callsite = CallSite::unary(IdentId::get_id("__for_counted_q"), tmp, Some(dst));
+        let mut callsite = CallSite::unary(IdentId::get_id("__for_counted_q"), end, Some(dst));
         callsite.bypass_visibility = true;
         self.emit_call(callsite, loc);
         self.pop(); // pop *dst*
@@ -1089,6 +1092,33 @@ mod test {
               upto(3.5), below(3.0), below(3.5), upto(-1.5), upto(2**70), below(2**64 - 2**64 + 3),
               upto(Float::INFINITY), upto(3r), upto(2.9),
             ]
+            "##,
+        );
+    }
+
+    /// An end that is no number is left to the Range (#2810): an
+    /// endless one for `nil`, `bad value for range` for what an Integer
+    /// cannot be compared with (a NaN too), `each` for what it can. The
+    /// same once the loop is compiled for an Integer end.
+    #[test]
+    fn for_range_with_an_end_that_is_no_number() {
+        run_test(
+            r##"
+            def upto(n); a = []; for x in 1..n; a << x; break if a.size > 4; end; a; end
+            def below(n); a = []; for x in 1...n; a << x; break if a.size > 4; end; a; end
+            def val(n); for x in 1..n; break if x > 3; end; end
+            def sum(n); s = 0; for x in 1..n; s += x; end; s; end
+            def t; yield; rescue => e; [e.class, e.message]; end
+            o = Object.new; def o.<=>(x) = 0; def o.coerce(x) = [x, 3]
+            r = []
+            30.times { sum(10) }
+            [nil, "a", :a, Float::NAN, 3, 3.5, 7/2r, 0, o, BasicObject.new, true, [1], 1..2].each do |e|
+              r << t { upto(e) } << t { below(e) }
+              r << t { v = val(e); v.is_a?(Range) ? [v.begin, v.end.equal?(e)] : v }
+            end
+            r << sum(10) << sum(3.5) << t { sum("a") } << t { sum(Float::NAN) } << sum(7/2r) << sum(10)
+            30.times { r << upto(nil) << upto(2) << upto(2.5) }
+            r
             "##,
         );
     }
