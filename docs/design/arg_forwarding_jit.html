@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-807f601c.js";
+            window.path_to_searchindex_js = "../searchindex-d862a6c3.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -255,8 +255,8 @@ rest/kwrest 確保を省き、呼び出し元フレームのスロット窓か�
 </thead>
 <tbody>
 <tr><td>A</td><td>D1 source-routed（§3.4 が発火）</td><td><code>SetArgumentsForwarded { deferred_src: Some(..) }</code></td><td>ガード・フォールバック無し、確保ゼロ</td></tr>
-<tr><td>B</td><td>eager（<code>g</code> は required(+opt) のみ、末尾単一 splat）</td><td><code>SetArgumentsForwarded { deferred_src: None }</code></td><td>長さガード + miss 時フォールバック</td></tr>
-<tr><td>C</td><td><code>g</code> が opt/post/rest 持ち、単一 splat が任意位置（<code>super</code> 含む）</td><td><code>SetArgumentsForwardedHelper</code></td><td>専用ヘルパ（汎用再解釈をスキップ）</td></tr>
+<tr><td>B</td><td>eager（末尾単一 splat、<code>g</code> に post 引数が無い。opt / <code>*rest</code> / サイトが渡さないキーワード引数は可）</td><td><code>SetArgumentsForwarded { deferred_src: None }</code></td><td>長さガード（<code>g</code> が受け取れる範囲）+ miss 時フォールバック</td></tr>
+<tr><td>C</td><td><code>g</code> が post 持ち、単一 splat が末尾以外（<code>super</code> 含む）、またはサイト自身がキーワード引数を持つ（<code>def m(*a, k: 1)</code> の <code>super</code>）</td><td><code>SetArgumentsForwardedHelper</code></td><td>専用ヘルパ（汎用再解釈をスキップ）</td></tr>
 <tr><td>D</td><td>上記外（named kw を持つ callee など）</td><td><code>SetArguments</code></td><td>従来の汎用パス</td></tr>
 </tbody>
 </table>
@@ -286,11 +286,44 @@ sentinel <code>rax = NIL_VALUE</code>。ガードミスは page1 の <code>fallb
 <p>Array を温存するため deopt は自明に安全（インタプリタは実 Array を普通に
 使うだけ）。</p>
 <p>なお非 forwarding の素の末尾 splat（<code>g(x.., *ary)</code>）にも同じ lowering を
-適用するアームがある（<code>item_check(*node)</code> 形の再帰が該当）。</p>
+適用するアームがある（<code>item_check(*node)</code> 形の再帰や、委譲メソッドの
+<code>o.m(*args)</code> が該当）。</p>
+<h4 id="実行時にしか長さが決まらない束縛2737"><a class="header" href="#実行時にしか長さが決まらない束縛2737">実行時にしか長さが決まらない束縛（#2737）</a></h4>
+<p><code>g</code> が required のみなら受け取れる長さは 1 通りで、上の「即値との長さ
+ガード + unroll コピー」になる。それ以外 — optional 引数、<code>*rest</code>、サイトが
+何も渡さないキーワード引数、素の <code>**kwrest</code> — を持つ <code>g</code> でも、post 引数が
+無ければ配置は <code>FuncInfo::splat_layout(lead_num)</code>（<code>SplatLayout</code>）で決まり、
+同じ lowering の中で束縛する（x86-64: <code>bind_splat_of_any_length</code>、aarch64:
+<code>a64_bind_splat_of_any_length</code>）:</p>
+<ol>
+<li>ガード: <code>min &lt;= len</code>、<code>*rest</code> が無ければ <code>len &lt;= max</code>
+（<code>min = req - lead</code>、<code>max = req + opt - lead</code>）、末尾要素が
+<code>ruby2_keywords</code> フラグつき Hash でないこと。ここまで callee フレームの
+先頭引数より先には何も書かない。</li>
+<li>先頭 <code>min(len, max)</code> 要素を required / optional スロットへコピーし、届かな
+かった optional スロットには <code>None</code>（0）を書く（デフォルト式は callee の
+プロローグが実行する）。</li>
+<li><code>*rest</code> があれば残りを <code>runtime::splat_rest_array(ptr, len)</code> で Array に
+する（呼び出しの間 <code>rsp</code> / <code>sp</code> を callee フレームの下まで下げる。要素は
+オペランドの Array 経由で生きている）。可変長ネイティブ
+（<code>native_rest_optional</code>）の空の rest は <code>None</code>。</li>
+<li>キーワード引数スロットは未束縛（0）、<code>**kwrest</code> スロットは nil。</li>
+</ol>
+<p>ガードミスの行き先は、そのサイトがインライン束縛なしで通っていた束縛器:
+forwarding サイト（<code>g(...)</code>、zsuper）は <code>jit_forwarded_set_arguments</code>
+（rest 持ち callee には <code>ruby2_keywords</code> Hash をフラグつきのまま渡す）、素の
+<code>g(x.., *ary)</code> は <code>jit_generic_set_arguments</code>。</p>
+<p>forwarding サイトがキーワードを持ちうるのは <code>**kwrest</code>（<code>kwrest_guard</code> が
+nil を確認する）だけとは限らない。<code>def m(*a, k: 1) = super</code> の zsuper は
+<code>k:</code> を通常のキーワード引数として渡すので、インライン束縛には載せず段 C へ
+送る（#2817: required のみの callee で長さが一致するとキーワードが消えて
+いた）。</p>
 <h3 id="32-increment-15--optpostrest-を持つ-gruntime-ヘルパ方式"><a class="header" href="#32-increment-15--optpostrest-を持つ-gruntime-ヘルパ方式">3.2 Increment 1.5 — opt/post/rest を持つ <code>g</code>（runtime ヘルパ方式）</a></h3>
-<p>rest 付き <code>g</code>（<code>def g(a,*r)</code> 等）は <code>*rest</code> 配列の新規確保が CRuby セマン
-ティクス上不可避で、手書きアロケーション asm は GC / ライトバリア絡みで
-破壊リスクが高い。よって<strong>専用 runtime ヘルパ</strong>方式:</p>
+<p>post 引数を持つ <code>g</code>（<code>def g(a,*r,z)</code> 等）や、splat が末尾でない転送
+（<code>def m(a,*r,z)</code> の暗黙 <code>super</code>）は<strong>専用 runtime ヘルパ</strong>方式（末尾 splat で
+post の無い形は §3.1 のインライン束縛が受け持ち、<code>*rest</code> の Array だけを
+<code>runtime::splat_rest_array</code> に作らせる。ヘルパはそのガードミスの受け皿でも
+ある）:</p>
 <ul>
 <li><code>runtime::jit_forwarded_set_arguments</code>（<code>jit_generic_set_arguments</code> と同
 シグネチャ）。forwarding 形状（単一 splat、<code>lead = sp</code>）が静的に既知なの
