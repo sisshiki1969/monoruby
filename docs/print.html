@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-f03d9084.js";
+            window.path_to_searchindex_js = "searchindex-9d8d16b8.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -6613,6 +6613,13 @@ GC 時間全体で −50% になった(§6.4 の変更込み。12 反復の GC �
 同じセーフポイントで実行する。実行待ちの列と実行中のエントリはルート。ファイナライザ内の
 例外・<code>exit</code>・<code>throw</code> はそのファイナライザだけを止め、<code>$!</code> は元に戻す。実行中の収集で
 新たに死んだものは列に足すだけで、入れ子では実行しない(<code>running</code>)。</li>
+<li>ファイナライザが例外を出したら(<code>Executor::report_finalizer_error</code>)、CRuby の
+<code>run_finalizer</code> と同じく、警告 <code>Exception in finalizer &lt;ファイナライザの inspect&gt;</code> を
+<code>rb_warn</code> として出し、続けてその例外を捕捉されなかった例外と同じ形(<code>detailed_message</code>、
+バックトレース、cause)で <code>$stderr</code> に書く。<code>$VERBOSE</code> が nil なら何も出さない。
+警告の位置は、セーフポイントで割り込まれた Ruby コードの行、終了時はスクリプト名だけ。
+バックトレースは割り込まれたコードの呼び出し元まで続く(割り込まれたフレーム自身の行と
+ネイティブのフレームは入らない)。</li>
 <li>実行したオブジェクトは次の収集で普通に回収される。1 回のセーフポイントで
 <code>FINALIZER_BATCH_FOR_GC</code>(16,384)個以上を実行したときは、すぐに次の収集を要求する。
 死んだオブジェクトが 1 回分だけ残ることで、割り当てた全ページにセルが 1 つずつ残り、
@@ -13123,6 +13130,31 @@ ASCII のみでない内容にはエンコーディングも混ぜる。
 <code>with_encoding_capacity</code> の 2 箇所。</li>
 </ul>
 <hr>
+<h3 id="14-一時ロックcruby-の-str_tmplock"><a class="header" href="#14-一時ロックcruby-の-str_tmplock">1.4 一時ロック（CRuby の <code>STR_TMPLOCK</code>）</a></h3>
+<p><code>IO::Buffer.for(string) { |buf| ... }</code> は、ブロックのあいだ <code>buf</code> が String の
+バッファを直接指すので、その String を一時ロックする（CRuby の
+<code>rb_str_locktmp</code>）。ロック中の破壊的メソッドは <code>RuntimeError</code>
+“can’t modify string; temporarily locked” になる。frozen ではない
+（<code>frozen?</code> は false、<code>freeze</code> も拒否される）し、<code>dup</code> / <code>clone</code> はロックを
+引き継がない。</p>
+<p>印は String の <code>ty_flags</code> の <code>STR_TMPLOCK</code>（<code>value/rvalue.rs</code>）。加えて、
+ロック中は<strong>ヘッダの chilled ビットも立てる</strong>。String に書き込む高速経路
+（JIT のインライン <code>&lt;&lt;</code> / <code>setbyte</code>、§5.4・§5.5）は chilled なレシーバを
+既に組み込み関数へ回しているので、ロックの検査はその先の
+<code>Value::ensure_string_mutable</code> に置くだけで済み、高速経路には 1 命令も
+足していない。Rust 側の <code>is_chilled()</code> は「ロックのためだけに立っている
+ビット」を除いて答える。ロックする側は先に <code>rb_str_modify</code> 相当
+（<code>ensure_string_mutable</code>）を済ませるので、chilled な String は警告を出して
+chilled でなくなってからロックされる。ロック中の String が本当に chilled で
+あることはない。</p>
+<p>検査の順は CRuby の <code>str_modifiable</code> と同じ: chilled の警告、ロック、frozen。
+<code>ensure_string_mutable</code> は frozen も chilled も立っていない String をヘッダの
+1 回の検査で通す。引数の Ruby コードが走ったあとに書き込むメソッド
+（<code>sub!</code> / <code>gsub!</code> / <code>setbyte</code> など）は、後半だけの
+<code>ensure_str_unlocked_and_unfrozen</code> を書き込みの直前に呼ぶ。</p>
+<p>C API の <code>rb_str_locktmp</code> / <code>rb_str_unlocktmp</code> は今のところロックを掛けない
+（frozen の検査だけ）。<code>rb_str_modify</code> / <code>rb_str_resize</code> は Ruby 側で掛かった
+ロックを見る。</p>
 <h2 id="2-エンコーディングと-code-range"><a class="header" href="#2-エンコーディングと-code-range">2. エンコーディングと code range</a></h2>
 <ul>
 <li><code>CodeRange { Unknown=0, SevenBit=1, Valid=2, Broken=3 }</code> は <code>repr(u8)</code> で
@@ -13570,6 +13602,7 @@ inline（≤ 3 ペア）Hash のキーとして許され、リテラルキーも
 <tr><td>root</td><td>共有の親自身が共有でありうる（連鎖、<code>rb_str_shared_root</code> で解決）</td><td>隠れた <strong>frozen</strong> root。sharer は連鎖しない。frozen な親は自分自身が root</td></tr>
 <tr><td>CoW</td><td><code>rb_str_modify</code> → <code>str_make_independent</code></td><td><code>owned_mut()</code> / <code>uniquify()</code> の単一入口</td></tr>
 <tr><td><code>rb_fstring</code> の重複排除</td><td>pragma のリテラル<strong>と</strong>実行時の <code>-"str"</code> / <code>String#-@</code> / Hash キーに適用</td><td>同じ範囲。リテラルと <code>-str</code> は GC root のプール <code>Store::frozen_str_pool</code>（<code>(bytes, encoding)</code> キー）、Hash の String キーのコピーは弱いテーブル <code>rvalue::fstring</code>（§3.1）で、互いに同一オブジェクトになる</td></tr>
+<tr><td>一時ロック</td><td><code>STR_TMPLOCK</code>（RBasic のフラグ）。<code>str_modifiable</code> が検査</td><td><code>ty_flags</code> の <code>STR_TMPLOCK</code> + ロック中は chilled ビットも立てる（§1.4）。高速経路の検査は増えない。C API の <code>rb_str_locktmp</code> は未対応</td></tr>
 <tr><td>chilled リテラル</td><td>CRuby 3.4 の <code>STR_CHILLED</code></td><td>ヘッダフラグのビット 7 <code>CHILLED_LITERAL_BIT</code>、<code>Symbol#to_s</code> 用の別の <code>is_chilled</code> ビット、<code>--debug-frozen-string-literal</code> の出自テーブル</td></tr>
 <tr><td>coderange</td><td><code>ENC_CODERANGE_*</code> を RBasic のフラグにキャッシュ</td><td>JIT 既知オフセットの <code>Cell&lt;CodeRange&gt;</code>（<code>repr(u8)</code>）。<strong>遅延</strong>計算で、追記・部分文字列・repeat では再計算でなく O(1) で畳む</td></tr>
 <tr><td><code>String#hash</code></td><td>seeded SipHash。fstring 側でキャッシュ</td><td>seeded な multiply-fold ミキサー（<code>RubyHasher</code>、Hash のバケッティングと同じ関数）。<strong>String ごとのキャッシュ無し</strong>（2026-09 の yjit-bench 調査が未解決コストとして挙げる）</td></tr>

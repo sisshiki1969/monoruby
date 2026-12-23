@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-f03d9084.js";
+            window.path_to_searchindex_js = "../searchindex-9d8d16b8.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -604,6 +604,13 @@ GC 時間全体で −50% になった(§6.4 の変更込み。12 反復の GC �
 同じセーフポイントで実行する。実行待ちの列と実行中のエントリはルート。ファイナライザ内の
 例外・<code>exit</code>・<code>throw</code> はそのファイナライザだけを止め、<code>$!</code> は元に戻す。実行中の収集で
 新たに死んだものは列に足すだけで、入れ子では実行しない(<code>running</code>)。</li>
+<li>ファイナライザが例外を出したら(<code>Executor::report_finalizer_error</code>)、CRuby の
+<code>run_finalizer</code> と同じく、警告 <code>Exception in finalizer &lt;ファイナライザの inspect&gt;</code> を
+<code>rb_warn</code> として出し、続けてその例外を捕捉されなかった例外と同じ形(<code>detailed_message</code>、
+バックトレース、cause)で <code>$stderr</code> に書く。<code>$VERBOSE</code> が nil なら何も出さない。
+警告の位置は、セーフポイントで割り込まれた Ruby コードの行、終了時はスクリプト名だけ。
+バックトレースは割り込まれたコードの呼び出し元まで続く(割り込まれたフレーム自身の行と
+ネイティブのフレームは入らない)。</li>
 <li>実行したオブジェクトは次の収集で普通に回収される。1 回のセーフポイントで
 <code>FINALIZER_BATCH_FOR_GC</code>(16,384)個以上を実行したときは、すぐに次の収集を要求する。
 死んだオブジェクトが 1 回分だけ残ることで、割り当てた全ページにセルが 1 つずつ残り、
