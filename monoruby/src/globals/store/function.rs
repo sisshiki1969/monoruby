@@ -1938,7 +1938,7 @@ impl Store {
         if info.req_num() != 0 || info.opt_num() != 0 || info.post_num() != 0 {
             return None;
         }
-        if !info.is_rest() || !info.params().forwarding() {
+        if !info.is_rest() || !info.params().forwards() {
             return None;
         }
         let rest_idx = info.params().is_rest()?;

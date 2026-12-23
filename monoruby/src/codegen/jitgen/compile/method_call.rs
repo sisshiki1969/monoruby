@@ -305,7 +305,7 @@ impl<'a> JitContext<'a> {
             None => {
                 let iseq_id = self.iseq_id();
                 self.store[iseq_id].mother().0 == iseq_id
-                    && !self.store[self.func_id()].params().forwarding()
+                    && !self.store[self.func_id()].params().forwards()
             }
         }
     }
@@ -2177,7 +2177,7 @@ impl<'a> JitContext<'a> {
                 // re-parse / rest-array of the forwarded `...`, which
                 // specialization (and D1) removes — so don't gate them
                 // on the immediate-arg heuristic.
-                let forwarding_callee = self.store[func_id].params().forwarding();
+                let forwarding_callee = self.store[func_id].params().forwards();
                 // An unboxed float argument is the other kind of thing
                 // worth specializing for. The callee's entry binds the
                 // parameter `Float` (`SlotState::new_method`), so its

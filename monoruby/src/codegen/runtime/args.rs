@@ -659,6 +659,15 @@ pub(crate) fn materialize_lazy_forwarding(globals: &mut Globals, start: Cfp) {
                 unsafe { *lfp.register_ptr(kwr) = Some(h) };
             }
         }
+        // A delegator written out (`def f(*a, **k) = g(*a, **k)`) leaves
+        // its `**k` nil when it is given no keyword, as `(...)` does, but
+        // `k` is a name the code about to run can read.
+        if let Some(kwr) = globals.store[lfp.func_id()].params().delegator_kw_rest()
+            && lfp.register(kwr).is_some_and(|v| v.is_nil())
+        {
+            // SAFETY: `kwr` is a parameter slot of the live frame `lfp`.
+            unsafe { *lfp.register_ptr(kwr) = Some(Value::hash(RubyMap::default())) };
+        }
         cfp = c.prev();
     }
 }

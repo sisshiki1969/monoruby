@@ -28,7 +28,9 @@ monoruby/                   # Workspace root
 │   │   │   │                    #   warnings), lower (`Lowerer`) + lower/{node,literal,
 │   │   │   │                    #   control,variable,call,pattern,def}; node_arms = the
 │   │   │   │                    #   arms of `lower_node` kept out of line (its frame is
-│   │   │   │                    #   on the stack once per nesting level of the source)
+│   │   │   │                    #   on the stack once per nesting level of the source);
+│   │   │   │                    #   delegator = which `def f(*a, **k, &b) = g(*a, **k, &b)`
+│   │   │   │                    #   are compiled as `(...)` (doc/arg_forwarding_jit.md §3.8)
 │   │   │   ├── trace_lines.rs   # Where TracePoint's `:line` and `Coverage`'s lines go
 │   │   │   │                    #   (prism's newline flag), parsed again only then
 │   │   │   └── branch_sites.rs  # `Coverage`'s branches: the conditionals in the order

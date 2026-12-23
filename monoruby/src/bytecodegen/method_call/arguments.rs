@@ -140,8 +140,15 @@ impl<'a> BytecodeGen<'a> {
             None
         };
 
-        let block = self.push().into();
-        self.emit_block_forward(block, outer, loc);
+        // A delegator's `g(*a, **k)` passes no block; `g(...)` and
+        // `g(*a, **k, &b)` pass the method's own.
+        let block = if arglist.forward_no_block {
+            None
+        } else {
+            let block = self.push().into();
+            self.emit_block_forward(block, outer, loc);
+            Some(block)
+        };
 
         Ok(CallSite::new(
             name,
@@ -149,7 +156,7 @@ impl<'a> BytecodeGen<'a> {
             kw,
             splat_pos,
             None,
-            Some(block),
+            block,
             args,
             recv,
             dst,

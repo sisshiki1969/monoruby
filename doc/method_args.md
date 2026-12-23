@@ -63,6 +63,8 @@ JIT の 2 つは「クラスが変換されない」という前提をコード�
 
 `g(*v)`、`g(x, *v)`、転送の `g(...)`、暗黙の `super` のように、最後の位置引数が splat でキーワードを渡さない呼び出しは、呼び出し先に post 仮引数が無ければ JIT が機械語で束縛する（`AsmInst::SetArgumentsForwarded`、配置は `FuncInfo::splat_layout`）。`v` が Array で、その要素数を呼び出し先が受け取れ（必須仮引数の数以上、`*rest` が無ければ必須 + 省略可能の数以下）、最後の要素が `ruby2_keywords` の Hash でないとき、要素を必須・省略可能の仮引数へコピーし、届かなかった省略可能仮引数は未設定のまま残し（デフォルト式は呼び出し先の prologue が実行する）、余りを `*rest` の Array にする。キーワード仮引数（必須のものが無いこと）は未設定、`**kwrest` は nil になる。ネイティブメソッドも同じフレームの規約なので対象になる。それ以外（Array でない対象、受け取れない要素数、フラグつきの Hash）はランタイムの束縛に進む。詳細は `doc/arg_forwarding_jit.md` §3.1。
 
+`def f(*a, **k, &b) = g(*a, **k, &b)` のように `*rest` と `**kwrest`（と `&blk`）を受けてそのまま渡すだけのメソッドは、構文の段階で `def f(...) = g(...)` と同じバイトコードになり（`parser/prism_backend/delegator.rs`）、上の束縛に乗る。`parameters` と `arity` は書かれたとおりのまま。詳細は `doc/arg_forwarding_jit.md` §3.8。
+
 転送側の呼び出しがキーワードを自分で渡す場合（`def m(*a, k: 1) = super` の暗黙の `super` は `k:` を渡す）だけは転送用のヘルパー（`jit_forwarded_set_arguments`）が束縛する。`g(...)` が必ず持つ `**kwrest` のレジスタはこれに当たらない（機械語側のガードが nil かどうかを見る）ので、判定は「リテラルのキーワード引数があるか」（`kw_args()`）で行う。キーワード窓の大きさ（`kw_len()`）で判定すると、インライン化されない `g(...)` がすべてヘルパーに回る（#2853）。
 
 ### `send(:name, *args)` / `send(name, *args, &blk)`
