@@ -242,7 +242,16 @@ pub(crate) fn reap_child(pid: u32) -> i32 {
 /// Whether an async signal handler has recorded a pending signal that the
 /// VM has not yet drained at a poll point.
 fn signal_pending() -> bool {
-    crate::codegen::signal_table::PENDING_SIGNALS.load(std::sync::atomic::Ordering::Relaxed) != 0
+    let pending = crate::codegen::signal_table::PENDING_SIGNALS
+        .load(std::sync::atomic::Ordering::Relaxed)
+        != 0;
+    // "Nothing pending", and the caller enters the kernel on it: a test
+    // sends its signal here.
+    #[cfg(test)]
+    if !pending {
+        crate::scheduler::native::before_block_hook(crate::scheduler::native::BlockSite::IoSyscall);
+    }
+    pending
 }
 
 /// Whether an io error out of the primitives below is one of the two

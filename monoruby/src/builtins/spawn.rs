@@ -1565,9 +1565,14 @@ pub(crate) fn do_exec(vm: &mut Executor, globals: &mut Globals, spec: &ExecSpec)
         Err(err) => return err,
     };
     let mut ptrs = ExecPtrs::new(spec);
+    // `child_exec` puts every disposition back to its default, and the
+    // default action of the signal a re-kick is (`scheduler::kicker`) is
+    // to terminate: none from here on, unless the `execve` fails.
+    let kicks = crate::scheduler::kicker::suspend();
     // SAFETY: exec replaces this process; on failure only fd/process
     // state that CRuby also clobbers has changed.
     let (stage, e) = unsafe { child_exec(spec, &mut fds, &mut ptrs) };
+    drop(kicks);
     drop(ptrs);
     stage_error(globals, spec, stage, e, false)
 }

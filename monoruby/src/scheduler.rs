@@ -13,6 +13,7 @@
 //! it is never borrowed across a GVL release, and no Ruby allocation
 //! happens while it is borrowed (GC marking re-enters it).
 
+pub(crate) mod kicker;
 pub(crate) mod native;
 
 use std::time::{Duration, Instant};

@@ -4605,16 +4605,38 @@ fn command(
     let (pid, reader, _) = crate::builtins::spawn::do_popen(vm, globals, &spec, true, false)?;
     // Reading lasts as long as the child writes, so it runs with the GVL
     // released, and the other threads of this process keep running.
-    let output = crate::scheduler::without_gvl(vm, move || {
-        use std::io::Read;
-        let mut bytes = vec![];
-        // (`readable` was asked for, so there is a read end.)
-        reader
-            .map_or(Ok(0), |reader| {
-                std::fs::File::from(reader).read_to_end(&mut bytes)
-            })
-            .map(|_| bytes)
-    });
+    // (`readable` was asked for, so there is a read end.)
+    let mut reader = reader.map(std::fs::File::from);
+    let mut bytes = vec![];
+    let output = loop {
+        let res: std::io::Result<()> = crate::scheduler::without_gvl(vm, || {
+            use std::io::Read;
+            let Some(reader) = reader.as_mut() else {
+                return Ok(());
+            };
+            // One `read(2)` at a time rather than `read_to_end`, which
+            // swallows `EINTR`: a signal has to end this region.
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                match reader.read(&mut buf)? {
+                    0 => return Ok(()),
+                    n => bytes.extend_from_slice(&buf[..n]),
+                }
+            }
+        });
+        match res {
+            // A signal: the poll point converts it and the read goes
+            // on, unless it raised — the child is then left to itself,
+            // as CRuby leaves it (`rb_f_backquote` has no `ensure`).
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                if crate::executor::execute_gc(vm, globals).is_none() {
+                    return Err(vm.take_error());
+                }
+            }
+            res => break res.map(|()| std::mem::take(&mut bytes)),
+        }
+    };
+    drop(reader);
     // The wait is the close of that pipe's: the fiber scheduler's
     // `#process_wait` in a non-blocking fiber, read as `rb_waitpid` reads
     // it, and `waitpid(2)` with the GVL released otherwise.

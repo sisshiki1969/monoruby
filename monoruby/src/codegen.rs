@@ -1982,6 +1982,11 @@ impl Codegen {
             libc::pthread_sigmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
         }
 
+        // This thread converts the signals. One that arrives just before
+        // a blocking syscall of its interrupts nothing; the re-kick
+        // interrupts the syscall afterwards (`scheduler::kicker`, #2840).
+        crate::scheduler::kicker::register_main();
+
         // CRuby ignores SIGPIPE at startup so a write(2) to a closed pipe
         // surfaces as `Errno::EPIPE` instead of killing the process. The
         // recorded disposition (globals.rs) is `Ignore { from_nil: true }`,
