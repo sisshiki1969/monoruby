@@ -344,6 +344,30 @@ where
     result
 }
 
+/// [`exec_recursive`] in two halves, for a walk that answers a
+/// [`Deep`](crate::machine_stack::Deep): `false` when *id* is being
+/// inspected already, else it is entered and [`leave_inspect`] is owed.
+#[inline]
+pub(crate) fn enter_inspect(id: u64) -> bool {
+    INSPECT_RECURSION_GUARD.with(|guard| guard.borrow_mut().insert(id))
+}
+
+#[inline]
+pub(crate) fn leave_inspect(id: u64) {
+    INSPECT_RECURSION_GUARD.with(|guard| guard.borrow_mut().remove(&id));
+}
+
+/// [`exec_recursive_paired`] in two halves, as [`enter_inspect`].
+#[inline]
+pub(crate) fn enter_paired(pair: (u64, u64)) -> bool {
+    COMPARE_RECURSION_GUARD.with(|guard| guard.borrow_mut().insert(pair))
+}
+
+#[inline]
+pub(crate) fn leave_paired(pair: (u64, u64)) {
+    COMPARE_RECURSION_GUARD.with(|guard| guard.borrow_mut().remove(&pair));
+}
+
 thread_local! {
     /// The id of the tag an inner recursion threw to unwind to the
     /// outermost call, while that throw is in flight.
@@ -644,7 +668,20 @@ impl Value {
             // method has popped.
             let mut i = 0;
             while let Some(v) = self.as_array().get(i).copied() {
-                h.write_i64(v.hash_value(e, g)?);
+                // An Array / Hash nested in another is hashed by
+                // `Value::hash_value` calling itself and is reachable
+                // only through the one that holds it, which an element's
+                // `hash` may change: it is held meanwhile (#2944).
+                let hash_value = if v.is_container() {
+                    let held = e.temp_len();
+                    e.temp_push(v);
+                    let res = v.hash_value(e, g);
+                    e.temp_clear(held);
+                    res?
+                } else {
+                    v.hash_value(e, g)?
+                };
+                h.write_i64(hash_value);
                 i += 1;
             }
             Ok(h.hash_value())
@@ -684,12 +721,34 @@ impl Value {
         }
         while let Some(lhs) = self.as_array().get(i).copied() {
             let rhs = other.as_array().get(i).copied().unwrap_or_default();
-            if !lhs.eql(&rhs, vm, globals)? {
+            // An Array / Hash nested in another is compared by
+            // `Value::eql` calling itself and is reachable only through
+            // the one that holds it, which an element's `eql?` may
+            // change: the two are held meanwhile (#2944).
+            let equal = if lhs.is_container() && rhs.is_container() {
+                let held = vm.temp_len();
+                vm.temp_push(lhs);
+                vm.temp_push(rhs);
+                let res = lhs.eql(&rhs, vm, globals);
+                vm.temp_clear(held);
+                res?
+            } else {
+                lhs.eql(&rhs, vm, globals)?
+            };
+            if !equal {
                 return Ok(false);
             }
             i += 1;
         }
         Ok(true)
+    }
+
+    /// An Array or a Hash (a Set included): what the walks of a nested
+    /// structure enter without a call.
+    #[inline]
+    fn is_container(self) -> bool {
+        self.try_rvalue()
+            .is_some_and(|rv| matches!(rv.ty(), ObjTy::ARRAY | ObjTy::HASH))
     }
 
     /// [`Self::hash_value`] of a value that holds no other and is hashed

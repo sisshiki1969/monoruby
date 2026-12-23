@@ -175,6 +175,27 @@ fn overflow() -> MonorubyErr {
     MonorubyErr::system_stack_error()
 }
 
+/// What one level of a native recursion answers when the error is passed
+/// boxed. A `MonorubyErr` is about 200 bytes and a `Result` holding one
+/// comes back through a slot of the caller's frame, which is then that
+/// much larger at every level; a boxed one comes back in a register.
+pub(crate) type Deep<T> = std::result::Result<T, Box<MonorubyErr>>;
+
+/// [`check`] for a recursion whose levels answer a [`Deep`].
+#[inline]
+pub(crate) fn check_deep() -> Deep<()> {
+    if room() == 0 {
+        return Err(overflow_boxed());
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn overflow_boxed() -> Box<MonorubyErr> {
+    Box::new(MonorubyErr::system_stack_error())
+}
+
 /// Run *f* where it has *need* bytes of machine stack: here when
 /// [`room`] says so, else on a stack mapped for this call and unmapped
 /// after it.

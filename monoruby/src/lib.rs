@@ -61,6 +61,7 @@ mod gvl;
 mod id_table;
 mod ivar_ty;
 mod machine_stack;
+pub(crate) use machine_stack::Deep;
 mod native_pool;
 pub mod parser;
 mod poll_flag;

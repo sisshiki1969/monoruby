@@ -26,6 +26,30 @@ pub use refinement::RefinementSetId;
 pub(crate) use refinement::RefinementTable;
 pub use sites::*;
 
+/// The builtin methods of Array and Hash that walk their elements and
+/// ask each the same question: `==`, `<=>`, `inspect`.
+///
+/// CRuby asks a nested Array / Hash with `rb_funcall`, one C frame per
+/// nesting level. Here a call of a builtin is an invoker frame, the
+/// native frame and the Rust frames around them, about 2 KiB per level,
+/// which made data nested a thousand deep a SystemStackError (#2930). So
+/// a walker that finds an Array / Hash whose method still resolves to
+/// the builtin walks it itself: a Rust call per level, stopped by
+/// `machine_stack::check`. Nothing of that is seen from Ruby, except by
+/// a `TracePoint` on `:c_call`, under which the method is called.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Walker {
+    ArrayEq,
+    HashEq,
+    ArrayCmp,
+    ArrayInspect,
+    HashInspect,
+}
+
+impl Walker {
+    pub(crate) const COUNT: usize = 5;
+}
+
 /// A class's `==` as C code calls it (`Store::funcall_eq_entry`).
 #[derive(Clone, Copy)]
 pub(crate) struct FuncallEq {
