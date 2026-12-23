@@ -718,13 +718,15 @@ impl<'a> JitContext<'a> {
         state.unset_no_capture_guard(self);
         self.note_given_block_escape(state, ir, callid);
         self.settle_operands_for_runtime_binder(state, ir, callid);
+        let cache = self.store.generic_send_cache(callid, self.self_class());
         let Some((targets, mut arm)) = arm else {
-            state.generic_send(ir, self.store, callid);
+            state.generic_send(ir, self.store, callid, cache);
             return;
         };
         let generic = self.label();
         let target = targets[0];
-        let admitted = state.generic_send_admit(ir, self.store, callid, Some((targets, generic)));
+        let admitted =
+            state.generic_send_admit(ir, self.store, callid, cache, Some((targets, generic)));
         // The generator runs on the arm's own state, which is dropped if
         // it declines: no copy of the state is kept for that (a state is
         // the frame's every slot, and a residual is compiled at every
@@ -781,7 +783,7 @@ impl<'a> JitContext<'a> {
         let mut seen: Vec<(FuncId, u64)> = vec![];
         let observed = self
             .store
-            .generic_send_targets(callid)
+            .generic_send_targets(callid, self.self_class())
             .into_iter()
             .map(|(class, fid, hits)| (class, fid, hits as u64))
             .chain(
@@ -1126,7 +1128,7 @@ impl<'a> JitContext<'a> {
             .iter()
             .map(|e| (e.recv, e.count as u64))
             .collect();
-        for (class, hits) in self.store.generic_send_hits(callid) {
+        for (class, hits) in self.store.generic_send_hits(callid, self.self_class()) {
             match classes.iter_mut().find(|(c, _)| *c == class) {
                 Some((_, count)) => *count += hits as u64,
                 // A class past the PMC's four ways: this is the only
@@ -4639,8 +4641,18 @@ impl AbstractState {
     /// otherwise framed exactly like `send`, with the lookup, the frame
     /// build and the argument binding done at run time.
     ///
-    pub(super) fn generic_send(&mut self, ir: &mut AsmIr, store: &Store, callid: CallSiteId) {
-        let admitted = self.generic_send_admit(ir, store, callid, None);
+    /// *cache* is the site's cache for the class of `self` this is
+    /// compiled for, by address (`Store::generic_send_cache`; never freed,
+    /// like the other per-site words the backends bake in by address).
+    ///
+    pub(super) fn generic_send(
+        &mut self,
+        ir: &mut AsmIr,
+        store: &Store,
+        callid: CallSiteId,
+        cache: u64,
+    ) {
+        let admitted = self.generic_send_admit(ir, store, callid, cache, None);
         self.generic_send_call(ir, store, callid, admitted);
     }
 
@@ -4655,6 +4667,7 @@ impl AbstractState {
         ir: &mut AsmIr,
         store: &Store,
         callid: CallSiteId,
+        cache: u64,
         split: Option<(Box<[FuncId]>, JitLabel)>,
     ) -> GenericSendAdmitted {
         let callsite = &store[callid];
@@ -4664,10 +4677,6 @@ impl AbstractState {
         self.write_back_recv_and_callargs(ir, callsite);
         let using_fpr = self.get_using_fpr(ir);
         let deopt = ir.new_deopt(self);
-        // One cache per call site, shared by every compilation of it and
-        // never freed (like the other per-site words the backends bake in
-        // by address).
-        let cache = store.generic_send_cache(callid);
         ir.push(AsmInst::GuardSendResolvable {
             callid,
             recv,
