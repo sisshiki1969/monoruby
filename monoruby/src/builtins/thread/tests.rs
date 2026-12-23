@@ -2762,6 +2762,9 @@ fn deadlock_on_mutex_lock_raises_fatal() {
 /// included (the busy loop ends only with preemption).
 #[test]
 fn thread_new_at_the_thread_limit() {
+    // Outside Linux the process's first interpreter starts a thread of
+    // its own (`scheduler::kicker`), which is not the one to refuse.
+    run_test_no_result_check("nil");
     for nth in [0, 1] {
         crate::native_thread::refused::nth(nth);
         let v = run_test_no_result_check(
