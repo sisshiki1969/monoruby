@@ -1120,15 +1120,30 @@ fn buffer_for(
             let mut flags = BUF_EXTERNAL;
             if s.is_frozen() {
                 flags |= BUF_READONLY;
+            } else {
+                // CRuby's `rb_str_modify` of a String the buffer will
+                // write to: one locked by another buffer is refused.
+                let mut s = s;
+                s.ensure_string_mutable(vm, globals)?;
             }
             let inner = IoBufferInner::string_backed(rs, size, flags);
             let buf_val = Value::new_io_buffer(inner);
+            // The buffer points into the String for the time of the
+            // block: CRuby's `rb_str_locktmp`, undone in an ensure.
+            let mut locked = s;
+            let lock = flags & BUF_READONLY == 0;
+            if lock {
+                locked.set_str_tmplocked(true);
+            }
             let result = vm.with_temp_scope(|vm| {
                 vm.temp_push(buf_val);
                 vm.invoke_block_once(globals, bh, &[buf_val])
             });
             let mut bv = buf_val;
             *bv.as_iobuffer_inner_mut() = IoBufferInner::null();
+            if lock {
+                locked.set_str_tmplocked(false);
+            }
             result
         }
     }

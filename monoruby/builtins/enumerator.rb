@@ -311,8 +311,10 @@ class Enumerator
     # `obj.each(&yielder)` — CRuby's `yielder_to_proc` wraps the yielder
     # so it can stand in for a block.
     def to_proc
+      # A lambda, as CRuby's (`method(:yield).to_proc`); the literal is
+      # the cheaper way to one, to make and to call.
       me = self
-      proc { |*args| me.yield(*args) }
+      lambda { |*args| me.yield(*args) }
     end
   end
 end

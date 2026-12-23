@@ -173,6 +173,13 @@ modify(VALUE self, VALUE a)
 }
 
 static VALUE
+str_modify(VALUE self, VALUE s)
+{
+    rb_str_modify(s);
+    return s;
+}
+
+static VALUE
 ary_each(VALUE self, VALUE a)
 {
     return rb_ary_each(a);
@@ -470,6 +477,7 @@ Init_capi_datatypes(void)
     rb_define_module_function(m, "ary_misc", ary_misc, 2);
     rb_define_module_function(m, "rotate", rotate, 2);
     rb_define_module_function(m, "modify", modify, 1);
+    rb_define_module_function(m, "str_modify", str_modify, 1);
     rb_define_module_function(m, "ary_each", ary_each, 1);
     rb_define_module_function(m, "new_capa", new_capa, 1);
     rb_define_module_function(m, "bulk_insert", bulk_insert, 2);

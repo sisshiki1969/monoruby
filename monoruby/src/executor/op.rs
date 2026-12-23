@@ -1545,7 +1545,7 @@ impl Executor {
                     if let Err(err) =
                         self.invoke_method_inner(globals, call, callable, &[arg], None, None)
                     {
-                        self.report_finalizer_error(globals, err);
+                        self.report_finalizer_error(globals, callable, err);
                     }
                 }
                 self.temp_clear(temp);
@@ -1594,7 +1594,7 @@ impl Executor {
                 if let Err(err) =
                     self.invoke_method_inner(globals, call, callable, &[arg], None, None)
                 {
-                    self.report_finalizer_error(globals, err);
+                    self.report_finalizer_error(globals, callable, err);
                 }
             }
         }
@@ -1604,22 +1604,77 @@ impl Executor {
         ran
     }
 
-    /// Report (or swallow) an error escaping an `ObjectSpace` finalizer.
-    fn report_finalizer_error(&mut self, globals: &mut Globals, err: MonorubyErr) {
-        // `exit` from within a finalizer simply stops that finalizer;
-        // the remaining ones still run.
-        if matches!(err.kind(), MonorubyErrKind::SystemExit(_)) {
-            return;
-        }
-        // CRuby only warns about a finalizer exception when `$VERBOSE`
-        // is not `nil`.
+    /// Report what a finalizer raised, as CRuby's `run_finalizer` does:
+    /// `rb_warn("Exception in finalizer %+"PRIsVALUE, finalizer)`, then
+    /// the exception as an uncaught one is reported (`rb_ec_error_print`:
+    /// its `detailed_message`, backtrace and causes). Any exception is
+    /// reported, a `SystemExit` and an uncaught `throw` too, and the
+    /// finalizers after it still run. Nothing is said under
+    /// `$VERBOSE = nil`.
+    fn report_finalizer_error(&mut self, globals: &mut Globals, callable: Value, err: MonorubyErr) {
         let verbose = globals
             .get_gvar(IdentId::get_id("$VERBOSE"))
             .is_some_and(|v| !v.is_nil());
-        if verbose {
-            let msg = format!("warning: Exception in finalizer: {}", err.message());
-            let _ = self.ruby_warn(globals, &msg);
+        if !verbose {
+            return;
         }
+        let temp = self.temp_len();
+        err.for_each_value(|v| self.temp_push(v));
+        // `rb_inspect`: the `inspect`, and the `to_s` of an answer that is
+        // no String. One that raises names the finalizer the plain way
+        // (CRuby loses the whole report to that exception).
+        let inspect = self
+            .invoke_method_inner(globals, IdentId::INSPECT, callable, &[], None, None)
+            .and_then(|v| match v.is_rstring() {
+                Some(_) => Ok(v),
+                None => self.invoke_method_inner(globals, IdentId::TO_S, v, &[], None, None),
+            })
+            .ok()
+            .and_then(|v| v.is_rstring())
+            .and_then(|s| s.to_str().map(|s| s.to_string()).ok())
+            .unwrap_or_else(|| callable.inspect(&globals.store));
+        let msg = format!("warning: Exception in finalizer {inspect}");
+        let located = self
+            .finalizer_warning_location(globals)
+            .map_or(msg.clone(), |loc| format!("{loc}: {msg}"));
+        let _ = self.ruby_warn(globals, &located);
+        // A `return` / `break` out of the finalizer's frame is no
+        // exception object.
+        if !matches!(
+            err.kind(),
+            MonorubyErrKind::MethodReturn(..) | MonorubyErrKind::BlockBreak(..)
+        ) {
+            self.set_error(err);
+            // The backtrace goes on into the code the safepoint
+            // interrupted, as far as the frames below tell.
+            if self.cfp.is_some() {
+                self.complete_backtrace_for_rescue(&globals.store);
+            }
+            let obj = self.take_ex_obj(globals);
+            self.temp_push(obj);
+            MonorubyErr::render_report_messages(self, globals, obj);
+            let err =
+                MonorubyErr::new_from_exception(obj.is_exception().unwrap()).with_original(obj);
+            if !globals.report_through_replaced_stderr(self, &err) {
+                err.show_error_message_and_all_loc(&globals.store);
+            }
+        }
+        self.temp_clear(temp);
+    }
+
+    /// Where `rb_warn` says a finalizer's warning comes from: the Ruby
+    /// code the safepoint interrupted, or the program's name alone when
+    /// the finalizers run at exit, with no Ruby frame left.
+    fn finalizer_warning_location(&self, globals: &Globals) -> Option<String> {
+        if self.cfp.is_some()
+            && let Some(loc) = self.nearest_caller_location(&globals.store)
+        {
+            return Some(loc);
+        }
+        globals
+            .get_gvar(IdentId::get_id("$0"))
+            .and_then(|v| v.is_rstring())
+            .and_then(|s| s.to_str().map(|s| s.to_string()).ok())
     }
 
     /// Emit a Ruby warning: CRuby's `rb_warn`. Once `builtins/*.rb` has

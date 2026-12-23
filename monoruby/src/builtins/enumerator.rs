@@ -78,6 +78,10 @@ pub(super) fn init(globals: &mut Globals) {
         ENUMERATOR_CLASS,
         None::<ObjTy>,
     );
+    globals.define_builtin(
+        YIELDER_CLASS,
+        builtin("initialize", yielder_initialize, 0).private(),
+    );
     globals.define_builtin(YIELDER_CLASS, builtin_sig("<<", YIELDER_PUSH_SIG));
     globals.define_builtin(YIELDER_CLASS, builtin_sig("yield", YIELDER_YIELD_SIG));
 
@@ -1046,21 +1050,57 @@ fn yielder_yield(
     yielder_call(vm, globals, lfp.self_val(), &args)
 }
 
+/// The hidden slot of a Yielder made by `Yielder.new { }`: its block, as
+/// a Proc (the `proc` field of CRuby's `struct yielder`).
+fn yielder_proc_slot() -> IdentId {
+    IdentId::get_id("/__proc")
+}
+
+///
+/// ### Enumerator::Yielder#initialize
+///
+/// - new {|*args| ... } -> Enumerator::Yielder
+///
+/// CRuby's `yielder_initialize`: `rb_need_block`, and the block is what
+/// `<<` / `yield` / `to_proc` call from then on.
+#[monoruby_builtin]
+fn yielder_initialize(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    pc: BytecodePtr,
+) -> Result<Value> {
+    let bh = lfp.expect_block()?;
+    let proc = vm.generate_proc(globals, bh, pc)?;
+    let mut self_val = lfp.self_val();
+    // A field of the C struct in CRuby: written on a frozen Yielder too.
+    let id = globals
+        .store
+        .get_ivar_id(self_val.class(), yielder_proc_slot());
+    self_val.rvalue_mut().set_ivar_by_ivarid(id, proc.into());
+    Ok(self_val)
+}
+
 /// Hand `args` to the block of the `Generator#each` call this yielder
-/// belongs to. The index parked in the yielder's ivar selects the
-/// right block when generators are nested.
+/// belongs to, or to the block the yielder was made with
+/// (`Yielder.new { }`).
 fn yielder_call(
     vm: &mut Executor,
     globals: &mut Globals,
     yielder: Value,
     args: &[Value],
 ) -> Result<Value> {
-    let data = vm
-        .adapter_block(yielder)
-        .ok_or_else(|| MonorubyErr::runtimeerr("yielder used outside its Generator#each"))?
+    if let Some(data) = vm.adapter_block(yielder) {
         // `each` without a block: CRuby's yielder is `rb_yield`.
-        .ok_or_else(MonorubyErr::need_block)?;
-    vm.invoke_block(globals, &data, args)
+        let data = data.ok_or_else(MonorubyErr::need_block)?;
+        return vm.invoke_block(globals, &data, args);
+    }
+    match globals.store.get_ivar(yielder, yielder_proc_slot()) {
+        Some(proc) if let Some(proc) = proc.is_proc() => vm.invoke_proc(globals, &proc, args),
+        // `Yielder.allocate`, and a yielder used after the `each` that
+        // made it has returned.
+        _ => Err(MonorubyErr::argumenterr("uninitialized yielder")),
+    }
 }
 
 ///
