@@ -40,19 +40,6 @@ fn os_from_bytes(b: &[u8]) -> OsString {
     <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b).to_os_string()
 }
 
-fn dump_ast(code: &[u8]) {
-    let result = ruby_prism::parse(code);
-    for diag in result.errors() {
-        eprintln!(
-            "prism error at {}..{}: {}",
-            diag.location().start(),
-            diag.location().end(),
-            String::from_utf8_lossy(diag.message()),
-        );
-    }
-    eprintln!("{:#?}", result.node());
-}
-
 /// Phase-0 measurement: print the heap-frame leak tally at process
 /// exit when `MONORUBY_FRAME_STATS` is set. Drop runs on normal
 /// `main` return (every exit path here returns rather than aborting).
@@ -952,7 +939,7 @@ fn main() {
     }
 
     if opts.ast {
-        dump_ast(&code);
+        parser::dump_ast(&code);
         return;
     }
 

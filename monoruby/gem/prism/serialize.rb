@@ -24,7 +24,7 @@ module Prism
 
     # The minor version of prism that we are expecting to find in the serialized
     # strings.
-    MINOR_VERSION = 1
+    MINOR_VERSION = 3
 
     # The patch version of prism that we are expecting to find in the serialized
     # strings.
@@ -47,6 +47,7 @@ module Prism
       checksum =       loader.load_uint64
       offsets =        loader.load_line_offsets(freeze)
 
+      source.replace_encoding(encoding)
       source.replace_start_line(start_line)
       source.replace_checksum(checksum)
       source.replace_offsets(offsets)
@@ -105,6 +106,7 @@ module Prism
       checksum =       loader.load_uint64
       offsets =        loader.load_line_offsets(freeze)
 
+      source.replace_encoding(encoding)
       source.replace_start_line(start_line)
       source.replace_checksum(checksum)
       source.replace_offsets(offsets)
@@ -121,10 +123,10 @@ module Prism
       result = LexResult.new(tokens, magic_comments, data_loc, errors, warnings, continuable, source)
 
       tokens.each do |token|
-        token[0].value.force_encoding(encoding)
+        token.value.force_encoding(encoding)
 
         if freeze
-          token[0].deep_freeze
+          token.deep_freeze
           token.freeze
         end
       end
@@ -150,11 +152,12 @@ module Prism
       loader = Loader.new(source, serialized)
 
                     loader.load_header
-                    loader.load_encoding
+      encoding =    loader.load_encoding
       start_line =  loader.load_varsint
       checksum =    loader.load_uint64
       offsets =     loader.load_line_offsets(freeze)
 
+      source.replace_encoding(encoding)
       source.replace_start_line(start_line)
       source.replace_checksum(checksum)
       source.replace_offsets(offsets)
@@ -184,6 +187,7 @@ module Prism
       checksum =       loader.load_uint64
       offsets =        loader.load_line_offsets(freeze)
 
+      source.replace_encoding(encoding)
       source.replace_start_line(start_line)
       source.replace_checksum(checksum)
       source.replace_offsets(offsets)
@@ -208,10 +212,10 @@ module Prism
       result = ParseLexResult.new(value, magic_comments, data_loc, errors, warnings, continuable, source)
 
       tokens.each do |token|
-        token[0].value.force_encoding(encoding)
+        token.value.force_encoding(encoding)
 
         if freeze
-          token[0].deep_freeze
+          token.deep_freeze
           token.freeze
         end
       end
@@ -471,6 +475,7 @@ module Prism
         :def_params_term,
         :def_params_term_paren,
         :def_receiver,
+        :def_receiver_setter,
         :def_receiver_term,
         :def_term,
         :defined_expression,
@@ -527,7 +532,6 @@ module Prism
         :expression_not_writable_numbered,
         :expression_not_writable_self,
         :expression_not_writable_true,
-        :float_parse,
         :for_collection,
         :for_in,
         :for_index,
@@ -552,6 +556,7 @@ module Prism
         :invalid_encoding_magic_comment,
         :invalid_escape_character,
         :invalid_float_exponent,
+        :invalid_constant_read,
         :invalid_local_variable_read,
         :invalid_local_variable_write,
         :invalid_multibyte_char,
@@ -655,6 +660,7 @@ module Prism
         :regexp_invalid_unicode_range,
         :regexp_non_escaped_mbc,
         :regexp_parse_error,
+        :regexp_interpolation_encoding,
         :regexp_term,
         :regexp_unknown_options,
         :regexp_utf8_char_non_utf8_regexp,
@@ -665,11 +671,13 @@ module Prism
         :return_invalid,
         :script_not_found,
         :singleton_for_literals,
+        :stack_exhausted,
         :statement_alias,
         :statement_postexe_end,
         :statement_preexe_begin,
         :statement_undef,
         :string_concatenation,
+        :string_concatenation_encoding,
         :string_interpolated_term,
         :string_literal_eof,
         :string_literal_term,
@@ -744,6 +752,10 @@ module Prism
           :argument
         when 2
           :load
+        when 3
+          :stack
+        when 4
+          :encoding_compatibility
         else
           raise "Unknown level: #{level}"
         end
@@ -888,21 +900,20 @@ module Prism
         location
       end
 
-      # Load a location object from the serialized data. Note that we are lying
-      # about the signature a bit here, because we sometimes load it as a packed
-      # integer instead of an object.
+      # Load a location from the serialized data. Unless it is frozen, it stays
+      # a packed integer (start offset << 32 | length) until a node accessor
+      # turns it into a Location.
       #
-      #: (bool freeze) -> Location
+      #: (bool freeze) -> (Location | Integer)
       def load_location(freeze)
         return load_location_object(freeze) if freeze
-        (load_varuint << 32) | load_varuint #: Location
+        (load_varuint << 32) | load_varuint
       end
 
-      # Load an optional location object from the serialized data if it is
-      # present. Note that we are lying about the signature a bit here, because
-      # we sometimes load it as a packed integer instead of an object.
+      # Load an optional location from the serialized data if it is present,
+      # packed like load_location's.
       #
-      #: (bool freeze) -> Location?
+      #: (bool freeze) -> (Location | Integer)?
       def load_optional_location(freeze)
         load_location(freeze) if io.getbyte != 0
       end
@@ -1697,7 +1708,7 @@ module Prism
               node_id = load_varuint
               location = load_location(freeze)
               flags = load_varuint
-              field_value = stack.pop #: (LocalVariableReadNode | CallNode | ConstantReadNode | LocalVariableTargetNode)
+              field_value = stack.pop #: (LocalVariableReadNode | ItLocalVariableReadNode | CallNode | ConstantReadNode | LocalVariableTargetNode)
               value = ImplicitNode.new(source, node_id, location, flags, field_value)
               value.freeze if freeze
               stack << value
@@ -3435,7 +3446,7 @@ module Prism
               node_id = load_varuint
               location = load_location(freeze)
               flags = load_varuint
-              field_value = stack.pop #: (LocalVariableReadNode | CallNode | ConstantReadNode | LocalVariableTargetNode)
+              field_value = stack.pop #: (LocalVariableReadNode | ItLocalVariableReadNode | CallNode | ConstantReadNode | LocalVariableTargetNode)
               value = ImplicitNode.new(source, node_id, location, flags, field_value)
               value.freeze if freeze
               value
@@ -4413,6 +4424,7 @@ module Prism
       :BRACE_RIGHT,
       :COMMA,
       :EMBEXPR_END,
+      :HEREDOC_END,
       :KEYWORD_DO,
       :KEYWORD_ELSE,
       :KEYWORD_ELSIF,
@@ -4475,7 +4487,6 @@ module Prism
       :GREATER_EQUAL,
       :GREATER_GREATER,
       :GREATER_GREATER_EQUAL,
-      :HEREDOC_END,
       :HEREDOC_START,
       :IDENTIFIER,
       :IGNORED_NEWLINE,

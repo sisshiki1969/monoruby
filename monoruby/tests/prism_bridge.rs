@@ -1,13 +1,13 @@
 extern crate monoruby;
 use monoruby::tests::*;
 
-// The Ruby-level `Prism` module (`gem/prism`: the prism 2.1.0 gem's Ruby
+// The Ruby-level `Prism` module (`gem/prism`: the prism 2.3.0 gem's Ruby
 // half over `src/builtins/prism.rs`, which serializes with the libprism
 // monoruby links) and the Ripper it provides (`Prism::Translation::Ripper`).
 // Every expectation is the CRuby oracle's. The oracle runs CRuby with
 // `--disable=gems`, i.e. its *default* prism (1.8.2 on Ruby 4.0.9), so the
 // comparisons stay to what has not changed between that and the vendored
-// 2.1.0 (`Prism.lex_compat` gained `on_sp` tokens in between, and the
+// 2.3.0 (`Prism.lex_compat` gained `on_sp` tokens in between, and the
 // serialization format changed, so `Prism.dump`'s size is not compared; the
 // Ripper test covers lexing against CRuby's own Ripper instead).
 
@@ -48,6 +48,27 @@ fn prism_parses_lexes_and_queries() {
         r
         "##,
     );
+}
+
+#[test]
+fn prism_versioned_queries_and_options() {
+    // The oracle's older prism lacks versioned string queries.
+    let v = run_test_no_result_check(
+        r##"
+        require "prism"
+        r = []
+        r << Prism::StringQuery.new("foo").local?(version: "current")
+        r << Prism::StringQuery.keyword?("end", version: "4.0")
+        r << Prism::StringQuery.constant?("foo", version: "latest")
+        r << (begin; Prism::StringQuery.local?("x", version: "9.9"); rescue ArgumentError => e; e.message; end)
+        r << Prism.parse('"x"', frozen_string_literal: false).value.statements.body.first.mutable?
+        r << Prism.parse('"x"', frozen_string_literal: true).value.statements.body.first.frozen?
+        expected = [true, true, false, "invalid version: 9.9", true, true]
+        raise "got #{r.inspect}" unless r == expected
+        r.size
+        "##,
+    );
+    assert_eq!(v.try_fixnum(), Some(6));
 }
 
 #[test]
@@ -194,4 +215,33 @@ fn ast_option_dumps_prisms_tree_and_its_errors() {
         "{err}"
     );
     assert!(err.contains("ProgramNode"), "{err}");
+}
+
+/// #2867. Run in a child so a native stack overflow fails just this test.
+#[test]
+fn deeply_destructured_parameters_hit_prisms_depth_limit() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_monoruby"))
+        .env_remove("RUBYOPT")
+        .args(["--disable=gems", "-e", r#"
+            require "prism"
+            def check(src)
+              eval(src)
+              raise "accepted deeply nested parameters"
+            rescue SyntaxError => e
+              raise unless e.message.include?("nesting too deep")
+            end
+            params = "(" * 30_000 + "a" + ")" * 30_000
+            check("def f(" + params + "); end")
+            Fiber.new {
+              src = "proc { |" + params + "| }"
+              check(src)
+              raise if Prism.parse_success?(src)
+              raise unless eval("proc { |(a, (b, c))| c }.call([1, [2, 3]])") == 3
+            }.resume
+            puts :ok
+        "#])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"ok\n");
 }

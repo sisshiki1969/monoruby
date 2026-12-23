@@ -404,14 +404,19 @@ it compiled by then, and the crate's unit tests use 5 and 15.
 `hashbrown/` is a workspace member (a local fork). `smallvec` is also a fork
 but is consumed as a git dependency rather than in-tree.
 
-`ruby-prism` is the published crate from crates.io (upstream
-[`ruby/prism`](https://github.com/ruby/prism)); its `ruby-prism-sys` ships
-prism's C source and pre-generated bindings, so no fork or bindgen is
-needed. To bump it, change the version in `monoruby/Cargo.toml` and
+monoruby uses unmodified releases of [Prism](https://github.com/ruby/prism)
+from crates.io. Fixes to how monoruby calls Prism or handles its results
+belong here. Issues that require changes to Prism itself belong upstream.
+We pick up those fixes through releases and maintain no fork.
+
+`ruby-prism-sys` ships Prism's C source and pre-generated bindings.
+To upgrade `ruby-prism`, change the version in `monoruby/Cargo.toml` and
 re-vendor the prism gem's Ruby half of the same version into
 `monoruby/gem/prism/` (keeping monoruby's own `prism/prism.rb` and
 `prism/serialize_reader.rb`, and porting changes to the gem's options
-packing into `prism/prism.rb`).
+packing into `prism/prism.rb`). Check the C declarations in
+`monoruby/src/builtins/prism.rs` against the new libprism headers. Update
+the prism version in `bin/third-party-notices` and run the script.
 
 `bin/vendor-ruby-stdlib` re-snapshots CRuby's pure-Ruby stdlib and default
 gems into `monoruby/vendor/ruby-stdlib/`. It is a maintenance step, never run

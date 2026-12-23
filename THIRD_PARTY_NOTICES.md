@@ -2073,7 +2073,7 @@ ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ````
 
-### prism 2.1.0
+### prism 2.3.0
 
 License: MIT
 
@@ -2082,7 +2082,7 @@ The Ruby parser (libprism, through the ruby-prism crates) and the prism gem's Ru
 monoruby/gem/prism/LICENSE.md:
 
 ````text
-Copyright 2022-present, Shopify Inc.
+Copyright 2022-present, Ruby developers
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
 
@@ -2724,8 +2724,8 @@ Linked into the monoruby binary or into the extensions it installs.
 | radium | 0.7.0 | MIT |
 | radix_trie | 0.3.0 | MIT |
 | region | 3.0.2 | MIT |
-| ruby-prism | 2.1.0 | MIT |
-| ruby-prism-sys | 2.1.0 | MIT |
+| ruby-prism | 2.3.0 | MIT |
+| ruby-prism-sys | 2.3.0 | MIT |
 | rustc-hash | 2.1.3 | Apache-2.0 OR MIT |
 | rustix | 1.1.4 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | rustyline | 18.0.1 | MIT |
@@ -2761,8 +2761,6 @@ Linked into the monoruby binary or into the extensions it installs.
 - libffi 5.2.0 carries no license file; its text below is LICENSE-APACHE of this repository.
 - libffi-sys 4.2.1 carries no license file; its text below is LICENSE-APACHE of this repository.
 - monoasm 0.1.0 carries no license file.
-- ruby-prism 2.1.0 carries no license file; its text below is monoruby/gem/prism/LICENSE.md of this repository.
-- ruby-prism-sys 2.1.0 carries no license file; its text below is monoruby/gem/prism/LICENSE.md of this repository.
 
 ### anstream 1.0.0 (LICENSE-APACHE)
 
@@ -6974,12 +6972,12 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ````
 
-### ruby-prism 2.1.0 (LICENSE.md)
+### ruby-prism 2.3.0 (LICENSE.md)
 
-Used by: ruby-prism 2.1.0 (LICENSE.md), ruby-prism-sys 2.1.0 (LICENSE.md)
+Used by: ruby-prism 2.3.0 (LICENSE.md), ruby-prism-sys 2.3.0 (LICENSE.md)
 
 ````text
-Copyright 2022-present, Shopify Inc.
+Copyright 2022-present, Ruby developers
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
 
