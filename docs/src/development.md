@@ -407,7 +407,11 @@ but is consumed as a git dependency rather than in-tree.
 monoruby uses unmodified releases of [Prism](https://github.com/ruby/prism)
 from crates.io. Fixes to how monoruby calls Prism or handles its results
 belong here. Issues that require changes to Prism itself belong upstream.
-We pick up those fixes through releases and maintain no fork.
+We pick up those fixes through releases and maintain no fork. Minor
+differences from the reference CRuby due to its different Prism version,
+such as warning text and diagnostic spans, are acceptable. Test those
+cases against the linked release and keep comparing shared behavior with
+CRuby.
 
 `ruby-prism-sys` ships Prism's C source and pre-generated bindings.
 To upgrade `ruby-prism`, change the version in `monoruby/Cargo.toml` and

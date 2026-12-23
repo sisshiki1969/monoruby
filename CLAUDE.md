@@ -1337,6 +1337,11 @@ The eval / `binding` support (`Options::line`, `Options::scopes` with
 `Scope::locals` / `Scope::forwarding`, `parse_with_options`) is upstream's
 own API.
 
+- Use released Prism versions without patches or forks. Fix integration
+  bugs in monoruby. Issues requiring a change to Prism belong upstream.
+  Accept minor differences caused by CRuby using another Prism version.
+  Test those cases against the linked release and keep the CRuby oracle
+  for shared behavior (see `docs/src/development.md`).
 - A `ParseResult` borrows the `ParseOptions` it was parsed with, so
   `ast::deferred::PrismTree` owns both, boxed, next to the source.
 - prism's default syntax version is its *latest* (Ruby 4.1 in 2.x), so

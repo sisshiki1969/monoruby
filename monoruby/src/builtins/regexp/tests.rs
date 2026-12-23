@@ -1752,7 +1752,7 @@ fn regexp_interpolation_kcode_keeps_piece_encodings() {
             [
               -> { /#{e}/u }, -> { /#{a}/e }, -> { /#{ea}x/u }, -> { /#{a}x/s },
               -> { /x#{ea}/u }, -> { /#{ea}/u }, -> { /#{b}/u }, -> { /#{1}/u },
-              -> { /a#{1}/s }, -> { /#{"\\u3042"}x/e }, -> { /#{ea}#{"\\u{3042}"}/e },
+              -> { /a#{1}/s }, -> { /#{ea}#{"\\u{3042}"}/e },
               -> { /x#{e}/e }, -> { /x#{e}/u }, -> { /#{e}#{a}/u }, -> { /#{1}/n },
               -> { /#{"a"}/e }, -> { /x#{"a"}/e }, -> { /#{"a"}#{ea}/e },
               -> { /#{"a"}x/e }, -> { /#{ea}#{ea}/u }, -> { /#{"a".b}x/e },
@@ -1772,6 +1772,29 @@ fn regexp_interpolation_kcode_keeps_piece_encodings() {
              (/#{ea}x/u =~ "ax".encode("EUC-JP")),
              ((/#{ea}x/u =~ "あax") rescue $!.class)]
             "##,
+    );
+}
+
+#[test]
+fn regexp_literal_interpolation_encoding_in_prism_2_3() {
+    // Prism 2.3 checks the encoding of a statically interpolated pattern
+    // at parse time. CRuby 4.0.9 accepts this one as UTF-8.
+    let message = run_test_no_result_check(
+        r##"
+            begin
+              eval('/#{"\\\\u3042"}x/e', nil, "kcode.rb")
+              raise "accepted an incompatible regexp encoding"
+            rescue SyntaxError => e
+              e.message
+            end
+        "##,
+    );
+    assert_eq!(
+        message.as_str(),
+        r#"kcode.rb:1: syntax error found
+> 1 | /#{"\\u3042"}x/e
+    | ^~~~~~~~~~~~~~~~ incompatible character encoding: /\u3042x/
+"#
     );
 }
 

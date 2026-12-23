@@ -4,7 +4,7 @@ use monoruby::tests::*;
 // The Ruby-level `Prism` module (`gem/prism`: the prism 2.3.0 gem's Ruby
 // half over `src/builtins/prism.rs`, which serializes with the libprism
 // monoruby links) and the Ripper it provides (`Prism::Translation::Ripper`).
-// Every expectation is the CRuby oracle's. The oracle runs CRuby with
+// Compare shared behavior with the CRuby oracle. It runs CRuby with
 // `--disable=gems`, i.e. its *default* prism (1.8.2 on Ruby 4.0.9), so the
 // comparisons stay to what has not changed between that and the vendored
 // 2.3.0 (`Prism.lex_compat` gained `on_sp` tokens in between, and the

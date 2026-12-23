@@ -173,13 +173,11 @@ fn a_line_the_limit_cut_does_not_count() {
 fn out_of_range_unicode_escape_in_a_regexp_literal() {
     run_test_once(
         r##"
-        srcs = ['/\u{110000}/', '/a\u{D800}/', '/\u{110000}#{1}/', '/\uD800/',
-                '/\u{41 110000 DFFF}/', '/\\\\u{110000}/', '/[\u{110000}]/',
-                '%r{\u{110000}}', '/\u{1100000}/', "/(?x) # \\u{110000}\n/",
+        srcs = ['/\u{110000}/', '/a\u{D800}/', '/\uD800/', '/\u{41 110000 DFFF}/',
+                '/[\u{110000}]/', '%r{\u{110000}}', "/(?x) # \\u{110000}\n/",
                 '/\u{110000}/n', 'if /\u{110000}/; end', '/\u{  110000 }/',
-                '/\u{D800}/u', '/\u{0D800}/', '/\c\u{110000}/', '/\M-\u{110000}/',
-                '/\u{0000041}/', '/\u{0000041}#{1}/', '/\u{110000/', '/\u{zz}/',
-                '/\u{41 /', '/\u12/', '/a\u/', '/\u{}/', "/(?x)#\\u{zz}\n/",
+                '/\u{D800}/u', '/\u{0D800}/', '/\u{110000/', '/\u{zz}/',
+                '/\u{41 /', '/\u{}/', "/(?x)#\\u{zz}\n/",
                 '/\u{41}\u{zz}/', '"\u{41"', '"\u{110000}"', '/\u{10FFFF}/']
         v = $VERBOSE
         $VERBOSE = nil
@@ -193,6 +191,46 @@ fn out_of_range_unicode_escape_in_a_regexp_literal() {
         r
         "##,
     );
+}
+
+#[test]
+fn regexp_escape_diagnostics_in_prism_2_3() {
+    // Prism 2.3 checks interpolated fragments and repeat counts, and
+    // quotes the pattern in its diagnostics. Check the full reports for
+    // the cases that differ from the CRuby 4.0.9 oracle above.
+    let count = run_test_no_result_check(
+        r##"
+        cases = [
+          ['/\u{110000}#{1}/', ' ^~~~~~~~~~ invalid Unicode range: /\u{110000}/',
+                               '    ^~~~~~ invalid Unicode escape sequence'],
+          ['/\\\\u{110000}/', '    ^~~~~~~ too big number for repeat range: /\\\\u{110000}/'],
+          ['/\u{1100000}/', '    ^~~~~~~ invalid Unicode escape sequence'],
+          ['/\c\u{110000}/', ' ^~~~ Invalid escape character syntax',
+                             '     ^~~~~~~ too big number for repeat range: /\x00{110000}/'],
+          ['/\M-\u{110000}/', ' ^~~~~ Invalid escape character syntax',
+                              '     ^~~~~~~~ too big number for repeat range: /\x00{110000}/'],
+          ['/\u{0000041}#{1}/', ' ^~~~~~~~~~~ invalid Unicode range: /\u{0000041}/'],
+          ['/\u12/', '^~~~~~ invalid Unicode escape: /\u12/'],
+          ['/a\u/', '^~~~~ too short escape sequence: /a\u/'],
+          ['/\u{0000041}/']
+        ]
+        cases.each do |src, *markers|
+          eval(src, nil, "t.rb")
+          raise "accepted #{src}"
+        rescue SyntaxError => e
+          if markers.empty?
+            expected = "t.rb:1: invalid Unicode range: #{src}"
+          else
+            kind = markers.size == 1 ? "syntax error" : "syntax errors"
+            expected = "t.rb:1: #{kind} found\n> 1 | #{src}\n"
+            expected += markers.map { |marker| "    | #{marker}\n" }.join
+          end
+          raise "got #{e.message.inspect}, expected #{expected.inspect}" unless e.message == expected
+        end
+        cases.size
+        "##,
+    );
+    assert_eq!(count.try_fixnum(), Some(9));
 }
 
 #[test]
