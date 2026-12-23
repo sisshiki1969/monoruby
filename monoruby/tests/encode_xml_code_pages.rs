@@ -81,6 +81,17 @@ fn xml_is_a_decorator_on_the_conversion() {
         res << t.() { r = big.encode("Shift_JIS", xml: :text, crlf_newline: true); [r.bytesize, r.b[0, 60], r.bytes.sum] }
         res << t.() { r = big.encode("Shift_JIS").encode("US-ASCII", xml: :attr); [r.bytesize, r.b[0, 60], r.bytes.sum] }
         res << log
+        # The same next to a cell without a character, which keeps the
+        # text in front of the hop both are read by.
+        fb = ->(c) { "[#{c.unpack1('H*')} #{c.encoding}]" }
+        ["<\xF7\x40a\x85\x40", "\x85\x40<\xF7\x40\xF7\x40a"].each do |b|
+          x = b.dup.force_encoding("SJIS-KDDI")
+          %w[US-ASCII UTF-8 EUC-JP UTF-16LE CP50221].each do |d|
+            res << t.() { x.encode(d, fallback: fb) }
+            res << t.() { x.encode(d, xml: :text, fallback: fb) }
+            res << t.() { x.encode(d, xml: :text) }
+          end
+        end
         # A control the destination's encoder refuses is a character like
         # any other: a reference, or the fallback's (#2892).
         %w[CP50221 ISO-2022-JP].each do |d|

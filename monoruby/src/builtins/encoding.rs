@@ -2256,12 +2256,8 @@ impl Insertions<'_> {
         let mut rest = text;
         while self.encoder_refuses_controls
             && let Some(at) = jis_refused_control(rest)
+            && let Some(refusal) = self.encoder_refusal(rest[at], &globals.store)
         {
-            let Some(refusal) = self.encoder_refusal(rest[at], &globals.store) else {
-                self.run.extend_from_slice(&rest[..=at]);
-                rest = &rest[at + 1..];
-                continue;
-            };
             self.run.extend_from_slice(&rest[..at]);
             self.refused(vm, globals, refusal, &rest[at..=at], self.work_dst)?;
             rest = &rest[at + 1..];
@@ -2303,16 +2299,11 @@ impl Insertions<'_> {
         let mut from = 0;
         while self.encoder_refuses_controls
             && let Some(at) = jis_refused_control(&answer[from..]).map(|at| from + at)
+            && let Some(refusal) = self.encoder_refusal(answer[at], &globals.store)
         {
-            match self.encoder_refusal(answer[at], &globals.store) {
-                None => from = at + 1,
-                Some(refusal) => {
-                    let again =
-                        self.settle(vm, globals, refusal, &answer[at..=at], self.work_dst)?;
-                    answer.splice(at..=at, again);
-                    from = at;
-                }
-            }
+            let again = self.settle(vm, globals, refusal, &answer[at..=at], self.work_dst)?;
+            answer.splice(at..=at, again);
+            from = at;
         }
         self.out.extend(answer);
         Ok(())
