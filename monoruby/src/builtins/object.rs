@@ -725,12 +725,19 @@ fn instance_exec(
     lfp: Lfp,
     _: BytecodePtr,
     #[variadic] args: &[Value],
+    #[kw_rest] kw: Option<Value>,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
-    let bh = lfp.expect_block()?;
+    // CRuby's message here has no "(yield)".
+    let bh = lfp
+        .block()
+        .ok_or_else(|| MonorubyErr::localjumperr("no block given"))?;
     let data = vm.get_block_data(globals, bh)?;
+    // The keywords go to the block as keywords, for its own parameters
+    // to take or to fold into a trailing Hash (#2873).
+    let kw = proc::passed_keywords(kw);
     vm.push_instance_eval_context(self_val);
-    let res = vm.invoke_block_with_self(globals, &data, self_val, args);
+    let res = vm.invoke_block_with_self(globals, &data, self_val, args, kw);
     vm.pop_class_context();
     res
 }
@@ -771,7 +778,7 @@ fn instance_eval_inner(
             return Err(MonorubyErr::wrong_number_of_arg(0, argc));
         }
         let data = vm.get_block_data(globals, bh)?;
-        vm.invoke_block_with_self(globals, &data, self_val, &[self_val])
+        vm.invoke_block_with_self(globals, &data, self_val, &[self_val], None)
     } else if argc >= 1 && argc <= 3 {
         let expr = crate::builtins::eval_source_bytes(vm, globals, args[0])?;
         let cfp = vm.cfp();
@@ -827,7 +834,7 @@ fn instance_eval_inner(
             super::tracepoint::script_compiled(vm, globals, script, Some(fid))?;
         }
         let proc = ProcData::new(outer_cfp.lfp(), fid);
-        vm.invoke_block_with_self(globals, &proc, self_val, &[])
+        vm.invoke_block_with_self(globals, &proc, self_val, &[], None)
     } else {
         Err(MonorubyErr::wrong_number_of_arg_range(argc, 1..=3))
     }

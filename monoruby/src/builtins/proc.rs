@@ -372,12 +372,7 @@ fn call(
     // so the *block's own* signature decides whether they bind to
     // keyword parameters or fold into a trailing positional Hash
     // (matches CRuby; previously these were dropped).
-    let kw = match kw {
-        Some(v) if v.ty() == Some(ObjTy::HASH) && !Hashmap::new(v).inner().is_empty() => {
-            Some(Hashmap::new(v))
-        }
-        _ => None,
-    };
+    let kw = passed_keywords(kw);
     // Fast path for Symbol#to_proc procs: dispatch directly so that the
     // block passed to Proc#call is forwarded to the invoked method. The
     // regular invoke_proc/block_invoker path currently drops block handlers.
@@ -423,6 +418,21 @@ fn call(
         return res;
     }
     vm.invoke_proc_with_block(globals, &proc, args, bh, kw)
+}
+
+///
+/// The keywords a native that hands its arguments on to a block received
+/// in its keyword-rest (`Proc#call`, `instance_exec`, `class_exec`), for
+/// the block invoker: none when there are none in it.
+///
+#[inline]
+pub(super) fn passed_keywords(kw: Option<Value>) -> Option<Hashmap> {
+    match kw {
+        Some(v) if v.ty() == Some(ObjTy::HASH) && !Hashmap::new(v).inner().is_empty() => {
+            Some(Hashmap::new(v))
+        }
+        _ => None,
+    }
 }
 
 ///

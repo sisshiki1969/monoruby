@@ -72,15 +72,16 @@ pub(super) fn init(globals: &mut Globals) {
     // `module_eval` / `module_exec` are methods of their own over the same
     // functions (CRuby defines all four with `rb_define_method`), so that
     // their frames are labelled with their own names (#2360).
-    for (name, func) in [
-        ("class_eval", class_eval as BuiltinFn),
-        ("module_eval", class_eval),
-        ("class_exec", class_exec),
-        ("module_exec", class_exec),
-    ] {
+    for name in ["class_eval", "module_eval"] {
         globals.define_builtin(
             MODULE_CLASS,
-            builtin(name, func, 0).rest().effect(Effect::EVAL),
+            builtin(name, class_eval, 0).rest().effect(Effect::EVAL),
+        );
+    }
+    for name in ["class_exec", "module_exec"] {
+        globals.define_builtin(
+            MODULE_CLASS,
+            builtin_sig(name, CLASS_EXEC_SIG).effect(Effect::EVAL),
         );
     }
     globals.define_builtin_func(MODULE_CLASS, "ancestors", ancestors, 0);
@@ -1423,7 +1424,7 @@ fn class_eval(
         // 4th argument, so `module Foo; end` / `X = ...` inside the
         // string still see `module` as the lexical owner.
         vm.push_runtime_class_context(module.id());
-        let res = vm.invoke_block_with_self(globals, &proc, module.get(), &[]);
+        let res = vm.invoke_block_with_self(globals, &proc, module.get(), &[], None);
         vm.pop_class_context();
         res
     } else {
@@ -1448,16 +1449,22 @@ fn class_exec(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[variadic] args: &[Value],
+    #[kw_rest] kw: Option<Value>,
 ) -> Result<Value> {
     let module = lfp.self_val().as_class();
-    let bh = lfp.expect_block()?;
+    let bh = lfp
+        .block()
+        .ok_or_else(|| MonorubyErr::localjumperr("no block given"))?;
     let data = vm.get_block_data(globals, bh)?;
-    let args = lfp.arg(0).as_array();
+    // As `instance_exec`: the block's parameters decide what becomes of
+    // the keywords (#2873).
+    let kw = proc::passed_keywords(kw);
     // class_exec(&block) is a runtime-only push: `def` inside lands
     // on the receiver, but `module Foo; end` / `X = ...` use the
     // block's captured lexical scope (matches CRuby).
     vm.push_runtime_class_context(module.id());
-    let res = vm.invoke_block_with_self(globals, &data, module.get(), &args);
+    let res = vm.invoke_block_with_self(globals, &data, module.get(), args, kw);
     vm.pop_class_context();
     res
 }
@@ -4437,7 +4444,7 @@ fn refine(
     // back.
     let saved = vm.begin_refine_block(globals, refined, refinement.id());
     vm.push_runtime_class_context(refinement.id());
-    let res = vm.invoke_block_with_self(globals, &data, module_val, &[]);
+    let res = vm.invoke_block_with_self(globals, &data, module_val, &[], None);
     vm.pop_class_context();
     vm.end_refine_block(globals, saved);
     res?;

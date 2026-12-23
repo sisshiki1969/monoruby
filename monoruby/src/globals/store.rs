@@ -1634,10 +1634,12 @@ impl Store {
         min: usize,
         max: usize,
         rest: bool,
+        kw: &[&str],
+        kw_rest: bool,
         effect: Effect,
     ) -> FuncId {
         self.functions
-            .new_native_func_with_effect(name, address, min, max, rest, effect)
+            .new_native_func_with_effect(name, address, min, max, rest, kw, kw_rest, effect)
     }
 
     pub(super) fn new_proc_method(&mut self, proc: Proc) -> FuncId {

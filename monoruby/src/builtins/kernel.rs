@@ -4365,7 +4365,7 @@ fn eval(
         // `self` inside the eval is the *receiver* of the eval call — for
         // the ordinary private spelling that is the caller's self, but
         // `Kernel.eval("self")` evaluates with self == Kernel (CRuby).
-        let res = vm.invoke_block_with_self(globals, &proc, lfp.self_val(), &[]);
+        let res = vm.invoke_block_with_self(globals, &proc, lfp.self_val(), &[], None);
         vm.pop_eval_cref(pushed);
         res
     }

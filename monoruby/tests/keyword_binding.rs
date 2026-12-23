@@ -5,8 +5,9 @@ use monoruby::tests::*;
 // from CRuby's: an implicit `super` of a method with keyword parameters
 // and a `**kwrest` (#2818), a lone Array passed together with keywords to
 // a block (#2798), a `ruby2_keywords` Hash splatted into `Proc#call`
-// of a `**nil` block (#2851), and which mistake a call through `send`,
-// `Proc#call` or `Method#call` reports when it makes several (#2875).
+// of a `**nil` block (#2851), which mistake a call through `send`,
+// `Proc#call` or `Method#call` reports when it makes several (#2875), and
+// the keywords of `instance_exec` / `class_exec` / `module_exec` (#2873).
 
 /// #2818: an implicit `super` passes a copy of the `**kwrest` with the
 /// keyword parameters stored into it, so the `**kwrest`'s keys come
@@ -269,6 +270,79 @@ fn an_unknown_keyword_is_reported_after_the_other_argument_errors() {
           end
         end
         KbOrder.new.run
+        "##,
+    );
+}
+
+/// #2873: `instance_exec`, `class_exec` and `module_exec` pass their
+/// keywords on to the block as keywords, for its own parameters to take,
+/// refuse or fold into a trailing Hash. A `ruby2_keywords` Hash out of a
+/// splat counts as keywords, an empty `**{}` as none.
+#[test]
+fn exec_methods_pass_their_keywords_to_the_block() {
+    run_test(
+        r##"
+        class KbExec
+          def mk(a, k: 0) = [a, k]
+          def mr(*a, **o) = [a, o]
+          ruby2_keywords def r2k(*a) = a
+          def run
+            fl = r2k(1, k: 9)
+            blocks = [
+              proc { |a, k: 0| [self.class, a, k] },
+              proc { |a, k:| [a, k] },
+              proc { |a, **kw| [a, kw] },
+              proc { |a, b| [a, b] },
+              proc { |a, b = 5| [a, b] },
+              proc { |*r| r },
+              proc { |a, **nil| a },
+              proc { |a, b = 5, k: 0| [a, b, k] },
+              proc { |k: 0| k },
+              lambda { |a, k: 0| [self.class, a, k] },
+              lambda { |a, k:| [a, k] },
+              lambda { |a, b| [a, b] },
+              lambda { |*r, **kw| [r, kw] },
+              method(:mk).to_proc,
+              method(:mr).to_proc,
+            ]
+            calls = [
+              ->(o, m, b) { o.send(m, 1, k: 2, &b) },
+              ->(o, m, b) { o.send(m, 1, &b) },
+              ->(o, m, b) { o.send(m, 1, z: 3, &b) },
+              ->(o, m, b) { o.send(m, k: 2, &b) },
+              ->(o, m, b) { o.send(m, 1, {k: 2}, &b) },
+              ->(o, m, b) { o.send(m, 1, **{}, &b) },
+              ->(o, m, b) { o.send(m, 1, "s" => 2, k: 3, &b) },
+              ->(o, m, b) { o.send(m, [1, 2], &b) },
+              ->(o, m, b) { o.send(m, [1, 2], k: 2, &b) },
+              ->(o, m, b) { o.send(m, [1, 2], **{}, &b) },
+              ->(o, m, b) { o.send(m, *fl, &b) },
+              ->(o, m, b) { o.instance_exec(1, k: 2, &b) },
+              ->(o, m, b) { o.instance_exec(*fl, &b) },
+              ->(o, m, b) { o.instance_exec([1, 2], k: 2, &b) },
+              ->(o, m, b) { String.class_exec(1, k: 2, &b) },
+              ->(o, m, b) { String.module_exec([1, 2], k: 2, &b) },
+            ]
+            out = []
+            blocks.each do |b|
+              calls.each do |c|
+                [[self, :instance_exec], [KbExec, :class_exec], [KbExec, :module_exec]].each do |o, m|
+                  out << (c.call(o, m, b) rescue [$!.class, $!.message])
+                end
+              end
+            end
+            out << instance_exec(1, k: 2) { |a, k: 0| [equal?(self), a, k] }
+            out << KbExec.class_exec(1, k: 2) { |a, k: 0| [self, a, k] }
+            out << KbExec.module_exec(k: 3) { |**kw| kw }
+            out << 1.instance_exec(2, k: 3) { |a, k:| self + a + k }
+            out << (instance_exec(1, k: 2) rescue [$!.class, $!.message])
+            out << (KbExec.class_exec(1, k: 2) rescue [$!.class, $!.message])
+            out << (KbExec.module_exec rescue [$!.class, $!.message])
+            out << fl << Hash.ruby2_keywords_hash?(fl.last)
+            out.inspect
+          end
+        end
+        KbExec.new.run
         "##,
     );
 }
