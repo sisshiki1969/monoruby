@@ -77,8 +77,10 @@ pub(in crate::codegen::jitgen) enum FprLoad {
     /// invariant) and read into Rdi from the register (`reg_move`); otherwise it
     /// is read from the stack home (`stack2reg`).
     FromStack(FPReg, Option<GP>),
-    /// As `FromStack`, but a fixnum is converted instead of leaving.
-    FromStackNumeric(FPReg, Option<GP>),
+    /// As `FromStack`, but a fixnum is converted instead of leaving —
+    /// with the flag, only one the conversion is exact for
+    /// (`AsmInst::NumericToFpr`).
+    FromStackNumeric(FPReg, Option<GP>, bool),
     /// `f64_to_fpr(f, x)` (guard-free)
     FromF64(f64, FPReg),
     /// `i64_to_stack_and_fpr(i, slot, x)` (guard-free)
@@ -96,7 +98,7 @@ impl FprLoad {
     pub(in crate::codegen::jitgen) fn deopts(self) -> bool {
         matches!(
             self,
-            FprLoad::FromStack(_, _) | FprLoad::FromStackNumeric(_, _) | FprLoad::GuardFloat
+            FprLoad::FromStack(_, _) | FprLoad::FromStackNumeric(_, _, _) | FprLoad::GuardFloat
         )
     }
 
@@ -126,7 +128,7 @@ impl FprLoad {
                 }
                 ir.float_to_fpr(GP::Rdi, x, deopt);
             }
-            FprLoad::FromStackNumeric(x, gp) => {
+            FprLoad::FromStackNumeric(x, gp, exact) => {
                 let deopt = ir.deopt_from_point(deopt.unwrap());
                 match gp {
                     Some(reg) => {
@@ -135,7 +137,7 @@ impl FprLoad {
                     }
                     None => ir.stack2reg(slot, GP::Rdi),
                 }
-                ir.push(AsmInst::NumericToFpr(GP::Rdi, x, deopt));
+                ir.push(AsmInst::NumericToFpr(GP::Rdi, x, deopt, exact));
             }
             FprLoad::FromF64(f, x) => ir.f64_to_fpr(f, x),
             FprLoad::FromFixnum(i, x) => ir.i64_to_stack_and_fpr(i, slot, x),
@@ -584,7 +586,12 @@ impl AbstractState {
     /// The slot keeps its boxed value and gains a float shadow:
     /// `Sf(x, FixnumOrFloat)`.
     ///
-    pub(crate) fn load_fpr_numeric(&mut self, ir: &mut AsmIr, slot: SlotId) -> FPReg {
+    /// *exact* (a comparison): a fixnum outside `[-2**53, 2**53)` leaves
+    /// like any other class. It covers the load emitted here; a slot that
+    /// already has its shadow is checked by the caller
+    /// (`guard_float_cmp_exact`).
+    ///
+    pub(crate) fn load_fpr_numeric(&mut self, ir: &mut AsmIr, slot: SlotId, exact: bool) -> FPReg {
         if self.is_fixnum(slot) {
             return self.load_fpr_fixnum(ir, slot);
         }
@@ -594,7 +601,7 @@ impl AbstractState {
                 self.use_as_value(slot);
                 let gp = self.gp_regfile.reg_of(slot);
                 let x = self.set_new_Sf(slot, SfGuarded::FixnumOrFloat);
-                ir.fpr_load(FprLoad::FromStackNumeric(x, gp), slot, deopt);
+                ir.fpr_load(FprLoad::FromStackNumeric(x, gp, exact), slot, deopt);
                 x
             }
             LinkMode::Sf(x, SfGuarded::FixnumOrFloat) => {

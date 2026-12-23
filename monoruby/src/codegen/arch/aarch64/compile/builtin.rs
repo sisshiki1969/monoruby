@@ -166,6 +166,26 @@ impl Codegen {
         );
     }
 
+    /// [`Self::guard_fixnum_f64_exact`] for a value in Rdi (x4) that is a
+    /// fixnum or a Float: a Float passes. aarch64 twin of x86
+    /// `guard_numeric_f64_exact`.
+    ///
+    /// ### destroy
+    /// - x9
+    pub(crate) fn guard_numeric_f64_exact(&mut self, deopt: &DestLabel) {
+        let rdi = GP::Rdi.a64().0; // x4
+        let deopt = deopt.clone();
+        let skip = self.jit.label();
+        monoasm_arm64!(&mut self.jit,
+            tbz x(rdi), #(0), skip;
+            mov x9, (1u64 << 54);
+            add x9, x9, x(rdi);
+            lsr x9, x9, #(55);
+            cbnz x9, deopt;
+            skip:
+        );
+    }
+
     /// Inlined `BasicObject#object_id`: `object_id_value(self)`. The receiver
     /// is in Rdi (x4); move it to the C ABI arg0 (x0) and call.
     /// Result Value lands in Rax (x0). The FP pool is saved by the surrounding

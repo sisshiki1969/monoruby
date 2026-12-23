@@ -1661,6 +1661,24 @@ impl Codegen {
         }
     }
 
+    /// [`Self::guard_fixnum_f64_exact`] for a value in rdi that is a fixnum
+    /// or a Float: a Float passes.
+    ///
+    /// ### destroy
+    /// - rax
+    pub(crate) fn guard_numeric_f64_exact(&mut self, deopt: &DestLabel) {
+        let skip = self.jit.label();
+        monoasm! { &mut self.jit,
+            testq rdi, 0b001;
+            jz   skip;
+            movq rax, (1u64 << 54);
+            addq rax, rdi;
+            shrq rax, 55;
+            jnz  deopt;
+        skip:
+        }
+    }
+
     /// `Fiber.yield` with no args: the yielded value (rsi) is nil.
     pub(crate) fn emit_fiber_yield_value_nil(&mut self) {
         monoasm! { &mut self.jit,

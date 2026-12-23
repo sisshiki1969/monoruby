@@ -403,14 +403,17 @@ pub const WATCH_WARM_CHECK_SHIFT: u32 = 13;
 /// interpreter's inline-cache slow paths).
 pub const OPCODE_SUB_POLY: u8 = 1;
 /// `opcode_sub` bit: a fixnum-compiled Integer arithmetic site took its
-/// arithmetic exit (set by the `IntegerOverflow` recompile exit).
+/// arithmetic exit (set by the `IntegerOverflow` recompile exit). On a
+/// comparison, which has no such exit: the one float compare of a site
+/// mixing fixnums and Floats met a pair it cannot answer.
 pub const OPCODE_SUB_OVERFLOW: u8 = 2;
 /// `opcode_sub` bit: a frameless body's pure helper call at this site
 /// declined (set by the `ImpureHelper` recompile exit).
 pub const OPCODE_SUB_IMPURE: u8 = 4;
-/// `opcode_sub` bit: a `+ - * /` site compiled for one pair of fixnum /
-/// Float operands, or for the pairs with a Float in them, met another
-/// pair (set by the `NumericMix` recompile exit).
+/// `opcode_sub` bit: a `+ - * /` or comparison site compiled for one
+/// pair of fixnum / Float operands, or a `+ - * /` site compiled for the
+/// pairs with a Float in them, met another pair (set by the `NumericMix`
+/// recompile exit).
 pub const OPCODE_SUB_NUMERIC: u8 = 8;
 
 impl std::ops::Sub<isize> for BytecodePtr {
@@ -497,13 +500,15 @@ impl BytecodePtr {
     }
 
     /// A fixnum-compiled Integer arithmetic site here left through its
-    /// arithmetic exit (see `RecompileReason::IntegerOverflow`).
+    /// arithmetic exit, or a mixed comparison through its float
+    /// compare's (see `RecompileReason::IntegerOverflow`).
     pub fn integer_overflowed(&self) -> bool {
         self.opcode_sub() & OPCODE_SUB_OVERFLOW != 0
     }
 
-    /// An arithmetic site here, compiled for some pairs of fixnum / Float
-    /// operands, met another one (see `RecompileReason::NumericMix`).
+    /// An arithmetic or comparison site here, compiled for some pairs of
+    /// fixnum / Float operands, met another one (see
+    /// `RecompileReason::NumericMix`).
     pub fn numeric_mixed(&self) -> bool {
         self.opcode_sub() & OPCODE_SUB_NUMERIC != 0
     }

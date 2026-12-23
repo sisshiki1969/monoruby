@@ -736,8 +736,8 @@ impl AbstractState {
     /// Load the variable operand of *op* into an fpr; the constant stays a
     /// constant (its slot keeps `C`), read only for liveness.
     ///
-    fn load_imm_operand(&mut self, ir: &mut AsmIr, op: ImmOperand) -> FPReg {
-        let fpr = self.fetch_float_assume(ir, op.var, op.class);
+    fn load_imm_operand(&mut self, ir: &mut AsmIr, op: ImmOperand, exact: bool) -> FPReg {
+        let fpr = self.fetch_float_assume(ir, op.var, op.class, exact);
         match op.imm_class {
             FOpClass::Float => self.use_as_float(op.imm_slot),
             FOpClass::Integer | FOpClass::Numeric => self.use_as_value(op.imm_slot),
@@ -760,7 +760,7 @@ impl AbstractState {
                 }
             }
             FloatBinOpPlan::ImmRhs(op) => {
-                let lhs = self.load_imm_operand(ir, op);
+                let lhs = self.load_imm_operand(ir, op, false);
                 // As in `load_binary_ret_fpr`: in place only when nothing
                 // else holds the operand's fpr, and the operand pinned while
                 // the destination is allocated.
@@ -956,11 +956,11 @@ impl AbstractState {
         };
         self.guard_float_cmp_exact(ir, info);
         if let Some(op) = self.imm_operand(info, true) {
-            let lhs = self.load_imm_operand(ir, op);
+            let lhs = self.load_imm_operand(ir, op, true);
             let kind = if op.swapped { int_range::flip(kind) } else { kind };
             ir.push(AsmInst::FloatCmpImm { kind, lhs, rhs: op.imm });
         } else {
-            let binary_fpr = self.load_binary_fpr(ir, info);
+            let binary_fpr = self.load_binary_fpr(ir, info, true);
             ir.push(AsmInst::FloatCmp {
                 kind,
                 lhs: binary_fpr.0,
@@ -1011,7 +1011,7 @@ impl AbstractState {
             return;
         };
         self.guard_float_cmp_exact(ir, info);
-        let (lhs, rhs) = self.load_binary_fpr(ir, info);
+        let (lhs, rhs) = self.load_binary_fpr(ir, info, true);
         ir.push(AsmInst::FloatCmp3 { lhs, rhs });
         self.def_rax2acc(ir, dst);
     }
@@ -1179,7 +1179,13 @@ impl AbstractState {
         }
     }
 
-    pub(in crate::codegen::jitgen) fn load_binary_fpr(&mut self, ir: &mut AsmIr, info: FBinOpInfo) -> (FPReg, FPReg) {
+    pub(in crate::codegen::jitgen) fn load_binary_fpr(
+        &mut self,
+        ir: &mut AsmIr,
+        info: FBinOpInfo,
+        // A comparison: a fixnum the conversion would round leaves.
+        exact: bool,
+    ) -> (FPReg, FPReg) {
         let FBinOpInfo {
             lhs,
             rhs,
@@ -1195,13 +1201,13 @@ impl AbstractState {
             // arithmetic the value with itself. Pin lhs across the rhs
             // load to force the allocator to pick a different physical
             // register.
-            let lhs_fpr = self.fetch_float_assume(ir, lhs, lhs_class);
+            let lhs_fpr = self.fetch_float_assume(ir, lhs, lhs_class, exact);
             self.pin_fpr(lhs_fpr);
-            let rhs_fpr = self.fetch_float_assume(ir, rhs, rhs_class);
+            let rhs_fpr = self.fetch_float_assume(ir, rhs, rhs_class, exact);
             self.unpin_fpr(lhs_fpr);
             (lhs_fpr, rhs_fpr)
         } else {
-            let lhs = self.fetch_float_assume(ir, lhs, lhs_class);
+            let lhs = self.fetch_float_assume(ir, lhs, lhs_class, exact);
             (lhs, lhs)
         }
     }
@@ -1212,7 +1218,7 @@ impl AbstractState {
         dst: Option<SlotId>,
         info: FBinOpInfo,
     ) -> (FPReg, FPReg, Option<FPReg>) {
-        let (lhs, rhs) = self.load_binary_fpr(ir, info);
+        let (lhs, rhs) = self.load_binary_fpr(ir, info, false);
         // Pin both operands while allocating the destination — `def_F` calls
         // `alloc_fpr`, which can otherwise pick `lhs` or `rhs` as the spill
         // victim and alias dst onto an operand the consumer still needs.
@@ -1425,7 +1431,7 @@ impl AbstractState {
         // there (`FprLoad::FromStack`'s `gp`), not from its stale home.
         self.guard_float_cmp_exact(ir, info);
         if let Some(op) = self.imm_operand(info, true) {
-            let lhs = self.load_imm_operand(ir, op);
+            let lhs = self.load_imm_operand(ir, op, true);
             self.gp_regfile.invalidate(dst);
             let next_sp = self.next_sp();
             self.gp_regfile.free_above_sp(next_sp);
@@ -1435,7 +1441,7 @@ impl AbstractState {
             let kind = if op.swapped { int_range::flip(kind) } else { kind };
             return Some(CondFlags::Float(kind));
         }
-        let mode = self.load_binary_fpr(ir, info);
+        let mode = self.load_binary_fpr(ir, info, true);
         self.gp_regfile.invalidate(dst);
         // The operands popped past this instruction are read by the compare
         // from their registers and by no one after it: not stored home.
@@ -1472,6 +1478,42 @@ impl AbstractState {
     /// [`Self::float_cmp_literals_exact`].
     fn guard_float_cmp_exact(&mut self, ir: &mut AsmIr, info: FBinOpInfo) {
         for (slot, class) in [(info.lhs, info.lhs_class), (info.rhs, info.rhs_class)] {
+            // An operand that is a fixnum or a Float (`FOpClass::Numeric`)
+            // is whichever the state has proven it, if it has.
+            let class = if class == FOpClass::Numeric {
+                if self.is_fixnum(slot) {
+                    FOpClass::Integer
+                } else if self.class(slot) == Some(FLOAT_CLASS) {
+                    FOpClass::Float
+                } else {
+                    FOpClass::Numeric
+                }
+            } else {
+                class
+            };
+            if class == FOpClass::Numeric {
+                // A boxed slot is checked by its load (`load_fpr_numeric`
+                // with *exact*). One that already has its float shadow is
+                // checked here, from the boxed value in its home.
+                if matches!(self.mode(slot), LinkMode::Sf(_, SfGuarded::FixnumOrFloat)) {
+                    self.load(ir, slot, GP::Rdi);
+                    let deopt = ir.new_deopt(self);
+                    ir.inline(move |r#gen, _, labels, _| {
+                        let d = r#gen.deopt_label(
+                            labels,
+                            deopt,
+                            crate::codegen::jitgen::deopt_log::DeoptCause::Static(
+                                "fixnum beyond f64 precision",
+                            ),
+                        );
+                        r#gen.guard_numeric_f64_exact(&d)
+                    });
+                }
+                if info.lhs == info.rhs {
+                    break;
+                }
+                continue;
+            }
             if class != FOpClass::Integer || self.is_fixnum_literal(slot).is_some() {
                 continue;
             }
@@ -1493,11 +1535,17 @@ impl AbstractState {
         }
     }
 
-    fn fetch_float_assume(&mut self, ir: &mut AsmIr, rhs: SlotId, class: FOpClass) -> FPReg {
+    fn fetch_float_assume(
+        &mut self,
+        ir: &mut AsmIr,
+        rhs: SlotId,
+        class: FOpClass,
+        exact: bool,
+    ) -> FPReg {
         match class {
             FOpClass::Integer => self.load_fpr_fixnum(ir, rhs),
             FOpClass::Float => self.load_fpr(ir, rhs),
-            FOpClass::Numeric => self.load_fpr_numeric(ir, rhs),
+            FOpClass::Numeric => self.load_fpr_numeric(ir, rhs, exact),
         }
     }
 }

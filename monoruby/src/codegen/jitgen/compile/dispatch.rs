@@ -67,7 +67,9 @@ pub(super) struct DispatchMerge {
     target: AbstractState,
     /// Where the arms converge.
     merge: JitLabel,
-    /// The bytecode position the bridges are emitted at.
+    /// The bytecode position the bridges are emitted at: the unit before
+    /// the next instruction, since a bridge's guard resumes at `pc + 1`
+    /// (the arms have done the instruction's work by then).
     pc: BytecodePtr,
     /// The conditional branch consuming the dispatch's `dst`, emitted at the
     /// end of every arm (see the module docs).
@@ -95,7 +97,10 @@ impl<'a> JitContext<'a> {
         operands: &[SlotId],
         dst: Option<SlotId>,
     ) -> (AbstractState, DispatchMerge) {
-        let pc = state.pc();
+        // Not `state.pc()`: a call is two units long (its `InlineCache`
+        // follows it), and a bridge's exit must not resume in the middle
+        // of it.
+        let pc = state.pc().next() - 1;
         let sink = self.cond_sink_for(dst);
         // No arm takes an elided object over (`doc/escape_analysis.md`):
         // one among the operands is materialized before the split (each
