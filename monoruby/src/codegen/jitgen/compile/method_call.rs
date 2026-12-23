@@ -5476,12 +5476,14 @@ impl AbstractState {
                 let error = ir.new_error(self);
                 ir.push(AsmInst::SetArguments { callid, callee_fid });
                 ir.handle_error(error);
-            } else if callsite.kw_len() != 0 || callsite.hash_splat_pos().len() > 1 {
+            } else if !callsite.kw_args().is_empty() || callsite.hash_splat_pos().len() > 1 {
                 // The site passes keywords the in-line fill's one guard
                 // (`kwrest_guard`, a nil `**kwrest`) does not see: the
                 // zsuper of `def m(*a, k: 1)` passes `k:`. They become
                 // the callee's keywords or its last positional argument,
                 // which the forwarding helper's keyword path binds.
+                // (Not `kw_len()`, which counts the `**kwrest` register
+                // every `g(...)` has: that one is what the guard reads.)
                 let error = ir.new_error(self);
                 ir.push(AsmInst::SetArgumentsForwardedHelper { callid, callee_fid });
                 ir.handle_error(error);

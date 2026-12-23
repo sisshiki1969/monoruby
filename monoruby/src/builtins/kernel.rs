@@ -5303,7 +5303,7 @@ fn dispatched_name(store: &Store, method_cfp: Cfp) -> Option<Dispatched> {
         if let Some(target) = site.send_direct {
             return direct(store[target].name?);
         }
-        if site.pos_num > 0 && site.splat_pos().is_empty() {
+        if site.pos_num > 0 && !site.splat_pos().contains(&0) {
             if let Some(target) = caller_lfp.register(site.args).and_then(name_of) {
                 return direct(target);
             }

@@ -230,7 +230,6 @@ impl<'a> BytecodeGen<'a> {
         // `CallSiteInfo::send_direct`.
         let send_direct_name = if !safe_nav
             && (method == IdentId::get_id("send") || method == IdentId::get_id("__send__"))
-            && !arglist.splat
             && !arglist.forwarding
             && !arglist.delegate_block
             && arglist.kw_args.is_empty()
@@ -266,11 +265,16 @@ impl<'a> BytecodeGen<'a> {
             callid.bypass_visibility = true;
         }
         callid.vcall = vcall;
-        // Only the plain shape: the twin hands the callee the arguments
-        // past the name, which needs them contiguous from `args + 1` with
-        // nothing else in the window.
+        // The twin hands the callee the arguments past the name, which
+        // needs them contiguous from `args + 1`: plain positionals, then
+        // at most one splat (`send(:foo, x, *rest)`, the shape the JIT
+        // binds in line), and a `&blk` if there is one. No keywords, and
+        // no literal block.
         if let Some(name) = send_direct_name
-            && callid.is_simple()
+            && callid.kw.is_none()
+            && callid.block_fid.is_none()
+            && (callid.splat_pos.is_empty()
+                || (callid.pos_num >= 2 && callid.splat_pos == [callid.pos_num - 1]))
             && !callid.forwarding
             && callid.pos_num >= 1
         {
