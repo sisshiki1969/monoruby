@@ -255,6 +255,7 @@ mod numeric_compare_matrix;
 mod numeric_step_keywords;
 mod opt_case_huge_unit;
 mod outer_float_write_through;
+mod outgoing_block_reach;
 mod pack_bytes;
 mod pack_single_directive;
 mod pic_shared_target;

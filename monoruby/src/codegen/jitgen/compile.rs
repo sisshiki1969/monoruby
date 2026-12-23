@@ -2562,8 +2562,10 @@ impl<'a> JitContext<'a> {
 impl<'a> JitContext<'a> {
     ///
     /// A `yield` to a block this unit does not hold: hand the block's home
-    /// chain over in its slots (see the `Yield` arm of `compile_instruction`)
-    /// and call it through the run-time resolution.
+    /// chain over in its slots (see the `Yield` arm of `compile_instruction`),
+    /// with the home chains of the blocks it reaches in turn
+    /// (`drop_claims_for_outgoing_block`), and call it through the run-time
+    /// resolution.
     ///
     pub(super) fn generic_yield(
         &mut self,
@@ -2571,10 +2573,7 @@ impl<'a> JitContext<'a> {
         ir: &mut AsmIr,
         callid: CallSiteId,
     ) {
-        let home = self
-            .current_method_given_block()
-            .and_then(|bi| state.innermost_level().checked_sub(bi.outer));
-        state.unbox_to_S_for_outgoing_block(self, ir, home);
+        self.drop_claims_for_outgoing_block(state, ir);
         self.set_generic_yield();
         state.compile_yield(ir, &self.store, callid);
     }
