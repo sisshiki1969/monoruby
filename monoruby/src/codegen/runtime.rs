@@ -4055,13 +4055,11 @@ fn is_method_defined(
                 // A private method counts as defined only through an
                 // implicit (function-call) receiver.
                 Visibility::Private => is_func_call,
-                // A protected method counts as defined when the caller's
-                // `self` is a kind of the class/module that *owns* the
-                // method — CRuby checks the defining class, not the
-                // receiver's class.
+                // A protected method counts as defined when the call
+                // would be let through.
                 Visibility::Protected => {
                     let caller_self = vm.cfp().lfp().self_val();
-                    caller_self.is_kind_of(&globals.store, entry.owner())
+                    Executor::protected_callable_from(globals, &entry, caller_self)
                 }
                 // An explicitly `undef`ined method is not defined.
                 Visibility::Undefined => false,

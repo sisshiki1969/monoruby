@@ -115,6 +115,7 @@ impl<'a> JitContext<'a> {
                 func_id: Some(fid),
                 super_of: self.super_of(name),
                 visibility: Some(visibility),
+                caller: Some(self.self_class()),
             });
         }
         Some((name, target, visibility))

@@ -884,6 +884,7 @@ impl<'a> JitContext<'a> {
                 func_id,
                 super_of: None,
                 visibility: Some(visibility),
+                caller: Some(self.self_class()),
             });
             if kind == CmpKind::Ne {
                 self.assume_funcall_resolution(class, IdentId::_EQ, identity);
@@ -1324,7 +1325,7 @@ impl<'a> JitContext<'a> {
         // The ways out of `compile_method_call` that would leave the arm
         // unfinished, hoisted (as `pic_groups` does) so the arm always lands
         // on the merge.
-        if self.jit_visibility_blocks(callid, visibility, fid)
+        if self.jit_visibility_blocks(callid, visibility)
             || self.store[fid].possibly_capture_without_block()
         {
             return Ok(false);
@@ -1447,6 +1448,7 @@ impl<'a> JitContext<'a> {
                 func_id: Some(func_id),
                 super_of: None,
                 visibility: None,
+                caller: None,
             });
             self.guard_class_version(state, ir, true);
             // The answer is a function of the tested value's class, so a

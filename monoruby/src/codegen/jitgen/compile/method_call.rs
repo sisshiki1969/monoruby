@@ -239,13 +239,15 @@ impl<'a> JitContext<'a> {
                 // the inline cache, whose key says nothing of the caller
                 // (`ProtectedTarget`): the site names the receiver class
                 // the interpreter last saw, and the call is resolved for
-                // the class of `self` this unit is compiled for
+                // the class of `self` this unit is compiled for: protected
+                // when that frame may make it, private when it may not
+                // (`jit_check_method`), and then the site is the VM's
                 // (`jit_visibility_blocks`, in `compile_method_call`).
                 MethodCache::None
                     if let Some(target) = callsite.protected_target()
                         && let Some((func_id, visibility)) =
                             self.jit_check_call(target.recv, callsite.name)
-                        && visibility == Visibility::Protected =>
+                        && visibility != Visibility::Public =>
                 {
                     (target.recv, func_id, visibility)
                 }
@@ -1141,7 +1143,7 @@ impl<'a> JitContext<'a> {
             let Some((fid, visibility)) = self.jit_check_call(class, Some(name)) else {
                 continue;
             };
-            if fid != func_id || self.jit_visibility_blocks(callid, visibility, fid) {
+            if fid != func_id || self.jit_visibility_blocks(callid, visibility) {
                 continue;
             }
             set.push(class);
@@ -1216,6 +1218,7 @@ impl<'a> JitContext<'a> {
             func_id: None,
             super_of: self.super_of(callsite.name),
             visibility: None,
+            caller: None,
         });
 
         self.guard_class_version(state, ir, true);
@@ -1317,7 +1320,7 @@ impl<'a> JitContext<'a> {
         // method reached without a func-call receiver deopts to the VM, which
         // raises `NoMethodError` (a plain `obj[i]` / `obj + x` while an
         // explicit-`self` `self[i]` / `self + x` compiles inline).
-        if resolved_as.is_none() && self.jit_visibility_blocks(callid, visibility, func_id) {
+        if resolved_as.is_none() && self.jit_visibility_blocks(callid, visibility) {
             return Ok(CompileResult::Deopt);
         }
         let callsite = &self.store[callid];
@@ -1329,6 +1332,7 @@ impl<'a> JitContext<'a> {
             func_id: Some(func_id),
             super_of: self.super_of(site_name),
             visibility: Some(visibility),
+            caller: Some(self.self_class()),
         });
 
         // A builtin written in Ruby whose body, entered from this call
@@ -1671,6 +1675,7 @@ impl<'a> JitContext<'a> {
                             func_id: Some(func_id),
                             super_of: self.super_of(callsite.name),
                             visibility,
+                            caller: Some(self.self_class()),
                         });
                     }
                 }
@@ -3302,6 +3307,7 @@ impl<'a> JitContext<'a> {
             func_id: Some(init_fid),
             super_of: None,
             visibility: None,
+            caller: None,
         });
 
         // The slot stores read the arguments as values: an argument the

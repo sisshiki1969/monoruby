@@ -45,6 +45,13 @@ pub struct InlineCacheEntry {
     /// depend on it (a `super`, a missing method, a resolution folded
     /// without a call).
     pub visibility: Option<Visibility>,
+    /// The class of `self` of the frame the site is in, for a record with
+    /// a *visibility*: a protected method is the caller's to call or not
+    /// (`Store::visibility_from`), so the salvage asks for the visibility
+    /// as that frame sees it. A unit holds frames of several classes once
+    /// a callee is inlined, which is why the unit's own class cannot
+    /// stand in.
+    pub caller: Option<ClassId>,
 }
 
 #[derive(Debug, Clone)]

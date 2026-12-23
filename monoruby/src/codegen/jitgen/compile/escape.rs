@@ -877,7 +877,7 @@ impl<'a> JitContext<'a> {
         // included), and a private method stays the interpreter's to reject.
         let resolved = cs.name.and_then(|name| {
             let (fid, visibility) = self.jit_check_method(class, name)?;
-            (!self.jit_visibility_blocks(callid, visibility, fid)).then_some((name, fid))
+            (!self.jit_visibility_blocks(callid, visibility)).then_some((name, fid))
         });
         let summary = resolved.and_then(|(_, fid)| self.store.recv_escape(fid));
         let plain =
@@ -932,6 +932,7 @@ impl<'a> JitContext<'a> {
                     func_id: Some(fid),
                     super_of: None,
                     visibility: None,
+                    caller: None,
                 });
                 self.guard_class_version(state, ir, true);
                 if let ElementsPlan::Range(plan) = &plan {
@@ -1146,6 +1147,7 @@ impl<'a> JitContext<'a> {
                     func_id: resolved,
                     super_of: None,
                     visibility: None,
+                    caller: None,
                 });
                 self.guard_class_version(state, ir, true);
                 self.guard_range_cover_arg(state, ir, &plan);
@@ -1369,7 +1371,7 @@ impl<'a> JitContext<'a> {
         let callid = self.store.get_callsite_id(self.iseq_id(), bc_pos).unwrap();
         let transparent = self
             .jit_check_method(class, IdentId::_INDEX)
-            .filter(|(fid, visibility)| !self.jit_visibility_blocks(callid, *visibility, *fid))
+            .filter(|(_, visibility)| !self.jit_visibility_blocks(callid, *visibility))
             .and_then(|(fid, _)| self.store.recv_escape(fid))
             .is_some_and(|e| e.transparent);
         let recv_dead = base == dst || self.dead_after(bc_pos, base);

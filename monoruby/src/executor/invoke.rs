@@ -174,31 +174,22 @@ impl Executor {
     /// receiver by a frame whose `self` is *caller_self*.
     ///
     /// CRuby permits a protected call when the caller's self is_a? the
-    /// method's DEFINING class/module (vm_call_method_each_type and
+    /// class the method *entry* belongs to (vm_call_method and
     /// rb_method_call_status: rb_obj_is_kind_of(self, me->defined_class))
-    /// — not the receiver's class. The two diverge between sibling
-    /// subclasses (a Base-defined protected method called on an A from
-    /// inside a B must be allowed) and for module-defined protected
-    /// methods, where the receiver's class check rejected calls CRuby
-    /// accepts (ActiveRecord::Calculations#aggregate_column called across
-    /// Relation subclasses).
+    /// — not the receiver's class, and not the class the body was written
+    /// in either: see `Store::protected_scope`. The first two diverge
+    /// between sibling subclasses (a Base-defined protected method called
+    /// on an A from inside a B must be allowed) and for module-defined
+    /// protected methods (ActiveRecord::Calculations#aggregate_column
+    /// called across Relation subclasses); the last two for a method a
+    /// subclass re-scoped with `protected :name` (#2745).
     ///
     pub(crate) fn protected_callable_from(
         globals: &Globals,
         entry: &MethodTableEntry,
         caller_self: Value,
     ) -> bool {
-        // Every definition path records an owner (`add_method_inner`), so
-        // `owners` is only empty for a func-id-less placeholder entry —
-        // which cannot be called anyway (the caller reports it as method
-        // not found); denying it here is fine.
-        let owners = entry
-            .func_id()
-            .map(|fid| globals.store[fid].owner_class())
-            .unwrap_or(&[]);
-        owners
-            .iter()
-            .any(|c| caller_self.is_kind_of(&globals.store, *c))
+        caller_self.is_kind_of(&globals.store, globals.store.protected_scope(entry))
     }
 
     ///
