@@ -182,10 +182,13 @@ which leaves compiled code before the next instruction, and the
 interpreter's `BlockArgProxy` reads the slot.
 
 Measured (instructions per element, release, JIT warm, 1,000 elements):
-`Enumerable` over `def each(&b) = @a.each(&b)`: `any?` 784 → 120, `map`
-811 → 149, `count` 796 → 130, `min` 776 → 136, `inject` 885 → 175,
+`Enumerable` over `def each(&b) = @a.each(&b)`: `any?` 800 → 120, `map`
+827 → 149, `count` 812 → 130, `min` 793 → 136, `inject` 901 → 175,
 plain `each` 125 → 41 — what the same methods cost over an `each` that
 yields in a `while` loop (123 / 151 / 43). `def each(&)` and
 `def each(...)` are the same. With a Hash behind the forward `any?` is
-1,145 → 287. An Enumerator in between (`@a.each_entry.any?`) is not
-covered.
+1,183 → 288. A call that leaves early (`first`, `find`, `take(1)`,
+`break`) is 2,000-3,500 → 200-700 per call. An Enumerator in between
+(`@a.each_entry.any?`) is not covered, nor is a second method of the
+program between the two (`def each(&b) = @inner.each(&b)` with `@inner`
+such a container itself), unless the budget lets it in.
