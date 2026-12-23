@@ -2853,6 +2853,53 @@ mod tests {
     }
 
     #[test]
+    fn a_compile_that_runs_out_of_stack_raises() {
+        // The tree is lowered with the whole stack at hand and compiled
+        // with what a deep caller would have left, at every amount from
+        // none to plenty: each compile either succeeds or answers
+        // SystemStackError, whichever of the recursions (`gen_expr`,
+        // `gen_store_expr`, the `level_down` walk of a `for` body) the
+        // stack ends in, and what was refused is dropped afterwards.
+        let nested = format!("{}1{}", "[".repeat(30), "]".repeat(30));
+        let sources = [
+            nested.clone(),
+            format!("x = {nested}"),
+            format!("a = b = c = d = {nested}"),
+            format!("x = 0; for i in [1]; x = {nested}; end"),
+            format!("x = 0; for i in 0..3; x = [i, {nested}]; end"),
+        ];
+        let mut globals = Globals::new_test();
+        for source in sources {
+            let (mut compiled, mut refused) = (0, 0);
+            for limit in (0..256 * 1024).step_by(128) {
+                let result = crate::parser::parse_program(source.clone(), "stack_test.rb")
+                    .unwrap_or_else(|err| panic!("{err:?}"));
+                let mut result = Some(result);
+                let mut res = None;
+                crate::machine_stack::with_at_most(limit, &mut || {
+                    res = Some(bytecode_compile_script(
+                        &mut globals,
+                        result.take().unwrap(),
+                    ));
+                });
+                match res.unwrap() {
+                    Ok(_) => compiled += 1,
+                    Err(err) => {
+                        assert_eq!(
+                            &MonorubyErrKind::Other(SYSTEM_STACK_ERROR_CLASS),
+                            err.kind(),
+                            "{err:?}"
+                        );
+                        refused += 1;
+                    }
+                }
+                super::BURIED.with(|buried| assert!(buried.borrow().is_empty()));
+            }
+            assert!(compiled > 0 && refused > 0, "{compiled} {refused} {source}");
+        }
+    }
+
+    #[test]
     fn every_lazy_builtin_compiles() {
         // A method of `builtins/*.rb` is compiled by its first call, so a
         // body nothing calls is no longer compiled by a start, and one

@@ -345,6 +345,23 @@ mod borrowed {
     }
 }
 
+/// Run *f* with no more than *limit* bytes of [`room`] left, by
+/// recursing until that is so: for the tests of what a native
+/// recursion does when it runs out part-way.
+#[cfg(test)]
+#[inline(never)]
+pub(crate) fn with_at_most(limit: usize, f: &mut dyn FnMut()) {
+    let pad = [0u8; 16];
+    std::hint::black_box(&pad);
+    if room() > limit {
+        with_at_most(limit, f);
+    } else {
+        f();
+    }
+    // Not a tail call: the frame must stay.
+    std::hint::black_box(&pad);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
