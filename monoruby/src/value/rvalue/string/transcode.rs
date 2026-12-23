@@ -5222,6 +5222,10 @@ pub(crate) fn transcode_for_env(
 pub(crate) enum XmlMode {
     Attr,
     Text,
+    /// The numeric references alone (`ECONV_UNDEF_HEX_CHARREF`): the
+    /// second step of a write stream's conversion, whose text has been
+    /// escaped by the first.
+    References,
 }
 
 /// The encoding `Encoding::Converter#replacement` hands its answer
@@ -5382,7 +5386,7 @@ fn decorator_flags(opts: &TranscodeOpts, xml: Option<XmlMode>) -> i64 {
     match xml {
         Some(XmlMode::Text) => flags | ECONV_XML_TEXT,
         Some(XmlMode::Attr) => flags | ECONV_XML_ATTR_CONTENT | ECONV_XML_ATTR_QUOTE,
-        None => flags,
+        Some(XmlMode::References) | None => flags,
     }
 }
 

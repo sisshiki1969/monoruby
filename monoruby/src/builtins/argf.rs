@@ -440,7 +440,7 @@ pub(crate) fn argf_getline_raw(
                 } else {
                     vec![]
                 };
-                let s = super::io::read_conv(globals, stream, buf, &tail, ext, intl)?;
+                let s = super::io::read_conv(vm, globals, stream, buf, &tail, ext, intl)?;
                 // The file counts the line in its own `lineno` as
                 // `IO#gets` does (`rb_io_getline` on the current file),
                 // leaving out a line the limit cut short (#2262).
