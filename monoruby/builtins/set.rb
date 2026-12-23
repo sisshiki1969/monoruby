@@ -94,6 +94,30 @@ class Set
   # `Method#original_name` and `#inspect` name the original
   # (`#<UnboundMethod: Set#===(include?)(_)>`, #2017).
   alias === include?
+
+  # Set#intersect? / #disjoint?
+  #
+  # `set_i_intersect`: with a Set, whether the two share a member; with
+  # any other Enumerable, `other.any?(self)`, the Set being the pattern
+  # (`===` is `include?`), and that call's own answer. So the argument is
+  # walked only as far as the first member found, and one without an end
+  # answers when it has one (#2877). Anything else is no enumerable,
+  # whether it has `each` or not.
+  def intersect?(other)
+    # `Module#===` and not `is_a?`, which is the argument's to redefine
+    # (ruby/spec's Set-like object answers true for Set).
+    if ::Set === other
+      __intersect_set?(other)
+    elsif ::Enumerable === other
+      other.any?(self)
+    else
+      raise ArgumentError, "value must be enumerable"
+    end
+  end
+
+  def disjoint?(other)
+    !intersect?(other)
+  end
   alias member? include?
   alias + |
   alias union |
