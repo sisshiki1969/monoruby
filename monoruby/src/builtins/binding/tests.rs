@@ -664,3 +664,62 @@ fn binding_through_send_anchors_to_the_ruby_caller() {
             "#,
     );
 }
+
+#[test]
+fn binding_reads_a_block_parameter_after_the_method_returned() {
+    // #2889: `def m(&b) = binding` never touches `b`, so its slot is
+    // empty and the block a proxy relative to `m`'s frame on the stack;
+    // read through the Binding once `m` had returned, that was a
+    // "[BUG] block handler owner frame is not on the current frame
+    // chain". The Binding now makes the Proc when it captures the frame.
+    run_test(
+        r#"
+            def plain(&b) = binding
+            def fw(n, &b) = send(n, &b)
+            def inner(&x) = binding
+            def passes_on(&b) = inner(&b)
+            def in_block(&b) = [1].map { binding }.first
+            def counter
+              a = 10
+              bd = plain { a += 1 }
+              bd.local_variable_get(:b).call
+              bd.eval("yield")
+              a
+            end
+            l = lambda { |v| v }
+            bd = plain { 2 }
+            [
+              plain { 2 }.local_variable_get(:b).class,
+              plain { 2 }.local_variable_get(:b).call,
+              plain { 2 }.local_variable_get(:b).lambda?,
+              plain { 2 }.eval("b").call,
+              plain { 7 }.eval("yield"),
+              plain { 1 }.eval("block_given?"),
+              plain.eval("block_given?"),
+              plain.local_variable_get(:b),
+              plain(&:to_s).local_variable_get(:b).call(3),
+              plain(&l).local_variable_get(:b).equal?(l),
+              plain(&1.method(:+)).local_variable_get(:b).call(2),
+              bd.local_variable_get(:b).equal?(bd.local_variable_get(:b)),
+              fw(:binding) { 4 }.local_variable_get(:b).call,
+              passes_on { 5 }.local_variable_get(:x).call,
+              in_block { 6 }.local_variable_get(:b).call,
+              counter,
+            ]
+            "#,
+    );
+}
+
+#[test]
+fn tracepoint_binding_reads_a_block_parameter_after_the_method_returned() {
+    // The same for the Binding a TracePoint hands out (#2889).
+    run_test_once(
+        r#"
+            def traced(&b) = 1
+            got = nil
+            tp = TracePoint.new(:return) { |t| got = t.binding if t.method_id == :traced }
+            tp.enable { traced { 9 } }
+            [got.local_variable_get(:b).call, got.eval("yield")]
+            "#,
+    );
+}

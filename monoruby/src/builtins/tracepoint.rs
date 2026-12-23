@@ -966,6 +966,9 @@ pub(crate) fn frame_binding(
     }
     let binding = Binding::from_outer(frame.lfp(), pc);
     vm.rekey_promoted_deferrals();
+    // As `Kernel#binding`: the frame's `&blk` must be readable through
+    // the Binding after the frame is gone.
+    vm.materialize_escaped_block_handlers(globals, binding.outer_lfp(), pc);
     binding.as_val()
 }
 
