@@ -2768,7 +2768,7 @@ struct OpenObject {
     /// The two slots of the temp stack that hold the pair being written.
     pair: usize,
     /// How far the walk goes, and the position it is at
-    /// (`HashRef::walk_next`).
+    /// (`Hashmap::walk_next`).
     bound: usize,
     next: usize,
     /// `Generator::depth` inside the Hash.
