@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-4e4540dd.js";
+            window.path_to_searchindex_js = "../searchindex-f03d9084.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -1053,7 +1053,14 @@ rubygems も起動しない（ホスト gem に行くと <code>Gem</code> の起
 <code>rb_str_capacity</code> / <code>locktmp</code> / <code>replace</code> / <code>to_interned_str</code>、
 <code>rb_funcallv_kw</code> 系と <code>rb_class_new_instance_kw</code>、<code>rb_f_sprintf</code>、
 <code>rb_f_notimplement</code>、<code>FL_TEST</code> / <code>FL_SET</code>。<code>rb_rescue</code> の rescue 関数の
-中では <code>rb_errinfo</code> がその例外を返す（zlib の <code>GzipReader</code> が読む）。</li>
+中では <code>rb_errinfo</code> がその例外を返す（zlib の <code>GzipReader</code> が読む）。
+<code>rb_f_notimplement</code> を本体にして定義したメソッドは CRuby の
+<code>VM_METHOD_TYPE_NOTIMPLEMENTED</code> に当たる: メソッドは存在し、呼ぶと
+NotImplementedError になるが、<code>respond_to?</code> と <code>method_defined?</code> は false
+を返し、arity は 0（<code>define_cfunc</code> が <code>MR_METHOD_NOTIMPLEMENTED</code> を立て、
+コア側は <code>BuiltinDef::not_implemented</code> / <code>FuncInfo::is_not_implemented</code>）。
+コア自身では Linux の <code>Process::Sys.setruid</code> / <code>setrgid</code> / <code>issetugid</code>
+がそうなっている（#2929）。</li>
 <li><strong>速度</strong>: 最初に動いた版は strscan のループで 44 秒（stub 0.22 秒）、
 <code>StringIO#read</code> で 150 秒かかった。効いた順に:
 <ol>
