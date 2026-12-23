@@ -1590,9 +1590,8 @@ fn file_init(
     if let Some(f) = super::io::kw_opt(vm, globals, &kw, "flags")? {
         oflags |= f.coerce_to_int_i64(vm, globals)?;
     }
-    if super::io::kw_opt(vm, globals, &kw, "binmode")?.is_some_and(|v| v.as_bool()) {
-        binmode = true;
-    }
+    let text_str = mode.split(':').next().is_some_and(|m| m.contains('t'));
+    (binmode, _) = super::io::extract_binmode(vm, globals, &kw, binmode, text_str)?;
     let access = (oflags as i32) & libc::O_ACCMODE;
     let readable = access == libc::O_RDONLY || access == libc::O_RDWR;
     let writable = access == libc::O_WRONLY || access == libc::O_RDWR;

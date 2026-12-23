@@ -5817,3 +5817,116 @@ fn write_behind_a_read() {
             "##,
     );
 }
+
+#[test]
+fn line_reads_after_ungetc_on_a_converting_stream() {
+    // What `ungetc` pushed back is converted text: a separator is found
+    // in it, and across its end, where a character starts (#2999).
+    run_test_once(
+        r##"
+        require "tempfile"
+        res = []
+        Tempfile.create("ungetc_lines") do |t|
+          File.binwrite(t.path, "Rabc\r\n\n\ndef\u3042Q\n")
+          %w[UTF-16LE UTF-16BE UTF-32BE EUC-JP Shift_JIS].each do |e|
+            [["Z\n"], ["Z\nR"], ["\n\nx"], ["\u8868\\Q"], [""], ["x\r"]].each do |(push)|
+              [[], ["Q"], ["\u3042Q"], [""], [nil], [3], [1], [0], ["b", 6], [nil, 4], ["", 3]].each do |args|
+                # An odd limit that ends in the last character of "\n":
+                # CRuby counts the line in UTF-16BE, not in UTF-16LE.
+                next if e == "UTF-16LE" && args.last.is_a?(Integer) && args.last.odd?
+                File.open(t.path, "r:UTF-8:#{e}") do |f|
+                  f.ungetc(push.encode(e))
+                  args = args.map { |a| a.is_a?(String) ? a.encode(e) : a }
+                  res << Array.new(3) { [f.gets(*args)&.unpack1("H*"), f.lineno] }
+                end
+              end
+            end
+          end
+          File.binwrite(t.path, "Rabc\n\n\ndef\n")
+          %w[UTF-16LE EUC-JP].each do |e|
+            [["\n", true], ["b", true], ["", true]].each do |sep, chomp|
+              File.open(t.path, "r:UTF-8:#{e}") do |f|
+                f.ungetc("Z\nQ".encode(e))
+                res << f.each_line(sep.encode(e), chomp: chomp).map { |l| [l.encoding.name, l.unpack1("H*")] }
+              end
+            end
+          end
+        end
+        res
+        "##,
+    );
+}
+
+#[test]
+fn newline_options_refuse_utf16_text() {
+    // Every newline option gives the stream a write decorator, which text
+    // in an ASCII-incompatible encoding cannot go through (#3000).
+    run_test_once(
+        r##"
+        require "tempfile"
+        res = []
+        opts = [{}, {newline: :lf}, {newline: :universal}, {newline: :crlf}, {newline: :cr},
+                {lf_newline: true}, {lf_newline: false}, {universal_newline: true},
+                {crlf_newline: true}, {cr_newline: true}, {newline: nil}]
+        Tempfile.create("newline_options") do |t|
+          text = "a\n".encode("UTF-16LE")
+          opts.each do |o|
+            [text, "a\n"].each do |str|
+              ["w", "r+", "w:BINARY"].each do |mode|
+                File.write(t.path, "")
+                res << begin
+                  File.open(t.path, mode, **o) { |f| f.write(str) }
+                  File.binread(t.path).unpack1("H*")
+                rescue => e
+                  [e.class.name, e.message]
+                end
+              end
+              File.write(t.path, "")
+              res << begin
+                f = IO.new(IO.sysopen(t.path, "w"), "w", **o)
+                f.write(str)
+                f.close
+                File.binread(t.path).unpack1("H*")
+              rescue => e
+                [e.class.name, e.message]
+              end
+            end
+            # `binmode` takes the decorator off again.
+            File.open(t.path, "w", **o) { |f| f.binmode; f.write(text, "b\n") }
+            res << File.binread(t.path).unpack1("H*")
+          end
+        end
+        res
+        "##,
+    );
+}
+
+#[test]
+fn text_and_binary_mode_given_twice() {
+    run_test_once(
+        r##"
+        require "tempfile"
+        res = []
+        Tempfile.create("text_mode") do |t|
+          ["r", "rt", "rb"].each do |mode|
+            [{}, {textmode: true}, {textmode: false}, {binmode: true}, {binmode: false},
+             {binmode: true, textmode: true}, {binmode: false, textmode: true}].each do |o|
+              [-> { File.open(t.path, mode, **o) }, -> { IO.popen("true", mode, **o) }].each do |l|
+                res << begin
+                  f = l.call
+                  b = f.binmode?
+                  f.close
+                  b
+                rescue => e
+                  [e.class.name, e.message]
+                end
+              end
+            end
+          end
+          IO.popen(["cat"], "w", textmode: true, out: t.path) { |f| f.write("a".encode("UTF-16LE")) }
+          res << File.binread(t.path)
+        end
+        res
+        "##,
+    );
+}
