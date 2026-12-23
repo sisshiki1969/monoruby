@@ -660,11 +660,11 @@ pub(super) fn object_id(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    Ok(Value::integer(lfp.self_val().id() as i64))
+    Ok(Value::integer(lfp.self_val().object_id() as i64))
 }
 
 /// Reads only the receiver Value, so it keeps firing where the class is
-/// unproven: `Value::id()` works
+/// unproven: `Value::object_id()` works
 /// on the raw Value bits, correct for any receiver.
 pub(super) fn object_object_id(
     state: &mut AbstractState,

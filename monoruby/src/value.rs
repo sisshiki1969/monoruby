@@ -1313,6 +1313,18 @@ impl Value {
         self.0.get()
     }
 
+    /// What `#object_id` / `#__id__` answer: the word itself, except for
+    /// `true` and `false`, which answer CRuby's `Qtrue` / `Qfalse` (20 and
+    /// 0) rather than monoruby's own tags (#2761). `nil`, the Integers,
+    /// the flonums and the heap objects need no translation.
+    pub(crate) fn object_id(&self) -> u64 {
+        match self.id() {
+            TRUE_VALUE => 0x14,
+            FALSE_VALUE => 0,
+            id => id,
+        }
+    }
+
     pub fn as_bool(&self) -> bool {
         self.id() & !0x10 != NIL_VALUE
     }
