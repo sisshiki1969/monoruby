@@ -2456,8 +2456,12 @@ impl Codegen {
         self.a64_lfp_into(3);
         monoasm_arm64!(&mut self.jit,
             str x30, [sp, #-16]!;
+            // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
+            ldr x10, [x19, #(EXECUTOR_CFP as u32)];
+            str x10, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
             mov x9, (runtime::yield_symbol_proc as *const () as u64);
             blr x9;
+            str xzr, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
             ldr x30, [sp], #16;
         );
         self.jit.b_label(&done);
@@ -2513,8 +2517,12 @@ impl Codegen {
                 mov x1, x20;
                 mov x4, (callid.get() as u64);
                 str x30, [sp, #-16]!;
+                // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
+                ldr x10, [x19, #(EXECUTOR_CFP as u32)];
+                str x10, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
                 mov x9, (runtime::yield_symbol_proc1 as *const () as u64);
                 blr x9;
+                str xzr, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
                 ldr x30, [sp], #16;
             );
         }
