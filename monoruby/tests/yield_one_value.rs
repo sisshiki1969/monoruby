@@ -377,3 +377,238 @@ fn one_value_left_by_a_splat() {
         ),
     );
 }
+
+/// Drivers and operands for `yield(*v)`: the value list is known only
+/// once the Array is spread, which the JIT does in line (`YieldArrayExpand`
+/// with a splat operand for a block written at the call, an element-by-
+/// element copy for a block it does not know, `AsmInst::Yield::splat`).
+const SPLAT: &str = r##"
+    def ys(v, n = 40)
+      i = 0
+      r = nil
+      while i < n
+        r = yield(*v)
+        i += 1
+      end
+      r
+    end
+    def ysx(x, v, n = 40)
+      i = 0
+      r = nil
+      while i < n
+        r = yield(x, *v)
+        i += 1
+      end
+      r
+    end
+    ruby2_keywords def cap(*a) = a
+    def fl(h) = h.is_a?(Hash) ? [h, Hash.ruby2_keywords_hash?(h)] : h
+    class ToA; def to_a = [:a, :b]; def inspect = "#<ToA>"; end
+    OPS = [
+      [], [1], [1, 2], [1, 2, 3], [nil], [[1, 2]], [[1, 2], 3], [[]], [WITH], [NILA],
+      [Missing.new], [PLAIN], ["s"], [:s], [1.5], [2**70], [{ a: 1 }], [1, { a: 1 }],
+      SubAry[1, 2], SubAry[[3, 4]], (1..12).to_a, [(1..12).to_a], nil, 5, ToA.new,
+      { a: 1 }, 1..3, [WITH, 2], [1, 2, 3, 4, 5, 6, 7, 8, 9].freeze,
+    ]
+    FLAGGED = [cap(k: 1), cap(1, k: 1), cap(1, 2, k: 1), cap([1, 2], k: 1)]
+"##;
+
+fn hot_splat(code: &str) {
+    run_test_with_prelude("t", &format!("{PRELUDE}{SPLAT}\ndef t\n{code}\nend"));
+}
+
+#[test]
+fn splat_into_a_block_written_at_the_call() {
+    hot_splat(
+        r#"
+        [
+          OPS.map { |v| ys(v) { |a| a } },
+          OPS.map { |v| ys(v) { |a, b| [a, b] } },
+          OPS.map { |v| ys(v) { |a, b, c| [a, b, c] } },
+          OPS.map { |v| ys(v) { |a, *r| [a, r] } },
+          OPS.map { |v| ys(v) { |*r| r } },
+          OPS.map { |v| ys(v) { |a, b = 5| [a, b] } },
+          OPS.map { |v| ys(v) { |a, b = 5, *r| [a, b, r] } },
+          OPS.map { |v| ys(v) { |a, *r, z| [a, r, z] } },
+          OPS.map { |v| ys(v) { |a = 3, b = 4| [a, b] } },
+          OPS.map { |v| ys(v) { |a, (b, c)| [a, b, c] } },
+          OPS.map { |v| ys(v) { |a, b, k: 1| [a, b, k] } },
+          OPS.map { |v| ys(v) { |a, b, &blk| [a, b] } },
+          OPS.map { |v| ys(v) { |a, | a } },
+          OPS.map { |v| ys(v) { :none } },
+          OPS.map { |v| ysx(0, v) { |a, b| [a, b] } },
+          OPS.map { |v| ysx(0, v) { |a, *r| [a, r] } },
+        ].inspect
+        "#,
+    );
+}
+
+#[test]
+fn splat_into_a_block_the_site_does_not_know() {
+    hot_splat(
+        r#"
+        one = proc { |a| a }
+        two = proc { |a, b| [a, b] }
+        three = proc { |a, b, c| [a, b, c] }
+        rest = proc { |a, *r| [a, r] }
+        opt = proc { |a, b = 5| [a, b] }
+        post = proc { |a, *r, z| [a, r, z] }
+        none = proc { :none }
+        lm1 = lambda { |a| a }
+        lm2 = lambda { |a, b| [a, b] }
+        [one, two, three, rest, opt, post, none, lm1, lm2].map do |blk|
+          OPS.map { |v| (ys(v, &blk) rescue $!.class) } +
+            OPS.map { |v| (ysx(0, v, &blk) rescue $!.class) }
+        end.inspect
+        "#,
+    );
+}
+
+/// One call site reached with every operand in turn, so the compiled code
+/// meets lengths and kinds it was not compiled from.
+#[test]
+fn splat_one_site_every_operand() {
+    hot_splat(
+        r#"
+        two = proc { |a, b| [a, b] }
+        [
+          OPS.map { |v| ys(v, 2) { |a, b| [a, b] } },
+          OPS.map { |v| ys(v, 2) { |a, *r| [a, r] } },
+          OPS.map { |v| ys(v, 2) { |a, b = 5| [a, b] } },
+          OPS.map { |v| ys(v, 2, &two) },
+        ].inspect
+        "#,
+    );
+}
+
+/// A `ruby2_keywords` Hash at the end of the list is not copied in line:
+/// what the block gets is the runtime's answer.
+/// `f.call(*v)` is compiled as a yield to the Proc (#2725), so the in-line
+/// copy of the splat operand meets lambdas too: a lambda takes the copy
+/// only for exactly its arity, and raises for any other count.
+#[test]
+fn splat_into_a_proc_call() {
+    hot_splat(
+        r#"
+        fs = [
+          proc { |a| a }, proc { |a, b| [a, b] }, proc { |a, b, c| [a, b, c] },
+          proc { |a, *r| [a, r] }, proc { |a, b = 5| [a, b] }, proc { || :none },
+          proc { |a, k: 0| [a, k] },
+          ->(a) { a }, ->(a, b) { [a, b] }, ->(a, *r) { [a, r] }, ->(a, b = 5) { [a, b] },
+          -> { :none }, 3.method(:+).to_proc, :class.to_proc,
+        ]
+        call = ->(f, v) {
+          r = nil
+          begin
+            40.times { r = f.call(*v) }
+            r
+          rescue => e
+            e.class
+          end
+        }
+        [
+          fs.map { |f| OPS.map { |v| call.(f, v) } },
+          # Not the two with a rest parameter: CRuby keeps the flag on a
+          # Hash that lands in a required parameter of such a callee (#2738).
+          (fs - [fs[3], fs[9]]).map { |f| FLAGGED.map { |v| r = call.(f, v); r.is_a?(Array) ? r.map { |x| fl(x) } : fl(r) } },
+        ].inspect
+        "#,
+    );
+}
+
+#[test]
+fn splat_ending_with_a_flagged_hash() {
+    hot_splat(
+        r#"
+        one = proc { |a| fl(a) }
+        two = proc { |a, b| [fl(a), fl(b)] }
+        three = proc { |a, b, c| [a, b, fl(c)] }
+        [
+          FLAGGED.map { |v| ys(v) { |a| fl(a) } },
+          FLAGGED.map { |v| ys(v) { |a, b| [fl(a), fl(b)] } },
+          FLAGGED.map { |v| ys(v) { |a, b, c| [a, b, fl(c)] } },
+          FLAGGED.map { |v| ys(v) { |a, b = 5| [fl(a), fl(b)] } },
+          FLAGGED.map { |v| ys(v) { |a, k: 0| [a, k] } },
+          FLAGGED.map { |v| ys(v) { |a, **kw| [a, kw] } },
+          FLAGGED.map { |v| ys(v, &one) },
+          FLAGGED.map { |v| ys(v, &two) },
+          FLAGGED.map { |v| ys(v, &three) },
+          FLAGGED.map { |v| Hash.ruby2_keywords_hash?(v.last) },
+        ].inspect
+        "#,
+    );
+}
+
+/// A value of a class the compiler does not know, into a block with
+/// optional, rest or post parameters: bound in line unless it is an Array
+/// or may answer `to_ary`. One kind of value at a time, so that each leg
+/// is the hot one.
+#[test]
+fn unknown_class_optional_rest_and_post_parameters() {
+    hot(r#"
+        ints = (0...50).to_a
+        flts = ints.map { |i| i * 0.25 }
+        syms = [:a, :b, nil, true, false] * 10
+        strs = ints.map(&:to_s)
+        objs = Array.new(50) { PLAIN }
+        arys = ints.map { |i| [i, i + 1] }
+        conv = Array.new(50) { WITH }
+        mixd = ints.map { |i| i.odd? ? i : [i, i] }
+        [ints, flts, syms, strs, objs, arys, conv, mixd, VALUES].map do |xs|
+          [
+            each1(xs) { |a, *r| [a, r] }.last(3),
+            each1(xs) { |a, b = 5| [a, b] }.last(3),
+            each1(xs) { |a, b = 5, *r| [a, b, r] }.last(3),
+            each1(xs) { |a, *r, z| [a, r, z] }.last(3),
+            each1(xs) { |a = 3, b = 4| [a, b] }.last(3),
+            each1(xs) { |a, b = 5, c| [a, b, c] }.last(3),
+            each1(xs) { |*r, z| [r, z] }.last(3),
+            each1(xs) { |a, b = (a.inspect), *r| [a, b, r] }.last(3),
+          ]
+        end.inspect
+        "#);
+}
+
+/// The rest Array made in line is a new one at every call.
+#[test]
+fn rest_array_is_fresh_at_every_call() {
+    hot(r#"
+        strs = Array.new(60) { |i| "v#{i}" }
+        seen = []
+        a = each1(strs) do |s, *r|
+          GC.start if s.end_with?("7")
+          r << s.dup << r.size
+          seen << r
+          r
+        end
+        b = each1((0...60).to_a) { |i, j = 1, *r| r << i + j; r }
+        [a.last(3), b.last(3), seen.map(&:size).uniq, seen.uniq.size, a[0].equal?(a[1])].inspect
+        "#);
+}
+
+#[test]
+fn splat_conversion_defined_after_warm_up() {
+    once(&format!(
+        "{SPLAT}{}",
+        r#"
+        def hot2(v) = ys(v, 200) { |a, b| [a, b] }
+        def hotr(v) = ys(v, 200) { |a, *r| [a, r] }
+        def hoto(xs) = each1(xs) { |a, b = 9, *r| [a, b, r] }
+        def hotp(v, blk) = ys(v, 200, &blk)
+        two = proc { |a, b| [a, b] }
+        res = []
+        res << [hot2([1]), hotr([1]), hoto([1, :s, nil]), hotp([1], two)]
+        class Integer; def to_ary = [self, self + 1]; end
+        res << [hot2([1]), hotr([1]), hoto([1, :s, nil]), hotp([1], two)]
+        class Integer; undef to_ary; end
+        class Symbol
+          def method_missing(n, *a) = n == :to_ary ? [:mm] : super
+          def respond_to_missing?(n, p = false) = n == :to_ary || super
+        end
+        res << [hot2([:s]), hotr([:s]), hoto([1, :s, nil]), hotp([:s], two)]
+        module Kernel; def to_ary = [:k]; end
+        res << [hot2([1]), hotr([nil]), hoto([1, :s, nil, "x"]), hot2(["x"]), hotp(["x"], two)]
+        res.inspect
+        "#
+    ));
+}

@@ -11,6 +11,12 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(SET_CLASS, builtin_sig("[]", SET_INDEX_SIG).class_method());
     globals.define_builtin(SET_CLASS, builtin_sig("new", NEW_SIG).class_method());
     globals.store[SET_CLASS].set_alloc_func(set_alloc_func);
+    // `initialize` is Ruby (builtins/set.rb); this is its first step,
+    // the "once per object" mark that only native code can keep.
+    globals.define_builtin(
+        SET_CLASS,
+        builtin("__initialize_once", initialize_once, 0).private(),
+    );
 
     globals.define_builtin(SET_CLASS, builtin_sig("<<", ADD_SIG));
     globals.define_builtin(SET_CLASS, builtin_sig("add", ADD_SIG));
@@ -410,6 +416,31 @@ pub(crate) extern "C" fn set_alloc_func(class_id: ClassId, _: &mut Globals) -> V
 }
 
 ///
+/// ### Set#__initialize_once
+///
+/// - __initialize_once -> nil
+///
+/// The head of `set_i_initialize`: `Set#initialize` runs once per
+/// object, and a second call raises (#2722). The mark is set before
+/// anything else is looked at — the argument, even whether the Set is
+/// frozen — so a call that goes on to fail has still used the object's
+/// one `initialize` up. A Set that did not come from `Set.new` (`Set[]`,
+/// `Set.allocate`, a dup, the answer of `|`, `Marshal.load`) has no
+/// mark, and accepts the first explicit call.
+#[monoruby_builtin]
+fn initialize_once(
+    _vm: &mut Executor,
+    _globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    if !lfp.self_val().as_hash().mark_set_initialized() {
+        return Err(MonorubyErr::runtimeerr("cannot reinitialize set"));
+    }
+    Ok(Value::nil())
+}
+
+///
 /// ### Set.[]
 ///
 /// - Set[*ary] -> Set
@@ -475,6 +506,19 @@ fn add_q(
     let self_val = lfp.self_val();
     self_val.ensure_not_frozen(&globals.store)?;
     let mut hash = self_val.as_hash();
+    if crate::value::rvalue::is_observed_key(val, globals)
+        && !hash.is_compare_by_identity()
+        && !hash.iter_active()
+    {
+        // A member whose `#hash` may be Ruby code is sent it once, as in
+        // `set_i_add_p`: the probe that tells whether the member is new
+        // is the one that stores it (#2723). A lookup and then a store,
+        // as below, would send `#hash` twice for a new member.
+        let new = hash.aset_observed_if_absent(val, Value::bool(true), vm, globals)?;
+        return Ok(if new { self_val } else { Value::nil() });
+    }
+    // Under a walk the lookup is the only call there is; for any other
+    // member neither the lookup nor the store calls anything.
     if hash.inner().contains_key(val, vm, globals)? {
         return Ok(Value::nil());
     }

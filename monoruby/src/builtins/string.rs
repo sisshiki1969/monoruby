@@ -1268,15 +1268,7 @@ fn rem(
         for &a in &arguments {
             vm.temp_push(a);
         }
-        // The formatter runs in `&str` space; `FormatCtx` carries the
-        // negotiated result encoding and, when raw bytes must survive the
-        // round trip, puts the whole run into the byte↔U+00XX surrogate
-        // view that `FormatCtx::finish` decodes again.
-        let fmt_inner = self_.as_rstring_inner();
-        let ctx = crate::executor::format::negotiate_format(&globals.store, fmt_inner, &arguments)?;
-        let fmt_view = ctx.view_owned(fmt_inner)?;
-        let format_str = vm.format_by_args(globals, &fmt_view, &arguments, ctx)?;
-        Ok(ctx.finish(&format_str))
+        vm.sprintf(globals, self_.as_rstring_inner(), &arguments)
     })
 }
 

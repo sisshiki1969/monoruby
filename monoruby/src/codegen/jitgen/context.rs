@@ -2284,15 +2284,29 @@ impl<'a> JitContext<'a> {
         // The frame whose incoming block `yield` / `block_given?` / the
         // block-param proxy refer to: the current *method* frame.
         let offset = self.current_method_frame()?.1;
-        let mut method_pos = self.stack_frame.len().checked_sub(1 + offset)?;
+        let method_pos = self.stack_frame.len().checked_sub(1 + offset)?;
+        Some(
+            self.resolve_given_block_at(method_pos)?
+                .map(|(block_fid, owner)| {
+                    let self_class = self.stack_frame[owner].self_class;
+                    let outer = self.stack_frame.len() - 1 - owner;
+                    JitBlockInfo::new(block_fid, self_class, outer)
+                }),
+        )
+    }
+
+    ///
+    /// [`Self::resolve_given_block`] for the method frame at *method_pos*
+    /// of the specialization stack: the block literal and the position
+    /// of the frame that owns it.
+    ///
+    fn resolve_given_block_at(&self, mut method_pos: usize) -> Option<Option<(FuncId, usize)>> {
         loop {
             let caller = method_pos.checked_sub(1)?;
             let callid = self.stack_frame[caller].callid?;
             let callsite = &self.store[callid];
             if let Some(block_fid) = callsite.block_fid {
-                let self_class = self.stack_frame[caller].self_class;
-                let outer = self.stack_frame.len() - 1 - caller;
-                return Some(Some(JitBlockInfo::new(block_fid, self_class, outer)));
+                return Some(Some((block_fid, caller)));
             }
             if callsite.block_arg.is_none() {
                 return Some(None);
@@ -2313,6 +2327,49 @@ impl<'a> JitContext<'a> {
             }
             method_pos = pos;
         }
+    }
+
+    ///
+    /// The frames (positions of the specialization stack, innermost
+    /// first) that are home to a block which runs out of the unit when
+    /// the block given to the current method does.
+    ///
+    /// That block's own home is the first. If it is a literal whose body
+    /// reaches the block of *its* method (a `yield`, a `super`, an `&b`
+    /// forward: `Store::block_reaches_given_block`), that one runs out of
+    /// the unit with it, and so on up: `Enumerable#min`'s block is run
+    /// by `__gather_each`'s `each do |*ys| yield ys end` wherever that
+    /// block is run.
+    ///
+    /// Empty when the block's home lies outside the unit.
+    ///
+    pub(crate) fn outgoing_block_homes(&self) -> Vec<usize> {
+        let mut homes = vec![];
+        let Some((_, offset)) = self.current_method_frame() else {
+            return homes;
+        };
+        let Some(mut method_pos) = self.stack_frame.len().checked_sub(1 + offset) else {
+            return homes;
+        };
+        while let Some(Some((block_fid, owner))) = self.resolve_given_block_at(method_pos) {
+            homes.push(owner);
+            if !self.store.block_reaches_given_block(block_fid) {
+                break;
+            }
+            // The method the literal is written in.
+            let mut pos = owner;
+            while let Some(o) = self.stack_frame[pos].outer {
+                match pos.checked_sub(o) {
+                    Some(p) => pos = p,
+                    None => return homes,
+                }
+            }
+            if !self.stack_frame[pos].is_not_block {
+                break;
+            }
+            method_pos = pos;
+        }
+        homes
     }
 
     ///

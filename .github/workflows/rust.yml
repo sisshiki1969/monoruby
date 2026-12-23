@@ -6,6 +6,22 @@ on:
   pull_request:
     branches: [master, thread]
 
+# One run per pull request, and at most one running plus one waiting per
+# branch. A pull request that is pushed again cancels the run of the push
+# before: its result is of no use any more, and the `darwin` job it would
+# still hold or wait for is the scarce one (five macOS runners for the
+# account; in the week this was added a `darwin` job waited 2.5 hours for
+# one at the median, with 133 runs in 32 hours, 27 of them of a pull
+# request that was pushed again within the hour).
+# A push to a branch never cancels the run in progress, so that every run
+# that starts on master finishes and master keeps getting results however
+# fast the merges arrive; a run still *waiting* is replaced by a newer
+# one (GitHub keeps one pending run per group), which is how the pushes in
+# between are skipped.
+concurrency:
+  group: rust-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   amd64:
     runs-on: ubuntu-latest

@@ -31,7 +31,15 @@ ex. def f(a,(b,c),d,e=42,f:100) => pos_num = 4
 
 - **ランタイム**（`codegen/runtime/args.rs` の `bind_lone_block_arg`）: 呼び出し側の `set_callee_frame_arguments` と、Rust から呼ぶ側の `invoker_arguments_inner` が、キーワードの無い呼び出しについて最初に試す。インタプリタ、`Proc#call`、Rust で書かれたイテレータがここを通る。
 - **JIT、`x` のクラスが分かっている場合**（`JitContext::yield_lone_arg`）: `yield x` の呼び出しサイトには、展開しない印（`CallSiteInfo::no_expand`）の付いた双子のサイト（`CallSiteInfo::yield_scalar`）がある。クラスが変換されないと分かれば双子のサイトでコンパイルする。`Store::is_simple_call` が真になるので、引数の直接コピー、ブロックのフレームなし化、ブロック側への型の受け渡しがそのまま効く。
-- **JIT、`x` のクラスが分からない場合**（`AsmInst::YieldArrayExpand`）: 実行時に、Array なら要素をインラインで展開し、それ以外は `runtime::yield_arg_is_scalar`（メモを引くだけ）に尋ねて、変換されないクラスなら最初の仮引数に書く。即値の 6 クラス（Integer、Float、Symbol、nil、true、false）がどれも変換されないことをコンパイル時に確認できたときは、即値は尋ねずに書く（`imm_scalar`）。必須仮引数だけのブロックが対象で、それ以外は汎用の束縛処理（上のランタイムの近道を含む）に進む。
+- **JIT、`x` のクラスが分からない場合**（`AsmInst::YieldArrayExpand`）: 実行時に、Array なら要素をインラインで展開し、それ以外は `runtime::yield_arg_is_scalar`（メモを引くだけ）に尋ねて、変換されないクラスなら最初の仮引数に書く。即値の 6 クラス（Integer、Float、Symbol、nil、true、false）がどれも変換されないことをコンパイル時に確認できたときは、即値は尋ねずに書く（`imm_scalar`）。対象は位置仮引数だけのブロック（キーワードを受け取らないもの）で、展開しない値の束縛はコンパイル時に決まる（`LoneArgFill`: 値の入る仮引数、nil にする必須・post 仮引数、未設定のままにする省略可能仮引数、空の Array を作る rest 仮引数）。Array の展開をインラインで行うのは必須仮引数だけのブロックで、省略可能・rest・post 仮引数のあるブロックへの Array は汎用の束縛処理（上のランタイムの近道を含む）に進む。
+
+### splat のある `yield`
+
+`yield(*v)` の値の個数は `v` を展開して初めて決まり、1 個だけになれば上の規則が適用される（`yield(*[x])` は `yield x` と同じ）。
+
+- **ランタイム**（`bind_splat_args`）: `set_callee_frame_arguments` が、キーワードの無い splat つきの呼び出しを、キーワードを受け取らない呼び出し先について最初に試す。splat が 1 個だけなら Array のバッファからそのまま束縛する。Array でない splat 対象、`ruby2_keywords` の Hash で終わる並び、`to_ary` を尋ねる必要のある 1 個の値は一般の経路に残す。メソッド呼び出し（`f(*a)`）もここを通る。
+- **JIT、ブロックがコンパイル時に分かっている場合**: `YieldArrayExpand` を splat の対象に使う（`LoneArgFill::splat`）。対象が Array で、最後の要素が `ruby2_keywords` の Hash でなければ、要素 1 個ならその要素を「1 個の値」として上の経路に流し、それ以外の個数なら（必須仮引数だけのブロックでは）そのまま展開する。
+- **JIT、ブロックが分からない場合**（汎用の `yield`、`AsmInst::Yield::splat`）: 引数が `*v` だけのとき、ブロックが必須仮引数だけで `v` の要素数がその個数に等しく、最後の要素が `ruby2_keywords` の Hash でなければ、要素を機械語でコピーする。必須仮引数だけのブロックに同じ個数の値を渡すなら展開は起きない（1 個の値は 1 個の仮引数に入る）ので、`to_ary` を尋ねる場面は無い。それ以外は `jit_handle_arguments_no_block` に進む。 `f.call(*v)` も `Proc#call` が汎用の `yield` としてコンパイルされる（`doc/block_call.md`）ので同じ経路を通り、lambda は個数が一致したときだけコピーされる（一致しなければ汎用の束縛が ArgumentError を出す）。
 
 JIT の 2 つは「クラスが変換されない」という前提をコードに焼き込むので、`no_conversion` が見た 4 つのメソッド解決を `JitContext::assume_no_conversion` で記録し、クラスバージョンのガードを置く。あとから `to_ary` や `method_missing` が定義されると、サルベージ（`doc/jit_invalidation.md` §3）がその解決を問い直して再コンパイルになる。オブジェクトが特異クラスを得る場合は `doc/singleton_class_facts.md` の仕組みがクラスの証明ごと取り消す。
 

@@ -78,24 +78,10 @@ fn module_autoload() {
     );
 }
 
-// `Module#const_defined?` reports an autoload-registered constant as
-// defined without firing the `require`. Pointing the registration at
-// a non-existent path proves that the load isn't triggered: if it
-// were, we'd see a LoadError.
-#[test]
-fn const_defined_does_not_trigger_autoload() {
-    run_test(
-        r#"
-        m = Module.new
-        m.autoload :Foo, "/no/such/path/at/all"
-        [m.const_defined?(:Foo), m.autoload?(:Foo)]
-        "#,
-    );
-}
-
-// Same idea via `defined?(Foo::Bar)`: the leaf segment must not
-// trigger autoload. The intermediate qualifier `M` is loaded already
-// (it's just the receiver), so only the leaf probe matters.
+// `defined?(Foo::Bar)` on an autoload-registered constant: the leaf
+// segment must not trigger autoload (the path does not exist, so a load
+// would show as a LoadError). The intermediate qualifier `M` is loaded
+// already (it's just the receiver), so only the leaf probe matters.
 #[test]
 fn defined_does_not_trigger_autoload() {
     run_test(
@@ -108,9 +94,11 @@ fn defined_does_not_trigger_autoload() {
     );
 }
 
+// `Module#const_defined?` reports an autoload-registered constant as
+// defined without firing the `require`: the registration points at a
+// path that does not exist, so a load would show as a LoadError.
 // `Module#autoload?` continues to return the registered path until
-// the autoload is actually consumed. Probing via `const_defined?`
-// must not consume it.
+// the autoload is actually consumed, and the probe must not consume it.
 #[test]
 fn const_defined_preserves_autoload_query() {
     run_test(

@@ -872,3 +872,150 @@ fn to_a_packs_the_values_of_a_subclass_each() {
         "##,
     );
 }
+
+/// What every case below asks of a Range: the methods that are a walk of
+/// `each` in CRuby (most of them Enumerable's) next to the ones that
+/// answer from the endpoints whatever `each` is.
+const EACH_USERS: &str = r##"
+    def walk(r)
+      [
+        r.to_a, r.entries, r.map { |x| x }, r.collect { |x, y| [x, y] }, r.flat_map { |x| [x] },
+        r.collect_concat { |x, y| [y] }, r.filter_map { |x| x }, r.first(2), r.first(5), r.last(2),
+        r.zip(r), r.count { |x| x }, r.count { |x, y| y }, r.all? { |x, y| y }, r.all? { |x| x },
+        r.reject { |x| false }, r.reject { |x, y| y }, r.select { |x| true }, r.min(2),
+        (a = []; r.reverse_each { |x| a << x }; a), [*r], r.each_slice(2).to_a, r.inject { |a, b| [a, b] },
+        r.include?(2), r.include?(8), r === 2, r.first, r.last, r.min, r.max, r.minmax, r.max(2), r.sum,
+        r.size, r.count, r.step(2).to_a,
+      ]
+    end
+    def safe
+      yield
+    rescue Exception => e
+      [e.class, e.message]
+    end
+"##;
+
+/// `to_a`, `map`, `flat_map`, `first(n)`, `last(n)`, `count { }`,
+/// `all? { }`, `reject`, … walk `Range#each` as the program has it: the
+/// builtin walks of the two endpoints stand for it only while it is the
+/// builtin one (#2694). The redefinition comes after the methods, and the
+/// test for "is it builtin", have been compiled.
+#[test]
+fn a_redefined_each_is_what_the_walking_methods_call() {
+    run_test_once(
+        &[
+            EACH_USERS,
+            r##"
+        res = []
+        r = (1..3)
+        s = ("a".."c")
+        x = nil
+        40.times { x = [walk(r), walk(1...4), s.to_a, s.first(2), s.last(2), s.include?("b"), s.reject { false }] }
+        res << x
+        class Range
+          alias_method :__builtin_each, :each
+          def each; yield 7; yield 8, 9; end
+        end
+        40.times { x = [walk(r), walk(1...4), s.to_a, s.first(2), s.last(2), s.include?("b"), s.reject { false }] }
+        res << x
+        res << [(..5).last(2), (1..).first(2), safe { (1..).to_a }, ("aa".."cc").include?("bb"),
+                safe { ("a"..."c").max }, ("a".."c").min(1), ("a".."c").max(1), (1.0..2.0).to_a,
+                safe { (1.0..2.0).reject { false } }, (1..3).reject.size, (1..3).map.to_a,
+                (1..3).each_with_index.to_a, (1..3).lazy.map { |v| v }.to_a]
+        # The builtin one again, under its own name: not a redefinition.
+        class Range
+          alias_method :each, :__builtin_each
+        end
+        res << walk(r)
+        # Wrapped: another method, although it answers the same.
+        class Range
+          def each(&b) = __builtin_each(&b)
+        end
+        res << walk(r)
+        class Range
+          alias_method :each, :__builtin_each
+        end
+        res << walk(r)
+        res
+        "##,
+        ]
+        .concat(),
+    );
+}
+
+/// The same for an `each` that a module prepended to Range, or a
+/// subclass, brings — and for a Range that has none at all.
+#[test]
+fn an_each_from_a_module_or_a_subclass_is_what_the_walking_methods_call() {
+    run_test_once(
+        &[
+            EACH_USERS,
+            r##"
+        module EachPrepended
+          def each; yield :m; yield :n, :o; end
+        end
+        class EachSub < Range
+          def each; yield 7; yield 8, 9; end
+        end
+        class EachPlainSub < Range; end
+        res = []
+        r = (1..3)
+        subs = [EachSub.new(1, 3), EachSub.new(1, 4, true), EachPlainSub.new(1, 3), EachPlainSub.new(1, 4, true)]
+        strs = [EachSub.new("a", "c"), EachPlainSub.new("a", "c")]
+        x = nil
+        40.times do
+          x = [walk(r)] + subs.map { |q| walk(q) } +
+              strs.map { |q| [q.to_a, q.first(1), q.last(1), q.include?("b"), q.min(1), q.max(1), q.minmax,
+                              (a = []; q.reverse_each { |v| a << v }; a), q.reject { false }] }
+        end
+        res << x
+        res << safe { EachSub.new("a", "c", true).max } << EachPlainSub.new("a", "c", true).max
+        Range.prepend(EachPrepended)
+        res << safe { walk(r) }
+        40.times { x = [r.to_a, r.map { |v| v }, r.first(2), r.last(2), r.count { |v| v }, r.reject { false }, r.zip(r)] }
+        res << x << subs.map { |q| [q.to_a, q.map { |v| v }, q.first(2), q.last(2)] }
+        EachPrepended.send(:remove_method, :each)
+        res << walk(r) << subs.map { |q| walk(q) }
+        class Range
+          undef_method :each
+        end
+        res << [safe { r.to_a }, safe { r.map { |v| v } }, safe { r.first(2) }, safe { r.last(2) },
+                safe { r.count { |v| v } }, safe { r.all? { |v| v } }, safe { r.reject { |v| v } },
+                r.first, r.last, r.min, r.max, r.sum, r.size, r.count, r.include?(2)]
+        res
+        "##,
+        ]
+        .concat(),
+    );
+}
+
+/// `Range#reject` is Enumerable's: a sized Enumerator without a block,
+/// and `each`'s own refusal of a Range that cannot be walked. A String
+/// Range answers `include?` by `String#upto`, and the maximum of an
+/// exclusive non-numeric Range is the greatest of what `each` yields,
+/// not the last.
+#[test]
+fn reject_include_and_max_of_a_walked_range() {
+    run_test_with_prelude(
+        r##"
+        big = 2**64
+        [
+          (1..5), (1...5), (5..1), (1..1), (1...1), (big..big + 3), (1..3.5), ("a".."e"), ("a"..."e"),
+          ("y".."ab"), (:a..:e), (1.0..3.0), (1r..3r), (..5), (1..), (nil..nil),
+        ].map do |r|
+          [
+            safe { r.reject.size }, safe { r.reject.class },
+            safe { r.end.nil? ? r.lazy.reject { |x| x.odd? }.first(2) : r.reject { |x| x.to_s.ord.odd? } },
+            safe { r.end.nil? ? nil : r.reject { false } }, safe { r.end.nil? ? nil : r.reject { true } },
+            safe { r.reject.with_index { |x, i| i == 0 }.first(2) unless r.end.nil? },
+          ]
+        end + [
+          (1..10).reject { |x| break x if x == 4; x.odd? }, (1..4).reject(&:even?), (1...4).reject(&:odd?),
+          ("a"..."ab").max, ("a"..."ab").to_a.last, ("a"..."a").max, (:a...:d).max,
+          ("aa".."cc").include?("bb"), ("aa".."cc").include?("b"), ("aa"..."cc").include?("cc"),
+          ("aa".."cc").member?("cc"), ("aa".."cc").include?(1), ("aa".."cc").include?(nil),
+        ]
+        "##,
+        EACH_USERS,
+    );
+}

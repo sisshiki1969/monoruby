@@ -162,6 +162,28 @@
 //! written with this in mind keep the loop that matters in a body under
 //! [`FRAMELESS_MAX_BYTECODES`] and call a helper for every other shape
 //! (`Range#each` / `__each_generic`, `Numeric#step` / `__step_generic`).
+//!
+//! # A `&block` parameter
+//!
+//! A method that names its block (`def each(&blk)`) runs frameless like
+//! one that does not, as long as it only tests the parameter or calls it
+//! (`if blk`, `blk.call(x)`: `BlockParamTruth`, `BlockParamYields` /
+//! `BlockParamRecv`, see `doc/block_param.md`) and never assigns it, in
+//! its own body or from a block in it (`block_param_assigned`). Anything
+//! else needs the Proc, which needs the frame (`BlockArg`,
+//! `BlockArgProxy`: not in `body_ok`).
+//!
+//! The parameter's slot then stays empty for the whole call — a frameless
+//! body makes no call that could reach its window behind the compiler's
+//! back — so the block of the call site, a literal one or none
+//! (`call_site_ok`), is all the three instructions ask about, and the
+//! compiler answers them (`JitContext::frameless_block_param`): the test
+//! is a constant, and `blk.call(x)` is the frameless `yield` of an
+//! iterator, after one test that `Proc#call` is still the builtin
+//! (`AsmInst::GuardProcCall`; its exit recompiles, and the recompile
+//! finds the mark set). The slot is cleared in the window for the
+//! materializing exits (`fill_window`), which write the block into the
+//! header as for any iterator.
 
 use super::*;
 use super::method_call::SpecializedCompileResult;
@@ -223,10 +245,10 @@ const FRAMELESS_CHAIN_BUDGET: usize = 160;
 ///
 /// Can the call `callid` to *iseq_id* be tried frameless?
 ///
-/// The callee must be a plain method — no outer frame, no block
-/// parameter, required and optional positionals only, no exception
-/// handler — small, and built only of instructions that need no frame of
-/// their own. The call site must pass every required positional and any
+/// The callee must be a plain method — no outer frame, required and
+/// optional positionals only, a `&block` parameter only when nothing
+/// assigns it, no exception handler — small, and built only of
+/// instructions that need no frame of their own. The call site must pass every required positional and any
 /// number of the optional ones, and at most a literal block (see
 /// "Iterators" above).
 ///
@@ -338,9 +360,10 @@ fn reached_when_pruned(iseq: &ISeqInfo, target: BasicBlockId, watched: bool) -> 
 /// The callee's parameter list and body shape: no block parameter,
 /// required positionals only, no exception handler, small.
 ///
-/// With *keywords* (a method, not a block), optional positionals and
-/// named keyword parameters (required or with a default) are allowed
-/// too: the call site binds them as plain slot stores (`fill_window`),
+/// With *keywords* (a method, not a block), a `&block` parameter that is
+/// never assigned is allowed (see "A `&block` parameter" above), and so
+/// are optional positionals and named keyword parameters (required or
+/// with a default): the call site binds them as plain slot stores (`fill_window`),
 /// and the specialized entry knows statically which ones were given
 /// (`LinkMode::from_caller` binds a missing one `None`), so the body's
 /// `CheckLocal` prologue is a static branch and only the defaults this
@@ -349,7 +372,7 @@ fn reached_when_pruned(iseq: &ISeqInfo, target: BasicBlockId, watched: bool) -> 
 fn callee_shape_ok(store: &Store, func_id: FuncId, iseq_id: ISeqId, keywords: bool) -> bool {
     let iseq = &store[iseq_id];
     let func = &store[func_id];
-    !(iseq.block_param().is_some()
+    !((!keywords && iseq.block_param().is_some())
         || (!keywords && !func.meta().is_simple())
         || (!keywords && func.opt_num() != 0)
         || func.post_num() != 0
@@ -357,7 +380,50 @@ fn callee_shape_ok(store: &Store, func_id: FuncId, iseq_id: ISeqId, keywords: bo
         || func.kw_rest().is_some()
         || (!keywords && !func.kw_names().is_empty())
         || iseq.has_exception_handler()
-        || iseq.code_size() > FRAMELESS_MAX_BYTECODES)
+        || iseq.code_size() > FRAMELESS_MAX_BYTECODES
+        // Last: it reads the body, and the blocks in it.
+        || block_param_assigned(store, iseq_id))
+}
+
+///
+/// Is the named `&block` parameter of the method *iseq_id* assigned
+/// anywhere: by the method's own body, or by a literal block in it,
+/// however deep? One that never is can be a frameless method's
+/// (`JitContext::frameless_block_param`): a frameless body makes no call
+/// that could reach its window otherwise (`binding`, `eval`).
+///
+pub(super) fn block_param_assigned(store: &Store, iseq_id: ISeqId) -> bool {
+    /// Does *iseq_id*, *depth* blocks inside the method, write the
+    /// method's *slot*?
+    fn writes(store: &Store, iseq_id: ISeqId, depth: usize, slot: SlotId) -> bool {
+        let iseq = &store[iseq_id];
+        // A body with a handler is never frameless, and its handler-side
+        // instructions are not for `TraceIr` to read: it may write.
+        if iseq.has_exception_handler() {
+            return true;
+        }
+        (0..iseq.bytecode().len()).any(|i| {
+            let pc = iseq.get_pc(BcIndex::from(i));
+            let ir = TraceIr::from_pc(pc, store);
+            let here = match &ir {
+                TraceIr::StoreDynVar(dst, _) => dst.outer == depth && dst.reg == slot,
+                _ => depth == 0 && loop_analysis::written_slots(&ir, store).contains(&slot),
+            };
+            // The only instruction with a literal block that a frameless
+            // body, or a block run frameless in it, may hold (`body_ok`).
+            let in_block = match &ir {
+                TraceIr::MethodCall { callid, .. } => store[*callid]
+                    .block_fid
+                    .and_then(|fid| store[fid].is_iseq())
+                    .is_some_and(|block| writes(store, block, depth + 1, slot)),
+                _ => false,
+            };
+            here || in_block
+        })
+    }
+    store[iseq_id]
+        .block_param_slot()
+        .is_some_and(|slot| writes(store, iseq_id, 0, slot))
 }
 
 /// The call site: plain positionals, no splat, no `**hash`, no block
@@ -461,6 +527,11 @@ fn body_ok(store: &Store, iseq_id: ISeqId, block: bool, given: bool) -> bool {
                     }
             }
             TraceIr::LoadDynVar(..) | TraceIr::StoreDynVar(..) => block,
+            // The method's own `&block` parameter, read in place: what the
+            // call site passes (`JitContext::frameless_block_param`).
+            TraceIr::BlockParamTruth(_, 0, _)
+            | TraceIr::BlockParamYields(_, 0, _)
+            | TraceIr::BlockParamRecv(_, 0, _) => !block,
             // Only a frameless `yield` compiles (a block frame is a frame),
             // and only to the literal block of the call site.
             TraceIr::Yield { .. } => !block && given,
@@ -1190,6 +1261,16 @@ impl AbstractState {
         // assigned must find the frame the interpreter would have built.
         for i in req..callee.reqopt_num() {
             ir.push(AsmInst::U64ToStack(0, window(1 + i as i32)));
+        }
+        // The `&block` parameter's slot, which a prologue clears to say
+        // "not assigned": nothing assigns it in a frameless body
+        // (`block_param_assigned`), and a materializing exit must find
+        // the frame the interpreter would have built.
+        if let Some(slot) = callee
+            .is_iseq()
+            .and_then(|iseq| store[iseq].block_param_slot())
+        {
+            ir.push(AsmInst::U64ToStack(0, window(slot.0 as i32)));
         }
         // The keyword parameters, from the call site's literal keywords
         // (`set_arguments`'s keyword fill). A constant is not stored, as

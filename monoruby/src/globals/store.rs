@@ -35,6 +35,10 @@ pub(crate) struct FuncallEq {
     /// receiver and that argument, needs to run it there instead of
     /// pushing a second frame through the invoker.
     pub(crate) native: Option<(Meta, BuiltinFn)>,
+    /// Whether it is public: callable by the `==` operator written at any
+    /// site, where the two above are for a caller that does not ask
+    /// (`Executor::plain_eq`).
+    pub(crate) public: bool,
 }
 
 impl std::fmt::Debug for FuncallEq {

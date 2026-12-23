@@ -403,6 +403,7 @@ fn keeps_self_ivar_base(inst: &AsmInst) -> bool {
             // Element read: in place, or nil (no call).
             | AsmInst::ArrayIndex { .. }
             | AsmInst::GuardClassVersionSpecialized { .. }
+            | AsmInst::GuardProcCall(..)
             | AsmInst::U64ToStack(..)
             // A method's entry: only a frameless callee on its caller's
             // `self` starts with the base (`InlineCall`'s entry
@@ -1863,6 +1864,14 @@ impl AsmIr {
         func: crate::executor::BinaryOpFn,
         is_func_call: bool,
     ) {
+        // This takes no `&mut` state, so it cannot flush the GP register
+        // file itself as `get_using_fpr` does: the caller has to
+        // (`flush_gp`), before it makes its error exit. A generator that
+        // forgot left a local in r8-r11 across the helper (#2610).
+        debug_assert!(
+            state.gp_regfile.is_flushed(),
+            "generic_binop: the GP register file is not flushed before the C call"
+        );
         let using_fpr = state.using_fpr_offset();
         self.push(AsmInst::GenericBinOp {
             lhs,
@@ -1891,6 +1900,11 @@ impl AsmIr {
         func: crate::executor::BinaryOpFn,
         is_func_call: bool,
     ) {
+        // As in `generic_binop`: the slow path is a C call.
+        debug_assert!(
+            state.gp_regfile.is_flushed(),
+            "opt_eq_cmp: the GP register file is not flushed before the C call"
+        );
         let using_fpr = state.using_fpr_offset();
         self.push(AsmInst::OptEqCmp {
             lhs,
@@ -2776,6 +2790,33 @@ impl MinMaxOp {
     }
 }
 
+/// How `AsmInst::YieldArrayExpand` binds the one value of a `yield` to
+/// a block that auto-splats a lone argument. Parameters are named by
+/// their index (`LFP_ARG0 + 8 * index`).
+#[derive(Debug, Clone)]
+pub(crate) struct LoneArgFill {
+    /// The value in `Rdi` is the operand of the site's one `*splat`: an
+    /// Array of one element stands for that element, one of any other
+    /// length is spread (in line when `array_req`), and a last element
+    /// that is a `ruby2_keywords` Hash goes to the runtime.
+    pub splat: bool,
+    /// The parameter count of a block with required parameters only,
+    /// whose Array argument is spread in line. `None`: an Array goes to
+    /// the runtime.
+    pub array_req: Option<usize>,
+    /// The six immediate classes are proven not to convert with
+    /// `to_ary`: an immediate is bound without the question.
+    pub imm_scalar: bool,
+    /// The parameter a value that is not spread binds to.
+    pub value: usize,
+    /// The parameters that are then nil (required and post ones).
+    pub nil: Vec<usize>,
+    /// The optional parameters left unset, for the block to default.
+    pub unset: Vec<usize>,
+    /// The rest parameter, which is then an empty Array.
+    pub rest: Option<usize>,
+}
+
 #[derive(Debug)]
 pub(super) enum AsmInst {
     BcIndex(BcIndex),
@@ -3275,6 +3316,14 @@ pub(super) enum AsmInst {
     ///
     PollExit(AsmDeopt),
     ///
+    /// Take *deopt* unless `Proc#call` is still the builtin
+    /// (`Store::proc_call_redefined`): what lets a frameless method fold
+    /// `blk.call` on its `&block` parameter into a `yield`
+    /// (`JitContext::frameless_block_param`). Touches no register but a
+    /// scratch one (aarch64: x9) and the flags.
+    ///
+    GuardProcCall(AsmDeopt),
+    ///
     /// `Coverage`: add one to the counter at this address
     /// (`crate::coverage`). Uses rax / x9, x10 and the flags only.
     ///
@@ -3526,6 +3575,10 @@ pub(super) enum AsmInst {
         /// (`proc_call_inline`): the slot of the Proc, called instead of
         /// the frame's block.
         proc: Option<SlotId>,
+        /// The site's whole argument list is one `*splat`, in this slot:
+        /// an Array of exactly the count a block with required
+        /// parameters only takes is copied in line.
+        splat: Option<SlotId>,
         error: AsmError,
         evict: AsmEvict,
     },
@@ -3666,8 +3719,7 @@ pub(super) enum AsmInst {
     YieldArrayExpand {
         callid: CallSiteId,
         callee_fid: FuncId,
-        req_num: usize,
-        imm_scalar: bool,
+        fill: Box<LoneArgFill>,
     },
     /// `dst <- Hash#compare_by_identity?` for the hash in `base`, as a Ruby bool.
     ///

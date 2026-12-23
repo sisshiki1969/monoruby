@@ -1018,6 +1018,22 @@ impl<'pr> Lowerer<'pr> {
                         (vec![(0, FOR_INDEX_NAME.to_owned())], Some(assign))
                     }
                 }
+                // A lone splat (`for *a in ...`, `for * in ...`): the
+                // multiple assignment `*a = <element>` on the hidden
+                // loop variable.
+                prism::Node::SplatNode { .. } => {
+                    let t_loc = location_to_loc(&index.location());
+                    let mlhs = self.lower_target_list(&[], Some(index), &[])?;
+                    let read = Node {
+                        kind: NodeKind::LocalVar(0, FOR_INDEX_NAME.to_owned()),
+                        loc: t_loc,
+                    };
+                    let assign = Node {
+                        kind: NodeKind::MulAssign(mlhs, vec![read]),
+                        loc: t_loc,
+                    };
+                    (vec![(0, FOR_INDEX_NAME.to_owned())], Some(assign))
+                }
                 // A single non-local target (`for @x in ...`,
                 // `for CONST in ...`, `for a[i] in ...`): desugar to the
                 // hidden loop variable plus a plain assignment.

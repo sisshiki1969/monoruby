@@ -1167,12 +1167,16 @@ impl Codegen {
             self.a64_gen_write_back_for_deopt(replay.write_back_all(), replay.base());
             total_delta += delta;
         }
+        // An error exit is no deopt and has no registered exit (see the
+        // x86 twin).
         #[cfg(any(feature = "deopt", feature = "profile"))]
-        self.a64_call_log_deoptimize(
-            pc,
-            #[cfg(feature = "deopt")]
-            exit_id,
-        );
+        if !error {
+            self.a64_call_log_deoptimize(
+                pc,
+                #[cfg(feature = "deopt")]
+                exit_id,
+            );
+        }
         if chain != 0 {
             self.a64_call_chain_deopt(chain);
         }
@@ -3444,6 +3448,18 @@ impl Codegen {
         monoasm_arm64!(&mut self.jit,
             mov x9, (pf_addr);
             ldr w9, [x9];         // zero-extends into x9
+            cbnz x9, deopt;
+        );
+    }
+
+    /// `AsmInst::GuardProcCall`: branch to *deopt* once `Proc#call` is no
+    /// longer the builtin. Scratch: x9.
+    pub(in crate::codegen::jitgen) fn emit_guard_proc_call(&mut self, deopt: &DestLabel) {
+        let deopt = deopt.clone();
+        monoasm_arm64!(&mut self.jit,
+            mov x9, (GLOBALS_PROC_CALL_REDEFINED as u64);
+            add x9, x20, x9;              // x20 = &Globals
+            ldrb w9, [x9];
             cbnz x9, deopt;
         );
     }

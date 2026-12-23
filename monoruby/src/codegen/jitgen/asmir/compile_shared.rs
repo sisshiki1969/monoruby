@@ -190,6 +190,11 @@ impl Codegen {
                 let deopt = self.deopt_label(labels, deopt, DeoptCause::Static("poll due in a frameless loop"));
                 self.emit_poll_exit(&deopt);
             }
+            AsmInst::GuardProcCall(deopt) => {
+                let deopt =
+                    self.deopt_label(labels, deopt, DeoptCause::Static("Proc#call redefined"));
+                self.emit_guard_proc_call(&deopt);
+            }
             // GC safepoint.
             AsmInst::ExecGc {
                 write_back,
@@ -1552,11 +1557,12 @@ impl Codegen {
                 callid,
                 simple,
                 proc,
+                splat,
                 error,
                 evict,
             } => {
                 let error = labels[error].clone();
-                self.emit_yield(callid, simple, proc, &error, evict);
+                self.emit_yield(callid, simple, proc, splat, &error, evict);
             }
             // Generic send (target resolved at runtime): the admission test
             // deopts before anything is reserved; the send itself records its
@@ -1722,8 +1728,7 @@ impl Codegen {
             AsmInst::YieldArrayExpand {
                 callid,
                 callee_fid,
-                req_num,
-                imm_scalar,
+                fill,
             } => {
                 let offset = store[callee_fid].get_offset();
                 self.lower_via_inline(
@@ -1731,7 +1736,7 @@ impl Codegen {
                     labels,
                     frame.base_stack_offset,
                     move |cg, _, _, _| {
-                        cg.gen_yield_array_expand(callid, callee_fid, req_num, imm_scalar, offset);
+                        cg.gen_yield_array_expand(callid, callee_fid, &fill, offset);
                     },
                 );
             }

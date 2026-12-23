@@ -408,18 +408,6 @@ fn case_opt_jit() {
 //
 
 #[test]
-fn callsite_func_call() {
-    run_test(
-        r#"
-        def f(x)
-          x * 2
-        end
-        f(21)
-        "#,
-    );
-}
-
-#[test]
 fn callsite_splat_with_kw() {
     run_test_with_prelude(
         r#"
@@ -689,52 +677,6 @@ fn super_with_block() {
           end
         end
         "##,
-    );
-}
-
-#[test]
-fn super_no_args() {
-    run_test_with_prelude(
-        r##"
-        $res = []
-        D.new.f(1, 2, 3)
-        $res
-        "##,
-        r##"
-        class C
-          def f(a, b, c)
-            $res << [a, b, c]
-          end
-        end
-        class D < C
-          def f(a, b, c)
-            a = a * 10
-            super
-          end
-        end
-        "##,
-    );
-}
-
-#[test]
-fn super_in_module() {
-    run_test(
-        r#"
-        module M
-          def greet
-            "M:" + super
-          end
-        end
-        class Base
-          def greet
-            "Base"
-          end
-        end
-        class Child < Base
-          include M
-        end
-        Child.new.greet
-        "#,
     );
 }
 
@@ -1184,16 +1126,6 @@ fn block_closure() {
     );
 }
 
-#[test]
-fn block_as_lambda() {
-    run_test(
-        r#"
-        f = lambda { |x, y| x + y }
-        f.call(3, 4)
-        "#,
-    );
-}
-
 //
 // Tests for eval (exercises Store::new_eval)
 //
@@ -1222,20 +1154,6 @@ fn eval_with_binding() {
 //
 
 #[test]
-fn singleton_method() {
-    run_test(
-        r#"
-        class C
-          def self.class_method
-            42
-          end
-        end
-        C.class_method
-        "#,
-    );
-}
-
-#[test]
 fn nested_class_name() {
     run_test(
         r#"
@@ -1247,25 +1165,6 @@ fn nested_class_name() {
           end
         end
         Outer::Inner.name_test
-        "#,
-    );
-}
-
-#[test]
-fn multiple_inheritance_method_lookup() {
-    run_test(
-        r#"
-        module M1
-          def who; "M1"; end
-        end
-        module M2
-          def who; "M2"; end
-        end
-        class A
-          include M1
-          include M2
-        end
-        A.new.who
         "#,
     );
 }

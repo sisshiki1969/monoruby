@@ -1046,21 +1046,75 @@ impl Codegen {
         &mut self,
         callid: CallSiteId,
         fid: FuncId,
-        req_num: usize,
-        imm_scalar: bool,
+        fill: &LoneArgFill,
         offset: usize,
     ) {
         let slow = self.jit.label();
         let done = self.jit.label();
         let ask = self.jit.label();
         let scalar = self.jit.label();
+        let spread = self.jit.label();
+        let slot = |i: usize| -(LFP_ARG0 + (8 * i) as i32);
         // Where an immediate goes: straight to the scalar fill, or to the
         // question like any other value that is not an Array.
-        let packed = if imm_scalar {
+        let packed = if fill.imm_scalar {
             self.jit.label()
         } else {
             ask.clone()
         };
+        if fill.splat {
+            // x4: the operand of `*splat`. Not an Array: the runtime.
+            let lone = self.jit.label();
+            let plain = self.jit.label();
+            monoasm_arm64!(&mut self.jit,
+                mov x9, (0b111u64);
+                and x9, x4, x9;
+                cbnz x9, slow;
+                ldrb w9, [x4, #(RVALUE_OFFSET_TY as u32)];
+                cmp x9, #(ObjTy::ARRAY.get() as u32);
+            );
+            self.jit.bcond_label(monoasm::Cond::Ne, &slow);
+            monoasm_arm64!(&mut self.jit,
+                ldr x0, [x4, #(RVALUE_OFFSET_ARY_CAPA as u32)];
+                ldr x9, [x4, #(RVALUE_OFFSET_HEAP_LEN as u32)];
+                cmp x0, #(ARRAY_INLINE_CAPA as u32);
+                csel x0, x9, x0, gt;
+                add x1, x4, #(RVALUE_OFFSET_INLINE as u32);
+                ldr x9, [x4, #(RVALUE_OFFSET_HEAP_PTR as u32)];
+                csel x1, x9, x1, gt;
+                cbz x0, spread;
+                // A last element that is a `ruby2_keywords` Hash is
+                // keywords in flight: the runtime decides what it becomes.
+                sub x9, x0, #(1);
+                lsl x9, x9, #(3);
+                add x9, x1, x9;
+                ldr x2, [x9];
+                mov x9, (0b111u64);
+                and x9, x2, x9;
+                cbnz x9, plain;
+                ldrb w9, [x2, #(RVALUE_OFFSET_TY as u32)];
+                cmp x9, #(ObjTy::HASH.get() as u32);
+            );
+            self.jit.bcond_label(monoasm::Cond::Ne, &plain);
+            monoasm_arm64!(&mut self.jit,
+                ldrb w9, [x2, #((RVALUE_OFFSET_TY + 1) as u32)];
+                mov x11, #(HASH_R2K_BIT as u32);
+                and x9, x9, x11;
+                cbnz x9, slow;
+            plain:
+                cmp x0, #(1);
+            );
+            self.jit.bcond_label(monoasm::Cond::Eq, &lone);
+            if fill.array_req.is_some() {
+                monoasm_arm64!(&mut self.jit, b spread;);
+            } else {
+                monoasm_arm64!(&mut self.jit, b slow;);
+            }
+            monoasm_arm64!(&mut self.jit,
+            lone:
+                ldr x4, [x1];
+            );
+        }
         monoasm_arm64!(&mut self.jit,
             mov x9, (0b111u64);
             and x9, x4, x9;
@@ -1072,53 +1126,61 @@ impl Codegen {
             cmp x9, #(ObjTy::ARRAY.get() as u32);
         );
         self.jit.bcond_label(monoasm::Cond::Ne, &ask);
-        monoasm_arm64!(&mut self.jit,
-            // len -> x0, data ptr -> x1 (inline vs heap storage select)
-            ldr x0, [x4, #(RVALUE_OFFSET_ARY_CAPA as u32)];
-            ldr x9, [x4, #(RVALUE_OFFSET_HEAP_LEN as u32)];
-            cmp x0, #(ARRAY_INLINE_CAPA as u32);
-            csel x0, x9, x0, gt;
-            add x1, x4, #(RVALUE_OFFSET_INLINE as u32);
-            ldr x9, [x4, #(RVALUE_OFFSET_HEAP_PTR as u32)];
-            csel x1, x9, x1, gt;
-        );
-        for i in 0..req_num {
-            let fill_nil = self.jit.label();
-            let store = self.jit.label();
+        if let Some(req_num) = fill.array_req {
             monoasm_arm64!(&mut self.jit,
-                cmp x0, #(i as u32);
+                // len -> x0, data ptr -> x1 (inline vs heap storage select)
+                ldr x0, [x4, #(RVALUE_OFFSET_ARY_CAPA as u32)];
+                ldr x9, [x4, #(RVALUE_OFFSET_HEAP_LEN as u32)];
+                cmp x0, #(ARRAY_INLINE_CAPA as u32);
+                csel x0, x9, x0, gt;
+                add x1, x4, #(RVALUE_OFFSET_INLINE as u32);
+                ldr x9, [x4, #(RVALUE_OFFSET_HEAP_PTR as u32)];
+                csel x1, x9, x1, gt;
             );
-            self.jit.bcond_label(monoasm::Cond::Le, &fill_nil);
+            self.jit.bind_label(spread);
+            for i in 0..req_num {
+                let fill_nil = self.jit.label();
+                let store = self.jit.label();
+                monoasm_arm64!(&mut self.jit,
+                    cmp x0, #(i as u32);
+                );
+                self.jit.bcond_label(monoasm::Cond::Le, &fill_nil);
+                monoasm_arm64!(&mut self.jit,
+                    ldr x2, [x1, #((8 * i) as u32)];
+                    b store;
+                fill_nil:
+                    mov x2, #(NIL_VALUE);
+                store:
+                );
+                // x10 <- &callee_slot(1 + i); x9 is a64_rsp_slot_addr's scratch.
+                self.a64_rsp_slot_addr(slot(i), 10);
+                monoasm_arm64!(&mut self.jit, str x2, [x10];);
+            }
             monoasm_arm64!(&mut self.jit,
-                ldr x2, [x1, #((8 * i) as u32)];
-                b store;
-            fill_nil:
-                mov x2, #(NIL_VALUE);
-            store:
+                mov x0, #(NIL_VALUE);
+                b done;
             );
-            // x10 <- &callee_slot(1 + i); x9 is a64_rsp_slot_addr's scratch.
-            self.a64_rsp_slot_addr(-((LFP_ARG0 + (8 * i) as i32)), 10);
-            monoasm_arm64!(&mut self.jit, str x2, [x10];);
+        } else {
+            // An Array into optional / rest / post parameters: every
+            // distribution is the runtime's.
+            self.jit.bind_label(spread);
+            monoasm_arm64!(&mut self.jit, b slow;);
         }
-        monoasm_arm64!(&mut self.jit,
-            mov x0, #(NIL_VALUE);
-            b done;
-        );
-        if imm_scalar {
+        if fill.imm_scalar {
             self.jit.bind_label(packed);
-            self.a64_rsp_slot_addr(-LFP_ARG0, 10);
+            self.a64_rsp_slot_addr(slot(fill.value), 10);
             monoasm_arm64!(&mut self.jit,
                 str x4, [x10];
                 b scalar;
             );
         }
-        // The value goes into the first parameter before the question
+        // The value goes into its parameter before the question
         // (`yield_arg_is_scalar(globals, v)`), so nothing has to survive
         // the call; the callee frame is kept clear of it as in
         // `a64_set_arguments`.
         let f = crate::runtime::yield_arg_is_scalar as *const () as u64;
         self.jit.bind_label(ask);
-        self.a64_rsp_slot_addr(-LFP_ARG0, 10);
+        self.a64_rsp_slot_addr(slot(fill.value), 10);
         monoasm_arm64!(&mut self.jit,
             str x4, [x10];
             mov x0, x20;                       // globals
@@ -1140,9 +1202,25 @@ impl Codegen {
         scalar:
             mov x2, #(NIL_VALUE);
         );
-        for i in 1..req_num {
-            self.a64_rsp_slot_addr(-((LFP_ARG0 + (8 * i) as i32)), 10);
+        for i in &fill.nil {
+            self.a64_rsp_slot_addr(slot(*i), 10);
             monoasm_arm64!(&mut self.jit, str x2, [x10];);
+        }
+        if !fill.unset.is_empty() {
+            monoasm_arm64!(&mut self.jit, mov x2, (0u64););
+            for i in &fill.unset {
+                self.a64_rsp_slot_addr(slot(*i), 10);
+                monoasm_arm64!(&mut self.jit, str x2, [x10];);
+            }
+        }
+        if let Some(rest) = fill.rest {
+            // An empty Array, with the stack pointer below the frame
+            // being built in case the allocation goes to the runtime.
+            self.a64_sp_sub(offset as u32);
+            self.emit_create_array(SlotId(0), 0);
+            self.a64_sp_add(offset as u32);
+            self.a64_rsp_slot_addr(slot(rest), 10);
+            monoasm_arm64!(&mut self.jit, str x0, [x10];);
         }
         monoasm_arm64!(&mut self.jit,
             mov x0, #(NIL_VALUE);
@@ -2123,6 +2201,7 @@ impl Codegen {
         callid: CallSiteId,
         simple: Option<(SlotId, usize)>,
         proc: Option<SlotId>,
+        splat: Option<SlotId>,
         error: &DestLabel,
         evict: AsmEvict,
     ) {
@@ -2246,6 +2325,71 @@ impl Codegen {
                 self.a64_frame_load(9, lfp, conv(args + k) as u32);
                 self.a64_frame_store(9, 13, (LFP_ARG0 + 8 * k as i32) as u32);
             }
+            self.jit.b_label(&args_done);
+            self.jit.bind_label(generic);
+        } else if simple.is_none()
+            && let Some(arg) = splat
+        {
+            // `yield(*vs)` to a block taking exactly `vs.size` values and
+            // nothing else: copied from the Array's buffer. Twin of x86
+            // `gen_yield`, which has the cases this leaves to the helper.
+            let generic = self.jit.label();
+            let copy = self.jit.label();
+            let copy_loop = self.jit.label();
+            monoasm_arm64!(&mut self.jit,
+                ldrb w9, [x26, #((FUNCDATA_META + META_KIND) as u32)];
+                tbz w9, #(4), generic;                    // not a simple iseq -> generic
+            );
+            self.a64_frame_load(11, lfp, conv(arg) as u32);
+            monoasm_arm64!(&mut self.jit,
+                mov x9, (0b111u64);
+                and x9, x11, x9;
+                cbnz x9, generic;
+                ldrb w9, [x11, #(RVALUE_OFFSET_TY as u32)];
+                cmp x9, #(ObjTy::ARRAY.get() as u32);
+            );
+            self.jit.bcond_label(monoasm::Cond::Ne, &generic);
+            monoasm_arm64!(&mut self.jit,
+                // len -> x14, data ptr -> x15 (inline vs heap storage select)
+                ldr x14, [x11, #(RVALUE_OFFSET_ARY_CAPA as u32)];
+                ldr x9, [x11, #(RVALUE_OFFSET_HEAP_LEN as u32)];
+                cmp x14, #(ARRAY_INLINE_CAPA as u32);
+                csel x14, x9, x14, gt;
+                add x15, x11, #(RVALUE_OFFSET_INLINE as u32);
+                ldr x9, [x11, #(RVALUE_OFFSET_HEAP_PTR as u32)];
+                csel x15, x9, x15, gt;
+                ldrh w9, [x26, #(FUNCDATA_MIN as u32)];    // callee min arity
+                cmp x14, x9;
+            );
+            self.jit.bcond_label(monoasm::Cond::Ne, &generic);
+            monoasm_arm64!(&mut self.jit,
+                cbz x14, args_done;
+                sub x9, x14, #(1);
+                lsl x9, x9, #(3);
+                add x9, x15, x9;
+                ldr x12, [x9];
+                mov x9, (0b111u64);
+                and x9, x12, x9;
+                cbnz x9, copy;
+                ldrb w9, [x12, #(RVALUE_OFFSET_TY as u32)];
+                cmp x9, #(ObjTy::HASH.get() as u32);
+            );
+            self.jit.bcond_label(monoasm::Cond::Ne, &copy);
+            monoasm_arm64!(&mut self.jit,
+                ldrb w9, [x12, #((RVALUE_OFFSET_TY + 1) as u32)];
+                mov x10, #(HASH_R2K_BIT as u32);
+                and x9, x9, x10;
+                cbnz x9, generic;
+            copy:
+                sub x13, sp, #((RSP_LOCAL_FRAME + LFP_ARG0) as u32);
+            copy_loop:
+                ldr x12, [x15];
+                str x12, [x13];
+                add x15, x15, #(8);
+                sub x13, x13, #(8);
+                sub x14, x14, #(1);
+                cbnz x14, copy_loop;
+            );
             self.jit.b_label(&args_done);
             self.jit.bind_label(generic);
         }

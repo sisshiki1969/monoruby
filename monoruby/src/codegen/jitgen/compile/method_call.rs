@@ -61,6 +61,24 @@ pub(in crate::codegen) enum RecvMissMode {
     Residual(JitLabel),
 }
 
+/// Whether a specialized `yield` binds its argument through
+/// `AsmInst::YieldArrayExpand`: one value, or one `*splat` and nothing
+/// else, to a block that auto-splats a lone argument and takes
+/// positional parameters only (the callee side of the runtime binder's
+/// own fast path, `set_callee_frame_arguments`).
+fn yield_expand_site(callsite: &CallSiteInfo, callee: &FuncInfo) -> bool {
+    callsite.pos_num == 1
+        && callee.single_arg_expand()
+        && callee.req_num() + callee.opt_num() + callee.post_num() != 0
+        && callee.no_keyword()
+        && !callee.forbid_keyword()
+        && !callee.ruby2_keywords()
+        && (!callsite.has_splat() || callsite.splat_pos() == [0])
+        && !callsite.kw_may_exists()
+        && !callsite.forwarding
+        && callsite.block_arg.is_none()
+}
+
 impl<'a> JitContext<'a> {
     pub(super) fn method_call(
         &mut self,
@@ -421,16 +439,45 @@ impl<'a> JitContext<'a> {
     }
 
     ///
+    /// The enclosing method's block is about to run out of this unit:
+    /// keep no claim about any frame it can store to.
+    ///
+    /// That is its own home chain, and the home chain of every block it
+    /// reaches in turn (`JitContext::outgoing_block_homes`): a gathering
+    /// block `each { |x| yield x }` handed on by a specialized
+    /// `def each(&b) = @a.each(&b)` runs the block its method was given,
+    /// whose home is that method's caller, two frames further up. Giving
+    /// up the first home only left the second one's constants standing on
+    /// this path, and a join further on wrote them over what the block
+    /// had stored (#2786).
+    ///
+    pub(super) fn drop_claims_for_outgoing_block(
+        &mut self,
+        state: &mut AbstractState,
+        ir: &mut AsmIr,
+    ) {
+        let top = self.stack_frame_len() - 1;
+        let homes: Vec<usize> = self
+            .outgoing_block_homes()
+            .into_iter()
+            .filter_map(|pos| state.innermost_level().checked_sub(top - pos))
+            .collect();
+        if homes.is_empty() {
+            state.unbox_to_S_for_outgoing_block(self, ir, None);
+        }
+        for home in homes {
+            state.unbox_to_S_for_outgoing_block(self, ir, Some(home));
+        }
+    }
+
+    ///
     /// The enclosing method's block leaves this unit here, for code that
     /// may run it where the compiler cannot see its stores: drop the
-    /// claims on its home chain and mark the frame as having yielded
-    /// generically. See [`Self::note_given_block_escape`].
+    /// claims on the frames it reaches and mark the frame as having
+    /// yielded generically. See [`Self::note_given_block_escape`].
     ///
     pub(super) fn note_block_handler_escape(&mut self, state: &mut AbstractState, ir: &mut AsmIr) {
-        let home = self
-            .current_method_given_block()
-            .and_then(|bi| state.innermost_level().checked_sub(bi.outer));
-        state.unbox_to_S_for_outgoing_block(self, ir, home);
+        self.drop_claims_for_outgoing_block(state, ir);
         self.set_generic_yield();
     }
 
@@ -2246,13 +2293,12 @@ impl<'a> JitContext<'a> {
     ) -> (CallSiteId, bool) {
         let cs = &self.store[callid];
         let callee = &self.store[block_fid];
-        let Some(twin) = cs.yield_scalar else {
-            return (callid, false);
-        };
         if !callee.single_arg_expand() {
             return (callid, false);
         }
-        if let Some(class) = state.class(cs.args) {
+        if let Some(twin) = cs.yield_scalar
+            && let Some(class) = state.class(cs.args)
+        {
             // The abstract state's class may be one of the synthetic
             // tags: BOOL for `true` or `false`, BIGNUM for a heap Integer.
             let classes: &[ClassId] = if class == BOOL_CLASS {
@@ -2271,8 +2317,7 @@ impl<'a> JitContext<'a> {
             return (callid, false);
         }
         // The shape `set_arguments` lowers as `YieldArrayExpand`.
-        let imm_scalar = callee.meta().is_simple()
-            && callee.post_num() == 0
+        let imm_scalar = yield_expand_site(cs, callee)
             && self.assume_no_conversion(
                 &[
                     INTEGER_CLASS,
@@ -4530,10 +4575,19 @@ impl AbstractState {
             && callinfo.block_fid.is_none()
             && callinfo.block_arg.is_none();
         let simple = simple.then_some((callinfo.args, callinfo.pos_num));
+        // `yield(*vs)` and nothing else: see `AsmInst::Yield::splat`.
+        let splat = (callinfo.pos_num == 1
+            && callinfo.splat_pos() == [0]
+            && !callinfo.kw_may_exists()
+            && !callinfo.forwarding
+            && callinfo.block_fid.is_none()
+            && callinfo.block_arg.is_none())
+        .then_some(callinfo.args);
         ir.push(AsmInst::Yield {
             callid,
             simple,
             proc,
+            splat,
             error,
             evict,
         });
@@ -4984,14 +5038,7 @@ impl AbstractState {
 
             ir.reg_add(GP::Rsp, stack_offset);
         } else if let Some(imm_scalar) = yield_site
-            && callsite.pos_num == 1
-            && callee.single_arg_expand()
-            && callee.meta().is_simple()
-            && callee.post_num() == 0
-            && !callsite.has_splat()
-            && !callsite.has_hash_splat()
-            && !callsite.kw_may_exists()
-            && callsite.block_arg.is_none()
+            && yield_expand_site(callsite, callee)
         {
             // `yield v` into a plain multi-parameter block (`h.each { |k, v| .. }`
             // receiving one `[k, v]` pair): block-style single-Array auto-splat.
@@ -5016,15 +5063,43 @@ impl AbstractState {
             // is `SetupYieldFrame`'s) and not for a method, whose `self`
             // the binder stores. A method call that binds through a
             // block-style `FuncInfo` takes the generic arm, which does.
-            let req_num = callee.req_num();
+            //
+            // Two more shapes ride on it. The site's argument may be one
+            // `*splat` (`yield(*vs)`): an Array of one element stands for
+            // the element, any other length is spread. And the block may
+            // have optional, rest or post parameters: a value that is not
+            // spread still binds in line (`LoneArgFill`: where it goes
+            // and what the other parameters get), while an Array is left
+            // to the runtime, which knows every distribution.
+            let splat = callsite.has_splat();
+            let (req, opt, post, _) = callee.apply_args(1);
+            let value = req.clone().chain(opt.clone()).chain(post.clone()).next();
+            let post_start = callee.reqopt_num() + callee.is_rest() as usize;
+            let fill = LoneArgFill {
+                splat,
+                array_req: (callee.meta().is_simple() && callee.post_num() == 0)
+                    .then(|| callee.req_num()),
+                imm_scalar,
+                value: value.expect("a block that auto-splats has a positional parameter"),
+                nil: (0..callee.req_num())
+                    .chain(post_start..post_start + callee.post_num())
+                    .filter(|i| Some(*i) != value)
+                    .collect(),
+                unset: (callee.req_num()..callee.reqopt_num())
+                    .filter(|i| Some(*i) != value)
+                    .collect(),
+                rest: callee.rest_pos().map(|p| p as usize),
+            };
+            if splat {
+                self.materialize_virtual_args(ir, callsite);
+            }
             self.write_back_recv_and_callargs(ir, callsite);
             self.load(ir, callsite.args, GP::Rdi);
             let error = ir.new_error(self);
             ir.push(AsmInst::YieldArrayExpand {
                 callid,
                 callee_fid,
-                req_num,
-                imm_scalar,
+                fill: Box::new(fill),
             });
             ir.handle_error(error);
         } else if callsite.forwarding

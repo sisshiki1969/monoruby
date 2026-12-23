@@ -162,12 +162,17 @@ fn monitor_mixin_has_a_source_location() {
 /// `PTY.spawn` / `PTY.open` (shipit runs its commands on a pty):
 /// the child's stdout is the slave, the reader sees its output and then
 /// `Errno::EIO` on Linux once it exits, and both ends are ttys.
+///
+/// The children of the pty tests sleep after their last write: on macOS a
+/// pty drops what was written to it when the slave closes before the
+/// master was read, so a child that exits at once can leave the reader
+/// with nothing — on either interpreter (#2768).
 #[test]
 fn pty_spawn_and_open() {
     run_test_once_live(
         r#"
         require "pty"
-        r, w, pid = PTY.spawn("printf", "hi\\n")
+        r, w, pid = PTY.spawn("sh", "-c", "printf 'hi\\n'; sleep 0.2")
         out = +""
         err = nil
         begin
@@ -179,7 +184,7 @@ fn pty_spawn_and_open() {
         status = $?.exitstatus
         ttys = PTY.open { |m, s| [m.tty?, s.tty?, s.path.start_with?("/dev/"), m.sync, s.sync] }
         sh = nil
-        ret = PTY.spawn("sh", "-c", "tty -s && echo tty") { |rr, ww, pp|
+        ret = PTY.spawn("sh", "-c", "tty -s && echo tty; sleep 0.2") { |rr, ww, pp|
           s = +""
           begin; loop { s << rr.readpartial(100) }; rescue Errno::EIO, EOFError; end
           sh = s
@@ -198,7 +203,7 @@ fn pty_spawn_with_an_extra_redirect() {
         r#"
         require "pty"
         r, w = IO.pipe
-        rr, ww, pid = PTY.spawn("sh", "-c", "echo pty; echo fd3 >&3", 3 => w)
+        rr, ww, pid = PTY.spawn("sh", "-c", "echo pty; echo fd3 >&3; sleep 0.2", 3 => w)
         w.close
         out = +""
         begin; loop { out << rr.readpartial(100) }; rescue Errno::EIO, EOFError; end
@@ -221,19 +226,19 @@ fn pty_spawn_redirects_and_child_failures() {
         def drain(r) = (s = +""; begin; loop { s << r.readpartial(100) }; rescue Errno::EIO, EOFError; end; s)
         res = []
         pr, pw = IO.pipe
-        r, w, pid = PTY.spawn("sh", "-c", "echo out; echo err >&2", err: pw)
+        r, w, pid = PTY.spawn("sh", "-c", "echo out; echo err >&2; sleep 0.2", err: pw)
         pw.close
         res << [drain(r), pr.read]
         Process.wait(pid)
         pr, pw = IO.pipe
-        r, w, pid = PTY.spawn("sh", "-c", "tty -s && echo tty; echo e >&2", out: pw)
+        r, w, pid = PTY.spawn("sh", "-c", "tty -s && echo tty; echo e >&2; sleep 0.2", out: pw)
         pw.close
         res << [drain(r), pr.read]
         Process.wait(pid)
         pr, pw = IO.pipe
         pw.write "hello\n"
         pw.close
-        r, w, pid = PTY.spawn("sh", "-c", "cat; exec 0</dev/tty && echo ctty", in: pr)
+        r, w, pid = PTY.spawn("sh", "-c", "cat; exec 0</dev/tty && echo ctty; sleep 0.2", in: pr)
         pr.close
         res << drain(r)
         Process.wait(pid)
