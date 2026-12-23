@@ -287,6 +287,16 @@ pub(super) fn init(globals: &mut Globals) -> Module {
         kernel_class,
         builtin("__each_is_array_each", kernel_each_is_array_each, 0).private(),
     );
+    // `rb_yield_force_blockarg` for the blocks of `Enumerable`
+    // (`builtins/enumerable.rb`).
+    globals.define_builtin(
+        kernel_class,
+        builtin("__block_lambda?", kernel_block_lambda, 0).private(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("__lambda_args", kernel_lambda_args, 1).private(),
+    );
     globals.define_builtin(kernel_class, builtin("__undef", kernel_undef, 0).private());
     // `rb_equal` for the Ruby-level searches (`Array#rindex` / `assoc` /
     // `rassoc`, `Enumerable#include?` / `find_index`), which need the
@@ -7143,6 +7153,83 @@ fn kernel_rb_equal(
     arg1: Value,
 ) -> Result<Value> {
     Ok(Value::bool(vm.rb_equal(globals, arg0, arg1)?))
+}
+
+/// The body of the block the method of the calling Ruby frame was given,
+/// when that block is a lambda written in Ruby (`&->(a, b) { }`, a
+/// `lambda { }`): the one kind of block whose parameters are bound the way
+/// a method's are, where `rb_yield_force_blockarg` binds them the way a
+/// block's are.
+///
+/// A lambda literal written as the block argument itself
+/// (`select(&->(a, b) { })`) is handed over as a literal block is, without
+/// a Proc; its body says what it is either way. A `Method#to_proc` or a
+/// `Symbol#to_proc` body takes the one packed value whichever way it is
+/// called.
+fn calling_lambda_block(vm: &Executor, globals: &Globals) -> Option<FuncId> {
+    let bh = vm.cfp().prev()?.lfp().yield_home().block()?;
+    let func_id = match bh.try_proxy() {
+        Some((func_id, _)) => func_id,
+        None => bh.try_proc()?.func_id(),
+    };
+    let info = &globals.store[func_id];
+    (info.is_iseq().is_some() && !info.is_block_style()).then_some(func_id)
+}
+
+/// `Kernel#__block_lambda?`: whether the block of the calling method is
+/// a lambda written in Ruby ([`calling_lambda_block`]).
+///
+/// CRuby's `enum_yield` hands several values to the block as one Array
+/// through `rb_yield_force_blockarg`, which binds the parameters of a
+/// lambda the way it binds a block's: the Array is spread over them, nil
+/// for the ones left over, the rest dropped. Nothing a Ruby method can
+/// write does that to a lambda, so the methods of `Enumerable` that yield
+/// this way ask here (once, at the first yield of several values) and
+/// yield the arguments [`kernel_lambda_args`] makes of the Array (#2717).
+#[monoruby_builtin]
+fn kernel_block_lambda(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    Ok(Value::bool(calling_lambda_block(vm, globals).is_some()))
+}
+
+/// `Kernel#__lambda_args(ary)`: the arguments that bind the parameters of
+/// the calling method's lambda block ([`calling_lambda_block`]) the way a
+/// block of the same parameters binds the lone Array *ary*, as an Array to
+/// spread into the `yield`.
+///
+/// That is *ary*'s elements when a block would take them one by one
+/// (`FuncInfo::spreads_lone_array`) and *ary* itself otherwise, with nil
+/// for the required parameters left over and without the values past the
+/// last parameter, which a lambda would refuse. Keywords are left to the
+/// call, as a block's are.
+#[monoruby_builtin]
+fn kernel_lambda_args(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let Some(func_id) = calling_lambda_block(vm, globals) else {
+        return Ok(Value::array1(arg0));
+    };
+    let info = &globals.store[func_id];
+    let mut args = match arg0.try_array_ty() {
+        Some(ary) if info.spreads_lone_array() => ary.to_vec(),
+        _ => vec![arg0],
+    };
+    let min = info.min_positional_args();
+    let max = info.max_positional_args();
+    if args.len() < min {
+        args.resize(min, Value::nil());
+    } else if args.len() > max && !info.is_explicit_rest() {
+        args.truncate(max);
+    }
+    Ok(Value::array_from_vec(args))
 }
 
 /// `Kernel#__each_is_array_each`: whether `self` is an Array whose
