@@ -173,6 +173,13 @@ impl<'a> BytecodeGen<'a> {
         //   merge:
         //
         // See `doc/block_param.md`.
+        //
+        // The receiver may come wrapped in a one-statement `CompStmt`:
+        // the lowering does that to a local read ahead of operands that
+        // can run code (`Lowerer::lower_operand_before`), so that it is
+        // copied before they run. Both instructions above are ahead of
+        // the arguments already, so the wrapper has nothing to add here,
+        // and `blk.call(x + 1)` is as much a `yield` as `blk.call(x)`.
         let block_param_call = match &receiver {
             Some(receiver)
                 if method == IdentId::get_id("call")
@@ -180,7 +187,11 @@ impl<'a> BytecodeGen<'a> {
                     && !arglist.delegate_block
                     && arglist.block.is_none() =>
             {
-                self.block_param_ref(receiver)
+                let read = match &receiver.kind {
+                    NodeKind::CompStmt(nodes) if nodes.len() == 1 => &nodes[0],
+                    _ => receiver,
+                };
+                self.block_param_ref(read)
                     .filter(|outer| self.is_mother_method(*outer))
                     .map(|outer| (outer, receiver.loc))
             }
