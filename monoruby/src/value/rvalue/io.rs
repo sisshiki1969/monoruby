@@ -1,4 +1,5 @@
 mod buf;
+mod writeconv;
 
 use std::{
     cell::{Cell, RefCell},
@@ -10,6 +11,7 @@ use std::{
 };
 
 use buf::{DrainErr, IoReader, IoWriter, StdFd, WriteBuf};
+pub(crate) use writeconv::WriteConv;
 
 use super::*;
 
@@ -89,6 +91,14 @@ pub fn flush_std_streams() {
     let _ = stderr_buf().drain(&signal_pending);
 }
 
+/// [`flush_std_streams`] for the end of the process: the streams are
+/// closed with it, so their write converters are finished first.
+pub(crate) fn finish_std_streams() {
+    stdout_buf().write_buf().end_conversion();
+    stderr_buf().write_buf().end_conversion();
+    flush_std_streams();
+}
+
 /// At process exit, after the finalizers: push every open `File`'s
 /// buffered writes to the kernel, as CRuby's finalization of the IO
 /// objects still alive does (`rb_io_fptr_finalize`). A File nobody closed
@@ -104,8 +114,14 @@ pub(crate) fn flush_open_files() {
         })
     });
     for mut v in files {
-        if let IoKind::File(file) = &mut v.as_io_inner_mut().kind {
-            let _ = file.drain_wbuf();
+        match &mut v.as_io_inner_mut().kind {
+            IoKind::File(file) => file.finalize_wbuf(),
+            IoKind::Popen(popen) => {
+                if let Some(popen) = Rc::get_mut(popen) {
+                    popen.finalize_writer();
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -629,10 +645,26 @@ impl FileDescriptor {
         let mut sink: &std::fs::File = self.reader.get_ref();
         wbuf.drain(&mut sink, &signal_pending)
     }
+
+    /// The end of a stream nobody closed (CRuby's `rb_io_fptr_finalize`):
+    /// what is still buffered goes to the fd, a pending signal or not,
+    /// and there is nobody to report a failure to.
+    fn finalize_wbuf(&self) {
+        if !self.writable {
+            return;
+        }
+        let mut wbuf = self.wbuf.borrow_mut();
+        wbuf.end_conversion();
+        if wbuf.buffered_len() != 0 {
+            let mut sink: &std::fs::File = self.reader.get_ref();
+            let _ = wbuf.drain(&mut sink, &|| false);
+        }
+    }
 }
 
 impl Drop for FileDescriptor {
     fn drop(&mut self) {
+        self.finalize_wbuf();
         let fd = self.reader.get_ref().as_raw_fd();
         // SAFETY: `reader` is wrapped in `ManuallyDrop` and is only taken
         // here, exactly once, in `Drop`. After this, `self.reader` must not
@@ -668,6 +700,22 @@ pub struct PopenDescriptor {
     pushback: RefCell<Vec<u8>>,
     /// See `FileDescriptor::cbuf`.
     cbuf: RefCell<Vec<u8>>,
+}
+
+impl PopenDescriptor {
+    /// See `FileDescriptor::finalize_wbuf`.
+    fn finalize_writer(&mut self) {
+        if let Some(writer) = &mut self.writer {
+            writer.write_buf().end_conversion();
+            let _ = writer.drain(&|| false);
+        }
+    }
+}
+
+impl Drop for PopenDescriptor {
+    fn drop(&mut self) {
+        self.finalize_writer();
+    }
 }
 
 /// What an [`IoInner`] is a stream *over*.
@@ -1096,6 +1144,40 @@ impl IoInner {
         }
     }
 
+    /// Runs `f` on the stream's write buffer; `None` for a stream that
+    /// has none.
+    fn with_write_buf<R>(&mut self, f: impl FnOnce(&mut WriteBuf) -> R) -> Option<R> {
+        match &mut self.kind {
+            IoKind::Stdout => Some(f(stdout_buf().write_buf())),
+            IoKind::Stderr => Some(f(stderr_buf().write_buf())),
+            IoKind::File(file) => Some(f(&mut file.wbuf.borrow_mut())),
+            IoKind::Popen(popen) => {
+                let writer = Rc::get_mut(popen).unwrap().writer.as_mut()?;
+                Some(f(writer.write_buf()))
+            }
+            IoKind::Stdin | IoKind::Closed(..) | IoKind::Uninit => None,
+        }
+    }
+
+    /// The state of the stream's write converter.
+    pub(crate) fn write_conversion(&mut self) -> WriteConv {
+        self.with_write_buf(|w| w.conversion()).unwrap_or_default()
+    }
+
+    pub(crate) fn set_write_conversion(&mut self, conv: WriteConv) {
+        self.with_write_buf(|w| w.set_conversion(conv));
+    }
+
+    /// Finish the write converter: what it owes (the return to ASCII of
+    /// an ISO-2022-JP text, the closing quote of `xml: :attr`) goes
+    /// behind the text written so far. For a stream that is closed, and
+    /// for one that is given other encodings: there CRuby drops the
+    /// converter (`clear_writeconv`), which leaves the text it was
+    /// writing without its end.
+    pub(crate) fn end_write_conversion(&mut self) {
+        self.with_write_buf(|w| w.end_conversion());
+    }
+
     /// `IO#sync`.
     pub fn sync(&self) -> bool {
         match &self.kind {
@@ -1203,6 +1285,7 @@ impl IoInner {
         // `fptr_finalize_flush` does; only the internal retry markers
         // leave it open for the retried call.
         let flushed = if self.is_writable() {
+            self.end_write_conversion();
             self.flush_in(store, ON_CLOSE)
         } else {
             Ok(())
@@ -1211,6 +1294,11 @@ impl IoInner {
             && (err.is_signal_interrupt() || err.is_would_block_interrupt())
         {
             return Err(flushed.unwrap_err());
+        }
+        if flushed.is_err() {
+            // What could not be written is not tried again when the
+            // descriptor goes.
+            self.with_write_buf(|w| w.discard());
         }
         let popen_result = if let IoKind::Popen(popen) = &mut self.kind {
             let popen = Rc::get_mut(popen).unwrap();
@@ -1310,6 +1398,7 @@ impl IoInner {
     pub fn popen_close_write(&mut self) {
         if let IoKind::Popen(popen) = &mut self.kind {
             let popen = Rc::get_mut(popen).unwrap();
+            popen.finalize_writer();
             popen.writer = None;
             if popen.reader.is_none() {
                 self.close_kind();
@@ -1513,6 +1602,7 @@ impl IoInner {
             return Ok(());
         }
         self.ensure_writable()?;
+        self.give_back_read_ahead();
         let res = match &mut self.kind {
             IoKind::Stdout => stdout_buf().write(data, progress, &signal_pending),
             IoKind::Stderr => stderr_buf().write(data, progress, &signal_pending),
@@ -1584,6 +1674,32 @@ impl IoInner {
             IoKind::File(f) => !f.pushback.borrow().is_empty() || !f.reader.buffer().is_empty(),
             _ => false,
         }
+    }
+
+    /// CRuby's `io_unread(fptr, true)`, ahead of anything that writes to
+    /// or shares the descriptor of a stream that has been read: the
+    /// kernel's offset goes back over what was read ahead or pushed back,
+    /// for the write to land where the program is, and those bytes are
+    /// dropped. A stream that cannot seek (a socket) keeps them.
+    pub fn give_back_read_ahead(&mut self) {
+        if !self.read_ahead_pending() {
+            return;
+        }
+        let IoKind::File(file) = &mut self.kind else {
+            return;
+        };
+        let file = Rc::get_mut(file).unwrap();
+        let buffered = file.reader.buffer().len();
+        let held = (buffered + file.pushback.borrow().len()) as libc::off_t;
+        // SAFETY: `lseek` only moves the offset of a descriptor this
+        // stream owns.
+        let res = unsafe { libc::lseek(file.reader.get_ref().as_raw_fd(), -held, libc::SEEK_CUR) };
+        if res < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESPIPE) {
+            return;
+        }
+        file.reader.consume(buffered);
+        file.pushback.borrow_mut().clear();
+        self.clear_char_pending();
     }
 
     /// Bytes currently sitting in the `ungetc`/`ungetbyte` pushback buffer.
@@ -2234,6 +2350,7 @@ impl IoInner {
         if self.write_data_buffered() {
             self.flush(store)?;
         }
+        self.give_back_read_ahead();
         let fd = self.fileno()?;
         self.set_nonblock()?;
         // SAFETY: fd is valid; bytes is a valid buffer of `bytes.len()`.
