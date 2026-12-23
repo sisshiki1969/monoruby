@@ -2,10 +2,10 @@
 //!
 //! A stack is its own anonymous mapping, [`FIBER_STACK_SIZE`] bytes with
 //! the lowest page protected as a guard, and not a buffer of the global
-//! allocator: 256 KiB of mostly untouched address space is not what the
-//! malloc-driven GC trigger is there to weigh (#2674 — twenty of them
-//! were 5 MB of "malloc growth", so making fibers ran a collection every
-//! twenty). What a stack does cost while a fiber holds it is charged to
+//! allocator: a megabyte of mostly untouched address space is not what
+//! the malloc-driven GC trigger is there to weigh (#2674 — at 256 KiB
+//! each, twenty of them were 5 MB of "malloc growth", so making fibers
+//! ran a collection every twenty). What a stack does cost while a fiber holds it is charged to
 //! that trigger as [`HELD_STACK_WEIGHT`] instead, since only a
 //! collection gives back the stack of a fiber that was dropped while
 //! suspended (an Enumerator after one `next`).
@@ -18,7 +18,13 @@
 use std::ptr::NonNull;
 use std::sync::Mutex;
 
-pub(super) const FIBER_STACK_SIZE: usize = 256 * 1024;
+/// The Ruby frames of a fiber get the top `FIBER_STACK_BUDGET` of it, the
+/// Rust frames beneath them the rest. Only the pages a fiber touches
+/// become resident, so the size costs address space, not memory: a
+/// fiber suspended in a shallow frame holds 4 KB of it at any size.
+/// Under 2 MiB, so that no transparent huge page can back one.
+pub(super) const FIBER_STACK_SIZE: usize = 1024 * 1024;
+const _: () = assert!(crate::FIBER_STACK_BUDGET * 2 <= FIBER_STACK_SIZE);
 
 /// How much of the bottom of a stack is inaccessible: one page of the
 /// system's, which is 16 KB on Apple Silicon. Asking for less protects

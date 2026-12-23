@@ -135,10 +135,11 @@ pub(super) struct WellKnown {
     /// class's resolved hooks against these to recognize the no-op case
     /// and skip the copy-hook dispatch. Set once during builtin init.
     default_copy_hooks: Option<[FuncId; 3]>,
-    /// The builtin `Array#initialize_copy` (`replace`). To a fresh shallow
-    /// copy it does nothing either, so a class that resolves the hook to
-    /// it counts as using the default ones.
-    array_initialize_copy: Option<FuncId>,
+    /// The builtin `Array#` / `String#` / `Hash#` / `Set#initialize_copy`,
+    /// each its class's `replace`. A copy the hook fills is, in the end,
+    /// the shallow copy, so a class that resolves the hook to one of them
+    /// counts as using the default ones.
+    replacing_initialize_copy: [Option<FuncId>; 4],
     /// What `to_s` resolved to, once the builtins had finished defining
     /// themselves, on each class whose instances an interpolation formats
     /// without a dispatch (`TO_S_SHORTCUT_CLASSES`). `None` until then:
@@ -203,7 +204,7 @@ impl WellKnown {
             symbol_to_proc_fid: None,
             symbol_to_proc_memo: std::cell::Cell::new((u32::MAX, true)),
             default_copy_hooks: None,
-            array_initialize_copy: None,
+            replacing_initialize_copy: [None; 4],
             builtin_to_s: None,
             enum_direct_sources: [None; 3],
             range_each_fid: None,
@@ -843,9 +844,16 @@ impl Store {
         self.well_known.default_copy_hooks = Some([copy, dup, clone]);
     }
 
-    /// Record the FuncId of the builtin `Array#initialize_copy`.
-    pub(crate) fn set_array_initialize_copy(&mut self, copy: FuncId) {
-        self.well_known.array_initialize_copy = Some(copy);
+    /// Record a builtin `initialize_copy` that is its class's `replace`
+    /// (Array's, String's, Hash's, Set's).
+    pub(crate) fn add_replacing_initialize_copy(&mut self, copy: FuncId) {
+        let slot = self
+            .well_known
+            .replacing_initialize_copy
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .expect("a fifth `initialize_copy` that replaces");
+        *slot = Some(copy);
     }
 
     ///
@@ -877,7 +885,11 @@ impl Store {
         };
         let [(_, copy_fid), (_, dup_fid), (_, clone_fid)] = self.copy_hook_facts(class_id, version);
         if (copy_fid == Some(copy)
-            || (copy_fid.is_some() && copy_fid == self.well_known.array_initialize_copy))
+            || (copy_fid.is_some()
+                && self
+                    .well_known
+                    .replacing_initialize_copy
+                    .contains(&copy_fid)))
             && dup_fid == Some(dup)
             && clone_fid == Some(clone)
         {

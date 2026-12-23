@@ -382,11 +382,21 @@ impl<'a> BytecodeGen<'a> {
         &mut self,
         param: Vec<(usize, String)>,
         iter: Node,
-        mut block: BlockInfo,
+        block: BlockInfo,
         use_mode: UseMode2,
         loc: Loc,
     ) -> Result<()> {
-        // collect assignments for local variables.
+        let optional_params = self.for_block_params(param);
+        self.gen_each_with_params(optional_params, Some(iter), block, use_mode, false, loc)
+    }
+
+    /// The loop variables of a `for` as the parameters of the block its
+    /// body becomes: each is a local of the enclosing scope, which the
+    /// block assigns.
+    pub(super) fn for_block_params(
+        &mut self,
+        param: Vec<(usize, String)>,
+    ) -> Vec<(usize, BcLocal, IdentId)> {
         let mut optional_params = vec![];
         for (outer, name) in param {
             let name = self.ident(&name);
@@ -397,19 +407,43 @@ impl<'a> BytecodeGen<'a> {
             };
             optional_params.push((outer + 1, r, name));
         }
+        optional_params
+    }
+
+    /// `<iter>.each { |<params>| <block> }`, the general shape of a
+    /// `for`. With no *iter*, the receiver is the temporary on the top
+    /// of the stack, and the block is the `each` arm of a counted `for`
+    /// (*for_each_arm*, `ISeqInfo::for_each_arm`).
+    pub(super) fn gen_each_with_params(
+        &mut self,
+        optional_params: Vec<(usize, BcLocal, IdentId)>,
+        iter: Option<Node>,
+        mut block: BlockInfo,
+        use_mode: UseMode2,
+        for_each_arm: bool,
+        loc: Loc,
+    ) -> Result<()> {
         self.level_down(&mut block.body, 0);
-        let recv_kind = if iter.kind == NodeKind::SelfValue {
-            RecvKind::SelfValue
-        } else if let Some(local) = self.is_refer_local(&iter) {
-            RecvKind::Local(local)
-        } else {
-            self.push_expr(iter)?;
-            RecvKind::Temp
+        let recv_kind = match iter {
+            None => RecvKind::Temp,
+            Some(iter) if iter.kind == NodeKind::SelfValue => RecvKind::SelfValue,
+            Some(iter) => {
+                if let Some(local) = self.is_refer_local(&iter) {
+                    RecvKind::Local(local)
+                } else {
+                    self.push_expr(iter)?;
+                    RecvKind::Temp
+                }
+            }
         };
 
         let old_temp = self.temp;
         let arg = self.sp();
-        let block_fid = self.handle_block(optional_params, block)?;
+        let block_fid = if for_each_arm {
+            self.handle_for_each_arm_block(optional_params, block)?
+        } else {
+            self.handle_block(optional_params, block)?
+        };
         self.push_nil();
         self.temp = old_temp;
 
@@ -551,13 +585,15 @@ impl<'a> BytecodeGen<'a> {
             }
             NodeKind::Lambda(BlockInfo { params, body, .. }) => {
                 self.level_down(body, level + 1);
+                // A default is evaluated in the block's own scope, where
+                // depth 0 is the block's parameters (`|a, b = a|`).
                 for p in params {
                     match &mut p.kind {
                         crate::ast::ParamKind::Optional(_, n) => {
-                            self.level_down(n, level);
+                            self.level_down(n, level + 1);
                         }
                         crate::ast::ParamKind::Keyword(_, Some(n)) => {
-                            self.level_down(n, level);
+                            self.level_down(n, level + 1);
                         }
                         _ => {}
                     }
@@ -585,13 +621,27 @@ impl<'a> BytecodeGen<'a> {
             | NodeKind::BackRef(_)
             | NodeKind::ClassVar(_)
             | NodeKind::MethodDef(..)
-            | NodeKind::SingletonMethodDef(..)
-            | NodeKind::ClassDef { .. }
-            | NodeKind::SingletonClassDef { .. }
             | NodeKind::Redo
             | NodeKind::Retry
             | NodeKind::AliasGlobalVar(..)
             | NodeKind::DiscardLhs => {}
+            // A definition's body is a scope of its own, but what it is
+            // defined on or under is an expression of this one:
+            // `def obj.m`, `class << obj`, `class Base::C < sup`.
+            NodeKind::SingletonMethodDef(n, ..)
+            | NodeKind::SingletonClassDef { singleton: n, .. } => {
+                self.level_down(n, level);
+            }
+            NodeKind::ClassDef {
+                base, superclass, ..
+            } => {
+                if let Some(n) = base {
+                    self.level_down(n, level);
+                }
+                if let Some(n) = superclass {
+                    self.level_down(n, level);
+                }
+            }
             NodeKind::CompStmt(nodes)
             | NodeKind::UndefMethod(nodes)
             | NodeKind::InterpolatedString(nodes)
@@ -613,8 +663,20 @@ impl<'a> BytecodeGen<'a> {
                     self.level_down(n, level);
                 }
             }
+            NodeKind::AssignOp(_, n1, n2) => {
+                // `a ||= 1` binds `a` when it is the first to name it:
+                // as for an mlhs target, the local has to exist in the
+                // enclosing scope before the shift.
+                if level == 0
+                    && let NodeKind::LocalVar(0, name) = &n1.kind
+                {
+                    let name = self.ident(name);
+                    self.assign_local(name);
+                }
+                self.level_down(n1, level);
+                self.level_down(n2, level);
+            }
             NodeKind::BinOp(_, deref!(n1), deref!(n2))
-            | NodeKind::AssignOp(_, deref!(n1), deref!(n2))
             | NodeKind::While {
                 cond: deref!(n1),
                 body: deref!(n2),

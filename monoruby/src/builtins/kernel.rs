@@ -2778,6 +2778,12 @@ fn swallowed_by_protect(e: &MonorubyErr) -> bool {
     )
 }
 
+/// *s* as `String#inspect` writes it: how the `invalid value for …`
+/// messages quote the string they refuse (`%+"PRIsVALUE`).
+fn inspect_str(s: &str) -> String {
+    format!("\"{}\"", RStringInner::from_str(s).inspect())
+}
+
 /// Parse `s` as an integer literal the way `Kernel#Integer(s, base)`
 /// does. `base` may be 0 (auto-detect from a `0x`/`0b`/`0o`/`0d`
 /// prefix or a leading `0`) or a value in `2..=36`. Returns the same
@@ -2785,9 +2791,11 @@ fn swallowed_by_protect(e: &MonorubyErr) -> bool {
 /// original input, quoted).
 pub(crate) fn parse_kernel_integer(s: &str, given_base: u32) -> Result<Value> {
     let raw = s;
-    let invalid = || MonorubyErr::argumenterr(format!("invalid value for Integer(): \"{}\"", raw));
-    // CRuby trims leading/trailing whitespace.
-    let trimmed = s.trim();
+    let invalid =
+        || MonorubyErr::argumenterr(format!("invalid value for Integer(): {}", inspect_str(raw)));
+    // CRuby trims leading/trailing whitespace: `ISSPACE`, not
+    // Unicode's (#2787).
+    let trimmed = super::string::trim_c_space(s);
     if trimmed.is_empty() {
         return Err(invalid());
     }
@@ -2810,8 +2818,8 @@ pub(crate) fn parse_kernel_integer(s: &str, given_base: u32) -> Result<Value> {
     }
     // Prefix detection. When `given_base == 0`, infer from the prefix
     // (or a leading `0` ⇒ octal). When `given_base != 0`, accept a
-    // matching prefix and reject a conflicting one.
-    let (effective_base, mut digits_start) = detect_base(&bytes[i..], given_base, &invalid)?;
+    // matching prefix; any other is read as digits.
+    let (effective_base, mut digits_start) = detect_base(&bytes[i..], given_base);
     digits_start += i;
     let digits = &bytes[digits_start..];
     if digits.is_empty() {
@@ -2850,11 +2858,7 @@ pub(crate) fn parse_kernel_integer(s: &str, given_base: u32) -> Result<Value> {
     Ok(Value::bigint(signed))
 }
 
-fn detect_base(
-    bytes: &[u8],
-    given_base: u32,
-    invalid: &dyn Fn() -> MonorubyErr,
-) -> Result<(u32, usize)> {
+fn detect_base(bytes: &[u8], given_base: u32) -> (u32, usize) {
     // Look at the leading two bytes for `0X`-style prefixes.
     let prefix_base = if bytes.len() >= 2 && bytes[0] == b'0' {
         match bytes[1] {
@@ -2868,15 +2872,15 @@ fn detect_base(
         None
     };
     match (given_base, prefix_base) {
-        (0, Some((b, off))) => Ok((b, off)),
+        (0, Some((b, off))) => (b, off),
         // Leading `0` followed by digit(s) → octal under autodetect.
-        (0, None) if bytes.len() >= 2 && bytes[0] == b'0' && bytes[1].is_ascii_digit() => {
-            Ok((8, 1))
-        }
-        (0, None) => Ok((10, 0)),
-        (b, Some((pb, off))) if b == pb => Ok((b, off)),
-        (_, Some(_)) => Err(invalid()),
-        (b, None) => Ok((b, 0)),
+        (0, None) if bytes.len() >= 2 && bytes[0] == b'0' && bytes[1].is_ascii_digit() => (8, 1),
+        (0, None) => (10, 0),
+        (b, Some((pb, off))) if b == pb => (b, off),
+        // A prefix of another base is no prefix: its letter is a digit
+        // (`Integer("0b11", 16)` is 0xb11) or the string is refused
+        // where the digits are read (`Integer("0x1f", 10)`).
+        (b, _) => (b, 0),
     }
 }
 
@@ -2903,8 +2907,15 @@ fn is_digit_for_base(b: u8, base: u32) -> bool {
 /// for Float(): \"...\"")` with the original input quoted.
 pub(crate) fn parse_kernel_float(s: &str) -> Result<Value> {
     let raw = s;
-    let invalid = || MonorubyErr::argumenterr(format!("invalid value for Float(): \"{}\"", raw));
-    let trimmed = s.trim();
+    let invalid =
+        || MonorubyErr::argumenterr(format!("invalid value for Float(): {}", inspect_str(raw)));
+    // `rb_str_to_dbl` with `badcheck`.
+    if s.contains('\0') {
+        return Err(MonorubyErr::argumenterr(
+            "string for Float contains null byte",
+        ));
+    }
+    let trimmed = super::string::trim_c_space(s);
     if trimmed.is_empty() {
         return Err(invalid());
     }
@@ -2921,7 +2932,9 @@ pub(crate) fn parse_kernel_float(s: &str) -> Result<Value> {
         }
         _ => false,
     };
-    if i >= bytes.len() {
+    // One sign only: `Float("--12")` is refused, and Rust's parser
+    // would take the second.
+    if i >= bytes.len() || matches!(bytes[i], b'+' | b'-') {
         return Err(invalid());
     }
     // Hex prefix branch.
@@ -3388,8 +3401,8 @@ fn parse_complex_string(globals: &mut Globals, b: &RStringInner) -> Result<Value
             Ok(Value::complex(re, im))
         }
         None => Err(MonorubyErr::argumenterr(format!(
-            "invalid value for convert(): {:?}",
-            original
+            "invalid value for convert(): {}",
+            inspect_str(original)
         ))),
     }
 }
@@ -3397,7 +3410,7 @@ fn parse_complex_string(globals: &mut Globals, b: &RStringInner) -> Result<Value
 /// Parse a complex literal string into `(real, imaginary)` `Value`s.
 /// Returns `None` for any unrecognised / garbage input.
 fn parse_complex_literal(s: &str) -> Option<(Value, Value)> {
-    let s = s.trim_matches(|c: char| c == ' ' || c == '\t' || c == '\n' || c == '\r');
+    let s = super::string::trim_c_space(s);
     if s.is_empty() {
         return Some((Value::integer(0), Value::integer(0)));
     }
@@ -3485,15 +3498,22 @@ fn find_complex_sign_split(s: &str) -> Option<usize> {
 /// Parse a single real component: an integer, float, or `a/b` rational.
 /// Returns `None` for garbage (including `Infinity`/`NaN`).
 fn parse_complex_component(s: &str) -> Option<Value> {
-    let s = s.trim();
+    // No blank is skipped in here: `read_comp` allows none inside a
+    // number, and the caller has taken the ones around the whole
+    // string off (#2787).
     if s.is_empty() {
         return None;
     }
     // Rational `a/b`.
     if let Some(slash) = s.find('/') {
-        let num = s[..slash].trim();
-        let den = s[slash + 1..].trim();
+        let num = &s[..slash];
+        let den = &s[slash + 1..];
         let n: i64 = parse_strict_int(num)?;
+        // The denominator carries no sign (`Complex("1/-3")` is
+        // refused).
+        if !den.starts_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
         let d: i64 = parse_strict_int(den)?;
         if d == 0 {
             return None;
@@ -3516,7 +3536,6 @@ fn parse_complex_component(s: &str) -> Option<Value> {
 /// Parse a strict optionally-signed decimal integer. Rejects empty and
 /// any non-digit characters.
 fn parse_strict_int(s: &str) -> Option<i64> {
-    let s = s.trim();
     if s.is_empty() {
         return None;
     }
@@ -3792,7 +3811,8 @@ pub(crate) fn parse_rational_str(s: &str, strict: bool) -> Option<(num::BigInt, 
         Some((num, den))
     }
 
-    let s = s.trim();
+    // `skip_ws` in CRuby's `parse_rat` is C's `isspace` (#2787).
+    let s = super::string::trim_c_space(s);
     let mut p = P { b: s.as_bytes(), i: 0 };
     let (mut num, mut den) = number(&mut p, true)?;
     if p.peek() == Some(b'/') {
@@ -3826,7 +3846,8 @@ fn rational_from_str(s: &str) -> Result<RationalInner> {
             Ok(RationalInner::new(num, den))
         }
         None => Err(MonorubyErr::argumenterr(format!(
-            "invalid value for convert(): {s:?}"
+            "invalid value for convert(): {}",
+            inspect_str(s)
         ))),
     }
 }
@@ -6671,12 +6692,15 @@ fn dup_object(vm: &mut Executor, globals: &mut Globals, self_val: Value) -> Resu
     // produces a same-class copy, so the default `initialize_copy`
     // validation would always pass. This is the hot path for
     // `String#dup`, `Object#dup`, … (CRuby skips it the same way).
+    // A bare String never runs one, whatever `String#initialize_copy`
+    // has become: it is copied by `rb_str_dup_m` itself.
     let version = Globals::class_version();
-    if globals.store.uses_default_copy_hooks(copy.class(), version) {
+    if globals.store.uses_default_copy_hooks(copy.class(), version) || is_bare_string(self_val) {
         return Ok(copy);
     }
     // Run the `initialize_dup` hook (default validates; a subclass may
     // override it). Root `copy` across the dispatch (it allocates).
+    blank_before_copy_hooks(&mut copy);
     let temp = vm.temp_len();
     vm.temp_push(copy);
     vm.invoke_method_inner(
@@ -6689,6 +6713,24 @@ fn dup_object(vm: &mut Executor, globals: &mut Globals, self_val: Value) -> Resu
     )?;
     vm.temp_clear(temp);
     Ok(copy)
+}
+
+/// Empty the shallow copy of a String, an Array, a Hash or a Set that is
+/// about to be handed to copy hooks of the program's. CRuby allocates
+/// the copy (`rb_obj_alloc`: `""` in BINARY, `[]`, `{}` with no default,
+/// an empty Set) and leaves its contents to `initialize_copy`, which is
+/// `replace` in these classes: a hook that does not reach it by `super`
+/// has an empty copy, and one that does sees it empty until then. The
+/// instance variables are copied before the hooks, there as here.
+fn blank_before_copy_hooks(copy: &mut Value) {
+    match copy.ty() {
+        Some(ObjTy::ARRAY) => copy.as_array().clear(),
+        Some(ObjTy::HASH) => copy
+            .as_hash()
+            .replace_inner(HashmapInner::new(RubyMap::default())),
+        Some(ObjTy::STRING) => *copy.as_rstring_inner_mut() = RStringInner::bytes(&[]),
+        _ => {}
+    }
 }
 
 /// CRuby's `BARE_STRING_P`: a String of class `String` itself that has no
@@ -6812,6 +6854,7 @@ fn clone_object(
         // forward it as a keyword argument (matching CRuby), so a hook that does
         // not accept keywords raises ArgumentError. Root `copy` across the
         // dispatch (it allocates).
+        blank_before_copy_hooks(&mut copy);
         let temp = vm.temp_len();
         vm.temp_push(copy);
         let kw = if let Some(v) = freeze_arg {

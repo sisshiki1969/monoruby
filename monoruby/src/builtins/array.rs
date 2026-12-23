@@ -260,7 +260,7 @@ pub(super) fn init(globals: &mut Globals) {
         ARRAY_CLASS,
         builtin_sig("initialize_copy", REPLACE_SIG).private(),
     );
-    globals.store.set_array_initialize_copy(init_copy_fid);
+    globals.store.add_replacing_initialize_copy(init_copy_fid);
     init_recv_escape(globals);
 }
 
