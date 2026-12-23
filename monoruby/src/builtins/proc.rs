@@ -861,12 +861,6 @@ pub(crate) fn signature_string(store: &Store, func_id: FuncId) -> String {
         };
     }
     let params = store[func_id].params();
-    // `def m(...)` lowers to an anonymous rest + kwrest + block, but
-    // CRuby remembers it was written as forwarding and renders it that
-    // way — `(...)`, not `(*, **, &)` (#1494).
-    if params.forwarding() {
-        return "(...)".to_string();
-    }
     let args_names = &params.args_names;
     let named = |o: Option<&Option<IdentId>>| -> Option<IdentId> {
         match o {
@@ -885,11 +879,19 @@ pub(crate) fn signature_string(store: &Store, func_id: FuncId) -> String {
         parts.push(format!("{n}=..."));
         idx += 1;
     }
+    // The anonymous `*`, `**` and `&` are written as `method_inspect`
+    // writes what `parameters` reports (#2890): `*` as it is, `**` only
+    // when nothing stands in front of it, `&` as `...` — and the three
+    // alone, which is what `def m(...)` is, as `(...)`.
+    let mut anon_rest = false;
     if params.is_rest().is_some() {
         if !params.rest_is_implicit() {
-            match named(args_names.get(idx)) {
-                Some(id) => parts.push(format!("*{id}")),
-                None => parts.push("*".to_string()),
+            match named(args_names.get(idx)).map(|id| id.to_string()) {
+                Some(name) if name != "*" => parts.push(format!("*{name}")),
+                _ => {
+                    anon_rest = true;
+                    parts.push("*".to_string())
+                }
             }
         }
         idx += 1;
@@ -905,18 +907,26 @@ pub(crate) fn signature_string(store: &Store, func_id: FuncId) -> String {
             parts.push(format!("{kw}: ..."));
         }
     }
+    let mut anon_kw_rest = false;
     if params.kw_rest.is_some() {
-        match params.kw_rest_name() {
-            Some(id) => parts.push(format!("**{id}")),
-            None => parts.push("**".to_string()),
+        match params.kw_rest_name().map(|id| id.to_string()) {
+            Some(name) if name != "**" => parts.push(format!("**{name}")),
+            _ => {
+                anon_kw_rest = true;
+                if parts.is_empty() {
+                    parts.push("**".to_string());
+                }
+            }
         }
     }
     if let Some(bn) = params.block_param {
         let s = bn.to_string();
-        if s.is_empty() {
-            parts.push("&".to_string());
-        } else {
+        if !s.is_empty() {
             parts.push(format!("&{s}"));
+        } else if anon_rest && anon_kw_rest && parts.len() == 1 {
+            return "(...)".to_string();
+        } else {
+            parts.push("...".to_string());
         }
     }
     format!("({})", parts.join(", "))

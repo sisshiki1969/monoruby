@@ -1390,3 +1390,45 @@ fn super_method_of_an_alias_goes_by_the_original_name() {
         "##,
     );
 }
+
+// #2890: anonymous `*`, `**` and `&` in `Method#inspect`, written as
+// CRuby's `method_inspect` writes what `parameters` reports.
+#[test]
+fn inspect_anonymous_parameters() {
+    run_test_with_prelude(
+        r##"
+        ms = A.instance_methods(false).sort_by { _1.to_s[/\d+/].to_i }
+        ms.map { |n| A.instance_method(n).inspect[/\(.*\)/] } <<
+          proc { |*, **, &b| }.parameters << A.new.method(:a9).inspect[/\(.*\)/]
+        "##,
+        r##"
+        class A
+          def a1(*) = 1
+          def a2(**) = 1
+          def a3(*, **) = 1
+          def a4(*, **, &) = 1
+          def a5(x, *, **, &) = 1
+          def a6(*, &) = 1
+          def a7(&) = 1
+          def a8(*, k: 1, **) = 1
+          def a9(...) = 1
+          def a10(x, ...) = 1
+          def a11(**, &blk) = 1
+          def a12(a, **, &blk) = 1
+          def a13(a, b = 1, *c, d, e:, f: 2, **g, &h) = 1
+          def a14(**nil) = 1
+          def a16(*r, **) = 1
+          def a17(*, **kw) = 1
+          def a18(x, y = 1, ...) = 1
+          def a19(*, **nil, &) = 1
+          def a21(*, k:) = 1
+          def a22(k:, **) = 1
+          def a23(a, *, b) = 1
+          def a24(*, **, &b) = 1
+          def a25(*a, **b, &) = 1
+          define_method(:a27) { |*, **, &b| }
+          define_method(:a28) { |x, (y, z), *| }
+        end
+        "##,
+    );
+}
