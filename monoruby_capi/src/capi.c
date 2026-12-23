@@ -4562,6 +4562,43 @@ rb_str_cat_cstr(VALUE str, const char *ptr)
     return rb_str_cat(str, ptr, (long)strlen(ptr));
 }
 
+/* `ptr` is NUL-terminated ASCII text, appended as characters of `str`'s
+ * encoding: `"\n"` is the two bytes 0A 00 on a UTF-16LE string.
+ * StringIO#gets builds its default record separator for a UTF-16 /
+ * UTF-32 buffer this way. Only those four encodings have another form
+ * for an ASCII character: the rest of the encodings that are not
+ * ASCII-compatible are dummies (UTF-16 and UTF-32 without a byte order,
+ * UTF-7, ISO-2022-JP, ...), whose characters are single bytes as far as
+ * string.c's rb_enc_mbcput knows, so they take the bytes as they are. */
+VALUE
+rb_str_buf_cat_ascii(VALUE str, const char *ptr)
+{
+    rb_encoding *enc = rb_enc_get(str);
+    int width = 0, little = 0;
+    if (!rb_enc_asciicompat(enc)) {
+        const char *name = enc->name;
+        if (!strncasecmp(name, "UTF-16", 6))
+            width = 2;
+        else if (!strncasecmp(name, "UTF-32", 6))
+            width = 4;
+        if (width && !strcasecmp(name + 6, "LE"))
+            little = 1;
+        else if (width && strcasecmp(name + 6, "BE"))
+            width = 0;
+    }
+    if (!width)
+        return rb_str_cat_cstr(str, ptr);
+    char buf[64];
+    while (*ptr) {
+        int n = 0;
+        memset(buf, 0, sizeof(buf));
+        for (; *ptr && n < (int)sizeof(buf); ptr++, n += width)
+            buf[n + (little ? 0 : width - 1)] = *ptr;
+        rb_str_cat(str, buf, n);
+    }
+    return str;
+}
+
 VALUE
 rb_str_buf_append(VALUE str, VALUE str2)
 {

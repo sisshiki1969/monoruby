@@ -1161,6 +1161,7 @@ fn handle_xml_option(
     bytes: &[u8],
     src_enc: crate::value::Encoding,
     opts_val: Option<Value>,
+    opts: &TranscodeOpts,
     dst_enc: crate::value::Encoding,
 ) -> Result<Option<Value>> {
     let Some(opts_val) = opts_val else {
@@ -1169,13 +1170,10 @@ fn handle_xml_option(
     // Look up `xml:` via the Hash without going through `[]` — we
     // don't want any Hash#default to fire here. Use the inner map's
     // `get_no_default` if available; otherwise just iterate keys.
-    let xml_sym = Value::symbol_from_str("xml");
-    let opts = opts_val.try_hash_ty().unwrap();
-    let v = match find_hash_value_for_symbol(&opts, "xml") {
+    let v = match find_hash_value_for_symbol(&opts_val.try_hash_ty().unwrap(), "xml") {
         Some(v) => v,
         None => return Ok(None),
     };
-    let _ = xml_sym; // silence warning when not used by the alternative path
     if v.is_nil() {
         // `xml:` explicitly nil — fall through to transcoding.
         return Ok(None);
@@ -1195,8 +1193,7 @@ fn handle_xml_option(
     // The decorator is work of its own, so a converter is opened even
     // for text that would otherwise pass straight through — and its
     // `replace:` is checked with it (#1566).
-    let opts = parse_transcode_opts(Some(opts_val), &globals.store);
-    validate_replacement(&opts, src_enc, dst_enc, Some(mode), &globals.store)?;
+    validate_replacement(opts, src_enc, dst_enc, Some(mode), &globals.store)?;
     if src_enc != dst_enc && (!has_codec(src_enc) || !has_codec(dst_enc)) {
         return Err(converter_not_found(
             &globals.store,
@@ -1281,13 +1278,34 @@ fn handle_xml_option(
             }
         }
     } else {
-        decoded = transcode_bytes_with_opts(
+        decoded = match transcode_bytes_with_opts(
             bytes,
             src_enc,
             crate::value::Encoding::UTF8,
             &reading,
             &globals.store,
-        )?;
+        ) {
+            Ok(decoded) => decoded,
+            // What cannot be read is refused by the conversion that
+            // was asked for, and worded against it: `"\xE3" to UTF-8
+            // in conversion from ASCII-8BIT to UTF-8 to UTF-16`. The
+            // same bytes fail the same way without the decorator, so
+            // that conversion words it (#2860). A character in front
+            // that only the destination refuses is no error here (it
+            // becomes a reference), hence the check that both speak
+            // of the same bytes.
+            Err(read) => {
+                let named =
+                    transcode_bytes_with_opts(bytes, src_enc, dst_enc, &reading, &globals.store)
+                        .err()
+                        .filter(|named| {
+                            dst_enc != crate::value::Encoding::UTF8
+                                && named.message().split(' ').next()
+                                    == read.message().split(' ').next()
+                        });
+                return Err(named.unwrap_or(read));
+            }
+        };
         String::from_utf8_lossy(&decoded)
     };
     let mut out = String::with_capacity(s.len() + 2);
@@ -1344,19 +1362,13 @@ fn find_hash_value_for_symbol(hash: &crate::value::Hashmap, name: &str) -> Optio
     // its id: every `File.open` with options asks this half a dozen times,
     // and spelling each key out as a String to compare cost an allocation
     // per key per question.
-    let id = IdentId::try_get_id(name);
-    for (k, v) in hash.iter() {
-        if let Some(sym) = k.try_symbol() {
-            if Some(sym) == id {
-                return Some(v);
-            }
-        } else if let Some(s) = k.is_str()
-            && s == name
-        {
-            return Some(v);
-        }
-    }
-    None
+    // Only a Symbol is an option's name: CRuby asks the Hash for
+    // `sym_invalid` and its like, so a String key that spells one is
+    // one more key nobody reads (#2669).
+    let id = IdentId::try_get_id(name)?;
+    hash.iter()
+        .find(|(k, _)| k.try_symbol() == Some(id))
+        .map(|(_, v)| v)
 }
 
 /// The options hash of `String#encode` / `#encode!` among their
@@ -1450,6 +1462,11 @@ pub(super) fn encode(
         Some(keys) => econv_flags(keys)?,
         None => 0,
     };
+    let replacement = prepare_replacement(
+        vm,
+        globals,
+        keys.as_ref().and_then(|k| k.get(EconvKey::Replace)),
+    )?;
     let (src_enc, dst_enc_opt) = resolve_encode_pair(
         vm,
         globals,
@@ -1478,20 +1495,21 @@ pub(super) fn encode(
     let (src_bytes, src_enc) =
         decorated_source(self_val, src_enc, dst_enc, ecflags, &globals.store);
     refuse_pair_without_converter(src_enc, dst_enc, ecflags, &globals.store)?;
-    if keys
-        .as_ref()
-        .is_some_and(|k| k.get(EconvKey::Xml).is_some())
-        && let Some(v) = handle_xml_option(globals, &src_bytes, src_enc, opts_val, dst_enc)?
-    {
-        return Ok(of_receivers_class(globals, self_val, v));
-    }
-    let (opts, fallback) = match &keys {
+    let (mut opts, fallback) = match &keys {
         Some(keys) => (
-            transcode_opts_of(keys, ecflags, &globals.store),
+            transcode_opts_of(keys, ecflags, replacement.as_ref()),
             keys.fallback(),
         ),
         None => (TranscodeOpts::default(), None),
     };
+    replace_without_encoding_argument(&mut opts, lfp.try_arg(0), src_enc, dst_enc);
+    if keys
+        .as_ref()
+        .is_some_and(|k| k.get(EconvKey::Xml).is_some())
+        && let Some(v) = handle_xml_option(globals, &src_bytes, src_enc, opts_val, &opts, dst_enc)?
+    {
+        return Ok(of_receivers_class(globals, self_val, v));
+    }
     let bytes = transcode_with_fallback(
         vm, globals, self_val, &src_bytes, src_enc, dst_enc, &opts, fallback,
     )?;
@@ -1533,6 +1551,26 @@ fn decorated_source(
             Err(_) => bytes,
         };
     (bytes, utf8)
+}
+
+/// `str_transcode0`'s rule for `String#encode` called without an
+/// encoding: the conversion (to `default_internal`, or the one a
+/// decorator makes of a receiver that is not ASCII-compatible) then
+/// replaces what it cannot convert rather than raise, as if
+/// `invalid: :replace, undef: :replace` had been written (#2885).
+///
+/// Between an encoding and itself nothing is asked for by this: only
+/// an `invalid: :replace` that was written out scrubs the receiver.
+fn replace_without_encoding_argument(
+    opts: &mut TranscodeOpts,
+    arg0: Option<Value>,
+    src_enc: crate::value::Encoding,
+    dst_enc: crate::value::Encoding,
+) {
+    if arg0.is_none_or(|v| v.try_hash_ty().is_some()) && src_enc != dst_enc {
+        opts.invalid_replace = true;
+        opts.undef_replace = true;
+    }
 }
 
 /// Whether `String#encode` with no option at all has nothing to ask of
@@ -1605,6 +1643,11 @@ pub(super) fn encode_(
         Some(keys) => econv_flags(keys)?,
         None => 0,
     };
+    let replacement = prepare_replacement(
+        vm,
+        globals,
+        keys.as_ref().and_then(|k| k.get(EconvKey::Replace)),
+    )?;
     let (src_enc, dst_enc_opt) = resolve_encode_pair(
         vm,
         globals,
@@ -1625,10 +1668,18 @@ pub(super) fn encode_(
     let (src_bytes, src_enc) =
         decorated_source(self_val, src_enc, dst_enc, ecflags, &globals.store);
     refuse_pair_without_converter(src_enc, dst_enc, ecflags, &globals.store)?;
+    let (mut opts, fallback) = match &keys {
+        Some(keys) => (
+            transcode_opts_of(keys, ecflags, replacement.as_ref()),
+            keys.fallback(),
+        ),
+        None => (TranscodeOpts::default(), None),
+    };
+    replace_without_encoding_argument(&mut opts, lfp.try_arg(0), src_enc, dst_enc);
     if keys
         .as_ref()
         .is_some_and(|k| k.get(EconvKey::Xml).is_some())
-        && let Some(v) = handle_xml_option(globals, &src_bytes, src_enc, opts_val, dst_enc)?
+        && let Some(v) = handle_xml_option(globals, &src_bytes, src_enc, opts_val, &opts, dst_enc)?
     {
         // CRuby's `encode!` just `replace`s self with the encoded
         // form when xml is given.
@@ -1637,13 +1688,6 @@ pub(super) fn encode_(
         }
         return Ok(self_val);
     }
-    let (opts, fallback) = match &keys {
-        Some(keys) => (
-            transcode_opts_of(keys, ecflags, &globals.store),
-            keys.fallback(),
-        ),
-        None => (TranscodeOpts::default(), None),
-    };
     let bytes = transcode_with_fallback(
         vm, globals, self_val, &src_bytes, src_enc, dst_enc, &opts, fallback,
     )?;
@@ -1694,21 +1738,52 @@ fn replacement_text_bytes(
     String::from_utf8(utf8).ok()
 }
 
-fn parse_transcode_opts(opts_val: Option<Value>, store: &Store) -> TranscodeOpts {
-    let Some(opts_val) = opts_val else {
-        return TranscodeOpts::default();
-    };
-    let hash = opts_val.try_hash_ty().unwrap();
-    let keys = EconvKeys::read(&hash);
-    // The callers have run `econv_opts` over this Hash already and
-    // refused what it refuses, so its answer is only read here.
-    let flags = econv_flags(&keys).unwrap_or(0);
-    transcode_opts_of(&keys, flags, store)
+/// `replace:` as `rb_econv_prepare_options` settles it, which is
+/// before either encoding is looked at: `StringValue` (so anything
+/// but nil that is no String and has no `to_str` is a TypeError,
+/// `false` included), then a refusal of a String that is broken in
+/// its own encoding (#2669).
+struct Replacement {
+    /// The replacement as text, when it has one (see
+    /// [`replacement_text`]).
+    text: Option<String>,
+    /// The encoding it was given in.
+    enc: crate::value::Encoding,
 }
 
-/// `parse_transcode_opts` for options read already, `flags` being what
-/// `econv_flags` answered for them.
-fn transcode_opts_of(keys: &EconvKeys, flags: i64, store: &Store) -> TranscodeOpts {
+/// [`Replacement`] of a `replace:` value. `to_str` re-enters Ruby,
+/// and the answer is taken apart here, so no caller holds the
+/// converted String across anything else.
+fn prepare_replacement(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    v: Option<Value>,
+) -> Result<Option<Replacement>> {
+    let Some(v) = v.filter(|v| !v.is_nil()) else {
+        return Ok(None);
+    };
+    let s = v.coerce_to_rstring(vm, globals)?;
+    if !s.is_valid_encoding() {
+        return Err(MonorubyErr::argumenterr(format!(
+            "replacement string is broken: {} as {}",
+            s.dump_quoted(),
+            s.encoding().name()
+        )));
+    }
+    Ok(Some(Replacement {
+        text: replacement_text_bytes(s.as_bytes(), s.encoding(), &globals.store),
+        enc: s.encoding(),
+    }))
+}
+
+/// The [`TranscodeOpts`] of options read already, `flags` being what
+/// `econv_flags` answered for them and `replacement` what
+/// [`prepare_replacement`] made of `replace:`.
+fn transcode_opts_of(
+    keys: &EconvKeys,
+    flags: i64,
+    replacement: Option<&Replacement>,
+) -> TranscodeOpts {
     let mut out = TranscodeOpts::default();
     if keys.get(EconvKey::Invalid).is_some_and(is_replace_sym) {
         out.invalid_replace = true;
@@ -1716,17 +1791,17 @@ fn transcode_opts_of(keys: &EconvKeys, flags: i64, store: &Store) -> TranscodeOp
     if keys.get(EconvKey::Undef).is_some_and(is_replace_sym) {
         out.undef_replace = true;
     }
-    if let Some(v) = keys.get(EconvKey::Replace) {
-        if let Some(s) = replacement_text(v, store) {
-            out.replace = Some(s);
-            out.replace_enc = v.is_rstring_inner().map(|i| i.encoding());
-            // CRuby's `econv_opts`: a bare `replace:` implies
-            // `undef: :replace` — but only when `invalid: :replace`
-            // was *not* given, so `invalid: :replace, replace: ""`
-            // still raises on an unconvertible character.
-            if !out.invalid_replace {
-                out.undef_replace = true;
-            }
+    if let Some(r) = replacement
+        && let Some(s) = &r.text
+    {
+        out.replace = Some(s.clone());
+        out.replace_enc = Some(r.enc);
+        // CRuby's `econv_opts`: a bare `replace:` implies
+        // `undef: :replace` — but only when `invalid: :replace`
+        // was *not* given, so `invalid: :replace, replace: ""`
+        // still raises on an unconvertible character.
+        if !out.invalid_replace {
+            out.undef_replace = true;
         }
     }
     with_newline_flags(out, flags)
@@ -1793,6 +1868,24 @@ pub(crate) fn io_read_ecopts(
             ));
         }
         replace = Some(v);
+    }
+    // `xml:` does nothing to what a stream reads, and its value is
+    // checked all the same, as `newline:`'s is wherever the options
+    // are read (`econv_opts`, #2682).
+    for (option, known) in [
+        ("xml", &["text", "attr"][..]),
+        ("newline", &["universal", "crlf", "cr", "lf"][..]),
+    ] {
+        if let Some(v) = get(option)
+            && !v
+                .try_symbol()
+                .is_some_and(|s| known.contains(&s.get_name().as_str()))
+        {
+            return Err(MonorubyErr::argumenterr(match v.try_symbol() {
+                Some(sym) => format!("unexpected value for {option} option: {}", sym.get_name()),
+                None => format!("unexpected value for {option} option"),
+            }));
+        }
     }
     Ok((flags, replace))
 }
@@ -2762,22 +2855,16 @@ static ECONV_KEY_IDS: std::sync::LazyLock<[IdentId; ECONV_KEY_NAMES.len()]> =
 
 impl EconvKeys {
     /// As `find_hash_value_for_symbol` for every name at once: the
-    /// first key that spells a name, as a Symbol or as a String, is
-    /// that option's. The Hash's default is not consulted (CRuby does
-    /// consult it: #2682).
+    /// key that is a name's Symbol is that option's, and a String
+    /// that spells one is not (#2669). CRuby asks with `rb_hash_aref`,
+    /// so the Hash's default value answers for an option that is not
+    /// there (#2682); a default proc is not called here.
     fn read(hash: &crate::value::Hashmap) -> Self {
         let ids = &*ECONV_KEY_IDS;
-        let mut out = [None; ECONV_KEY_NAMES.len()];
+        let mut out = [hash.default_value(); ECONV_KEY_NAMES.len()];
         for (k, v) in hash.iter() {
-            let i = if let Some(sym) = k.try_symbol() {
-                ids.iter().position(|id| *id == sym)
-            } else if let Some(s) = k.is_str() {
-                ECONV_KEY_NAMES.iter().position(|n| *n == s)
-            } else {
-                None
-            };
-            if let Some(i) = i
-                && out[i].is_none()
+            if let Some(sym) = k.try_symbol()
+                && let Some(i) = ids.iter().position(|id| *id == sym)
             {
                 out[i] = Some(v);
             }
@@ -3072,14 +3159,10 @@ fn converter_new(
                     // object exists — holding the fresh object in a
                     // Rust local across `#to_str` left it invisible
                     // to the GC (caught by true `gc-stress`).
-                    let s = match replacement_text(rep, &globals.store) {
+                    let s = match prepare_replacement(vm, globals, Some(rep))?.and_then(|r| r.text)
+                    {
                         Some(s) => s,
-                        // Not a String at all: CRuby coerces via
-                        // `#to_str`, which re-enters Ruby.
-                        None => {
-                            let coerced = rep.coerce_to_string(vm, globals)?;
-                            coerced
-                        }
+                        None => rep.coerce_to_string(vm, globals)?,
                     };
                     // A converter is always opened here, so the
                     // replacement is checked against the destination

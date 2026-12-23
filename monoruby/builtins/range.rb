@@ -2,11 +2,10 @@ class Range
   include Enumerable
   
   # The size of the Enumerator a block-less `each` / `map` / `flat_map`
-  # makes: `size`, or nil where that raises.
+  # makes: `size`, with the TypeError it raises for a Range that cannot be
+  # iterated (CRuby's `range_enum_size`).
   private def __each_size
     size
-  rescue
-    nil
   end
 
   def each
@@ -90,46 +89,43 @@ class Range
   end
   private :__each_generic
 
-  # The size of the Enumerator a block-less `reverse_each` makes. It is
-  # made only for a range `reverse_each` accepts, so the checks that raise
-  # there are not repeated here.
+  # The size of the Enumerator a block-less `reverse_each` makes: CRuby's
+  # `range_reverse_size`. An Integer begin with any Numeric end is
+  # counted as `size` counts it.
   private def __reverse_each_size
     b = self.begin
     e = self.end
-    if (e.is_a?(Integer) || e.is_a?(Float)) && (b.nil? || b.is_a?(Integer))
-      if b.nil?
-        # Beginless is only iterable when end is Integer.
-        unless e.is_a?(Integer)
-          raise TypeError, "can't iterate from #{e.class}"
-        end
-        return Float::INFINITY
-      end
-      if e.is_a?(Float)
-        top = e.floor
-        top -= 1 if exclude_end? && e == top
-      else
-        top = exclude_end? ? e - 1 : e
-      end
-      top >= b ? top - b + 1 : 0
-    elsif b.is_a?(Numeric) || e.is_a?(Numeric)
-      # Match CRuby: report the end's class (falling back to begin's).
-      reported = e.nil? ? b.class : e.class
-      raise TypeError, "can't iterate from #{reported}"
-    else
-      nil
+    raise TypeError, "can't iterate from NilClass" if e.nil?
+    if b.is_a?(Integer)
+      raise TypeError, "can't iterate from #{e.class}" unless e.is_a?(Numeric)
+      return size
     end
+    if b.nil?
+      # Beginless is only iterable when end is Integer.
+      raise TypeError, "can't iterate from #{e.class}" unless e.is_a?(Integer)
+      return Float::INFINITY
+    end
+    raise TypeError, "can't iterate from #{e.class}" unless b.respond_to?(:succ)
+    nil
   end
 
   def reverse_each(&block)
+    # The Enumerator is made first, as in CRuby: a Range that cannot be
+    # walked backwards raises when it is iterated or sized.
+    return __sized_enum(:reverse_each, :__reverse_each_size) unless block_given?
     b = self.begin
     e = self.end
     excl = self.exclude_end?
 
     raise TypeError, "can't iterate from NilClass" if e.nil?
 
-    if (e.is_a?(Integer) || e.is_a?(Float)) && (b.nil? || b.is_a?(Integer))
+    # (A beginless Range counts down from an Integer end only.)
+    if b.is_a?(Integer) ? (e.is_a?(Integer) || e.is_a?(Float)) : (b.nil? && e.is_a?(Integer))
       if e.is_a?(Float)
         if e.infinite?
+          # Nothing lies below -Infinity; up to Infinity there is no
+          # last element to start from (CRuby collects `each` for ever).
+          return self if e < 0
           raise TypeError, "can't iterate from #{e.class}"
         end
         top = e.floor
@@ -137,7 +133,6 @@ class Range
       else
         top = excl ? e - 1 : e
       end
-      return __sized_enum(:reverse_each, :__reverse_each_size) unless block_given?
       i = top
       if b.nil?
         loop do
@@ -156,8 +151,6 @@ class Range
     if b.nil?
       raise TypeError, "can't iterate from NilClass"
     end
-
-    return __sized_enum(:reverse_each, :__reverse_each_size) unless block_given?
 
     unless b.respond_to?(:succ)
       raise TypeError, "can't iterate from #{b.class}"

@@ -9252,6 +9252,301 @@ fn scan_string_pattern_literal_search() {
     );
 }
 
+#[test]
+fn encode_reads_only_symbol_keys_and_checks_the_replacement() {
+    // #2669: an option is named by a Symbol; `replace:` goes through
+    // `to_str` and has to be well-formed, whether or not it is used.
+    run_test_once(
+        r##"
+        res = []
+        d = ->(v) { [v.encoding.name, v.unpack1("H*")] }
+        t = ->(&b) { begin; d[b.call]; rescue => e; [e.class.name, e.message.b.unpack1("H*")]; end }
+        # only a Symbol names an option
+        res << t.() { "\xFF\n".encode("UTF-16LE", "invalid" => :replace) }
+        res << t.() { "\u00e9".encode("US-ASCII", "undef" => :replace, "replace" => "!") }
+        res << t.() { "a\n".encode("UTF-16LE", "crlf_newline" => true) }
+        res << t.() { "a<".encode("UTF-16LE", "xml" => :text) }
+        res << t.() { "a\n".encode("UTF-16LE", "universal_newline" => true, crlf_newline: true) }
+        res << t.() { "\xFF".encode("UTF-16LE", "invalid" => :replace, invalid: :replace) }
+        res << t.() { "\xFF".dup.encode!("UTF-16LE", "invalid" => :replace) }
+        res << t.() { "a\xFF".encode("EUC-JP", "UTF-8", "invalid" => :replace) }
+        # `replace:` is a String, or converts to one
+        o = Object.new
+        def o.to_str = "!"
+        [nil, false, true, 1, :sym, [], o, "", "!", "\u3042"].each do |r|
+          res << t.() { "a\u00e9\xFF".encode("US-ASCII", invalid: :replace, undef: :replace, replace: r) }
+          res << t.() { "a\u00e9".encode("US-ASCII", replace: r) }
+          res << t.() { "a".encode("US-ASCII", replace: r) }
+          res << t.() { "a".encode(replace: r) }
+          res << t.() { "a".dup.encode!("UTF-16LE", replace: r) }
+        end
+        # …and one that is not broken
+        ["\xFF", "\xE3\x81".dup.force_encoding("EUC-JP"), "\x80".dup.force_encoding("US-ASCII"),
+         "\xA4\xA2".dup.force_encoding("EUC-JP"), "\x82\xA0".dup.force_encoding("Shift_JIS")].each do |r|
+          res << t.() { "a".encode("UTF-16LE", replace: r) }
+          res << t.() { "a\xFF".encode("EUC-JP", invalid: :replace, replace: r) }
+          res << t.() { Encoding::Converter.new("UTF-8", "EUC-JP", replace: r).convert("a") }
+        end
+        res << t.() { "a".encode("no-such-encoding", replace: 1) }
+        res << t.() { "a".encode("UTF-16LE", replace: 1, invalid: :bogus) }
+        res
+        "##,
+    );
+}
+
+#[test]
+fn encode_from_utf16_and_utf32_without_a_bom() {
+    // #2858, #2669: with `invalid: :replace` the units in front of a
+    // BOM (and a cut one at the end) are malformed sequences, one
+    // replacement each; a BOM at a unit boundary gives the byte order.
+    run_test_once(
+        r##"
+        res = []
+        d = ->(v) { [v.encoding.name, v.unpack1("H*")] }
+        t = ->(&b) { begin; d[b.call]; rescue => e; [e.class.name, e.message.b.unpack1("H*")]; end }
+        f = ->(e) { [e.source_encoding_name, e.destination_encoding_name, e.error_bytes.unpack1("H*"),
+                     e.readagain_bytes&.unpack1("H*"), e.incomplete_input?] }
+        srcs = ["a\n", "a", "abc", "\xFE\xFFa\n", "\x00a\xFF\xFE\x00a", "a\x00\xFF\xFEa\x00b",
+                "\x00\x00\x00a\x00\x00\xFE\xFF\x00\x00\x00a", "abcd\xFF\xFE\x00\x00a\x00\x00\x00b",
+                "\xFF\xFEa\x00\x00\xD8", "\x00\x00\xFE\xFF\x00\x00\x00a\x00", "\xFE\xFF\xD8\x00\x00a", ""]
+        dsts = %w[UTF-8 UTF-16LE UTF-32BE UTF-16 EUC-JP ISO-2022-JP]
+        opts = [{ invalid: :replace }, { invalid: :replace, replace: "\u3042" }, { invalid: :replace, crlf_newline: true }, {}]
+        %w[UTF-16 UTF-32].each do |se|
+          srcs.each do |b|
+            src = b.dup.force_encoding(se)
+            dsts.each do |de|
+              opts.each { |o| res << t.() { src.encode(de, **o) } }
+            end
+            begin
+              src.encode("UTF-8")
+            rescue Encoding::InvalidByteSequenceError => e
+              res << f[e]
+            end
+          end
+        end
+        res
+        "##,
+    );
+}
+
+#[test]
+fn encode_writes_the_replacement_as_the_destination_spells_it() {
+    // #2858, #2872: a replacement between converted runs is in the
+    // destination's encoding (or the one its encoder reads), not
+    // UTF-8 bytes; into the stateless forms it used to be scrubbed
+    // over and over without end.
+    run_test_once(
+        r##"
+        res = []
+        d = ->(v) { [v.encoding.name, v.unpack1("H*")] }
+        t = ->(&b) { begin; d[b.call]; rescue => e; [e.class.name, e.message.b.unpack1("H*")]; end }
+        dsts = %w[UTF-8 UTF-16LE UTF-16 UTF-32 EUC-JP Shift_JIS CP51932 ISO-2022-JP stateless-ISO-2022-JP CP50221
+                  ISO-2022-JP-KDDI US-ASCII]
+        opts = [{ invalid: :replace }, { invalid: :replace, replace: "\u3042" },
+                { invalid: :replace, undef: :replace, replace: "\u3042\u3044" }]
+        esc = "\x1B$B$\"\xFF$\"\x1B(B\n"
+        ["\xE3\x81\x82\n", "a\xFFb", esc, "\xA4\xA2\xFF\xA4\xA2", "\x92\xA4\xA2\xFF\x92\xA4\xA2"].each do |b|
+          %w[ISO-2022-JP stateless-ISO-2022-JP CP50221 ISO-2022-JP-KDDI EUC-JP Shift_JIS UTF-8].each do |se|
+            src = b.dup.force_encoding(se)
+            # an escape sequence is text of the stateful encodings only
+            next if src.valid_encoding? || (b.equal?(esc) && !se.match?(/\A(ISO-2022|CP5022)/))
+            dsts.each do |de|
+              opts.each { |o| res << t.() { src.encode(de, **o) } }
+            end
+          end
+        end
+        # #2872: these did not return
+        res << t.() { "\xFF".dup.force_encoding("EUC-JP").encode("stateless-ISO-2022-JP", invalid: :replace, replace: "\u3042") }
+        res << t.() { "\xFF\n".dup.force_encoding("EUC-JP").encode("ISO-2022-JP", invalid: :replace, undef: :replace, replace: "\u3042") }
+        res
+        "##,
+    );
+}
+
+#[test]
+fn encode_newline_decorators_on_the_jis_lines() {
+    // #2858: `invalid: :replace` next to a newline decorator into
+    // UTF8-MAC / ISO-2022-JP-KDDI; #2859: the decorators among
+    // ISO-2022-JP, its stateless form, EUC-JP and the CP5022x family.
+    run_test_once(
+        r##"
+        res = []
+        d = ->(v) { [v.encoding.name, v.unpack1("H*")] }
+        t = ->(&b) { begin; d[b.call]; rescue => e; [e.class.name, e.message.b.unpack1("H*")]; end }
+        nl = [{ crlf_newline: true }, { cr_newline: true }, { lf_newline: true }, { universal_newline: true }]
+        # with `invalid: :replace` next to it, into the encodings UTF-8 is the last step to
+        ["\xFF\n", "a\r\n\xFF\rb\n", "\u3042\n\xFF"].each do |b|
+          %w[UTF8-MAC ISO-2022-JP-KDDI UTF8-KDDI SJIS-KDDI stateless-ISO-2022-JP-KDDI].each do |de|
+            nl.each do |o|
+              res << t.() { b.encode(de, invalid: :replace, **o) }
+              res << t.() { b.encode(de, invalid: :replace, replace: "!", **o) }
+            end
+            res << t.() { b.encode(de, invalid: :replace) }
+          end
+          %w[UTF-16LE UTF-32BE ISO-2022-JP CP50221].each do |se|
+            nl.each { |o| res << t.() { b.dup.force_encoding(se).encode("ISO-2022-JP-KDDI", invalid: :replace, **o) } }
+          end
+        end
+        # #2859: among the encodings on the JIS lines
+        line = %w[ISO-2022-JP stateless-ISO-2022-JP EUC-JP CP50221 CP50220 CP51932 ISO-2022-JP-KDDI Shift_JIS]
+        ["a\r\nb\rc\n", "\u3042\n\u3044\r\n"].each do |tx|
+          line.each do |se|
+            src = tx.encode(se)
+            line.each do |de|
+              nl.each { |o| res << t.() { src.encode(de, **o) } }
+              res << t.() { src.encode(de, undef: :replace, crlf_newline: true) }
+              res << t.() { src.dup.encode!(de, invalid: :replace, cr_newline: true) }
+            end
+          end
+        end
+        # half-width katakana and JIS X 0212 have no place in stateless-ISO-2022-JP
+        ["\u00e9\n\uff76\n", "\uff76\r\n"].each do |tx|
+          %w[UTF-8 EUC-JP].each do |se|
+            %w[stateless-ISO-2022-JP ISO-2022-JP].each do |de|
+              nl.each { |o| res << t.() { tx.encode(se).encode(de, undef: :replace, **o) } }
+            end
+          end
+        end
+        res
+        "##,
+    );
+}
+
+#[test]
+fn encode_reports_what_is_wrong_first() {
+    // #2860: a byte with no character names the hop into UTF-8 and the
+    // whole chain, `xml:` or not; a character the destination has no
+    // place for, in front of malformed bytes, is reported first.
+    run_test_once(
+        r##"
+        res = []
+        d = ->(v) { [v.encoding.name, v.unpack1("H*")] }
+        t = ->(&b) do
+          begin
+            d[b.call]
+          rescue Encoding::UndefinedConversionError, Encoding::InvalidByteSequenceError => e
+            [e.class.name, e.message.b.unpack1("H*"), e.source_encoding_name, e.destination_encoding_name]
+          rescue => e
+            [e.class.name, e.message.b.unpack1("H*")]
+          end
+        end
+        dsts = %w[UTF-8 UTF-16 UTF-32BE US-ASCII EUC-JP ISO-2022-JP CP50221 ISO-2022-JP-KDDI stateless-ISO-2022-JP]
+        # a byte that stands for no character, with and without `xml:`
+        ["\xE3", "<\xFF>"].each do |b|
+          dsts.each do |de|
+            [{}, { xml: :text }, { xml: :attr }, { crlf_newline: true }].each do |o|
+              res << t.() { b.b.encode(de, **o) }
+            end
+          end
+        end
+        res << t.() { "\xA1\xDB".dup.force_encoding("ISO-8859-11").encode("ISO-2022-JP") }
+        res << t.() { "\xA1\xDB".dup.force_encoding("ISO-8859-11").encode("UTF-16", xml: :text) }
+        # what is wrong first is reported first
+        srcs = [["\u00e9\xFF\u3042", "UTF-8"], ["\xE3\x81\x82\n", "Shift_JIS"], ["\xA4\xA2\xFF", "EUC-JP"],
+                ["\u3042\xFF", "UTF-8"], ["a\xFF\u00e9", "UTF-8"], ["\u00e9\xE3", "UTF-8"],
+                ["a\x00\xE9\x00\xFF", "UTF-16LE"], ["\x00\x00\x30\x42\x00\x00\xD8\x00", "UTF-32BE"],
+                ["\xFE\xFF\x30\x42\xD8\x00", "UTF-16"], ["\x1B$B$\"\x1B(B\xFF", "ISO-2022-JP"],
+                ["\x92\xA4\xA2\xFF", "stateless-ISO-2022-JP"], ["\xA4\xA2\x80", "CP51932"],
+                ["\u00e9\xFF", "UTF8-MAC"], ["\u00e9a\xFF", "UTF8-MAC"], ["a\u00e9\u3042\xFF", "UTF8-MAC"],
+                ["\xEF\xBD\xB6\xFF", "CESU-8"]]
+        srcs.each do |b, se|
+          src = b.dup.force_encoding(se)
+          %w[US-ASCII ISO-8859-1 Shift_JIS EUC-JP UTF-16LE UTF-8].each do |de|
+            [{}, { undef: :replace }, { xml: :text }].each do |o|
+              res << t.() { src.encode(de, **o) }
+            end
+          end
+        end
+        # with `undef: :replace` only the malformed bytes are left to report
+        res << t.() { "\u00e9\xFFa".encode("ISO-2022-JP", undef: :replace) }
+        res << t.() { "\u00e9\xFFa".encode("CP50221", undef: :replace, crlf_newline: true) }
+        res
+        "##,
+    );
+}
+
+#[test]
+fn encode_without_an_encoding_replaces() {
+    // #2885: with no encoding named, the conversion (to
+    // `default_internal`, or the one a decorator makes necessary)
+    // replaces what it cannot convert.
+    run_test_once(
+        r##"
+        res = []
+        d = ->(v) { [v.encoding.name, v.unpack1("H*")] }
+        t = ->(&b) { begin; d[b.call]; rescue => e; [e.class.name, e.message.b.unpack1("H*")]; end }
+        srcs = ["a\r\n\xFF\rb\n", "\u00e9\u3042\u{1F600}\n"]
+        encs = %w[UTF-8 UTF-16LE UTF-16 EUC-JP ISO-2022-JP US-ASCII ASCII-8BIT]
+        opts = [{}, { xml: :text }, { crlf_newline: true }, { invalid: :replace }, { undef: :replace }, { replace: "!" },
+                { invalid: :replace, replace: "\u3042", cr_newline: true }, { fallback: ->(c) { "!" } }]
+        before = Encoding.default_internal
+        begin
+          [nil, "UTF-8", "EUC-JP", "UTF-16LE"].each do |di|
+            $VERBOSE, v = nil, $VERBOSE
+            Encoding.default_internal = di
+            $VERBOSE = v
+            srcs.each do |tx|
+              encs.each do |e|
+                [(tx.encode(e) rescue nil), tx.dup.force_encoding(e)].compact.uniq(&:b).each do |s|
+                  opts.each do |o|
+                    res << t.() { s.encode(**o) }
+                    res << t.() { s.dup.encode!(**o) } if o.size != 1
+                  end
+                end
+              end
+            end
+          end
+        ensure
+          $VERBOSE, v = nil, $VERBOSE
+          Encoding.default_internal = before
+          $VERBOSE = v
+        end
+        res
+        "##,
+    );
+}
+
+#[test]
+fn conversion_options_are_checked_wherever_they_are_read() {
+    // #2682: the options Hash's default value answers for an option
+    // that is not there; `IO.popen` reads `invalid:` / `undef:` /
+    // `replace:` as every other stream does; `xml:` and `newline:`
+    // are checked by the streams too.
+    run_test_once(
+        r##"
+        res = []
+        t = ->(&b) { begin; r = b.call; r.is_a?(String) ? [r.encoding.name, r.unpack1("H*")] : r.inspect; rescue => e; [e.class.name, e.message]; end }
+        [:replace, :text, :attr, true, 1, "x"].each do |dv|
+          o = { foo: 1 }
+          o.default = dv
+          res << t.() { "a\xff<\n".encode("UTF-16LE", **o) }
+          res << t.() { "a<\n".encode("UTF-8", **o) }
+          res << t.() { "a<\n".encode(**o) }
+          res << t.() { Encoding::Converter.new("UTF-8", "EUC-JP", **o).convpath }
+          res << t.() { Encoding::Converter.search_convpath("UTF-8", "EUC-JP", **o) }
+          h = Hash.new(dv)
+          h[:invalid] = :replace
+          res << t.() { "a\xff".encode("UTF-16LE", **h) }
+        end
+        h = Hash.new { |_, k| k == :invalid ? :replace : nil }
+        res << t.() { "a\xff".encode("UTF-16LE", **h) }
+        [{ invalid: :foo }, { undef: 1 }, { replace: 1 }, { xml: :foo }, { xml: 1 }, { xml: :text }, { xml: :attr },
+         { xml: nil }, { newline: :foo }, { invalid: :replace, replace: "?" }].each do |o|
+          res << t.() { IO.popen("true", "r", **o) { |io| io.read } }
+          res << t.() { IO.popen(["echo", "a"], **o) { |io| io.read } }
+          res << t.() { File.open(IO::NULL, "r", **o) { |f| f.read } }
+          res << t.() { File.new(IO::NULL, **o).close }
+          res << t.() { IO.read(IO::NULL, **o) }
+          res << t.() { r, w = IO.pipe(**o); r.close; w.close }
+          res << t.() { File.open(IO::NULL) { |f| f.set_encoding("UTF-8", **o) }.class }
+        end
+        res << t.() { IO.popen("printf 'a\\377b'", external_encoding: "UTF-8", internal_encoding: "UTF-16LE", invalid: :replace) { |io| io.read } }
+        res << t.() { IO.popen("printf 'a\\377b'", "r:UTF-8:EUC-JP", invalid: :replace, replace: "!") { |io| io.read } }
+        res
+        "##,
+    );
+}
+
 // #2748: `tr` / `tr_s` read the replacement set one character for each
 // character of the source set and no further, so what is wrong with
 // the rest of it is never met. A negated source set reads all of it
