@@ -1,0 +1,482 @@
+//! The decorators of an `Encoding::Converter`: `xml:` and the newline
+//! ones (#2682).
+//!
+//! In CRuby a decorator is a transcoder of its own, put after the hops
+//! of the conversion — or in front of the last one, when that one
+//! writes text a byte-wise rewrite cannot read (the code units of
+//! UTF-16 / UTF-32, the escape sequences of ISO-2022-JP). Either way
+//! it sees the *converted* text, a character at a time, and keeps what
+//! a chunk left it in the middle of: a CR that may be the first half
+//! of a CRLF, a quote that is open.
+//!
+//! Here the conversion is one call ([`stream_convert`]) and the
+//! decorators run over what it wrote, reading it the way the
+//! destination lays it out ([`Layout`]). What the converter *inserts*
+//! — a replacement, the `&#x3042;` of an undefined character — is not
+//! decorated in CRuby (`rb_econv_insert_output` writes behind the
+//! decorators), so the conversion runs without `invalid:` / `undef:`
+//! and the errors it stops on are answered here, between two runs of
+//! decorated text.
+
+use super::*;
+use crate::value::Encoding;
+use crate::value::rvalue::{ConverterInner, DecoratorState};
+use std::borrow::Cow;
+
+/// How a decorator finds the ASCII characters in the destination's
+/// text.
+#[derive(Debug, Clone, Copy)]
+enum Layout {
+    /// One byte each, and no other character has such a byte where it
+    /// matters: every ASCII-compatible encoding.
+    Bytes,
+    /// As `Bytes`, while the designation is ASCII's.
+    Iso2022,
+    /// One byte each, but not ASCII's: IBM037.
+    Ebcdic,
+    /// A code unit of `width` bytes.
+    Wide { width: usize, big: bool },
+}
+
+/// The decorators of one converter.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Decorators {
+    flags: i64,
+    layout: Layout,
+}
+
+impl Decorators {
+    /// The decorators `conv` was opened with, over text of `dst` (the
+    /// concrete encoding the stream writes); `None` when it has none.
+    pub(super) fn of(conv: &ConverterInner, dst: Encoding) -> Option<Self> {
+        let flags = conv.flags().decorators();
+        // `UNDEF_HEX_CHARREF` asked for on its own is answered the
+        // same way, with nothing to decorate.
+        if flags == 0 && !conv.flags().undef_hex_charref() {
+            return None;
+        }
+        let layout = match dst {
+            Encoding::Utf16Le => Layout::Wide {
+                width: 2,
+                big: false,
+            },
+            Encoding::Utf16Be => Layout::Wide {
+                width: 2,
+                big: true,
+            },
+            Encoding::Utf32Le => Layout::Wide {
+                width: 4,
+                big: false,
+            },
+            Encoding::Utf32Be => Layout::Wide {
+                width: 4,
+                big: true,
+            },
+            _ if jis_wrapper(dst).is_some() => Layout::Iso2022,
+            _ if is_ibm037(dst) => Layout::Ebcdic,
+            _ => Layout::Bytes,
+        };
+        Some(Self { flags, layout })
+    }
+
+    fn has(&self, bit: i64) -> bool {
+        self.flags & bit != 0
+    }
+
+    /// Whether the conversion's last step is one that is asked at
+    /// the end of the input and may have nothing to write (a `finish`
+    /// function, in CRuby's transcoders; `xml_attr_quote` always
+    /// writes). The decorators are the last steps only where the
+    /// destination is ASCII-compatible; in front of a hop into
+    /// UTF-16 / UTF-32 or IBM037 it is that hop that ends, and it has
+    /// nothing to do there, while the ISO-2022-JP writers close their
+    /// designation.
+    pub(super) fn ends_with_a_step(&self) -> bool {
+        match self.layout {
+            Layout::Bytes => self.has(ECONV_UNIVERSAL_NEWLINE | ECONV_LF_NEWLINE),
+            Layout::Iso2022 => true,
+            Layout::Ebcdic | Layout::Wide { .. } => false,
+        }
+    }
+
+    /// One ASCII character, as the destination spells it.
+    fn emit(&self, out: &mut Vec<u8>, c: u8) {
+        match self.layout {
+            Layout::Wide { width, big } => {
+                let at = out.len();
+                out.resize(at + width, 0);
+                out[if big { at + width - 1 } else { at }] = c;
+            }
+            Layout::Ebcdic => out.extend(latin1_bytes_to_ibm037(&[c])),
+            _ => out.push(c),
+        }
+    }
+
+    /// The newline decorator, the last in the line.
+    fn newline(&self, st: &mut DecoratorState, c: u8, out: &mut Vec<u8>) {
+        if self.has(ECONV_UNIVERSAL_NEWLINE | ECONV_LF_NEWLINE) {
+            // CR and CRLF are LF, so a CR waits for what follows it.
+            if st.cr_held {
+                st.cr_held = false;
+                self.emit(out, b'\n');
+                if c == b'\n' {
+                    return;
+                }
+            }
+            if c == b'\r' {
+                st.cr_held = true;
+                return;
+            }
+            self.emit(out, c);
+        } else if c == b'\n' && self.has(ECONV_CRLF_NEWLINE) {
+            self.emit(out, b'\r');
+            self.emit(out, b'\n');
+        } else if c == b'\n' && self.has(ECONV_CR_NEWLINE) {
+            self.emit(out, b'\r');
+        } else {
+            self.emit(out, c);
+        }
+    }
+
+    /// `xml_attr_quote` opens with the first thing that reaches it.
+    fn open(&self, st: &mut DecoratorState, out: &mut Vec<u8>) {
+        if self.has(ECONV_XML_ATTR_QUOTE) && !st.quote_open {
+            st.quote_open = true;
+            self.newline(st, b'"', out);
+        }
+    }
+
+    /// An ASCII character of the converted text.
+    fn ascii(&self, st: &mut DecoratorState, c: u8, out: &mut Vec<u8>) {
+        self.open(st, out);
+        let escaped: &[u8] = match c {
+            b'&' if self.has(ECONV_XML_TEXT | ECONV_XML_ATTR_CONTENT) => b"&amp;",
+            b'<' if self.has(ECONV_XML_TEXT | ECONV_XML_ATTR_CONTENT) => b"&lt;",
+            b'>' if self.has(ECONV_XML_TEXT | ECONV_XML_ATTR_CONTENT) => b"&gt;",
+            b'"' if self.has(ECONV_XML_ATTR_CONTENT) => b"&quot;",
+            b'\'' if self.has(ECONV_XML_ATTR_CONTENT) => b"&apos;",
+            _ => {
+                self.newline(st, c, out);
+                return;
+            }
+        };
+        for &c in escaped {
+            self.newline(st, c, out);
+        }
+    }
+
+    /// Anything else: it goes through as it is, behind whatever the
+    /// decorators were holding.
+    fn other(&self, st: &mut DecoratorState, bytes: &[u8], out: &mut Vec<u8>) {
+        self.open(st, out);
+        if st.cr_held {
+            st.cr_held = false;
+            self.emit(out, b'\n');
+        }
+        out.extend_from_slice(bytes);
+    }
+
+    /// Write `bytes`, text of the destination, to `out`: decorated, or
+    /// (`inserted`) as it is — a replacement, a character reference,
+    /// an escape sequence.
+    pub(super) fn feed(
+        &self,
+        st: &mut DecoratorState,
+        bytes: &[u8],
+        out: &mut Vec<u8>,
+        inserted: bool,
+    ) {
+        match self.layout {
+            Layout::Bytes => {
+                if inserted {
+                    if !bytes.is_empty() {
+                        self.other(st, bytes, out);
+                    }
+                    return;
+                }
+                for &b in bytes {
+                    if b < 0x80 {
+                        self.ascii(st, b, out);
+                    } else {
+                        self.other(st, &[b], out);
+                    }
+                }
+            }
+            Layout::Ebcdic => {
+                if inserted {
+                    if !bytes.is_empty() {
+                        self.other(st, bytes, out);
+                    }
+                    return;
+                }
+                for &b in bytes {
+                    match ibm037_to_utf8(&[b]).chars().next() {
+                        Some(c) if c.is_ascii() => self.ascii(st, c as u8, out),
+                        _ => self.other(st, &[b], out),
+                    }
+                }
+            }
+            Layout::Wide { width, big } => {
+                if inserted {
+                    if !bytes.is_empty() {
+                        self.other(st, bytes, out);
+                    }
+                    return;
+                }
+                for unit in bytes.chunks(width) {
+                    let (low, high) = match (unit.len() == width, big) {
+                        (false, _) => (0x80, &unit[..0]),
+                        (true, true) => (unit[width - 1], &unit[..width - 1]),
+                        (true, false) => (unit[0], &unit[1..]),
+                    };
+                    if low < 0x80 && high.iter().all(|b| *b == 0) {
+                        self.ascii(st, low, out);
+                    } else {
+                        self.other(st, unit, out);
+                    }
+                }
+            }
+            Layout::Iso2022 => {
+                for &b in bytes {
+                    if st.escape_len > 0 {
+                        // Inside an escape sequence: `ESC ( F`,
+                        // `ESC $ F` or `ESC $ ( F`.
+                        let n = st.escape_len as usize;
+                        st.escape[n] = b;
+                        st.escape_len += 1;
+                        let seq = &st.escape[..n + 1];
+                        let done = match seq {
+                            [_, b'('] | [_, b'$'] | [_, b'$', b'('] => false,
+                            _ => true,
+                        };
+                        if done {
+                            st.designated = !matches!(seq, [_, b'(', b'B']);
+                            out.extend_from_slice(seq);
+                            st.escape_len = 0;
+                        }
+                    } else if b == 0x1b {
+                        // What the decorators hold is ASCII, and has
+                        // to be written while the designation still
+                        // is.
+                        self.other(st, &[], out);
+                        st.escape[0] = b;
+                        st.escape_len = 1;
+                    } else if st.designated {
+                        out.push(b);
+                    } else if b < 0x80 && !inserted {
+                        self.ascii(st, b, out);
+                    } else {
+                        self.other(st, &[b], out);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The end of the input: the closing quote, and a CR nothing
+    /// followed.
+    pub(super) fn close(&self, st: &mut DecoratorState, out: &mut Vec<u8>) {
+        if st.closed {
+            return;
+        }
+        st.closed = true;
+        if matches!(self.layout, Layout::Iso2022) && st.designated {
+            self.feed(st, b"\x1b(B", out, true);
+        }
+        self.open(st, out);
+        if self.has(ECONV_XML_ATTR_QUOTE) {
+            self.newline(st, b'"', out);
+        }
+        if st.cr_held {
+            st.cr_held = false;
+            self.emit(out, b'\n');
+        }
+    }
+
+    /// The closing escape of an ISO-2022-JP destination, written by
+    /// `#finish` rather than by the stream.
+    pub(super) fn designate_ascii(&self, st: &mut DecoratorState, out: &mut Vec<u8>) {
+        self.feed(st, b"\x1b(B", out, true);
+    }
+}
+
+/// `&#x3042;` for the character an `:undefined_conversion` stopped on
+/// — or `None` when the bytes it names are not a character at all (a
+/// source byte with no Unicode meaning), which stays the error it is.
+fn hex_charref(meta: &ErrMeta, src: Encoding, dst: Encoding, store: &Store) -> Option<String> {
+    // The bytes are in the encoding of the hop that gave up: the
+    // UTF-8 pivot for most pairs, the source where it has no pivot.
+    let stage = match &meta.stage {
+        Some((from, _)) => from.clone(),
+        None => error_stage_names(src, dst, meta.decode_stage).0,
+    };
+    let text = match Encoding::try_from_str(&stage) {
+        Ok(enc) if !enc.is_utf8_compatible() => String::from_utf8(
+            transcode_bytes_with_opts(
+                &meta.error_bytes,
+                enc,
+                Encoding::UTF8,
+                &TranscodeOpts::DEFAULT,
+                store,
+            )
+            .ok()?,
+        )
+        .ok()?,
+        _ => std::str::from_utf8(&meta.error_bytes).ok()?.to_string(),
+    };
+    if text.is_empty() {
+        return None;
+    }
+    Some(
+        text.chars()
+            .map(|c| format!("&#x{:X};", c as u32))
+            .collect(),
+    )
+}
+
+/// [`stream_convert`] for a converter with decorators.
+///
+/// The conversion is run strictly; an error the converter's flags
+/// answer (`invalid: :replace`, `undef: :replace`, the character
+/// reference `xml:` asks for) is answered here and the run goes on
+/// behind it, so that only converted text is decorated. `close` says
+/// the input ends with this call: a run that reaches its end then
+/// writes what the decorators end with.
+///
+/// The count is of `input`, as `stream_convert`'s is. There is no
+/// destination cap: the caller holds back what its own does not take.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn decorated_stream(
+    conv: &mut ConverterInner,
+    deco: &Decorators,
+    input: &[u8],
+    src: Encoding,
+    dst: Encoding,
+    partial_input: bool,
+    close: bool,
+    opts: &TranscodeOpts,
+    store: &Store,
+) -> (StreamConvertResult, usize, Vec<u8>, ErrMeta) {
+    let mut st = conv.decorators();
+    let hex = conv.flags().undef_hex_charref();
+    let mut strict = opts.clone();
+    strict.invalid_replace = false;
+    strict.undef_replace = false;
+    // `work[pos..]` is what is left to read. It is `input`, until an
+    // error leaves the decoder holding source it had read (a UTF8-MAC
+    // cluster): those bytes are read again, in place of everything up
+    // to the error. `work[held..]` is then `input[skipped + held..]`.
+    let mut work: Cow<[u8]> = Cow::Borrowed(input);
+    let (mut pos, mut held, mut skipped) = (0usize, 0usize, 0usize);
+    let mut out = vec![];
+    let mut src = src;
+    loop {
+        // A dummy `UTF-16` / `UTF-32` source is the dummy up to its
+        // BOM, and what the BOM named from there on.
+        let settled = dummy_wide_source(src, &work[pos..]).map(|(wide, _)| wide);
+        let (result, consumed, converted, mut meta) =
+            stream_convert(&work[pos..], src, dst, None, partial_input, &strict, store);
+        if let Some(wide) = settled
+            && consumed > 0
+        {
+            src = wide;
+        }
+        strict.iso_state = meta.iso_state_out;
+        deco.feed(&mut st, &converted, &mut out, false);
+        // What goes in for the error, as an option set whose
+        // replacement it is.
+        let insertion = match result {
+            StreamConvertResult::UndefinedConversion if hex => hex_charref(&meta, src, dst, store)
+                .map(|refs| {
+                    Cow::Owned(TranscodeOpts {
+                        replace: Some(refs),
+                        ..TranscodeOpts::default()
+                    })
+                }),
+            StreamConvertResult::UndefinedConversion if opts.undef_replace => {
+                Some(Cow::Borrowed(opts))
+            }
+            StreamConvertResult::InvalidByteSequence | StreamConvertResult::IncompleteInput
+                if opts.invalid_replace =>
+            {
+                Some(Cow::Borrowed(opts))
+            }
+            _ => None,
+        };
+        let Some(insertion) = insertion else {
+            if close && matches!(result, StreamConvertResult::Finished) && !st.closed {
+                // What the conversion's last step writes at the end:
+                // the escape back to ASCII of an ISO-2022-JP writer
+                // (the stream's own, or the one `close` adds), the
+                // line feed for a CR the last newline decorator held.
+                // A closing quote comes from a step in front of it,
+                // and is what takes an ISO-2022-JP writer back to
+                // ASCII, or what ends the wait for a LF.
+                let quoted = deco.has(ECONV_XML_ATTR_QUOTE);
+                st.close_wrote = !quoted
+                    && match deco.layout {
+                        Layout::Iso2022 => st.designated || converted.ends_with(b"\x1b(B"),
+                        Layout::Bytes => st.cr_held,
+                        Layout::Ebcdic | Layout::Wide { .. } => false,
+                    };
+                deco.close(&mut st, &mut out);
+            }
+            conv.set_decorators(st);
+            let mut at = pos + consumed;
+            if at < held {
+                // Not an error, and the bytes read again were not all
+                // taken: they are still the decoder's.
+                let mut hold = work[at..held].to_vec();
+                hold.extend_from_slice(&meta.hold_src);
+                meta.hold_src = hold;
+                at = held;
+            }
+            meta.iso_state_out = strict.iso_state;
+            return (result, at + skipped, out, meta);
+        };
+        // CRuby inserts in front of the hop that writes the escape
+        // sequences, so the insertion is written in the designation
+        // the text is in, as that hop would.
+        let stateful = jis_wrapper(dst).and_then(|w| {
+            (w.write)(
+                &insertion.replace_bytes(w.inner, store),
+                strict.iso_state,
+                false,
+            )
+            .ok()
+        });
+        let insertion = match stateful {
+            Some((bytes, state)) => {
+                strict.iso_state = state;
+                bytes
+            }
+            None => insertion.replace_bytes(dst, store),
+        };
+        deco.feed(&mut st, &insertion, &mut out, true);
+        let next = if matches!(result, StreamConvertResult::IncompleteInput) {
+            // The tail that was half a character is what the
+            // insertion stands for.
+            work.len()
+        } else {
+            // The read-again bytes are read again.
+            (pos + consumed).saturating_sub(meta.readagain_bytes.len())
+        };
+        if meta.hold_src.is_empty() {
+            if next <= pos && pos < work.len() {
+                // An error that took nothing cannot be stepped over;
+                // it is the answer.
+                conv.set_decorators(st);
+                meta.iso_state_out = strict.iso_state;
+                return (result, pos.max(held) + skipped, out, meta);
+            }
+            pos = next;
+        } else {
+            let mut reread = meta.hold_src.clone();
+            reread.extend_from_slice(&work[next..]);
+            held = meta.hold_src.len();
+            skipped = (skipped + next).saturating_sub(held);
+            work = Cow::Owned(reread);
+            pos = 0;
+        }
+    }
+}

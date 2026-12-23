@@ -5661,3 +5661,209 @@ fn encoding_find_non_ascii_compatible_name() {
             "#,
     );
 }
+
+/// `Encoding::Converter.new` with `xml:` / newline decorators: the
+/// decorators are steps of the conversion, in `#inspect`, `#convpath`
+/// and the output of `#convert` + `#finish` (#2682).
+#[test]
+fn converter_decorators_convert() {
+    run_test_once(
+        r#"
+            conv = Encoding::Converter
+            pairs = [%w[UTF-8 ISO-8859-1], %w[UTF-8 UTF-16LE], %w[UTF-8 ISO-2022-JP], %w[EUC-JP Shift_JIS], %w[UTF-16BE UTF-8], %w[UTF-8 IBM037]]
+            opts = [{ xml: :text }, { xml: :attr }, { crlf_newline: true }, { cr_newline: true }, { lf_newline: true },
+                    { universal_newline: true }, { xml: :attr, universal_newline: true }, { xml: :text, crlf_newline: true }]
+            texts = ["a<\nb", "a\r\nb\rc\n", "<&>\"'", "a\r", "", "\r\r\n\n\r", "x\u3042\n<"]
+            pairs.map { |s, d|
+              opts.map { |o|
+                c = conv.new(s, d, **o)
+                [c.inspect, c.convpath.map { |x| x.is_a?(Array) ? x.map(&:to_s) : x }] +
+                  texts.map { |t|
+                    c = conv.new(s, d, **o)
+                    begin
+                      (c.convert(t.encode(s)) + c.finish).unpack1("H*")
+                    rescue => e
+                      e.class.to_s
+                    end
+                  }
+              }
+            }
+            "#,
+    );
+}
+
+/// The decorators keep their state across chunks: a CR waits for the
+/// byte after it, the opening quote is written once (#2682).
+#[test]
+fn converter_decorators_chunked_input() {
+    run_test_once(
+        r#"
+            conv = Encoding::Converter
+            feed = ->(s, d, o, t) {
+              c = conv.new(s, d, **o)
+              t.encode(s).b.each_char.map { |ch| c.convert(ch.force_encoding(s)).unpack1("H*") }.push(c.finish.unpack1("H*")).join("|")
+            }
+            [
+              feed.("UTF-8", "ISO-8859-1", { universal_newline: true }, "a\r\nb\rc\r"),
+              feed.("UTF-8", "ISO-8859-1", { lf_newline: true }, "\r\r\n\r"),
+              feed.("UTF-8", "ISO-8859-1", { crlf_newline: true }, "a\nb\r\n"),
+              feed.("UTF-8", "ISO-8859-1", { xml: :attr }, "a<\"'&>b"),
+              feed.("UTF-8", "ISO-8859-1", { xml: :attr, universal_newline: true }, "a\rb\r"),
+              feed.("UTF-8", "ISO-2022-JP", { xml: :text, crlf_newline: true }, "a\u3042\n<\u3044"),
+              feed.("UTF-8", "ISO-2022-JP", { xml: :attr }, "\u3042"),
+              feed.("EUC-JP", "Shift_JIS", { xml: :text, cr_newline: true }, "\u3042\n&"),
+              feed.("UTF-16LE", "UTF-8", { universal_newline: true, xml: :text }, "a\r\n<\r"),
+              feed.("UTF-8", "UTF-16BE", { lf_newline: true }, "a\r\nb\r"),
+              feed.("UTF-8", "IBM037", { xml: :text, crlf_newline: true }, "a<\n"),
+            ]
+            "#,
+    );
+}
+
+/// `primitive_convert` on a decorated converter: `dst_bytesize`, errors
+/// behind held output, `partial_input:`, integer flags (#2682).
+#[test]
+fn converter_decorators_primitive_convert() {
+    run_test_once(
+        r#"
+            conv = Encoding::Converter
+            drain = ->(s, d, o, t, cap, **kw) {
+              c = o.is_a?(Hash) ? conv.new(s, d, **o) : conv.new(s, d, o)
+              src = t.dup.force_encoding(s); dst = +""; rs = []
+              60.times {
+                r = c.primitive_convert(src, dst, nil, cap, **kw)
+                rs << r
+                break if r == :finished || r == :source_buffer_empty
+              }
+              [rs.chunk { |x| x }.map { |k, v| [k, v.size] }, dst.unpack1("H*"), c.primitive_errinfo[0]]
+            }
+            [
+              drain.("UTF-8", "ISO-8859-1", { xml: :text }, "a<b", 1),
+              drain.("UTF-8", "ISO-8859-1", { xml: :attr }, "a<b", 3),
+              drain.("UTF-8", "ISO-8859-1", { universal_newline: true }, "a\r", 1),
+              drain.("UTF-8", "ISO-8859-1", { universal_newline: true }, "ab", 1),
+              drain.("UTF-8", "ISO-8859-1", { lf_newline: true }, "a\r\nb", 2),
+              drain.("UTF-8", "ISO-8859-1", { crlf_newline: true }, "a\nb\n", 3),
+              drain.("UTF-8", "US-ASCII", { xml: :attr, universal_newline: true }, "a<\nb", 1),
+              drain.("UTF-8", "ISO-2022-JP", { xml: :text }, "\u3042\u3044", 1),
+              drain.("UTF-8", "ISO-2022-JP", { xml: :text }, "a\r", 1),
+              drain.("UTF-8", "ISO-2022-JP", { xml: :attr }, "", 1),
+              drain.("UTF-8", "ISO-2022-JP", { xml: :attr }, "\u3042", 3),
+              drain.("UTF-8", "UTF-16LE", { lf_newline: true }, "\u3042\u3044", 4),
+              drain.("UTF-8", "IBM037", { universal_newline: true }, "a<\nb", 4),
+              drain.("UTF-8", "ISO-8859-1", { xml: :text }, "a<\u3042>b", 2),
+              drain.("UTF-8", "ISO-8859-1", { crlf_newline: true }, "a\n\xFFb\n", 1),
+              drain.("UTF-8", "ISO-8859-1", { xml: :text }, "a<b", nil, partial_input: true),
+              drain.("UTF-8", "ISO-8859-1", { xml: :attr, invalid: :replace }, "a\xFFb", 2),
+              drain.("Big5", "UTF-8", { xml: :attr }, "\xA4\xFF", nil),
+              drain.("UTF-8", "ISO-8859-1", conv::XML_ATTR_QUOTE_DECORATOR, "ab", 1),
+              drain.("UTF-8", "ISO-8859-1", conv::CRLF_NEWLINE_DECORATOR | conv::INVALID_REPLACE | conv::UNDEF_REPLACE, "\n\u3042\xFF", 2),
+            ]
+            "#,
+    );
+}
+
+/// Replacement text and `&#xHEX;` go in behind the decorators, and
+/// `xml: :attr` escapes the apostrophe (#2682, #2911).
+#[test]
+fn converter_decorators_replacement() {
+    run_test_once(
+        r#"
+            conv = Encoding::Converter
+            run = ->(s, d, o, t) {
+              c = o.is_a?(Hash) ? conv.new(s, d, **o) : conv.new(s, d, o)
+              begin
+                (c.convert(t.dup.force_encoding(s)) + c.finish).unpack1("H*")
+              rescue => e
+                [e.class.to_s, e.message]
+              end
+            }
+            [
+              run.("UTF-8", "ISO-8859-1", { xml: :text }, "a\u3042<\u{1F600}"),
+              run.("UTF-8", "ISO-8859-1", { xml: :text, undef: :replace }, "a\u3042<"),
+              run.("UTF-8", "ISO-8859-1", conv::XML_TEXT_DECORATOR, "a<"),
+              run.("UTF-8", "ISO-8859-1", conv::XML_TEXT_DECORATOR | conv::UNDEF_REPLACE, "a\u3042<"),
+              run.("UTF-8", "ISO-8859-1", conv::UNDEF_HEX_CHARREF, "a\u3042<"),
+              run.("UTF-8", "ISO-8859-1", { xml: :text, invalid: :replace, replace: "<\n>" }, "a\xFF<"),
+              run.("UTF-8", "ISO-8859-1", { crlf_newline: true, invalid: :replace, undef: :replace, replace: "\n" }, "a\xFF\n\u3042"),
+              run.("UTF-8", "ISO-2022-JP", { xml: :text }, "\u3042\u00e9\u3044<"),
+              run.("UTF-8", "ISO-2022-JP", { crlf_newline: true, undef: :replace, replace: "\u3044" }, "\u3042\u00e9\n"),
+              run.("EUC-JP", "Shift_JIS", { xml: :text }, "\x8F\xB0\xA1<".b),
+              run.("UTF-8", "UTF-16BE", { xml: :text, invalid: :replace }, "a\xFF<"),
+              run.("UTF-8", "IBM037", { xml: :text }, "a\u3042<"),
+              run.("UTF-8", "ISO-8859-1", { xml: :attr }, "a\xFF"),
+              "<'\">&".encode("UTF-8", xml: :attr),
+              "'".encode("UTF-16LE", xml: :attr).unpack1("H*"),
+              "'".encode("ISO-8859-1", xml: :text),
+            ]
+            "#,
+    );
+}
+
+/// A dummy `UTF-16` / `UTF-32` source that does not open with a BOM:
+/// one refused code unit per call, replaced under `invalid: :replace`
+/// (it used to be read for ever, or to panic: #2909).
+#[test]
+fn converter_dummy_wide_source_without_bom() {
+    run_test_once(
+        r#"
+            conv = Encoding::Converter
+            steps = ->(s, x, **po) {
+              c = conv.new(s, "UTF-8"); src = x.b; rs = []
+              6.times {
+                d = +""
+                r = c.primitive_convert(src, d, nil, nil, **po)
+                rs << [r, src.unpack1("H*"), d.unpack1("H*"), c.primitive_errinfo[3]&.unpack1("H*")]
+                break if r == :finished || r == :source_buffer_empty
+              }
+              rs
+            }
+            parts = ->(s, x, **o) {
+              c = conv.new(s, "UTF-8", invalid: :replace, **o)
+              x.b.each_char.map { |ch| c.convert(ch).unpack1("H*") }.push(c.finish.unpack1("H*")).join("|")
+            }
+            whole = ->(s, x) {
+              c = conv.new(s, "UTF-8", invalid: :replace); src = x.b; d = +""
+              [c.primitive_convert(src, d), src, d.unpack1("H*")]
+            }
+            [
+              steps.("UTF-16", "a\x00b\x00"),
+              steps.("UTF-16", "a\x00b\x00c", partial_input: true),
+              steps.("UTF-16", "abc"),
+              steps.("UTF-16", "a\x00\xFE\xFF\x00b"),
+              steps.("UTF-32", "\x00\x00\x00a\x00\x00\xFE\xFF\x00\x00\x00b"),
+              steps.("UTF-32", "abcde"),
+              %w[UTF-16 UTF-32].map { |s|
+                ["\xFE", "\xFE\xFF", "a", "a\x00b\x00c", "a\x00\xFE\xFF\x00b", "\xFF\xFEa\x00\x00\xD8b\x00"].map { |x|
+                  [parts.(s, x), parts.(s, x, xml: :text), whole.(s, x)]
+                }
+              },
+              %w[UTF-16LE UTF-32BE UTF-16BE].map { |s|
+                ["\xFE", "\x00\xD8", "\x00\xD8a\x00", "abcde"].map { |x| [parts.(s, x), whole.(s, x)] }
+              },
+            ]
+            "#,
+    );
+}
+
+/// A capped ISO-2022-JP destination writes each character once (#2910).
+#[test]
+fn converter_iso2022jp_capped_destination() {
+    run_test_once(
+        r#"
+            drain = ->(d, t, cap) {
+              c = Encoding::Converter.new("UTF-8", d)
+              src = t.dup; dst = +""; rs = []
+              40.times {
+                r = c.primitive_convert(src, dst, nil, cap)
+                rs << [r, src.dup]
+                break if r == :finished
+              }
+              [rs, dst.unpack1("H*")]
+            }
+            %w[ISO-2022-JP CP50221 ISO-2022-JP-KDDI].map { |d|
+              [1, 3, 4, 5].map { |cap| [drain.(d, "ab\u3042cd", cap), drain.(d, "\u3042\u3044a", cap)] }
+            }
+            "#,
+    );
+}

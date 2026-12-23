@@ -1,5 +1,5 @@
 use super::*;
-use crate::value::transcode::StreamConvertResult;
+use crate::value::transcode::{ECONV_DECORATORS, ErrMeta, StreamConvertResult};
 
 #[monoruby_object]
 pub struct Converter(Value);
@@ -69,6 +69,39 @@ pub struct ConverterInner {
     /// effect across `#convert` calls and the closing one is written
     /// from `#finish` (#1609).
     iso_state: Option<u8>,
+    /// Where the decorators (`xml:`, the newline ones) are in the
+    /// text: they are steps of the conversion, and a chunk can end
+    /// anywhere in what one of them is doing (#2682).
+    decorators: DecoratorState,
+    /// An error a `dst_bytesize` cap kept from being reported: the
+    /// output in front of it is written first, one
+    /// `:destination_buffer_full` at a time, and the call that finds
+    /// nothing held back answers this.
+    deferred: Option<(StreamConvertResult, ErrMeta)>,
+}
+
+/// What the decorators of a converter carry from one chunk to the
+/// next.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct DecoratorState {
+    /// `xml_attr_quote` has written its opening quote.
+    pub quote_open: bool,
+    /// The newline decorator read a CR and is waiting to see whether
+    /// a LF follows it.
+    pub cr_held: bool,
+    /// The end of the input has been written: the closing quote, the
+    /// held CR.
+    pub closed: bool,
+    /// The conversion's last step had something to write at the end
+    /// of the input (the line feed of a held CR, the escape back to
+    /// ASCII), as opposed to finding nothing to do.
+    pub close_wrote: bool,
+    /// An ISO-2022-JP destination has left ASCII: the bytes that
+    /// follow are cells of another set, not characters to decorate.
+    pub designated: bool,
+    /// Bytes of an escape sequence that the output stopped inside.
+    pub escape: [u8; 4],
+    pub escape_len: u8,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -91,6 +124,21 @@ impl ConverterFlag {
         self.0 |= CONVERTER_FLAG_UNDEF_REPLACE
     }
 
+    /// An undefined character is written as `&#xHEX;`
+    /// (`UNDEF_HEX_CHARREF`, which `xml:` asks for).
+    pub(crate) fn undef_hex_charref(&self) -> bool {
+        self.0 & CONVERTER_FLAG_UNDEF_HEX_CHARREF != 0
+    }
+
+    pub(crate) fn set_undef_hex_charref(&mut self) {
+        self.0 |= CONVERTER_FLAG_UNDEF_HEX_CHARREF
+    }
+
+    /// The `ECONV_*` decorator bits.
+    pub(crate) fn decorators(&self) -> i64 {
+        self.0 & ECONV_DECORATORS
+    }
+
     pub(crate) fn set_raw_flag(&mut self, flag: i64) {
         self.0 |= flag
     }
@@ -102,6 +150,7 @@ impl ConverterFlag {
 /// `ConverterInner::flags` alongside the decorator bits.
 const CONVERTER_FLAG_INVALID_REPLACE: i64 = 0b01;
 const CONVERTER_FLAG_UNDEF_REPLACE: i64 = 0b10;
+const CONVERTER_FLAG_UNDEF_HEX_CHARREF: i64 = 0b100;
 
 /// What a conversion step stopped on, as `#primitive_errinfo` reports
 /// it.
@@ -145,7 +194,25 @@ impl ConverterInner {
             src_bom: None,
             dst_bom_written: false,
             iso_state: None,
+            decorators: DecoratorState::default(),
+            deferred: None,
         }
+    }
+
+    pub(crate) fn decorators(&self) -> DecoratorState {
+        self.decorators
+    }
+
+    pub(crate) fn set_decorators(&mut self, state: DecoratorState) {
+        self.decorators = state;
+    }
+
+    pub(crate) fn take_deferred(&mut self) -> Option<(StreamConvertResult, ErrMeta)> {
+        self.deferred.take()
+    }
+
+    pub(crate) fn set_deferred(&mut self, result: StreamConvertResult, meta: ErrMeta) {
+        self.deferred = Some((result, meta));
     }
 
     pub(crate) fn src(&self) -> Encoding {
