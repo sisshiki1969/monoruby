@@ -191,6 +191,7 @@ impl Codegen {
             | AsmInst::CheckKwRest(..)
             | AsmInst::ExpandArray { .. }
             | AsmInst::ExpandArrayGuarded { .. }
+            | AsmInst::YieldExpandWindow { .. }
             | AsmInst::OptEqCmp { .. }
             | AsmInst::CFunc_F_F { .. }
             | AsmInst::CFunc_FF_F { .. }

@@ -581,6 +581,18 @@ it:
   `rb_respond_to` sees the Ruby-level refinements
   (`MR_RESPOND_TO_FUNCALL`).
 
+A call the scope's lookup **refuses** — the method it found is private,
+or protected and the caller is not of its kind — goes to `method_missing`
+like one that found nothing, and `method_missing` itself is found blind.
+The default one (`BasicObject#method_missing`) words the NoMethodError by
+the refusal: "private method 'q' called for …", not "undefined method".
+CRuby hands it the reason (`ec->method_missing_reason`); monoruby looks
+the name up again, and does so under the set the call was looked up with,
+which the dispatcher leaves next to the call style
+(`Executor::set_method_missing_call`, with the name the set is for), so a
+private method that only a refinement supplies is still reported as
+private (#2907).
+
 Two things CRuby does that monoruby does not reproduce, both a
 refinement-aware `rb_respond_to` followed by a blind call that then
 raises: `Marshal.dump` of an object whose `marshal_dump` exists only in a

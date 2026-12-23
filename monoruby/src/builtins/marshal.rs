@@ -87,6 +87,7 @@ fn dump(
             &mut objects,
             level,
         )
+        .map_err(|err| *err)
     })?;
     match port {
         None => Ok(Value::bytes(buf)),
@@ -191,7 +192,7 @@ fn load(
     let objects = cursor.objects;
     vm.with_temp_scope(|vm| {
         vm.temp_push(objects.into());
-        cursor.read_value(vm, globals)
+        cursor.read_value(vm, globals).map_err(|err| *err)
     })
 }
 
@@ -280,6 +281,89 @@ fn marshal_submicro_nanos(v: Value) -> u32 {
     nsec
 }
 
+/// What the functions of the dumper answer. The error is boxed: a
+/// `MonorubyErr` is some two hundred bytes, and a `Result` of one is
+/// returned through a slot in the caller's frame, which the functions
+/// that recurse once per nesting level of the data would pay at every
+/// level (#2865). This one comes back in a register.
+type DumpResult<T = ()> = std::result::Result<T, Box<MonorubyErr>>;
+
+/// The same for the reader.
+type LoadResult<T> = std::result::Result<T, Box<MonorubyErr>>;
+
+#[cold]
+#[inline(never)]
+fn boxed_type_err(msg: impl ToString) -> Box<MonorubyErr> {
+    Box::new(MonorubyErr::typeerr(msg))
+}
+
+/// A byte that starts no value.
+#[cold]
+#[inline(never)]
+fn bad_type_byte(tag: u8) -> Box<MonorubyErr> {
+    boxed_arg_err(format!("dump format error(0x{tag:x})"))
+}
+
+/// A member of an `S` is not the one its class declares there.
+#[cold]
+#[inline(never)]
+fn struct_member_mismatch(class: IdentId, read: IdentId, declared: IdentId) -> Box<MonorubyErr> {
+    boxed_type_err(format!(
+        "struct {} not compatible (:{} for :{})",
+        class.get_name(),
+        read.get_name(),
+        declared.get_name(),
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn boxed_arg_err(msg: impl ToString) -> Box<MonorubyErr> {
+    Box::new(MonorubyErr::argumenterr(msg))
+}
+
+/// `Marshal.dump(obj, limit)` ran out of levels.
+#[cold]
+#[inline(never)]
+fn dump_depth_err() -> Box<MonorubyErr> {
+    Box::new(MonorubyErr::argumenterr("exceed depth limit"))
+}
+
+/// The machine stack ran out (`machine_stack::check`).
+#[cold]
+#[inline(never)]
+fn boxed_stack_err() -> Box<MonorubyErr> {
+    Box::new(MonorubyErr::system_stack_error())
+}
+
+/// What `MarshalReader::read_object_head` read of an `o`.
+struct ObjectHead {
+    /// Its slot in the link table.
+    obj_idx: usize,
+    ivar_count: usize,
+    class_sym: IdentId,
+    module: Module,
+    /// The instance, still empty.
+    obj: Value,
+    /// A class with storage of its own (Range, an exception, …): the
+    /// object is rebuilt from the instance variables.
+    native_class: bool,
+    is_set: bool,
+}
+
+/// What `MarshalReader::read_struct_head` read of an `S`.
+struct StructHead {
+    /// Its slot in the link table.
+    obj_idx: usize,
+    member_count: usize,
+    class_sym: IdentId,
+    class_id: ClassId,
+    /// The members the class declares.
+    members: Array,
+    /// The instance, its members still unset.
+    instance: Value,
+}
+
 struct MarshalReader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -343,9 +427,9 @@ impl<'a> MarshalReader<'a> {
         }
     }
 
-    fn read_byte(&mut self) -> Result<u8> {
+    fn read_byte(&mut self) -> LoadResult<u8> {
         if self.pos >= self.data.len() {
-            return Err(MonorubyErr::argumenterr("marshal data too short"));
+            return Err(boxed_arg_err("marshal data too short"));
         }
         let b = self.data[self.pos];
         self.pos += 1;
@@ -353,9 +437,9 @@ impl<'a> MarshalReader<'a> {
     }
 
     #[inline]
-    fn read_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
+    fn read_bytes(&mut self, n: usize) -> LoadResult<&'a [u8]> {
         if self.pos + n > self.data.len() {
-            return Err(MonorubyErr::argumenterr("marshal data too short"));
+            return Err(boxed_arg_err("marshal data too short"));
         }
         let slice = &self.data[self.pos..self.pos + n];
         self.pos += n;
@@ -371,7 +455,7 @@ impl<'a> MarshalReader<'a> {
     /// - 0x01..0x04 → positive multi-byte (1..4 LE bytes follow)
     /// - 0xfc..0xff → negative multi-byte (1..4 LE bytes follow, count = -n)
     #[inline]
-    fn read_fixnum(&mut self) -> Result<i32> {
+    fn read_fixnum(&mut self) -> LoadResult<i32> {
         let b = self.read_byte()? as i8;
         if b == 0 {
             return Ok(0);
@@ -411,7 +495,8 @@ impl<'a> MarshalReader<'a> {
     }
 
     /// Read a symbol (type ':') and register it in the symbol table.
-    fn read_new_symbol(&mut self) -> Result<IdentId> {
+    #[inline(never)]
+    fn read_new_symbol(&mut self) -> LoadResult<IdentId> {
         let len = self.read_fixnum()? as usize;
         let bytes = self.read_bytes(len)?.to_vec();
         // A plain ':' symbol with only ASCII bytes is a normal identifier;
@@ -430,14 +515,14 @@ impl<'a> MarshalReader<'a> {
     /// Read a symbol, handling `:` (new symbol), `;` (symbol reference),
     /// and `I:` (a new symbol carrying an encoding ivar, e.g. a non-ASCII
     /// instance-variable name).
-    fn read_symbol(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<IdentId> {
+    fn read_symbol(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<IdentId> {
         let tag = self.read_byte()?;
         match tag {
             b':' => self.read_new_symbol(),
             b';' => {
                 let idx = self.read_fixnum()? as usize;
                 self.symbols.get(idx).copied().ok_or_else(|| {
-                    MonorubyErr::argumenterr(format!(
+                    boxed_arg_err(format!(
                         "bad symbol reference in marshal data: {}",
                         idx
                     ))
@@ -449,9 +534,9 @@ impl<'a> MarshalReader<'a> {
                 self.pos -= 1;
                 let v = self.read_value_inner(vm, globals)?;
                 v.try_symbol()
-                    .ok_or_else(|| MonorubyErr::argumenterr("expected symbol in marshal data"))
+                    .ok_or_else(|| boxed_arg_err("expected symbol in marshal data"))
             }
-            _ => Err(MonorubyErr::argumenterr(format!(
+            _ => Err(boxed_arg_err(format!(
                 "dump format error for symbol(0x{:x})",
                 tag
             ))),
@@ -459,9 +544,11 @@ impl<'a> MarshalReader<'a> {
     }
 
     /// Read and return the next marshalled value.
-    fn read_value(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
+    fn read_value(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
         // One level of this recursion per nesting level of the stream.
-        crate::machine_stack::check()?;
+        if crate::machine_stack::room() == 0 {
+            return Err(boxed_stack_err());
+        }
         // A symbol back-reference is never re-visited by the load proc —
         // CRuby fires it only where a symbol is first defined. An object
         // back-reference *is* re-visited, except when it points at
@@ -478,7 +565,10 @@ impl<'a> MarshalReader<'a> {
         if self.freeze && !value.is_packed_value() && value.is_class_or_module().is_none() {
             value.set_frozen();
         }
-        if is_symlink || (is_objlink && self.user_protocol_slots.contains(&self.last_link_slot)) {
+        if self.proc.is_none()
+            || is_symlink
+            || (is_objlink && self.user_protocol_slots.contains(&self.last_link_slot))
+        {
             return Ok(value);
         }
         // Fire the load proc (post-order: this runs after the value — and
@@ -504,13 +594,13 @@ impl<'a> MarshalReader<'a> {
     /// Run the load proc on `value` (if one was given) and return its
     /// replacement, unless `value` is a container still under
     /// construction (a self-reference), which CRuby does not visit.
-    #[inline]
+    #[inline(never)]
     fn fire_proc(
         &mut self,
         vm: &mut Executor,
         globals: &mut Globals,
         value: Value,
-    ) -> Result<Value> {
+    ) -> LoadResult<Value> {
         if let Some(proc) = self.proc {
             if !self.building.contains(&value.id()) {
                 let result = vm.invoke_proc(globals, &proc, &[value])?;
@@ -531,7 +621,7 @@ impl<'a> MarshalReader<'a> {
         Ok(value)
     }
 
-    fn read_value_inner(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
+    fn read_value_inner(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
         let tag = self.read_byte()?;
         // Only the object an `'e'` wrapper directly encloses sees its
         // modules; anything nested inside that object does not.
@@ -540,42 +630,17 @@ impl<'a> MarshalReader<'a> {
             b'0' => Ok(Value::nil()),
             b'T' => Ok(Value::bool(true)),
             b'F' => Ok(Value::bool(false)),
-            b'i' => {
-                let n = self.read_fixnum()?;
-                Ok(Value::integer(n as i64))
-            }
+            b'i' => self.read_small_integer(),
             b'l' => self.read_bignum(),
             b'f' => self.read_float(),
-            b':' => {
-                let id = self.read_new_symbol()?;
-                Ok(Value::symbol(id))
-            }
-            b';' => {
-                let idx = self.read_fixnum()? as usize;
-                let id = self.symbols.get(idx).copied().ok_or_else(|| {
-                    MonorubyErr::argumenterr(format!(
-                        "bad symbol reference in marshal data: {}",
-                        idx
-                    ))
-                })?;
-                Ok(Value::symbol(id))
-            }
+            b':' => self.read_new_symbol().map(Value::symbol),
+            b';' => self.read_symbol_link(),
             b'"' => self.read_raw_string(globals, Encoding::Ascii8),
             b'I' => self.read_ivar_wrapped(vm, globals),
             b'[' => self.read_array(vm, globals),
             b'{' => self.read_hash(vm, globals),
             b'}' => self.read_hash_default(vm, globals),
-            b'@' => {
-                // Object reference
-                let idx = self.read_fixnum()? as usize;
-                self.last_link_slot = idx;
-                self.objects.get(idx).copied().ok_or_else(|| {
-                    MonorubyErr::argumenterr(format!(
-                        "bad object reference in marshal data: {}",
-                        idx
-                    ))
-                })
-            }
+            b'@' => self.read_object_link(),
             b'o' => self.read_user_object(vm, globals),
             b'u' => self.read_user_marshal(vm, globals),
             // 'U' (TYPE_USRMARSHAL): an object whose class defines
@@ -618,15 +683,48 @@ impl<'a> MarshalReader<'a> {
             // 'M' (TYPE_MODULE_OLD) — legacy tag that accepts either
             // a class or a module (Ruby 1.8 wrote this for both).
             b'M' => self.read_class_or_module_ref(vm, globals),
-            _ => Err(MonorubyErr::argumenterr(format!(
-                "dump format error(0x{tag:x})"
+            _ => Err(bad_type_byte(tag)),
+        }
+    }
+
+    /// `i`: an Integer of up to 31 bits.
+    #[inline(never)]
+    fn read_small_integer(&mut self) -> LoadResult<Value> {
+        let n = self.read_fixnum()?;
+        Ok(Value::integer(n as i64))
+    }
+
+    /// `;`: a Symbol read before, by its index.
+    #[inline(never)]
+    fn read_symbol_link(&mut self) -> LoadResult<Value> {
+        let idx = self.read_fixnum()? as usize;
+        match self.symbols.get(idx) {
+            Some(id) => Ok(Value::symbol(*id)),
+            None => Err(boxed_arg_err(format!(
+                "bad symbol reference in marshal data: {}",
+                idx
+            ))),
+        }
+    }
+
+    /// `@`: an object read before, by its index.
+    #[inline(never)]
+    fn read_object_link(&mut self) -> LoadResult<Value> {
+        let idx = self.read_fixnum()? as usize;
+        self.last_link_slot = idx;
+        match self.objects.get(idx) {
+            Some(val) => Ok(*val),
+            None => Err(boxed_arg_err(format!(
+                "bad object reference in marshal data: {}",
+                idx
             ))),
         }
     }
 
     /// Read a Bignum value.
     /// Format: sign_byte('+'/'-') + marshal_int(word_count) + LE 16-bit words
-    fn read_bignum(&mut self) -> Result<Value> {
+    #[inline(never)]
+    fn read_bignum(&mut self) -> LoadResult<Value> {
         let sign_byte = self.read_byte()?;
         let word_count = self.read_fixnum()? as usize;
         let byte_count = word_count * 2;
@@ -644,7 +742,8 @@ impl<'a> MarshalReader<'a> {
 
     /// Read a Float value.
     /// Format: marshal_int(string_length) + string_bytes
-    fn read_float(&mut self) -> Result<Value> {
+    #[inline(never)]
+    fn read_float(&mut self) -> LoadResult<Value> {
         let len = self.read_fixnum()? as usize;
         let bytes = self.read_bytes(len)?;
         // CRuby's float payload is a NUL-terminated decimal string; any
@@ -656,7 +755,7 @@ impl<'a> MarshalReader<'a> {
             None => bytes,
         };
         let s = std::str::from_utf8(text)
-            .map_err(|_| MonorubyErr::argumenterr("invalid float encoding in marshal data"))?;
+            .map_err(|_| boxed_arg_err("invalid float encoding in marshal data"))?;
         let f = match s {
             "inf" => f64::INFINITY,
             "-inf" => f64::NEG_INFINITY,
@@ -664,7 +763,7 @@ impl<'a> MarshalReader<'a> {
             "-0" => -0.0_f64,
             "0" => 0.0_f64,
             _ => s.parse::<f64>().map_err(|_| {
-                MonorubyErr::argumenterr(format!("invalid float value in marshal data: {}", s))
+                boxed_arg_err(format!("invalid float value in marshal data: {}", s))
             })?,
         };
         let val = Value::float(f);
@@ -674,7 +773,8 @@ impl<'a> MarshalReader<'a> {
 
     /// Read a raw string (after the '"' tag has already been consumed).
     /// Format: marshal_int(length) + bytes
-    fn read_raw_string(&mut self, globals: &mut Globals, encoding: Encoding) -> Result<Value> {
+    #[inline(never)]
+    fn read_raw_string(&mut self, globals: &mut Globals, encoding: Encoding) -> LoadResult<Value> {
         let len = self.read_fixnum()? as usize;
         let bytes = self.read_bytes(len)?;
         if self.freeze && !self.no_intern {
@@ -708,8 +808,8 @@ impl<'a> MarshalReader<'a> {
     /// Format: inner_object + marshal_int(ivar_count) + (symbol + value) pairs
     ///
     /// The most common case is a UTF-8 string: I + " + data + 1 + :E + T
-    #[inline]
-    fn read_ivar_wrapped(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
+    #[inline(never)]
+    fn read_ivar_wrapped(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
         let inner_tag = self.read_byte()?;
         match inner_tag {
             b'"' => {
@@ -778,7 +878,7 @@ impl<'a> MarshalReader<'a> {
                 if encoding != Encoding::Ascii8 {
                     let name = RStringInner::from_encoding(&bytes, encoding);
                     if !name.is_valid_encoding() {
-                        return Err(MonorubyErr::argumenterr(format!(
+                        return Err(boxed_arg_err(format!(
                             "invalid byte sequence in {}: \"{}\"",
                             encoding.name(),
                             name.inspect()
@@ -878,99 +978,198 @@ impl<'a> MarshalReader<'a> {
                 Ok(result)
             }
             _ => {
-                // Other I-wrapped types: an Array / Hash / object with
-                // user instance variables, or a Regexp carrying its
-                // encoding ivar. Read the payload with the non-freezing
-                // inner reader so the ivars can be applied before the
-                // outer `read_value` freezes the whole thing (under
-                // `freeze: true`).
                 self.pos -= 1;
-                let val = self.read_value_inner(vm, globals)?;
-                let ivar_count = self.read_fixnum()? as usize;
-                let mut set = vec![];
-                for _ in 0..ivar_count {
-                    let sym = self.read_symbol(vm, globals)?;
-                    let ivar_val = self.read_value(vm, globals)?;
-                    // `:E` / `:encoding` describe the payload's encoding
-                    // (already applied when the value was built); every
-                    // other symbol is a real user instance variable.
-                    let name = sym.get_name();
-                    if name != "E" && name != "encoding" {
-                        globals.set_ivar(val, sym, ivar_val)?;
-                        set.push((sym, ivar_val));
-                    }
-                }
-                globals.store.keep_ivar_order(val, &set);
-                Ok(val)
+                self.read_ivar_wrapped_object(vm, globals)
             }
         }
     }
 
+    /// Other I-wrapped types: an Array / Hash / object with user
+    /// instance variables, or a Regexp carrying its encoding ivar. Read
+    /// the payload with the non-freezing inner reader so the ivars can
+    /// be applied before the outer `read_value` freezes the whole thing
+    /// (under `freeze: true`).
+    #[inline(never)]
+    fn read_ivar_wrapped_object(
+        &mut self,
+        vm: &mut Executor,
+        globals: &mut Globals,
+    ) -> LoadResult<Value> {
+        let val = self.read_value_inner(vm, globals)?;
+        let ivar_count = self.read_fixnum()? as usize;
+        let mut set = vec![];
+        for _ in 0..ivar_count {
+            let sym = self.read_symbol(vm, globals)?;
+            let ivar_val = self.read_value(vm, globals)?;
+            // `:E` / `:encoding` describe the payload's encoding
+            // (already applied when the value was built); every
+            // other symbol is a real user instance variable.
+            if Self::is_encoding_ivar(sym) {
+                continue;
+            }
+            Self::set_ivar(globals, val, sym, ivar_val)?;
+            set.push((sym, ivar_val));
+        }
+        globals.store.keep_ivar_order(val, &set);
+        Ok(val)
+    }
+
+    #[inline(never)]
+    fn is_encoding_ivar(sym: IdentId) -> bool {
+        let name = sym.get_name();
+        name == "E" || name == "encoding"
+    }
+
     /// Read an Array.
     /// Format: marshal_int(length) + elements
-    fn read_array(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
+    #[inline(never)]
+    fn read_array(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
         let len = self.read_fixnum()? as usize;
         // Create the array up-front and register it so a self-reference
         // encountered while reading the elements links back to this very
         // object (CRuby resolves cyclic arrays this way).
-        let arr = Value::array_from_vec(Vec::with_capacity(len));
-        self.objects.push(arr);
-        self.building.insert(arr.id());
+        let arr = self.begin_container(Value::array_with_capacity(len));
         let mut array = arr.as_array();
         for _ in 0..len {
             let val = self.read_value(vm, globals)?;
             array.push(val);
         }
-        self.building.remove(&arr.id());
+        self.end_container(arr);
         Ok(arr)
+    }
+
+    /// *val*, an Array or a Hash still to fill, takes its slot of the
+    /// link table and is under construction from here on.
+    #[inline(never)]
+    fn begin_container(&mut self, val: Value) -> Value {
+        self.objects.push(val);
+        self.building.insert(val.id());
+        val
+    }
+
+    /// The elements of *val* are read.
+    #[inline(never)]
+    fn end_container(&mut self, val: Value) {
+        self.building.remove(&val.id());
     }
 
     /// Read a Hash.
     /// Format: marshal_int(length) + (key + value) pairs, and — for the
     /// `'}'` (default-value) tag — a trailing default value.
-    fn read_hash(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
+    fn read_hash(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
         self.read_hash_inner(vm, globals, false)
     }
 
     /// Read a Hash carrying a default value (`'}'` tag).
-    fn read_hash_default(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
+    fn read_hash_default(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
         self.read_hash_inner(vm, globals, true)
     }
 
+    #[inline(never)]
     fn read_hash_inner(
         &mut self,
         vm: &mut Executor,
         globals: &mut Globals,
         has_default: bool,
-    ) -> Result<Value> {
+    ) -> LoadResult<Value> {
         let len = self.read_fixnum()? as usize;
         // Create the hash up-front and register it so a self-reference in
         // a key or value links back to this object (cyclic hashes).
-        let hash = Value::hash(RubyMap::default());
-        self.objects.push(hash);
-        self.building.insert(hash.id());
-        let mut map = hash.as_hash();
+        let hash = self.begin_container(Self::new_hash());
+        let map = hash.as_hash();
         if std::mem::take(&mut self.identity_hash_next) {
-            map.compare_by_identity(vm, globals)?;
+            Self::hash_compare_by_identity(map, vm, globals)?;
         }
         for _ in 0..len {
             let key = self.read_value(vm, globals)?;
             let val = self.read_value(vm, globals)?;
-            map.aset(key, val, vm, globals)?;
+            Self::hash_aset(map, key, val, vm, globals)?;
         }
-        self.building.remove(&hash.id());
+        self.end_container(hash);
         if has_default {
             let default = self.read_value(vm, globals)?;
-            map.set_defalut_value(default, vm, globals)?;
+            Self::hash_set_default(map, default, vm, globals)?;
         }
         Ok(hash)
+    }
+
+    // What `read_hash_inner` and the other readers that recurse call for
+    // an operation of the core, out of line: the `Result` of a
+    // `MonorubyErr` such an operation answers would otherwise take its
+    // two hundred bytes in the frame of every nesting level (see
+    // `LoadResult`).
+
+    #[inline(never)]
+    fn new_hash() -> Value {
+        Value::hash(RubyMap::default())
+    }
+
+    #[inline(never)]
+    fn hash_compare_by_identity(
+        mut map: Hashmap,
+        vm: &mut Executor,
+        globals: &mut Globals,
+    ) -> LoadResult<()> {
+        Ok(map.compare_by_identity(vm, globals)?)
+    }
+
+    #[inline(never)]
+    fn hash_aset(
+        mut map: Hashmap,
+        key: Value,
+        val: Value,
+        vm: &mut Executor,
+        globals: &mut Globals,
+    ) -> LoadResult<()> {
+        Ok(map.aset(key, val, vm, globals)?)
+    }
+
+    #[inline(never)]
+    fn hash_set_default(
+        mut map: Hashmap,
+        default: Value,
+        vm: &mut Executor,
+        globals: &mut Globals,
+    ) -> LoadResult<()> {
+        Ok(map.set_defalut_value(default, vm, globals)?)
+    }
+
+    #[inline(never)]
+    fn set_ivar(globals: &mut Globals, obj: Value, name: IdentId, val: Value) -> LoadResult<()> {
+        Ok(globals.set_ivar(obj, name, val)?)
     }
 
     /// Read a user-defined object ('o' tag).
     /// Format: symbol(class_name) + marshal_int(ivar_count) + (symbol + value) pairs
     ///
     /// We create a generic object with instance variables stored as a Hash.
-    fn read_user_object(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
+    ///
+    /// In three steps, of which only this one stays on the machine stack
+    /// while the instance variables are read: what precedes them
+    /// (`read_object_head`) and what is made of them (`finish_object`)
+    /// have the locals, and this frame is paid once per nesting level
+    /// of the data.
+    #[inline(never)]
+    fn read_user_object(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
+        let head = self.read_object_head(vm, globals)?;
+        // Read instance variables.
+        let mut ivars: Vec<(IdentId, Value)> = Vec::with_capacity(head.ivar_count);
+        for _ in 0..head.ivar_count {
+            let ivar_sym = self.read_symbol(vm, globals)?;
+            let val = self.read_value(vm, globals)?;
+            ivars.push((ivar_sym, val));
+        }
+        self.finish_object(vm, globals, &head, ivars)
+    }
+
+    /// The class of an `o` and its instance, still empty, in its slot of
+    /// the link table.
+    #[inline(never)]
+    fn read_object_head(
+        &mut self,
+        vm: &mut Executor,
+        globals: &mut Globals,
+    ) -> LoadResult<ObjectHead> {
         let class_sym = self.read_symbol(vm, globals)?;
         let ivar_count = self.read_fixnum()? as usize;
         // Reserve an object slot
@@ -1004,13 +1203,36 @@ impl<'a> MarshalReader<'a> {
         // `read_value`s below, and a self-reference resolves to the
         // instance rather than nil.
         self.objects[obj_idx] = obj;
-        // Read instance variables.
-        let mut ivars: Vec<(IdentId, Value)> = Vec::with_capacity(ivar_count);
-        for _ in 0..ivar_count {
-            let ivar_sym = self.read_symbol(vm, globals)?;
-            let val = self.read_value(vm, globals)?;
-            ivars.push((ivar_sym, val));
-        }
+        Ok(ObjectHead {
+            obj_idx,
+            ivar_count,
+            class_sym,
+            module,
+            obj,
+            native_class,
+            is_set,
+        })
+    }
+
+    /// The object an `o` stands for, from the instance variables read.
+    #[inline(never)]
+    fn finish_object(
+        &mut self,
+        vm: &mut Executor,
+        globals: &mut Globals,
+        head: &ObjectHead,
+        ivars: Vec<(IdentId, Value)>,
+    ) -> LoadResult<Value> {
+        let &ObjectHead {
+            obj_idx,
+            class_sym,
+            module,
+            obj,
+            native_class,
+            is_set,
+            ..
+        } = head;
+        let class_name = class_sym.get_name();
         // Built-in classes with internal storage (e.g. Range, Exception)
         // can't be represented as generic 'o' objects; reconstruct the
         // real value from its ivars, or raise for the ones we can't.
@@ -1149,7 +1371,7 @@ impl<'a> MarshalReader<'a> {
                 .find(|(name, _)| name.get_name() == "@hash")
                 .map_or(Value::nil(), |(_, val)| *val);
             if hash.ty() != Some(ObjTy::HASH) {
-                return Err(MonorubyErr::wrong_argument_type(globals, hash, "Hash"));
+                return Err(MonorubyErr::wrong_argument_type(globals, hash, "Hash").into());
             }
             // The members are already keyed in the Hash just read, so its
             // content is taken over as it is (with its identity mode)
@@ -1162,7 +1384,8 @@ impl<'a> MarshalReader<'a> {
                 return Err(MonorubyErr::runtimeerr(format!(
                     "expect true as Set value: {}",
                     val.get_real_class_name(&globals.store)
-                )));
+                ))
+                .into());
             }
             let mut set = obj.as_hash();
             set.replace_inner(hash.as_hashmap_inner().clone_inner());
@@ -1171,7 +1394,7 @@ impl<'a> MarshalReader<'a> {
             set.set_defalut_value(Value::nil(), vm, globals)?;
             obj
         } else if native_class {
-            return Err(MonorubyErr::argumenterr(format!(
+            return Err(boxed_arg_err(format!(
                 "can't load instance of {} from generic marshal object",
                 class_name
             )));
@@ -1212,7 +1435,8 @@ impl<'a> MarshalReader<'a> {
     /// "unsupported marshal type tag: 0xNN ('?')" errors on the
     /// next dispatch because `read_value` reinterpreted the length
     /// byte as a tag.
-    fn read_user_marshal(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
+    #[inline(never)]
+    fn read_user_marshal(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
         let class_sym = self.read_symbol(vm, globals)?;
         let len = self.read_fixnum()? as usize;
         let bytes = self.read_bytes(len)?.to_vec();
@@ -1223,6 +1447,7 @@ impl<'a> MarshalReader<'a> {
     /// `_load` class method in the given encoding, and register the
     /// result for `'@'` back-references. Shared by the bare `'u'` reader
     /// and the `'I' 'u'` (encoding-wrapped) path.
+    #[inline(never)]
     fn finish_user_marshal(
         &mut self,
         vm: &mut Executor,
@@ -1230,7 +1455,7 @@ impl<'a> MarshalReader<'a> {
         class_sym: IdentId,
         bytes: &[u8],
         encoding: Encoding,
-    ) -> Result<Value> {
+    ) -> LoadResult<Value> {
         // Hand the payload string to `_load` in its recorded encoding.
         let payload = Value::string_from_inner(RStringInner::from_encoding(bytes, encoding));
         let class_name = class_sym.get_name();
@@ -1253,7 +1478,7 @@ impl<'a> MarshalReader<'a> {
             && let Some(name) = result.is_str()
         {
             result = super::encoding::find_encoding_object(globals, name).ok_or_else(|| {
-                MonorubyErr::argumenterr(format!("unknown encoding name - {}", name))
+                boxed_arg_err(format!("unknown encoding name - {}", name))
             })?;
         }
         // Register the reconstructed object so later `'@'` links resolve.
@@ -1266,11 +1491,12 @@ impl<'a> MarshalReader<'a> {
     /// ivars) following a String/Regexp/userdef payload inside an `'I'`
     /// wrapper. Returns the encoding it denotes and the user ivars (the
     /// non-encoding pairs) so the caller can apply them to the value.
+    #[inline(never)]
     fn read_encoding_ivars(
         &mut self,
         vm: &mut Executor,
         globals: &mut Globals,
-    ) -> Result<(Encoding, Vec<(IdentId, Value)>)> {
+    ) -> LoadResult<(Encoding, Vec<(IdentId, Value)>)> {
         let ivar_count = self.read_fixnum()? as usize;
         let mut encoding = Encoding::Ascii8;
         let mut user_ivars = Vec::new();
@@ -1318,12 +1544,13 @@ impl<'a> MarshalReader<'a> {
     /// On load CRuby allocates a fresh instance of the class and
     /// then drives `instance.marshal_load(value)` — `instance` is
     /// returned (the `marshal_load` return value is ignored).
+    #[inline(never)]
     fn read_usr_marshal(
         &mut self,
         vm: &mut Executor,
         globals: &mut Globals,
         extended: bool,
-    ) -> Result<Value> {
+    ) -> LoadResult<Value> {
         let class_sym = self.read_symbol(vm, globals)?;
         let class_name = class_sym.get_name();
         let module = resolve_class(vm, globals, &class_name)?;
@@ -1337,7 +1564,7 @@ impl<'a> MarshalReader<'a> {
             self.objects.push(Value::nil()); // reserve the link slot
             let value = self.read_value(vm, globals)?;
             let parts = value.try_array_ty().ok_or_else(|| {
-                MonorubyErr::argumenterr(format!("dump format error for {}", class_name))
+                boxed_arg_err(format!("dump format error for {}", class_name))
             })?;
             let ctor = IdentId::get_id(&class_name);
             let args: Vec<Value> = parts.iter().copied().collect();
@@ -1374,7 +1601,8 @@ impl<'a> MarshalReader<'a> {
     /// On load CRuby allocates a fresh instance of the class and
     /// drives `instance._load_data(value)`. The class must define
     /// `_load_data`; otherwise CRuby raises `TypeError`.
-    fn read_data(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
+    #[inline(never)]
+    fn read_data(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
         let class_sym = self.read_symbol(vm, globals)?;
         let value = self.read_value(vm, globals)?;
         let class_name = class_sym.get_name();
@@ -1386,7 +1614,7 @@ impl<'a> MarshalReader<'a> {
             .check_method_for_class(module.id(), load_data_id)
             .is_none()
         {
-            return Err(MonorubyErr::typeerr(format!(
+            return Err(boxed_type_err(format!(
                 "class {} needs to have instance method `_load_data'",
                 class_name
             )));
@@ -1404,7 +1632,8 @@ impl<'a> MarshalReader<'a> {
     /// The inner is a built-in value (String, Array, Hash, …) that was
     /// produced by an instance of a subclass; on load we reconstruct
     /// the inner natively and then swap its class to the named subclass.
-    fn read_user_class(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
+    #[inline(never)]
+    fn read_user_class(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
         let class_sym = self.read_symbol(vm, globals)?;
         // Read the base value without freezing it (under `freeze: true`)
         // so its class can still be swapped; the outer `read_value`
@@ -1451,7 +1680,7 @@ impl<'a> MarshalReader<'a> {
         // A Set shares a Hash's storage here but is no Hash: CRuby's
         // `T_SET` never matches a `T_HASH` payload.
         if !swappable || class_ty != payload_ty || module_inherits(module, SET_CLASS) {
-            return Err(MonorubyErr::argumenterr("dump format error (user class)"));
+            return Err(boxed_arg_err("dump format error (user class)"));
         }
         inner.change_class(module.id());
         Ok(inner)
@@ -1465,7 +1694,8 @@ impl<'a> MarshalReader<'a> {
     /// `NOENCODING` = 0x20. monoruby's `RegexpInner::*_FLAG` bits
     /// happen to use the same values for the first three, so the
     /// CRuby byte can be passed through verbatim.
-    fn read_regexp(&mut self) -> Result<Value> {
+    #[inline(never)]
+    fn read_regexp(&mut self) -> LoadResult<Value> {
         let len = self.read_fixnum()? as usize;
         let bytes = self.read_bytes(len)?.to_vec();
         let opt_byte = self.read_byte()? as u32;
@@ -1484,7 +1714,8 @@ impl<'a> MarshalReader<'a> {
     /// On load, fetch the module by name and drive `inner.extend(module)`
     /// through the standard dispatch so the module is added to the
     /// inner's singleton-class ancestor chain.
-    fn read_extended(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
+    #[inline(never)]
+    fn read_extended(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
         let module_sym = self.read_symbol(vm, globals)?;
         let module_name = module_sym.get_name();
         let module = resolve_class_path(vm, globals, &module_name)?;
@@ -1494,7 +1725,7 @@ impl<'a> MarshalReader<'a> {
             let inner = self.read_value_inner(vm, globals)?;
             let class = inner.real_class(&globals.store);
             if class.id() != module.id() {
-                return Err(MonorubyErr::argumenterr(format!(
+                return Err(boxed_arg_err(format!(
                     "prepended class {} differs from class {}",
                     module_name,
                     class.id().get_name(&globals.store)
@@ -1530,7 +1761,7 @@ impl<'a> MarshalReader<'a> {
         globals: &mut Globals,
         obj: Value,
         base: usize,
-    ) -> Result<()> {
+    ) -> LoadResult<()> {
         // Drive Kernel#extend so the singleton-class plumbing matches a
         // hand-coded `obj.extend(Mod)` exactly (Module#extended hook,
         // ancestor placement, etc.).
@@ -1552,7 +1783,48 @@ impl<'a> MarshalReader<'a> {
     /// from `Object`. CRuby raises `TypeError` if the declared
     /// member symbols don't match the class's actual `/members`,
     /// so we mirror that.
-    fn read_struct(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
+    ///
+    /// The class is resolved in `read_struct_head`, so that this frame,
+    /// which stays on the machine stack while the members are read, is
+    /// small (see `read_user_object`).
+    #[inline(never)]
+    fn read_struct(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
+        let head = self.read_struct_head(vm, globals)?;
+        let mut instance = head.instance;
+        for i in 0..head.member_count {
+            let member_sym = self.read_symbol(vm, globals)?;
+            let val = self.read_value(vm, globals)?;
+            // SAFETY: `members` was populated by `Struct.new`, which
+            // validates each entry is a Symbol; CRuby blocks Ruby-
+            // level mutation of `/`-prefixed ivars (`NameError`), so
+            // the slot is guaranteed to be `Value::symbol(...)`.
+            let expected_sym = head.members.get(i).unwrap().try_symbol().unwrap();
+            if expected_sym != member_sym {
+                return Err(struct_member_mismatch(
+                    head.class_sym,
+                    member_sym,
+                    expected_sym,
+                ));
+            }
+            instance.set_struct_slot(i, val);
+        }
+        // A `Data` is a frozen value object, whatever `freeze:` says; a
+        // `Struct` is not.
+        if super::data_class::is_data_subclass(&globals.store, head.class_id) {
+            instance.set_frozen();
+        }
+        self.objects[head.obj_idx] = instance;
+        Ok(instance)
+    }
+
+    /// The class of an `S`, checked against the member count, and its
+    /// instance in its slot of the link table.
+    #[inline(never)]
+    fn read_struct_head(
+        &mut self,
+        vm: &mut Executor,
+        globals: &mut Globals,
+    ) -> LoadResult<StructHead> {
         let class_sym = self.read_symbol(vm, globals)?;
         let member_count = self.read_fixnum()? as usize;
         // Reserve the object slot up front so any backrefs from member
@@ -1570,62 +1842,45 @@ impl<'a> MarshalReader<'a> {
         // `Struct#get_members` lookup. Absence ⇒ not a Struct.
         // `rb_obj_alloc` comes first: a class with no allocator says so.
         if globals.store[module.id()].alloc_func().is_none() {
-            return Err(MonorubyErr::typeerr(format!(
+            return Err(boxed_type_err(format!(
                 "allocator undefined for {class_name}"
             )));
         }
         let members = lookup_struct_members(globals, module)
-            .ok_or_else(|| MonorubyErr::typeerr(format!("class {} not a struct", class_name)))?;
+            .ok_or_else(|| boxed_type_err(format!("class {} not a struct", class_name)))?;
 
         // CRuby's struct loader enforces that the marshalled member
         // names exactly match the class's declared members (same
         // order, same symbols). Mismatch → TypeError.
         if members.len() != member_count {
-            return Err(MonorubyErr::typeerr(format!(
+            return Err(boxed_type_err(format!(
                 "struct {} not compatible (struct size differs)",
                 class_name
             )));
         }
         let class_id = module.id();
-        let mut instance = Value::struct_object(class_id, member_count);
+        let instance = Value::struct_object(class_id, member_count);
         // Register right away: the rooted link table keeps the fresh
-        // instance alive across the member `read_value`s below.
+        // instance alive across the member `read_value`s that follow.
         self.objects[obj_idx] = instance;
-        for i in 0..member_count {
-            let member_sym = self.read_symbol(vm, globals)?;
-            let val = self.read_value(vm, globals)?;
-            // SAFETY: `members` was populated by `Struct.new`, which
-            // validates each entry is a Symbol; CRuby blocks Ruby-
-            // level mutation of `/`-prefixed ivars (`NameError`), so
-            // the slot is guaranteed to be `Value::symbol(...)`.
-            let expected_sym = members.get(i).unwrap().try_symbol().unwrap();
-            if expected_sym != member_sym {
-                return Err(MonorubyErr::typeerr(format!(
-                    "struct {} not compatible (:{} for :{})",
-                    class_name,
-                    member_sym.get_name(),
-                    expected_sym.get_name(),
-                )));
-            }
-            instance.set_struct_slot(i, val);
-        }
-        // A `Data` is a frozen value object, whatever `freeze:` says; a
-        // `Struct` is not.
-        if super::data_class::is_data_subclass(&globals.store, class_id) {
-            instance.set_frozen();
-        }
-        self.objects[obj_idx] = instance;
-        Ok(instance)
+        Ok(StructHead {
+            obj_idx,
+            member_count,
+            class_sym,
+            class_id,
+            members,
+            instance,
+        })
     }
 
     /// Read a 'c' (TYPE_CLASS) or 'm' (TYPE_MODULE) payload: a
     /// length-prefixed UTF-8 name string.
-    fn read_class_or_module_name(&mut self) -> Result<String> {
+    fn read_class_or_module_name(&mut self) -> LoadResult<String> {
         let len = self.read_fixnum()? as usize;
         let bytes = self.read_bytes(len)?;
         std::str::from_utf8(bytes)
             .map(|s| s.to_string())
-            .map_err(|_| MonorubyErr::argumenterr("invalid class/module name in marshal data"))
+            .map_err(|_| boxed_arg_err("invalid class/module name in marshal data"))
     }
 
     /// Read a 'c' (TYPE_CLASS) reference. The payload names a class
@@ -1633,11 +1888,12 @@ impl<'a> MarshalReader<'a> {
     /// class (not a module). Mirrors CRuby's `r_object0` TYPE_CLASS
     /// branch (`ArgumentError` on missing constant, `TypeError` if
     /// the resolved constant is a Module).
-    fn read_class_ref(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
+    #[inline(never)]
+    fn read_class_ref(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
         let name = self.read_class_or_module_name()?;
         let module = resolve_class_path(vm, globals, &name)?;
         if module.as_val().ty() == Some(ObjTy::MODULE) {
-            return Err(MonorubyErr::argumenterr(format!(
+            return Err(boxed_arg_err(format!(
                 "{} does not refer to class",
                 name
             )));
@@ -1649,11 +1905,12 @@ impl<'a> MarshalReader<'a> {
 
     /// Read a 'm' (TYPE_MODULE) reference — mirror of `read_class_ref`
     /// but rejects Class with `TypeError`.
-    fn read_module_ref(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
+    #[inline(never)]
+    fn read_module_ref(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
         let name = self.read_class_or_module_name()?;
         let module = resolve_class_path(vm, globals, &name)?;
         if module.as_val().ty() != Some(ObjTy::MODULE) {
-            return Err(MonorubyErr::argumenterr(format!(
+            return Err(boxed_arg_err(format!(
                 "{} does not refer to module",
                 name
             )));
@@ -1665,11 +1922,12 @@ impl<'a> MarshalReader<'a> {
 
     /// Read a 'M' (TYPE_MODULE_OLD) reference — legacy CRuby 1.8 tag
     /// that accepts either a class or a module.
+    #[inline(never)]
     fn read_class_or_module_ref(
         &mut self,
         vm: &mut Executor,
         globals: &mut Globals,
-    ) -> Result<Value> {
+    ) -> LoadResult<Value> {
         let name = self.read_class_or_module_name()?;
         let module = resolve_class_path(vm, globals, &name)?;
         let val = module.as_val();
@@ -2405,7 +2663,7 @@ fn marshal_write_ivar_block(
     symbols: &mut Vec<IdentId>,
     objects: &mut DumpLinks,
     limit: i32,
-) -> Result<()> {
+) -> DumpResult {
     marshal_write_fixnum(buf, ivars.len() as i32);
     for (name, val) in ivars {
         marshal_write_symbol(buf, *name, symbols);
@@ -2441,12 +2699,12 @@ fn marshal_extended_modules(globals: &Globals, obj: Value) -> Vec<ClassId> {
 /// whose module methods live on an iclass, not the singleton class) is
 /// fine and dumps normally. Returns a `TypeError` matching CRuby's
 /// `"singleton can't be dumped"` when the object cannot be dumped.
-fn marshal_check_singleton(globals: &Globals, obj: Value) -> Result<()> {
+fn marshal_check_singleton(globals: &Globals, obj: Value) -> DumpResult {
     if let Some(singleton) = globals.store.has_singleton(obj) {
         let has_methods = !globals.store.get_method_names(singleton.id()).is_empty();
         let has_ivars = !globals.get_ivars(singleton.as_val()).is_empty();
         if has_methods || has_ivars {
-            return Err(MonorubyErr::typeerr("singleton can't be dumped"));
+            return Err(boxed_type_err("singleton can't be dumped"));
         }
     }
     Ok(())
@@ -2464,11 +2722,11 @@ fn marshal_write_extended_and_class(
     obj: Value,
     base_class: ClassId,
     symbols: &mut Vec<IdentId>,
-) -> Result<()> {
+) -> DumpResult {
     for m in marshal_extended_modules(globals, obj) {
         let name = globals.get_class_name(m);
         if name.starts_with("#<") {
-            return Err(MonorubyErr::typeerr(format!(
+            return Err(boxed_type_err(format!(
                 "can't dump anonymous class {}",
                 name
             )));
@@ -2480,7 +2738,7 @@ fn marshal_write_extended_and_class(
     if real != base_class {
         let name = globals.get_class_name(real);
         if name.starts_with("#<") {
-            return Err(MonorubyErr::typeerr(format!(
+            return Err(boxed_type_err(format!(
                 "can't dump anonymous class {}",
                 name
             )));
@@ -2506,11 +2764,11 @@ fn marshal_dump_set(
     symbols: &mut Vec<IdentId>,
     objects: &mut DumpLinks,
     limit: i32,
-) -> Result<()> {
+) -> DumpResult {
     marshal_check_singleton(globals, obj)?;
     let class_name = obj.get_real_class_name(&globals.store);
     if class_name.starts_with("#<") {
-        return Err(MonorubyErr::typeerr(format!(
+        return Err(boxed_type_err(format!(
             "can't dump anonymous class {class_name}"
         )));
     }
@@ -2528,7 +2786,7 @@ fn marshal_dump_set(
     for m in marshal_extended_modules(globals, obj) {
         let name = globals.get_class_name(m);
         if name.starts_with("#<") {
-            return Err(MonorubyErr::typeerr(format!(
+            return Err(boxed_type_err(format!(
                 "can't dump anonymous class {name}"
             )));
         }
@@ -2551,20 +2809,20 @@ fn marshal_dump_set(
     marshal_write_fixnum(buf, members.len() as i32);
     // The inner Hash spends a level of `Marshal.dump(obj, limit)` too.
     if limit == 0 {
-        return Err(MonorubyErr::argumenterr("exceed depth limit"));
+        return Err(dump_depth_err());
     }
     for i in 0..members.len() {
         let member = members.get(i);
         marshal_dump_value(buf, member, vm, globals, symbols, objects, limit - 1)?;
         // The `true` each member maps to, and
         if limit == 1 {
-            return Err(MonorubyErr::argumenterr("exceed depth limit"));
+            return Err(dump_depth_err());
         }
         buf.push(b'T');
     }
     // the Hash's default: immediates, which are depth-checked as well.
     if limit == 1 {
-        return Err(MonorubyErr::argumenterr("exceed depth limit"));
+        return Err(dump_depth_err());
     }
     buf.push(b'F');
     if !ivars.is_empty() {
@@ -2643,7 +2901,7 @@ fn marshal_try_user_protocol(
     symbols: &mut Vec<IdentId>,
     objects: &mut DumpLinks,
     limit: i32,
-) -> Result<bool> {
+) -> DumpResult<bool> {
     let marshal_dump_id = IdentId::get_id("marshal_dump");
     let dump_id = IdentId::get_id("_dump");
     if globals.check_method(obj, marshal_dump_id).is_some() {
@@ -2652,7 +2910,7 @@ fn marshal_try_user_protocol(
         // `#class`, not `#<Class:#<…>>`.
         let class_name = obj.get_real_class_name(&globals.store);
         if class_name.starts_with("#<") {
-            return Err(MonorubyErr::typeerr(format!(
+            return Err(boxed_type_err(format!(
                 "can't dump anonymous class {}",
                 class_name
             )));
@@ -2670,7 +2928,7 @@ fn marshal_try_user_protocol(
     if globals.check_method(obj, dump_id).is_some() {
         let class_name = obj.get_real_class_name(&globals.store);
         if class_name.starts_with("#<") {
-            return Err(MonorubyErr::typeerr(format!(
+            return Err(boxed_type_err(format!(
                 "can't dump anonymous class {}",
                 class_name
             )));
@@ -2818,6 +3076,13 @@ fn marshal_try_user_protocol(
 /// the values it holds and is still to write — is let go once it is
 /// written, when the link table holds what was written. A link, an
 /// immediate, a Float or an Integer runs no Ruby and holds nothing.
+///
+/// This function and the one that writes the body of a container
+/// (`marshal_dump_container`, `marshal_dump_object`, …) are the two frames a
+/// nesting level of the data costs on the machine stack. Everything else
+/// is kept out of line for that reason: a local of any one kind of
+/// object here would be paid for at every level of every other kind
+/// (#2865).
 fn marshal_dump_value(
     buf: &mut Vec<u8>,
     obj: Value,
@@ -2826,18 +3091,20 @@ fn marshal_dump_value(
     symbols: &mut Vec<IdentId>,
     objects: &mut DumpLinks,
     limit: i32,
-) -> Result<()> {
+) -> DumpResult {
     // `Marshal.dump(obj, limit)`: CRuby checks the remaining depth for
     // *every* object, immediates included, before writing anything, and
     // spends one level per nesting step. A negative limit (the default)
     // never reaches 0, so it never runs out.
     if limit == 0 {
-        return Err(MonorubyErr::argumenterr("exceed depth limit"));
+        return Err(dump_depth_err());
     }
     let limit = limit - 1;
     // One level of this recursion per nesting level of the data, with no
     // Ruby frame in between to run into the stack limit.
-    crate::machine_stack::check()?;
+    if crate::machine_stack::room() == 0 {
+        return Err(boxed_stack_err());
+    }
     match obj.unpack() {
         RV::Nil => {
             buf.push(b'0'); // 0x30
@@ -2848,6 +3115,108 @@ fn marshal_dump_value(
         RV::Bool(false) => {
             buf.push(b'F'); // 0x46
         }
+        RV::Fixnum(_) | RV::BigInt(_) | RV::Float(_) => marshal_dump_number(buf, obj, vm, objects),
+        RV::Symbol(id) => {
+            marshal_write_symbol(buf, id, symbols);
+        }
+        RV::String(_) => {
+            if marshal_emit_link(buf, obj, vm, objects) {
+                return Ok(());
+            }
+            return marshal_dump_string(buf, obj, vm, globals, symbols, objects, limit);
+        }
+        // Complex / Rational are their own RV variants but are dumped via
+        // the #marshal_dump protocol ('U' tag), so route them through the
+        // same user-protocol path as plain objects.
+        RV::Complex(_) | RV::Rational(_) => {
+            if let Some(idx) = objects.find(obj) {
+                buf.push(b'@');
+                marshal_write_fixnum(buf, idx as i32);
+                return Ok(());
+            }
+            let written = vm.with_temp_scope(|vm| {
+                marshal_hold_while_written(vm, obj);
+                marshal_try_user_protocol(buf, obj, vm, globals, symbols, objects, limit)
+            })?;
+            if !written {
+                return Err(marshal_no_dump_data(globals, obj));
+            }
+        }
+        RV::Object(_rv) => {
+            // Already dumped this object? → emit a back-reference.
+            if let Some(idx) = objects.find(obj) {
+                buf.push(b'@');
+                marshal_write_fixnum(buf, idx as i32);
+                return Ok(());
+            }
+            // What is held for the object (see `marshal_hold_while_written`)
+            // is let go once it is written.
+            return vm.with_temp_scope(|vm| -> DumpResult {
+                marshal_hold_while_written(vm, obj);
+                // User-defined serialization protocols ('U'/'u') take
+                // precedence over the built-in container/object encodings.
+                if marshal_try_user_protocol(buf, obj, vm, globals, symbols, objects, limit)? {
+                    return Ok(());
+                }
+                // Register the object in the link table *before* writing
+                // its body so that self-referential / cyclic structures
+                // resolve to a back-reference instead of recursing forever.
+                objects.add(vm, obj);
+                match obj.ty() {
+                    Some(ObjTy::ARRAY) => {
+                        marshal_dump_container(buf, obj, vm, globals, symbols, objects, limit)
+                    }
+                    Some(ObjTy::CLASS) | Some(ObjTy::MODULE) => {
+                        marshal_dump_class(buf, obj, globals, symbols)
+                    }
+                    Some(ObjTy::RANGE) => {
+                        marshal_dump_range(buf, obj, vm, globals, symbols, objects, limit)
+                    }
+                    Some(ObjTy::HASH) if obj.is_kind_of(&globals.store, SET_CLASS) => {
+                        marshal_dump_set(buf, obj, vm, globals, symbols, objects, limit)
+                    }
+                    Some(ObjTy::HASH) => {
+                        marshal_dump_container(buf, obj, vm, globals, symbols, objects, limit)
+                    }
+                    Some(ObjTy::OBJECT) => {
+                        marshal_dump_object(buf, obj, vm, globals, symbols, objects, limit)
+                    }
+                    Some(ObjTy::STRUCT) => {
+                        marshal_dump_struct(buf, obj, vm, globals, symbols, objects, limit)
+                    }
+                    Some(ObjTy::REGEXP) => {
+                        marshal_dump_regexp(buf, obj, vm, globals, symbols, objects, limit)
+                    }
+                    Some(ObjTy::EXCEPTION) => {
+                        marshal_dump_exception(buf, obj, vm, globals, symbols, objects, limit)
+                    }
+                    _ => Err(marshal_no_dump_data(globals, obj)),
+                }
+            });
+        }
+        _ => return Err(marshal_no_dump_data(globals, obj)),
+    }
+    Ok(())
+}
+
+/// The TypeError for an object with no wire form. T_FILE and T_MATCH
+/// are not T_DATA in CRuby: no `_dump_data` could help them.
+#[cold]
+#[inline(never)]
+fn marshal_no_dump_data(globals: &Globals, obj: Value) -> Box<MonorubyErr> {
+    let class_name = obj.get_real_class_name(&globals.store);
+    match obj.ty() {
+        Some(ObjTy::IO | ObjTy::MATCHDATA) => boxed_type_err(format!("can't dump {class_name}")),
+        _ => boxed_type_err(format!(
+            "no _dump_data is defined for class {class_name}"
+        )),
+    }
+}
+
+/// An Integer or a Float.
+#[inline(never)]
+fn marshal_dump_number(buf: &mut Vec<u8>, obj: Value, vm: &mut Executor, objects: &mut DumpLinks) {
+    match obj.unpack() {
         RV::Fixnum(n) => {
             // Fixnums that fit in 30-bit signed range use 'i' format
             // Larger fixnums must use bignum 'l' format
@@ -2870,705 +3239,796 @@ fn marshal_dump_value(
                 if i >= -0x40000000 && i <= 0x3fffffff {
                     buf.push(b'i');
                     marshal_write_fixnum(buf, i);
-                    return Ok(());
+                    return;
                 }
             }
             if marshal_emit_link(buf, obj, vm, objects) {
-                return Ok(());
+                return;
             }
             marshal_write_bignum(buf, n);
         }
         RV::Float(f) => {
             if marshal_emit_link(buf, obj, vm, objects) {
-                return Ok(());
+                return;
             }
             marshal_write_float(buf, f);
         }
-        RV::Symbol(id) => {
-            marshal_write_symbol(buf, id, symbols);
+        _ => unreachable!(),
+    }
+}
+
+/// A String written in full: `I` (when it has an encoding or instance
+/// variables), the `e` / `C` wrappers, `"`, the bytes, the ivar block.
+#[inline(never)]
+fn marshal_dump_string(
+    buf: &mut Vec<u8>,
+    obj: Value,
+    vm: &mut Executor,
+    globals: &mut Globals,
+    symbols: &mut Vec<IdentId>,
+    objects: &mut DumpLinks,
+    limit: i32,
+) -> DumpResult {
+    let s = obj.as_rstring_inner();
+    let bytes = s.as_bytes().to_vec();
+    let enc = s.encoding();
+    // The link table holds the String from here on; what is held
+    // for its ivars is let go once they are written.
+    vm.with_temp_scope(|vm| -> DumpResult {
+        let ivars = marshal_ivars(vm, globals, obj);
+        // A binary string needs no encoding ivar; any other
+        // encoding does. User ivars share the same `I` block.
+        let has_enc_ivar = enc != Encoding::Ascii8;
+        let ivar_count = has_enc_ivar as usize + ivars.len();
+        let has_i = ivar_count > 0;
+        if has_i {
+            buf.push(b'I');
         }
-        RV::String(s) => {
-            if marshal_emit_link(buf, obj, vm, objects) {
-                return Ok(());
+        marshal_write_extended_and_class(buf, globals, obj, STRING_CLASS, symbols)?;
+        buf.push(b'"');
+        marshal_write_fixnum(buf, bytes.len() as i32);
+        buf.extend_from_slice(&bytes);
+        if has_i {
+            marshal_write_fixnum(buf, ivar_count as i32);
+            if has_enc_ivar {
+                marshal_write_encoding_ivar_pair(buf, enc, symbols);
             }
-            let bytes = s.as_bytes().to_vec();
-            let enc = s.encoding();
-            // The link table holds the String from here on; what is held
-            // for its ivars is let go once they are written.
-            vm.with_temp_scope(|vm| -> Result<()> {
-                let ivars = marshal_ivars(vm, globals, obj);
-                // A binary string needs no encoding ivar; any other
-                // encoding does. User ivars share the same `I` block.
-                let has_enc_ivar = enc != Encoding::Ascii8;
-                let ivar_count = has_enc_ivar as usize + ivars.len();
-                let has_i = ivar_count > 0;
-                if has_i {
-                    buf.push(b'I');
-                }
-                marshal_write_extended_and_class(buf, globals, obj, STRING_CLASS, symbols)?;
-                buf.push(b'"');
-                marshal_write_fixnum(buf, bytes.len() as i32);
-                buf.extend_from_slice(&bytes);
-                if has_i {
-                    marshal_write_fixnum(buf, ivar_count as i32);
-                    if has_enc_ivar {
-                        marshal_write_encoding_ivar_pair(buf, enc, symbols);
-                    }
-                    for (name, val) in ivars {
-                        marshal_write_symbol(buf, name, symbols);
-                        marshal_dump_value(buf, val, vm, globals, symbols, objects, limit)?;
-                    }
-                }
-                Ok(())
-            })?;
-        }
-        // Complex / Rational are their own RV variants but are dumped via
-        // the #marshal_dump protocol ('U' tag), so route them through the
-        // same user-protocol path as plain objects.
-        RV::Complex(_) | RV::Rational(_) => {
-            if let Some(idx) = objects.find(obj) {
-                buf.push(b'@');
-                marshal_write_fixnum(buf, idx as i32);
-                return Ok(());
-            }
-            let written = vm.with_temp_scope(|vm| {
-                marshal_hold_while_written(vm, obj);
-                marshal_try_user_protocol(buf, obj, vm, globals, symbols, objects, limit)
-            })?;
-            if !written {
-                return Err(MonorubyErr::typeerr(format!(
-                    "no _dump_data is defined for class {}",
-                    globals.get_class_name(obj.class())
-                )));
+            for (name, val) in ivars {
+                marshal_write_symbol(buf, name, symbols);
+                marshal_dump_value(buf, val, vm, globals, symbols, objects, limit)?;
             }
         }
-        RV::Object(_rv) => {
-            // Already dumped this object? → emit a back-reference.
-            if let Some(idx) = objects.find(obj) {
-                buf.push(b'@');
-                marshal_write_fixnum(buf, idx as i32);
-                return Ok(());
-            }
-            // What is held for the object (see `marshal_hold_while_written`)
-            // is let go once it is written.
-            let r = vm.with_temp_scope(|vm| -> Result<()> {
-                marshal_hold_while_written(vm, obj);
-                // User-defined serialization protocols ('U'/'u') take
-                // precedence over the built-in container/object encodings.
-                if marshal_try_user_protocol(buf, obj, vm, globals, symbols, objects, limit)? {
-                    return Ok(());
-                }
-                // Register the object in the link table *before* writing
-                // its body so that self-referential / cyclic structures
-                // resolve to a back-reference instead of recursing forever.
-                objects.add(vm, obj);
-                // Check for Array and Hash via ty()
-                match obj.ty() {
-                    Some(ObjTy::ARRAY) => {
-                        // Snapshot the elements so re-entrant user code
-                        // invoked while dumping can't invalidate the
-                        // borrow into the live array. That code may
-                        // remove the rest from it, so they are held.
-                        let elems =
-                            Snapshot::hold(vm, obj.as_array_inner().iter().copied().collect());
-                        let ivars = marshal_ivars(vm, globals, obj);
-                        let has_ivars = !ivars.is_empty();
-                        if has_ivars {
-                            buf.push(b'I');
-                        }
-                        marshal_write_extended_and_class(
-                            buf, globals, obj, ARRAY_CLASS, symbols,
-                        )?;
-                        buf.push(b'[');
-                        marshal_write_fixnum(buf, elems.len() as i32);
-                        for i in 0..elems.len() {
-                            let elem = elems.get(i);
-                            marshal_dump_value(buf, elem, vm, globals, symbols, objects, limit)?;
-                        }
-                        if has_ivars {
-                            marshal_write_ivar_block(
-                                buf, &ivars, vm, globals, symbols, objects, limit,
-                            )?;
-                        }
-                    }
-                    Some(ObjTy::CLASS) | Some(ObjTy::MODULE) => {
-                        // Class ⇒ 'c', Module ⇒ 'm', payload is the
-                        // qualified name as a length-prefixed string.
-                        // CRuby raises TypeError on anonymous classes;
-                        // monoruby renders them as `#<Class:0x...>`,
-                        // which is not a constant path.
-                        let is_module = obj.ty() == Some(ObjTy::MODULE);
-                        let class_id = obj.as_class_id();
-                        let class_name = globals.get_class_name(class_id);
-                        if class_name.starts_with("#<") {
-                            return Err(MonorubyErr::typeerr(format!(
-                                "can't dump anonymous {} {}",
-                                if is_module { "module" } else { "class" },
-                                class_name
-                            )));
-                        }
-                        let tag = if is_module { b'm' } else { b'c' };
-                        let name_bytes = class_name.as_bytes();
-                        // A name with non-ASCII (UTF-8) bytes is wrapped in
-                        // an 'I' block recording its encoding, like a
-                        // String/Symbol.
-                        let ascii = name_bytes.is_ascii();
-                        if !ascii {
-                            buf.push(b'I');
-                        }
-                        buf.push(tag);
-                        marshal_write_fixnum(buf, name_bytes.len() as i32);
-                        buf.extend_from_slice(name_bytes);
-                        if !ascii {
-                            marshal_write_fixnum(buf, 1);
-                            marshal_write_symbol(buf, IdentId::get_id("E"), symbols);
-                            buf.push(b'T'); // class names are UTF-8
-                        }
-                    }
-                    Some(ObjTy::RANGE) => {
-                        // Serialize Range as a generic 'o' object with the
-                        // three ivars CRuby uses, in CRuby's order:
-                        // :excl, :begin, :end. An anonymous Range subclass
-                        // cannot be dumped.
-                        let range_class = obj.get_real_class_name(&globals.store);
-                        if range_class.starts_with("#<") {
-                            return Err(MonorubyErr::typeerr(format!(
-                                "can't dump anonymous class {}",
-                                range_class
-                            )));
-                        }
-                        let range = obj.as_range();
-                        let begin = range.start();
-                        let end = range.end();
-                        let excl = range.exclude_end();
-                        buf.push(b'o');
-                        marshal_write_symbol(buf, IdentId::get_id("Range"), symbols);
-                        marshal_write_fixnum(buf, 3);
-                        marshal_write_symbol(buf, IdentId::get_id("excl"), symbols);
-                        buf.push(if excl { b'T' } else { b'F' });
-                        marshal_write_symbol(buf, IdentId::get_id("begin"), symbols);
-                        marshal_dump_value(buf, begin, vm, globals, symbols, objects, limit)?;
-                        marshal_write_symbol(buf, IdentId::get_id("end"), symbols);
-                        marshal_dump_value(buf, end, vm, globals, symbols, objects, limit)?;
-                    }
-                    Some(ObjTy::HASH) if obj.is_kind_of(&globals.store, SET_CLASS) => {
-                        marshal_dump_set(buf, obj, vm, globals, symbols, objects, limit)?;
-                    }
-                    Some(ObjTy::HASH) => {
-                        // Snapshot the pairs (each key followed by its
-                        // value) to avoid holding a borrow into the live
-                        // hash across re-entrant user code.
-                        let (pairs, default, cbi, has_proc): (
-                            Vec<Value>,
-                            Option<Value>,
-                            bool,
-                            bool,
-                        ) = {
-                            let inner = obj.as_hashmap_inner();
-                            let mut pairs = Vec::with_capacity(inner.len() * 2);
-                            for (k, v) in inner.iter() {
-                                pairs.push(k);
-                                pairs.push(v);
-                            }
-                            (
-                                pairs,
-                                inner.default_value(),
-                                inner.is_compare_by_identity(),
-                                inner.defalut_proc().is_some(),
-                            )
-                        };
-                        // A default *proc* has no wire form — CRuby's
-                        // `w_object` refuses the hash outright.
-                        if has_proc {
-                            return Err(MonorubyErr::typeerr(
-                                "can't dump hash with default proc",
-                            ));
-                        }
-                        // User code run while dumping may remove the
-                        // pairs from the live hash: they are held.
-                        let pairs = Snapshot::hold(vm, pairs);
-                        if let Some(d) = default {
-                            marshal_hold(vm, d);
-                        }
-                        let ivars = marshal_ivars(vm, globals, obj);
-                        let has_ivars = !ivars.is_empty();
-                        if has_ivars {
-                            buf.push(b'I');
-                        }
-                        marshal_write_extended_and_class(
-                            buf, globals, obj, HASH_CLASS, symbols,
-                        )?;
-                        // A compare_by_identity hash is marked by a
-                        // `C :Hash` wrapper (nested inside the subclass
-                        // wrapper, if any).
-                        if cbi {
-                            buf.push(b'C');
-                            marshal_write_symbol(buf, IdentId::get_id("Hash"), symbols);
-                        }
-                        // A hash with a default *value* uses the '}' tag
-                        // (the default is written after the pairs); a plain
-                        // hash uses '{'.
-                        buf.push(if default.is_some() { b'}' } else { b'{' });
-                        marshal_write_fixnum(buf, (pairs.len() / 2) as i32);
-                        for i in 0..pairs.len() / 2 {
-                            let k = pairs.get(2 * i);
-                            marshal_dump_value(buf, k, vm, globals, symbols, objects, limit)?;
-                            let v = pairs.get(2 * i + 1);
-                            marshal_dump_value(buf, v, vm, globals, symbols, objects, limit)?;
-                        }
-                        if let Some(d) = default {
-                            marshal_dump_value(buf, d, vm, globals, symbols, objects, limit)?;
-                        }
-                        if has_ivars {
-                            marshal_write_ivar_block(
-                                buf, &ivars, vm, globals, symbols, objects, limit,
-                            )?;
-                        }
-                    }
-                    Some(ObjTy::OBJECT) => {
-                        // User-defined object with instance variables: 'o'
-                        // tag. The class is carried by the tag's symbol
-                        // (real class, skipping the singleton), and any
-                        // `extend`ed modules become 'e' wrappers.
-                        // A singleton class carrying methods or ivars of its
-                        // own cannot be dumped.
-                        // `ENV`: in CRuby a T_DATA of class Object with
-                        // no `_dump_data`, which is refused before its
-                        // singleton class is looked at (#2013).
-                        if globals
-                            .store
-                            .get_ivar(obj, IdentId::get_id("/__env"))
-                            .is_some()
-                        {
-                            return Err(MonorubyErr::typeerr(
-                                "no _dump_data is defined for class Object",
-                            ));
-                        }
-                        marshal_check_singleton(globals, obj)?;
-                        let class_name = obj.get_real_class_name(&globals.store);
-                        // An object CRuby backs with a C struct that has
-                        // no `_dump_data` (`Dir`, `File::Stat`, …): its
-                        // state is in hidden slots here, and there is
-                        // nothing to write.
-                        if has_no_dump_data(&globals.store, obj) {
-                            return Err(MonorubyErr::typeerr(format!(
-                                "no _dump_data is defined for class {class_name}"
-                            )));
-                        }
-                        if class_name.starts_with("#<") {
-                            return Err(MonorubyErr::typeerr(format!(
-                                "can't dump anonymous class {}",
-                                class_name
-                            )));
-                        }
-                        let class_name_id = IdentId::get_id(&class_name);
-                        let mut ivars = marshal_ivars(vm, globals, obj);
-                        // The fields CRuby keeps under names without an
-                        // `@` come first.
-                        if has_object_fields(&class_name) {
-                            let fields: Vec<_> = object_fields(&class_name)
-                                .filter_map(|(wire, slot)| {
-                                    let val =
-                                        globals.store.get_ivar(obj, IdentId::get_id(slot))?;
-                                    Some((IdentId::get_id(wire), val))
-                                })
-                                .collect();
-                            for &(_, val) in &fields {
-                                marshal_hold(vm, val);
-                            }
-                            ivars.splice(0..0, fields);
-                        }
-                        for m in marshal_extended_modules(globals, obj) {
-                            let name = globals.get_class_name(m);
-                            if name.starts_with("#<") {
-                                return Err(MonorubyErr::typeerr(format!(
-                                    "can't dump anonymous class {}",
-                                    name
-                                )));
-                            }
-                            buf.push(b'e');
-                            marshal_write_symbol(buf, IdentId::get_id(&name), symbols);
-                        }
-                        buf.push(b'o');
-                        marshal_write_symbol(buf, class_name_id, symbols);
-                        marshal_write_fixnum(buf, ivars.len() as i32);
-                        for (name, val) in ivars {
-                            marshal_write_symbol(buf, name, symbols);
-                            marshal_dump_value(buf, val, vm, globals, symbols, objects, limit)?;
-                        }
-                    }
-                    Some(ObjTy::STRUCT) => {
-                        // Struct subclass instance: 'S' tag, wrapped in 'I'
-                        // when it carries user ivars and preceded by 'e'
-                        // wrappers for any extended modules.
-                        // Format: symbol(class_name) + member_count +
-                        //         (member_sym + value)*
-                        let real = obj.real_class(&globals.store);
-                        let class_name = globals.get_class_name(real.id());
-                        // CRuby raises TypeError on anonymous classes;
-                        // `get_class_name` renders anonymous classes
-                        // as `#<Class:0x...>`, which is not a valid
-                        // constant path.
-                        if class_name.starts_with("#<") {
-                            return Err(MonorubyErr::typeerr(format!(
-                                "can't dump anonymous class {class_name}"
-                            )));
-                        }
-                        let class_name_id = IdentId::get_id(&class_name);
-                        // SAFETY: STRUCT-typed values are only produced
-                        // via `Struct.new` (which stores `/members` on
-                        // the class or an ancestor); CRuby blocks
-                        // Ruby-level mutation of `/`-prefixed ivars
-                        // (`NameError`), so some ancestor in the chain
-                        // is guaranteed to carry the members array of
-                        // Symbols.
-                        let members = lookup_struct_members(globals, real).unwrap();
-                        let ivars = marshal_ivars(vm, globals, obj);
-                        let has_ivars = !ivars.is_empty();
-                        if has_ivars {
-                            buf.push(b'I');
-                        }
-                        for m in marshal_extended_modules(globals, obj) {
-                            let name = globals.get_class_name(m);
-                            if name.starts_with("#<") {
-                                return Err(MonorubyErr::typeerr(format!(
-                                    "can't dump anonymous class {}",
-                                    name
-                                )));
-                            }
-                            buf.push(b'e');
-                            marshal_write_symbol(buf, IdentId::get_id(&name), symbols);
-                        }
-                        let inner = obj.as_struct();
-                        buf.push(b'S');
-                        marshal_write_symbol(buf, class_name_id, symbols);
-                        // The names are read out first. The members Array
-                        // is a Ruby object (`ObjectSpace.each_object`
-                        // finds it), and Ruby run by a member's dump may
-                        // grow it, moving the buffer an iterator would
-                        // still be reading. Symbols need no rooting.
-                        let names: Vec<IdentId> =
-                            members.iter().map(|m| m.try_symbol().unwrap()).collect();
-                        marshal_write_fixnum(buf, names.len() as i32);
-                        for (i, sym) in names.into_iter().enumerate() {
-                            marshal_write_symbol(buf, sym, symbols);
-                            let val = inner.try_get(i).unwrap_or(Value::nil());
-                            marshal_dump_value(buf, val, vm, globals, symbols, objects, limit)?;
-                        }
-                        if has_ivars {
-                            marshal_write_ivar_block(
-                                buf, &ivars, vm, globals, symbols, objects, limit,
-                            )?;
-                        }
-                    }
-                    Some(ObjTy::REGEXP) => {
-                        // Regexp: 'I' + optional 'e'/'C' wrappers + '/' +
-                        // int(len) + source + option byte, then an ivar
-                        // block carrying the encoding ivar plus any user
-                        // ivars. A Regexp always needs the 'I' wrapper.
-                        let re = obj.as_regexp_inner();
-                        let src = re.source_bytes().to_vec();
-                        // CRuby's dump byte uses the Ruby-level option
-                        // bits: i=1, x=2, m=4, FIXEDENCODING=0x10,
-                        // NOENCODING=0x20 — which `option()` already
-                        // reports (onigmo's i/x/m happen to share those
-                        // low bits). Mask off any internal-only bits.
-                        let opt = (re.option() & 0x37) as u8;
-                        let enc = re.declared_encoding();
-                        let ivars = marshal_ivars(vm, globals, obj);
-                        // As for a String, a BINARY source carries no
-                        // encoding ivar — and with no user ivars either,
-                        // no `I` wrapper at all.
-                        let has_enc_ivar = enc != Encoding::Ascii8;
-                        let ivar_count = has_enc_ivar as usize + ivars.len();
-                        let has_i = ivar_count > 0;
-                        if has_i {
-                            buf.push(b'I');
-                        }
-                        marshal_write_extended_and_class(
-                            buf, globals, obj, REGEXP_CLASS, symbols,
-                        )?;
-                        buf.push(b'/');
-                        marshal_write_fixnum(buf, src.len() as i32);
-                        buf.extend_from_slice(&src);
-                        buf.push(opt);
-                        if has_i {
-                            marshal_write_fixnum(buf, ivar_count as i32);
-                            if has_enc_ivar {
-                                marshal_write_encoding_ivar_pair(buf, enc, symbols);
-                            }
-                            for (name, val) in ivars {
-                                marshal_write_symbol(buf, name, symbols);
-                                marshal_dump_value(buf, val, vm, globals, symbols, objects, limit)?;
-                            }
-                        }
-                    }
-                    Some(ObjTy::EXCEPTION) => {
-                        // Exception: generic 'o' object whose first two
-                        // ivars are the special `:mesg` (message, or nil
-                        // when it was never given) and `:bt` (backtrace,
-                        // nil unless set), followed by any user ivars.
-                        let class_name = obj.get_real_class_name(&globals.store);
-                        if class_name.starts_with("#<") {
-                            return Err(MonorubyErr::typeerr(format!(
-                                "can't dump anonymous class {}",
-                                class_name
-                            )));
-                        }
-                        let class_name_id = IdentId::get_id(&class_name);
-                        // Whether a message was ever given. CRuby stores
-                        // nil in `:mesg` until one is, and an exception
-                        // that still carries its deferred default has not
-                        // been given one.
-                        let msg_unset = obj
-                            .is_exception()
-                            .is_some_and(|e| e.default_message_class.is_some());
-                        // A NameError / NoMethodError the interpreter
-                        // raised keeps its message as a
-                        // `NameError::message`, which goes out through its
-                        // `_dump` (#2013).
-                        let name_err_mesg = !msg_unset
-                            && obj.is_exception().is_some_and(|e| !e.given_message)
-                            && obj.is_kind_of(&globals.store, NAME_ERROR_CLASS);
-                        // The fields of the builtin exceptions, under the
-                        // names CRuby dumps them by.
-                        let real_class = obj.real_class(&globals.store);
-                        // An exception `allocate` made and no `initialize`
-                        // reached (CRuby's `exc_init`) has no `mesg` and,
-                        // until it is raised, no `bt`; nor the fields an
-                        // `initialize` would have stored (#2013).
-                        let uninit = obj.exception_is_uninitialized();
-                        let mut fields: Vec<_> = exception_fields_of(&globals.store, real_class)
-                            .filter_map(|f| {
-                                let val = match globals.store.get_ivar(obj, IdentId::get_id(f.slot))
-                                {
-                                    Some(val) => val,
-                                    None if uninit => return None,
-                                    None => match f.unset {
-                                        UnsetField::Skip => return None,
-                                        UnsetField::Nil => Value::nil(),
-                                        UnsetField::False => Value::bool(false),
-                                        UnsetField::Zero => Value::integer(0),
-                                    },
-                                };
-                                Some((IdentId::get_id(f.wire), val))
-                            })
-                            .collect();
-                        // `#cause` is kept in the internal `/cause` slot,
-                        // which `get_ivars` hides; CRuby dumps it as a
-                        // plain `:cause` field, and only when set.
-                        let cause = globals
-                            .store
-                            .get_ivar(obj, IdentId::get_id("/cause"))
-                            .filter(|v| !v.is_nil());
-                        // The message is read here, with the flags above.
-                        // A `#backtrace` that initializes the exception
-                        // again could otherwise contradict them: a
-                        // NameError::message must be a String. It is the
-                        // message's *own* bytes and encoding, not a UTF-8
-                        // rebuild of its text: CRuby dumps a BINARY
-                        // message as a bare string, and a UTF-8 one
-                        // wrapped in `I…:E`.
-                        let mesg = (!uninit && !msg_unset)
-                            .then(|| super::exception::mesg_value(&globals.store, obj));
-                        // `#backtrace` below runs Ruby, which may
-                        // initialize the exception again and so replace
-                        // these on it: they stay on the temp stack, or a
-                        // collection there frees them.
-                        for &(_, val) in &fields {
-                            marshal_hold(vm, val);
-                        }
-                        for val in cause.into_iter().chain(mesg) {
-                            marshal_hold(vm, val);
-                        }
-                        // #backtrace returns nil for a never-raised
-                        // exception, else an array of location strings —
-                        // a fresh one, from a `#backtrace` of the
-                        // program's. It is written after the message,
-                        // which can run Ruby, so it stays on the temp
-                        // stack.
-                        let bt = vm.invoke_method_inner(
-                            globals,
-                            IdentId::get_id("backtrace"),
-                            obj,
-                            &[],
-                            None,
-                            None,
-                        )?;
-                        marshal_hold(vm, bt);
-                        // `bt_locations`: a raised exception dumps the
-                        // backtrace its raise captured under this name
-                        // too — a link to `bt` unless `set_backtrace`
-                        // has replaced that one since.
-                        let captured = obj
-                            .is_exception()
-                            .map(|e| e.trace_location(&globals.store))
-                            .unwrap_or_default();
-                        let bt_is_captured = !captured.is_empty()
-                            && bt.try_array_ty().is_some_and(|ary| {
-                                ary.len() == captured.len()
-                                    && ary.iter().zip(captured.iter()).all(|(v, s)| {
-                                        v.is_rstring_inner()
-                                            .is_some_and(|v| v.as_bytes() == s.as_bytes())
-                                    })
-                            });
-                        let has_locations = !captured.is_empty();
-                        // The program's instance variables, and what a load
-                        // kept without an accessor (under their wire
-                        // names). CRuby writes ivars in the order they were
-                        // set, and a raise sets `bt_locations`: those set
-                        // after the first raise go after it (#2013). One
-                        // never raised keeps a loaded `bt_locations` last,
-                        // where `exception_loader` set it.
-                        let at_raise = obj.is_exception().and_then(|e| e.ivars_at_raise);
-                        let bt_locations = IdentId::get_id("bt_locations");
-                        let mut loaded_locations = None;
-                        let mut user_ivars = vec![];
-                        let mut late_ivars = vec![];
-                        let rval = obj.rvalue();
-                        for (name, id, val) in globals.store.ordered_ivars(rval) {
-                            let wire = if !name.is_hidden_ivar() {
-                                name
-                            } else if let Some(wire) =
-                                name.get_name().strip_prefix(EXTRA_FIELD_PREFIX)
-                            {
-                                IdentId::get_id(wire)
-                            } else {
-                                continue;
-                            };
-                            if wire == bt_locations {
-                                if !has_locations {
-                                    loaded_locations = Some((wire, val));
-                                }
-                            } else if at_raise.is_some_and(|bits| bits & ivar_slot_bit(id) == 0) {
-                                late_ivars.push((wire, val));
-                            } else {
-                                user_ivars.push((wire, val));
-                            }
-                        }
-                        let (early_locations, loaded_locations) = if at_raise.is_some() {
-                            (loaded_locations, None)
-                        } else {
-                            (None, loaded_locations)
-                        };
-                        // Writing one of these can run Ruby, which may
-                        // remove or replace the rest on the exception:
-                        // they stay on the temp stack, as the fields do.
-                        for &(_, val) in user_ivars
-                            .iter()
-                            .chain(&late_ivars)
-                            .chain(&early_locations)
-                            .chain(&loaded_locations)
-                        {
-                            marshal_hold(vm, val);
-                        }
-                        // `KeyError.new(msg, receiver:, key:)` sets the
-                        // receiver first, the VM's own KeyError the key:
-                        // CRuby dumps them in the order they were set.
-                        if obj.exception_receiver_first()
-                            && let [(k, _), (r, _), ..] = fields[..]
-                            && k == IdentId::get_id("key")
-                            && r == IdentId::get_id("receiver")
-                        {
-                            fields.swap(0, 1);
-                        }
-                        let write_mesg = !uninit;
-                        let write_bt = !uninit || has_locations;
-                        buf.push(b'o');
-                        marshal_write_symbol(buf, class_name_id, symbols);
-                        marshal_write_fixnum(
-                            buf,
-                            (usize::from(write_mesg)
-                                + usize::from(write_bt)
-                                + fields.len()
-                                + user_ivars.len()
-                                + late_ivars.len()
-                                + usize::from(cause.is_some())
-                                + usize::from(has_locations)
-                                + usize::from(early_locations.is_some())
-                                + usize::from(loaded_locations.is_some()))
-                                as i32,
-                        );
-                        // :mesg — CRuby stores nil until a message is
-                        // explicitly given.
-                        if write_mesg {
-                            marshal_write_symbol(buf, IdentId::get_id("mesg"), symbols);
-                            match mesg {
-                                None => buf.push(b'0'), // nil
-                                Some(msg_val) if name_err_mesg => {
-                                    marshal_write_name_err_mesg(buf, msg_val, vm, symbols, objects);
-                                }
-                                Some(msg_val) => marshal_dump_value(
-                                    buf, msg_val, vm, globals, symbols, objects, limit,
-                                )?,
-                            }
-                        }
-                        // :bt
-                        if write_bt {
-                            marshal_write_symbol(buf, IdentId::get_id("bt"), symbols);
-                            marshal_dump_value(buf, bt, vm, globals, symbols, objects, limit)?;
-                        }
-                        for (name, val) in fields.into_iter().chain(user_ivars) {
-                            marshal_write_symbol(buf, name, symbols);
-                            marshal_dump_value(buf, val, vm, globals, symbols, objects, limit)?;
-                        }
-                        // :cause
-                        if let Some(cause) = cause {
-                            marshal_write_symbol(buf, IdentId::get_id("cause"), symbols);
-                            marshal_dump_value(buf, cause, vm, globals, symbols, objects, limit)?;
-                        }
-                        if has_locations {
-                            marshal_write_symbol(buf, IdentId::get_id("bt_locations"), symbols);
-                            // Built here, where nothing can collect it
-                            // before it is written.
-                            let locations = if bt_is_captured {
-                                bt
-                            } else {
-                                Value::array_from_iter(
-                                    captured.iter().map(|s| Value::string_from_str(s)),
-                                )
-                            };
-                            marshal_dump_value(
-                                buf, locations, vm, globals, symbols, objects, limit,
-                            )?;
-                        }
-                        for (name, val) in early_locations
-                            .into_iter()
-                            .chain(late_ivars)
-                            .chain(loaded_locations)
-                        {
-                            marshal_write_symbol(buf, name, symbols);
-                            marshal_dump_value(buf, val, vm, globals, symbols, objects, limit)?;
-                        }
-                    }
-                    // T_FILE and T_MATCH are not T_DATA: no `_dump_data`
-                    // could help them.
-                    Some(ObjTy::IO | ObjTy::MATCHDATA) => {
-                        return Err(MonorubyErr::typeerr(format!(
-                            "can't dump {}",
-                            obj.get_real_class_name(&globals.store)
-                        )));
-                    }
-                    _ => {
-                        return Err(MonorubyErr::typeerr(format!(
-                            "no _dump_data is defined for class {}",
-                            obj.get_real_class_name(&globals.store)
-                        )));
-                    }
-                }
-                Ok(())
-            });
-            r?;
+        Ok(())
+    })
+}
+
+/// What is left to write of an Array or a Hash once its head is
+/// written (`marshal_array_head`, `marshal_hash_head`), held.
+struct ContainerBody {
+    /// The elements, or each key followed by its value.
+    vals: Snapshot,
+    /// A Hash's default value.
+    default: Option<Value>,
+    ivars: Vec<(IdentId, Value)>,
+}
+
+/// The body of an Array (`[`, its length, the elements) or of a Hash
+/// (`{`, or `}` with a default value, its size, the pairs).
+///
+/// What precedes the values is written by `marshal_array_head` or
+/// `marshal_hash_head`, whose locals are gone by the time the values
+/// are written: this frame stays on the machine stack for them, once
+/// per nesting level of the data. The head fills *body* in place for
+/// the same reason (a value it answered would be here twice, in the
+/// slot it comes back in and where it is kept).
+#[inline(never)]
+fn marshal_dump_container(
+    buf: &mut Vec<u8>,
+    obj: Value,
+    vm: &mut Executor,
+    globals: &mut Globals,
+    symbols: &mut Vec<IdentId>,
+    objects: &mut DumpLinks,
+    limit: i32,
+) -> DumpResult {
+    let mut body = ContainerBody {
+        vals: Snapshot::Pushed(Vec::new()),
+        default: None,
+        ivars: Vec::new(),
+    };
+    if obj.ty() == Some(ObjTy::ARRAY) {
+        marshal_array_head(buf, obj, vm, globals, symbols, &mut body)?;
+    } else {
+        marshal_hash_head(buf, obj, vm, globals, symbols, &mut body)?;
+    }
+    for i in 0..body.vals.len() {
+        let val = body.vals.get(i);
+        marshal_dump_value(buf, val, vm, globals, symbols, objects, limit)?;
+    }
+    if let Some(default) = body.default {
+        marshal_dump_value(buf, default, vm, globals, symbols, objects, limit)?;
+    }
+    if !body.ivars.is_empty() {
+        marshal_write_ivar_block(buf, &body.ivars, vm, globals, symbols, objects, limit)?;
+    }
+    Ok(())
+}
+
+/// `I`, `e` and `C` wrappers, `[` and the length of an Array.
+#[inline(never)]
+fn marshal_array_head(
+    buf: &mut Vec<u8>,
+    obj: Value,
+    vm: &mut Executor,
+    globals: &mut Globals,
+    symbols: &mut Vec<IdentId>,
+    body: &mut ContainerBody,
+) -> DumpResult {
+    // Snapshot the elements so re-entrant user code
+    // invoked while dumping can't invalidate the
+    // borrow into the live array. That code may
+    // remove the rest from it, so they are held.
+    body.vals = Snapshot::hold(vm, obj.as_array_inner().iter().copied().collect());
+    body.ivars = marshal_ivars(vm, globals, obj);
+    if !body.ivars.is_empty() {
+        buf.push(b'I');
+    }
+    marshal_write_extended_and_class(buf, globals, obj, ARRAY_CLASS, symbols)?;
+    buf.push(b'[');
+    marshal_write_fixnum(buf, body.vals.len() as i32);
+    Ok(())
+}
+
+/// A Class (`c`) or a Module (`m`), by name.
+#[inline(never)]
+fn marshal_dump_class(
+    buf: &mut Vec<u8>,
+    obj: Value,
+    globals: &mut Globals,
+    symbols: &mut Vec<IdentId>,
+) -> DumpResult {
+    // Class ⇒ 'c', Module ⇒ 'm', payload is the
+    // qualified name as a length-prefixed string.
+    // CRuby raises TypeError on anonymous classes;
+    // monoruby renders them as `#<Class:0x...>`,
+    // which is not a constant path.
+    let is_module = obj.ty() == Some(ObjTy::MODULE);
+    let class_id = obj.as_class_id();
+    let class_name = globals.get_class_name(class_id);
+    if class_name.starts_with("#<") {
+        return Err(boxed_type_err(format!(
+            "can't dump anonymous {} {}",
+            if is_module { "module" } else { "class" },
+            class_name
+        )));
+    }
+    let tag = if is_module { b'm' } else { b'c' };
+    let name_bytes = class_name.as_bytes();
+    // A name with non-ASCII (UTF-8) bytes is wrapped in
+    // an 'I' block recording its encoding, like a
+    // String/Symbol.
+    let ascii = name_bytes.is_ascii();
+    if !ascii {
+        buf.push(b'I');
+    }
+    buf.push(tag);
+    marshal_write_fixnum(buf, name_bytes.len() as i32);
+    buf.extend_from_slice(name_bytes);
+    if !ascii {
+        marshal_write_fixnum(buf, 1);
+        marshal_write_symbol(buf, IdentId::get_id("E"), symbols);
+        buf.push(b'T'); // class names are UTF-8
+    }
+    Ok(())
+}
+
+/// A Range, as the object CRuby writes for it.
+#[inline(never)]
+fn marshal_dump_range(
+    buf: &mut Vec<u8>,
+    obj: Value,
+    vm: &mut Executor,
+    globals: &mut Globals,
+    symbols: &mut Vec<IdentId>,
+    objects: &mut DumpLinks,
+    limit: i32,
+) -> DumpResult {
+    // Serialize Range as a generic 'o' object with the
+    // three ivars CRuby uses, in CRuby's order:
+    // :excl, :begin, :end. An anonymous Range subclass
+    // cannot be dumped.
+    let range_class = obj.get_real_class_name(&globals.store);
+    if range_class.starts_with("#<") {
+        return Err(boxed_type_err(format!(
+            "can't dump anonymous class {}",
+            range_class
+        )));
+    }
+    let range = obj.as_range();
+    let begin = range.start();
+    let end = range.end();
+    let excl = range.exclude_end();
+    buf.push(b'o');
+    marshal_write_symbol(buf, IdentId::get_id("Range"), symbols);
+    marshal_write_fixnum(buf, 3);
+    marshal_write_symbol(buf, IdentId::get_id("excl"), symbols);
+    buf.push(if excl { b'T' } else { b'F' });
+    marshal_write_symbol(buf, IdentId::get_id("begin"), symbols);
+    marshal_dump_value(buf, begin, vm, globals, symbols, objects, limit)?;
+    marshal_write_symbol(buf, IdentId::get_id("end"), symbols);
+    marshal_dump_value(buf, end, vm, globals, symbols, objects, limit)?;
+    Ok(())
+}
+
+/// `I`, `e` and `C` wrappers, `{` (or `}` with a default value) and the
+/// size of a Hash.
+#[inline(never)]
+fn marshal_hash_head(
+    buf: &mut Vec<u8>,
+    obj: Value,
+    vm: &mut Executor,
+    globals: &mut Globals,
+    symbols: &mut Vec<IdentId>,
+    body: &mut ContainerBody,
+) -> DumpResult {
+    // Snapshot the pairs (each key followed by its
+    // value) to avoid holding a borrow into the live
+    // hash across re-entrant user code.
+    let (pairs, default, cbi, has_proc): (
+        Vec<Value>,
+        Option<Value>,
+        bool,
+        bool,
+    ) = {
+        let inner = obj.as_hashmap_inner();
+        let mut pairs = Vec::with_capacity(inner.len() * 2);
+        for (k, v) in inner.iter() {
+            pairs.push(k);
+            pairs.push(v);
         }
-        _ => {
-            return Err(MonorubyErr::typeerr(format!(
-                "no _dump_data is defined for class {}",
-                globals.get_class_name(obj.class())
+        (
+            pairs,
+            inner.default_value(),
+            inner.is_compare_by_identity(),
+            inner.defalut_proc().is_some(),
+        )
+    };
+    // A default *proc* has no wire form — CRuby's
+    // `w_object` refuses the hash outright.
+    if has_proc {
+        return Err(boxed_type_err(
+            "can't dump hash with default proc",
+        ));
+    }
+    // User code run while dumping may remove the
+    // pairs from the live hash: they are held.
+    let pairs = Snapshot::hold(vm, pairs);
+    if let Some(d) = default {
+        marshal_hold(vm, d);
+    }
+    let ivars = marshal_ivars(vm, globals, obj);
+    let has_ivars = !ivars.is_empty();
+    if has_ivars {
+        buf.push(b'I');
+    }
+    marshal_write_extended_and_class(
+        buf, globals, obj, HASH_CLASS, symbols,
+    )?;
+    // A compare_by_identity hash is marked by a
+    // `C :Hash` wrapper (nested inside the subclass
+    // wrapper, if any).
+    if cbi {
+        buf.push(b'C');
+        marshal_write_symbol(buf, IdentId::get_id("Hash"), symbols);
+    }
+    // A hash with a default *value* uses the '}' tag
+    // (the default is written after the pairs); a plain
+    // hash uses '{'.
+    buf.push(if default.is_some() { b'}' } else { b'{' });
+    marshal_write_fixnum(buf, (pairs.len() / 2) as i32);
+    body.vals = pairs;
+    body.default = default;
+    body.ivars = ivars;
+    Ok(())
+}
+
+/// The body of a plain object: `o`, its class, its instance variables.
+///
+/// What precedes the instance variables is written by
+/// `marshal_object_head`, whose locals are gone by the time the values
+/// are written: this frame stays on the machine stack for them, once
+/// per nesting level of the data.
+#[inline(never)]
+fn marshal_dump_object(
+    buf: &mut Vec<u8>,
+    obj: Value,
+    vm: &mut Executor,
+    globals: &mut Globals,
+    symbols: &mut Vec<IdentId>,
+    objects: &mut DumpLinks,
+    limit: i32,
+) -> DumpResult {
+    let ivars = marshal_object_head(buf, obj, vm, globals, symbols)?;
+    for (name, val) in ivars {
+        marshal_write_symbol(buf, name, symbols);
+        marshal_dump_value(buf, val, vm, globals, symbols, objects, limit)?;
+    }
+    Ok(())
+}
+
+/// `e` wrappers, `o`, the class and the number of instance variables of
+/// a plain object; the instance variables to write, held.
+#[inline(never)]
+fn marshal_object_head(
+    buf: &mut Vec<u8>,
+    obj: Value,
+    vm: &mut Executor,
+    globals: &mut Globals,
+    symbols: &mut Vec<IdentId>,
+) -> DumpResult<Vec<(IdentId, Value)>> {
+    // User-defined object with instance variables: 'o'
+    // tag. The class is carried by the tag's symbol
+    // (real class, skipping the singleton), and any
+    // `extend`ed modules become 'e' wrappers.
+    // A singleton class carrying methods or ivars of its
+    // own cannot be dumped.
+    // `ENV`: in CRuby a T_DATA of class Object with
+    // no `_dump_data`, which is refused before its
+    // singleton class is looked at (#2013).
+    if globals
+        .store
+        .get_ivar(obj, IdentId::get_id("/__env"))
+        .is_some()
+    {
+        return Err(boxed_type_err(
+            "no _dump_data is defined for class Object",
+        ));
+    }
+    marshal_check_singleton(globals, obj)?;
+    let class_name = obj.get_real_class_name(&globals.store);
+    // An object CRuby backs with a C struct that has
+    // no `_dump_data` (`Dir`, `File::Stat`, …): its
+    // state is in hidden slots here, and there is
+    // nothing to write.
+    if has_no_dump_data(&globals.store, obj) {
+        return Err(boxed_type_err(format!(
+            "no _dump_data is defined for class {class_name}"
+        )));
+    }
+    if class_name.starts_with("#<") {
+        return Err(boxed_type_err(format!(
+            "can't dump anonymous class {}",
+            class_name
+        )));
+    }
+    let class_name_id = IdentId::get_id(&class_name);
+    let mut ivars = marshal_ivars(vm, globals, obj);
+    // The fields CRuby keeps under names without an
+    // `@` come first.
+    if has_object_fields(&class_name) {
+        let fields: Vec<_> = object_fields(&class_name)
+            .filter_map(|(wire, slot)| {
+                let val =
+                    globals.store.get_ivar(obj, IdentId::get_id(slot))?;
+                Some((IdentId::get_id(wire), val))
+            })
+            .collect();
+        for &(_, val) in &fields {
+            marshal_hold(vm, val);
+        }
+        ivars.splice(0..0, fields);
+    }
+    for m in marshal_extended_modules(globals, obj) {
+        let name = globals.get_class_name(m);
+        if name.starts_with("#<") {
+            return Err(boxed_type_err(format!(
+                "can't dump anonymous class {}",
+                name
             )));
+        }
+        buf.push(b'e');
+        marshal_write_symbol(buf, IdentId::get_id(&name), symbols);
+    }
+    buf.push(b'o');
+    marshal_write_symbol(buf, class_name_id, symbols);
+    marshal_write_fixnum(buf, ivars.len() as i32);
+    Ok(ivars)
+}
+
+/// The body of a Struct: `S`, its class, the members (see
+/// `marshal_dump_object` for the two steps).
+#[inline(never)]
+fn marshal_dump_struct(
+    buf: &mut Vec<u8>,
+    obj: Value,
+    vm: &mut Executor,
+    globals: &mut Globals,
+    symbols: &mut Vec<IdentId>,
+    objects: &mut DumpLinks,
+    limit: i32,
+) -> DumpResult {
+    let (names, ivars) = marshal_struct_head(buf, obj, vm, globals, symbols)?;
+    let inner = obj.as_struct();
+    for (i, sym) in names.into_iter().enumerate() {
+        marshal_write_symbol(buf, sym, symbols);
+        let val = inner.try_get(i).unwrap_or(Value::nil());
+        marshal_dump_value(buf, val, vm, globals, symbols, objects, limit)?;
+    }
+    if !ivars.is_empty() {
+        marshal_write_ivar_block(buf, &ivars, vm, globals, symbols, objects, limit)?;
+    }
+    Ok(())
+}
+
+/// `I` and `e` wrappers, `S`, the class and the number of members of a
+/// Struct; the names of the members, and its instance variables, held.
+#[inline(never)]
+fn marshal_struct_head(
+    buf: &mut Vec<u8>,
+    obj: Value,
+    vm: &mut Executor,
+    globals: &mut Globals,
+    symbols: &mut Vec<IdentId>,
+) -> DumpResult<(Vec<IdentId>, Vec<(IdentId, Value)>)> {
+    // Struct subclass instance: 'S' tag, wrapped in 'I'
+    // when it carries user ivars and preceded by 'e'
+    // wrappers for any extended modules.
+    // Format: symbol(class_name) + member_count +
+    //         (member_sym + value)*
+    let real = obj.real_class(&globals.store);
+    let class_name = globals.get_class_name(real.id());
+    // CRuby raises TypeError on anonymous classes;
+    // `get_class_name` renders anonymous classes
+    // as `#<Class:0x...>`, which is not a valid
+    // constant path.
+    if class_name.starts_with("#<") {
+        return Err(boxed_type_err(format!(
+            "can't dump anonymous class {class_name}"
+        )));
+    }
+    let class_name_id = IdentId::get_id(&class_name);
+    // SAFETY: STRUCT-typed values are only produced
+    // via `Struct.new` (which stores `/members` on
+    // the class or an ancestor); CRuby blocks
+    // Ruby-level mutation of `/`-prefixed ivars
+    // (`NameError`), so some ancestor in the chain
+    // is guaranteed to carry the members array of
+    // Symbols.
+    let members = lookup_struct_members(globals, real).unwrap();
+    let ivars = marshal_ivars(vm, globals, obj);
+    let has_ivars = !ivars.is_empty();
+    if has_ivars {
+        buf.push(b'I');
+    }
+    for m in marshal_extended_modules(globals, obj) {
+        let name = globals.get_class_name(m);
+        if name.starts_with("#<") {
+            return Err(boxed_type_err(format!(
+                "can't dump anonymous class {}",
+                name
+            )));
+        }
+        buf.push(b'e');
+        marshal_write_symbol(buf, IdentId::get_id(&name), symbols);
+    }
+    buf.push(b'S');
+    marshal_write_symbol(buf, class_name_id, symbols);
+    // The names are read out first. The members Array
+    // is a Ruby object (`ObjectSpace.each_object`
+    // finds it), and Ruby run by a member's dump may
+    // grow it, moving the buffer an iterator would
+    // still be reading. Symbols need no rooting.
+    let names: Vec<IdentId> =
+        members.iter().map(|m| m.try_symbol().unwrap()).collect();
+    marshal_write_fixnum(buf, names.len() as i32);
+    Ok((names, ivars))
+}
+
+/// The body of a Regexp: `/`, the source, the option byte.
+#[inline(never)]
+fn marshal_dump_regexp(
+    buf: &mut Vec<u8>,
+    obj: Value,
+    vm: &mut Executor,
+    globals: &mut Globals,
+    symbols: &mut Vec<IdentId>,
+    objects: &mut DumpLinks,
+    limit: i32,
+) -> DumpResult {
+    // Regexp: 'I' + optional 'e'/'C' wrappers + '/' +
+    // int(len) + source + option byte, then an ivar
+    // block carrying the encoding ivar plus any user
+    // ivars. A Regexp always needs the 'I' wrapper.
+    let re = obj.as_regexp_inner();
+    let src = re.source_bytes().to_vec();
+    // CRuby's dump byte uses the Ruby-level option
+    // bits: i=1, x=2, m=4, FIXEDENCODING=0x10,
+    // NOENCODING=0x20 — which `option()` already
+    // reports (onigmo's i/x/m happen to share those
+    // low bits). Mask off any internal-only bits.
+    let opt = (re.option() & 0x37) as u8;
+    let enc = re.declared_encoding();
+    let ivars = marshal_ivars(vm, globals, obj);
+    // As for a String, a BINARY source carries no
+    // encoding ivar — and with no user ivars either,
+    // no `I` wrapper at all.
+    let has_enc_ivar = enc != Encoding::Ascii8;
+    let ivar_count = has_enc_ivar as usize + ivars.len();
+    let has_i = ivar_count > 0;
+    if has_i {
+        buf.push(b'I');
+    }
+    marshal_write_extended_and_class(
+        buf, globals, obj, REGEXP_CLASS, symbols,
+    )?;
+    buf.push(b'/');
+    marshal_write_fixnum(buf, src.len() as i32);
+    buf.extend_from_slice(&src);
+    buf.push(opt);
+    if has_i {
+        marshal_write_fixnum(buf, ivar_count as i32);
+        if has_enc_ivar {
+            marshal_write_encoding_ivar_pair(buf, enc, symbols);
+        }
+        for (name, val) in ivars {
+            marshal_write_symbol(buf, name, symbols);
+            marshal_dump_value(buf, val, vm, globals, symbols, objects, limit)?;
         }
     }
     Ok(())
 }
+
+/// The body of an exception: an `o` whose first instance variables are
+/// `mesg` and `bt`.
+#[inline(never)]
+fn marshal_dump_exception(
+    buf: &mut Vec<u8>,
+    obj: Value,
+    vm: &mut Executor,
+    globals: &mut Globals,
+    symbols: &mut Vec<IdentId>,
+    objects: &mut DumpLinks,
+    limit: i32,
+) -> DumpResult {
+    // Exception: generic 'o' object whose first two
+    // ivars are the special `:mesg` (message, or nil
+    // when it was never given) and `:bt` (backtrace,
+    // nil unless set), followed by any user ivars.
+    let class_name = obj.get_real_class_name(&globals.store);
+    if class_name.starts_with("#<") {
+        return Err(boxed_type_err(format!(
+            "can't dump anonymous class {}",
+            class_name
+        )));
+    }
+    let class_name_id = IdentId::get_id(&class_name);
+    // Whether a message was ever given. CRuby stores
+    // nil in `:mesg` until one is, and an exception
+    // that still carries its deferred default has not
+    // been given one.
+    let msg_unset = obj
+        .is_exception()
+        .is_some_and(|e| e.default_message_class.is_some());
+    // A NameError / NoMethodError the interpreter
+    // raised keeps its message as a
+    // `NameError::message`, which goes out through its
+    // `_dump` (#2013).
+    let name_err_mesg = !msg_unset
+        && obj.is_exception().is_some_and(|e| !e.given_message)
+        && obj.is_kind_of(&globals.store, NAME_ERROR_CLASS);
+    // The fields of the builtin exceptions, under the
+    // names CRuby dumps them by.
+    let real_class = obj.real_class(&globals.store);
+    // An exception `allocate` made and no `initialize`
+    // reached (CRuby's `exc_init`) has no `mesg` and,
+    // until it is raised, no `bt`; nor the fields an
+    // `initialize` would have stored (#2013).
+    let uninit = obj.exception_is_uninitialized();
+    let mut fields: Vec<_> = exception_fields_of(&globals.store, real_class)
+        .filter_map(|f| {
+            let val = match globals.store.get_ivar(obj, IdentId::get_id(f.slot))
+            {
+                Some(val) => val,
+                None if uninit => return None,
+                None => match f.unset {
+                    UnsetField::Skip => return None,
+                    UnsetField::Nil => Value::nil(),
+                    UnsetField::False => Value::bool(false),
+                    UnsetField::Zero => Value::integer(0),
+                },
+            };
+            Some((IdentId::get_id(f.wire), val))
+        })
+        .collect();
+    // `#cause` is kept in the internal `/cause` slot,
+    // which `get_ivars` hides; CRuby dumps it as a
+    // plain `:cause` field, and only when set.
+    let cause = globals
+        .store
+        .get_ivar(obj, IdentId::get_id("/cause"))
+        .filter(|v| !v.is_nil());
+    // The message is read here, with the flags above.
+    // A `#backtrace` that initializes the exception
+    // again could otherwise contradict them: a
+    // NameError::message must be a String. It is the
+    // message's *own* bytes and encoding, not a UTF-8
+    // rebuild of its text: CRuby dumps a BINARY
+    // message as a bare string, and a UTF-8 one
+    // wrapped in `I…:E`.
+    let mesg = (!uninit && !msg_unset)
+        .then(|| super::exception::mesg_value(&globals.store, obj));
+    // `#backtrace` below runs Ruby, which may
+    // initialize the exception again and so replace
+    // these on it: they stay on the temp stack, or a
+    // collection there frees them.
+    for &(_, val) in &fields {
+        marshal_hold(vm, val);
+    }
+    for val in cause.into_iter().chain(mesg) {
+        marshal_hold(vm, val);
+    }
+    // #backtrace returns nil for a never-raised
+    // exception, else an array of location strings —
+    // a fresh one, from a `#backtrace` of the
+    // program's. It is written after the message,
+    // which can run Ruby, so it stays on the temp
+    // stack.
+    let bt = vm.invoke_method_inner(
+        globals,
+        IdentId::get_id("backtrace"),
+        obj,
+        &[],
+        None,
+        None,
+    )?;
+    marshal_hold(vm, bt);
+    // `bt_locations`: a raised exception dumps the
+    // backtrace its raise captured under this name
+    // too — a link to `bt` unless `set_backtrace`
+    // has replaced that one since.
+    let captured = obj
+        .is_exception()
+        .map(|e| e.trace_location(&globals.store))
+        .unwrap_or_default();
+    let bt_is_captured = !captured.is_empty()
+        && bt.try_array_ty().is_some_and(|ary| {
+            ary.len() == captured.len()
+                && ary.iter().zip(captured.iter()).all(|(v, s)| {
+                    v.is_rstring_inner()
+                        .is_some_and(|v| v.as_bytes() == s.as_bytes())
+                })
+        });
+    let has_locations = !captured.is_empty();
+    // The program's instance variables, and what a load
+    // kept without an accessor (under their wire
+    // names). CRuby writes ivars in the order they were
+    // set, and a raise sets `bt_locations`: those set
+    // after the first raise go after it (#2013). One
+    // never raised keeps a loaded `bt_locations` last,
+    // where `exception_loader` set it.
+    let at_raise = obj.is_exception().and_then(|e| e.ivars_at_raise);
+    let bt_locations = IdentId::get_id("bt_locations");
+    let mut loaded_locations = None;
+    let mut user_ivars = vec![];
+    let mut late_ivars = vec![];
+    let rval = obj.rvalue();
+    for (name, id, val) in globals.store.ordered_ivars(rval) {
+        let wire = if !name.is_hidden_ivar() {
+            name
+        } else if let Some(wire) =
+            name.get_name().strip_prefix(EXTRA_FIELD_PREFIX)
+        {
+            IdentId::get_id(wire)
+        } else {
+            continue;
+        };
+        if wire == bt_locations {
+            if !has_locations {
+                loaded_locations = Some((wire, val));
+            }
+        } else if at_raise.is_some_and(|bits| bits & ivar_slot_bit(id) == 0) {
+            late_ivars.push((wire, val));
+        } else {
+            user_ivars.push((wire, val));
+        }
+    }
+    let (early_locations, loaded_locations) = if at_raise.is_some() {
+        (loaded_locations, None)
+    } else {
+        (None, loaded_locations)
+    };
+    // Writing one of these can run Ruby, which may
+    // remove or replace the rest on the exception:
+    // they stay on the temp stack, as the fields do.
+    for &(_, val) in user_ivars
+        .iter()
+        .chain(&late_ivars)
+        .chain(&early_locations)
+        .chain(&loaded_locations)
+    {
+        marshal_hold(vm, val);
+    }
+    // `KeyError.new(msg, receiver:, key:)` sets the
+    // receiver first, the VM's own KeyError the key:
+    // CRuby dumps them in the order they were set.
+    if obj.exception_receiver_first()
+        && let [(k, _), (r, _), ..] = fields[..]
+        && k == IdentId::get_id("key")
+        && r == IdentId::get_id("receiver")
+    {
+        fields.swap(0, 1);
+    }
+    let write_mesg = !uninit;
+    let write_bt = !uninit || has_locations;
+    buf.push(b'o');
+    marshal_write_symbol(buf, class_name_id, symbols);
+    marshal_write_fixnum(
+        buf,
+        (usize::from(write_mesg)
+            + usize::from(write_bt)
+            + fields.len()
+            + user_ivars.len()
+            + late_ivars.len()
+            + usize::from(cause.is_some())
+            + usize::from(has_locations)
+            + usize::from(early_locations.is_some())
+            + usize::from(loaded_locations.is_some()))
+            as i32,
+    );
+    // :mesg — CRuby stores nil until a message is
+    // explicitly given.
+    if write_mesg {
+        marshal_write_symbol(buf, IdentId::get_id("mesg"), symbols);
+        match mesg {
+            None => buf.push(b'0'), // nil
+            Some(msg_val) if name_err_mesg => {
+                marshal_write_name_err_mesg(buf, msg_val, vm, symbols, objects);
+            }
+            Some(msg_val) => marshal_dump_value(
+                buf, msg_val, vm, globals, symbols, objects, limit,
+            )?,
+        }
+    }
+    // :bt
+    if write_bt {
+        marshal_write_symbol(buf, IdentId::get_id("bt"), symbols);
+        marshal_dump_value(buf, bt, vm, globals, symbols, objects, limit)?;
+    }
+    for (name, val) in fields.into_iter().chain(user_ivars) {
+        marshal_write_symbol(buf, name, symbols);
+        marshal_dump_value(buf, val, vm, globals, symbols, objects, limit)?;
+    }
+    // :cause
+    if let Some(cause) = cause {
+        marshal_write_symbol(buf, IdentId::get_id("cause"), symbols);
+        marshal_dump_value(buf, cause, vm, globals, symbols, objects, limit)?;
+    }
+    if has_locations {
+        marshal_write_symbol(buf, IdentId::get_id("bt_locations"), symbols);
+        // Built here, where nothing can collect it
+        // before it is written.
+        let locations = if bt_is_captured {
+            bt
+        } else {
+            Value::array_from_iter(
+                captured.iter().map(|s| Value::string_from_str(s)),
+            )
+        };
+        marshal_dump_value(
+            buf, locations, vm, globals, symbols, objects, limit,
+        )?;
+    }
+    for (name, val) in early_locations
+        .into_iter()
+        .chain(late_ivars)
+        .chain(loaded_locations)
+    {
+        marshal_write_symbol(buf, name, symbols);
+        marshal_dump_value(buf, val, vm, globals, symbols, objects, limit)?;
+    }
+    Ok(())
+}
+
 
 #[cfg(test)]
 mod tests;

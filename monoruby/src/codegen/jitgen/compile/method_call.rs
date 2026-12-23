@@ -83,7 +83,7 @@ pub(super) struct GenericSendAdmitted {
 /// else, to a block that auto-splats a lone argument and takes
 /// positional parameters only (the callee side of the runtime binder's
 /// own fast path, `set_callee_frame_arguments`).
-fn yield_expand_site(callsite: &CallSiteInfo, callee: &FuncInfo) -> bool {
+pub(super) fn yield_expand_site(callsite: &CallSiteInfo, callee: &FuncInfo) -> bool {
     callsite.pos_num == 1
         && callee.single_arg_expand()
         && callee.req_num() + callee.opt_num() + callee.post_num() != 0
@@ -91,6 +91,25 @@ fn yield_expand_site(callsite: &CallSiteInfo, callee: &FuncInfo) -> bool {
         && !callee.forbid_keyword()
         && !callee.ruby2_keywords()
         && (!callsite.has_splat() || callsite.splat_pos() == [0])
+        && !callsite.kw_may_exists()
+        && !callsite.forwarding
+        && callsite.block_arg.is_none()
+}
+
+///
+/// Whether a `yield(*xs)` hands the elements of `xs` to the block's
+/// parameters one for one: nothing but the splat, into a block that does
+/// not take a lone argument apart (`{ |a| .. }`, `{ .. }`) and has no
+/// use for keywords. What `xs` holds then decides nothing but how many
+/// parameters stay `nil` — except a last element that is a
+/// `ruby2_keywords` Hash, which the runtime has to look at.
+pub(super) fn yield_spread_site(callsite: &CallSiteInfo, callee: &FuncInfo) -> bool {
+    callsite.pos_num == 1
+        && callsite.splat_pos() == [0]
+        && !callee.single_arg_expand()
+        && callee.no_keyword()
+        && !callee.forbid_keyword()
+        && !callee.ruby2_keywords()
         && !callsite.kw_may_exists()
         && !callsite.forwarding
         && callsite.block_arg.is_none()
@@ -2619,8 +2638,24 @@ impl<'a> JitContext<'a> {
         // method callee of that shape does; the compile rolls back and
         // falls through to the framed yield when the body turns out to
         // need one.
-        if frameless_call::yield_eligible(&self.store, block.block_fid, iseq, callid)
-            && let Some(res) = self.try_frameless_yield(state, ir, callid, block, iseq)
+        //
+        // So does a block that takes its one argument apart (`yield x`
+        // into `{ |a, b| .. }`) or is given the elements of a splat
+        // (`yield(*xs)` into `{ |a| .. }`): the expansion fills the
+        // window instead of a frame, and leaves for the interpreter when
+        // the value is one it cannot bind in line. A site that has left that way is
+        // stamped (`RecompileReason::ImpureHelper`) and keeps the frame.
+        let simple = frameless_call::yield_eligible(&self.store, block.block_fid, iseq, callid);
+        let expand = (!simple
+            && !state.pc().impure_helper()
+            && state.virtual_at(self.store[callid].args).is_none())
+        .then(|| {
+            let fid = block.block_fid;
+            frameless_call::yield_expand_eligible(&self.store, fid, iseq, callid, imm_scalar)
+        })
+        .flatten();
+        if (simple || expand.is_some())
+            && let Some(res) = self.try_frameless_yield(state, ir, callid, block, iseq, expand)
         {
             return Ok(res);
         }

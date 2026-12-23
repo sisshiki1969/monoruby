@@ -104,6 +104,7 @@ mod encode_big5_family;
 mod encode_cjk_sweep;
 mod encode_cp5022x;
 mod encode_first_failure;
+mod encode_fallback_carrier_binary;
 mod encode_ibm_euc_tables;
 mod encode_kddi_ibm037;
 mod encode_same_encoding;
@@ -298,6 +299,7 @@ mod redefine;
 mod redo_side_exit;
 mod refinement_funcall;
 mod refinement_inline;
+mod refinement_refused_call;
 mod regexp_ascii_engine;
 mod regexp_binary_subject;
 mod regexp_byte_run;
@@ -403,6 +405,7 @@ mod yaml_scalars;
 mod yield_block_kinds;
 mod yield_one_value;
 mod yield_rest_handover;
+mod yield_window;
 mod zlib_deflate;
 
 /// Every `tests/*.rs` file is declared above: with automatic test

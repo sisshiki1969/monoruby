@@ -5957,6 +5957,61 @@ fn converter_decorators_corners() {
     );
 }
 
+/// The helpers of the `fallback:` walk: where a source may be cut,
+/// which character an error message names, and which encoding the
+/// fallback's answer is written in (#2904).
+#[test]
+fn fallback_walk_helpers() {
+    use super::{cut_points, error_char_of, fallback_text_encoding, reads_across_characters};
+    use crate::value::Encoding as E;
+    let enc = |n: &str| E::try_from_str(n).unwrap();
+    // Characters, counted from where the walk stands.
+    let s = "a\u{3042}b\u{3044}c".as_bytes();
+    assert_eq!(cut_points(E::UTF8, s, 0, 2), vec![1, 4]);
+    assert_eq!(cut_points(E::UTF8, s, 4, 16), vec![5, 8, 9]);
+    assert_eq!(cut_points(E::UTF8, s, 9, 4), vec![9]);
+    // A run of bytes that are no character is never cut inside.
+    let bad = b"a\xff\xfe\xfdb";
+    assert_eq!(cut_points(E::UTF8, bad, 0, 8), vec![1, 4, 5]);
+    // The converter's idea of a character, where it differs from the
+    // encoding's: Big5-UAO's transcoder takes 0xA0 as a lead byte.
+    assert_eq!(cut_points(enc("Big5-UAO"), b"\xa0\x40a", 0, 8), vec![2, 3]);
+    assert_eq!(
+        cut_points(enc("UTF-16LE"), b"a\0\x42\x30", 0, 8),
+        vec![2, 4]
+    );
+
+    assert_eq!(
+        error_char_of("U+3042 from UTF-8 to US-ASCII"),
+        Some(("\u{3042}".as_bytes().to_vec(), E::UTF8))
+    );
+    assert_eq!(
+        error_char_of("\"\\x85@\" from Windows-31J to UTF-8"),
+        Some((vec![0x85, 0x40], enc("Windows-31J")))
+    );
+    assert_eq!(
+        error_char_of(
+            "\"\\xEE\\xAC\\xA6\" to UTF8-DoCoMo in conversion from SJIS-KDDI to UTF8-KDDI to UTF8-DoCoMo"
+        ),
+        Some((vec![0xee, 0xac, 0xa6], enc("UTF8-KDDI")))
+    );
+    assert_eq!(error_char_of("no character here"), None);
+    assert_eq!(error_char_of("U+ZZ from UTF-8 to US-ASCII"), None);
+
+    assert_eq!(fallback_text_encoding(E::UTF8), E::UTF8);
+    assert_eq!(fallback_text_encoding(enc("IBM037")), enc("ISO-8859-1"));
+    assert_eq!(fallback_text_encoding(enc("UTF-16")), E::UTF8);
+    assert_ne!(
+        fallback_text_encoding(enc("ISO-2022-JP")),
+        enc("ISO-2022-JP")
+    );
+    assert!(reads_across_characters(enc("ISO-2022-JP")));
+    assert!(reads_across_characters(enc("UTF-16")));
+    assert!(reads_across_characters(enc("UTF8-MAC")));
+    assert!(!reads_across_characters(enc("UTF-16LE")));
+    assert!(!reads_across_characters(enc("Shift_JIS")));
+}
+
 /// What a converter's error names is the hop of CRuby's path that gave
 /// up and the character as that hop read it; a carrier source into a
 /// stateful destination closes the stream once, at the end; and no
@@ -6296,6 +6351,49 @@ fn converter_insert_output() {
                 20.times { r = c.primitive_convert(src, dst, nil, cap); rs << r; break if r == :finished }
                 [rs, dst.unpack1("H*")]
               },
+            ]
+            "#,
+    );
+}
+
+/// `fallback:` into CP50220 / CP50221: the bytes their encoder refuses
+/// are asked about as characters of CP51932, in the order of the text
+/// with the characters an earlier hop refused, and so is such a byte
+/// in an answer (#2892).
+#[test]
+fn fallback_for_the_controls_cp5022x_refuses() {
+    run_test_once(
+        r#"
+            err = ->(&b) { b.call rescue [$!.class.to_s, $!.message] }
+            [
+              %w[CP50220 CP50221 ISO-2022-JP].map { |d|
+                ["\u{1F600}\e\u{1F601}\x0F", "\e\e", "a\eb", "\u3042\x0E\uFF71"].map { |t|
+                  %w[UTF-8 UTF-16LE CP51932 EUC-JP].map { |s|
+                    asked = []
+                    x = (t.encode(s) rescue next)
+                    fb = ->(c) { asked << [c.unpack1("H*"), c.encoding.to_s]; "x\ny" }
+                    [{}, { crlf_newline: true }].map { |o|
+                      asked.clear
+                      [err.() { x.encode(d, fallback: fb, **o).unpack1("H*") }, asked.dup]
+                    }
+                  }
+                }
+              },
+              # An answer the encoder refuses in turn. (One byte, with
+              # nothing behind it: CRuby writes the next answer behind
+              # what its encoder had read ahead, text or answer.)
+              ["\e", "a\e", "\u3042\x0F"].map { |t|
+                asked = []
+                fb = ->(c) { asked << c.unpack1("H*"); asked.size > 6 ? "z" : (c == "\e" ? "\x0E" : "\x0F") }
+                [err.() { t.encode("CP50221", fallback: fb).unpack1("H*") }, asked]
+              },
+              "a\eb".encode("CP50221", fallback: { "\e".encode("CP51932") => "E" }).unpack1("H*"),
+              err.() { "a\eb".encode("CP50221", fallback: {}) },
+              err.() { "\u3042\eb".encode("EUC-JP").encode("CP50221", fallback: ->(c) { nil }) },
+              err.() { "a\eb".encode("CP50221", fallback: ->(c) { 1 }) },
+              err.() { "a\eb".encode("CP50221", fallback: ->(c) { "\u{1F600}" }) },
+              err.() { "a\eb".dup.force_encoding("CP51932").encode("CP50221", fallback: ->(c) { "\uFF71" }).unpack1("H*") },
+              err.() { "a\eb\xA4".dup.force_encoding("CP51932").encode("CP50221", fallback: ->(c) { "q" }) },
             ]
             "#,
     );

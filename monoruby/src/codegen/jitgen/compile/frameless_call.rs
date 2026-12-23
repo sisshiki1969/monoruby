@@ -127,6 +127,28 @@
 //! its outer frame: a `yield` or `block_given?` of its own, `break`, a
 //! non-local `return`.
 //!
+//! A `yield` need not be a simple call for this. `yield x` and
+//! `yield(*xs)` into `{ |a, b| .. }`, and `yield(*xs)` into `{ |a| .. }`,
+//! decide at run time which parameter gets what, and nothing else about
+//! them needs a frame (`yield_expand_eligible`): the window's parameter
+//! slots are filled in line by `AsmInst::YieldExpandWindow` instead of
+//! from the argument registers — the elements of an Array, or the value
+//! itself when its class never converts with `to_ary`
+//! (`runtime::yield_arg_is_scalar`, a look at a memo). The block is then
+//! compiled knowing nothing about its parameters. What the fill cannot do
+//! without running Ruby, or leaves to the runtime — a value that has to
+//! be asked for `to_ary`, a `*splat` of something that is not an Array or
+//! of an Array ending in a `ruby2_keywords` Hash — leaves before anything
+//! of the `yield` is done, and the interpreter yields. That exit stamps
+//! the site (`RecompileReason::ImpureHelper`), and a site so stamped
+//! yields to a framed block when it is next compiled
+//! (`compile_yield_specialized`): the cost is one more `yield` of a
+//! builtin iterator to any caller, once a value of that kind has gone
+//! through it. A method whose `yield(*xs)` is its only obstacle is
+//! frameless under the same stamp: the `to_a` of the splat
+//! (`TraceIr::ToA`) is an Array as it is and an exit for anything else
+//! (`body_ok`).
+//!
 //! # Iterators
 //!
 //! A method called with a literal block may run frameless too, and `yield`
@@ -313,6 +335,49 @@ pub(super) fn yield_eligible(
     callee_shape_ok(store, block_fid, iseq_id, false)
         && call_site_ok(store, block_fid, callid, false, false)
         && body_ok(store, iseq_id, true, false)
+}
+
+///
+/// Can the `yield` at `callid` run the block *iseq_id* frameless although
+/// it is not a simple call ([`yield_eligible`]), because all that stands
+/// in the way is how its one argument becomes the parameters: `yield x`
+/// or `yield(*xs)` into `{ |a, b| .. }`, which takes a lone value apart,
+/// or `yield(*xs)` into `{ |a| .. }`, which takes the elements as they
+/// are? The answer is the fill, given *imm_scalar* (`yield_lone_arg`'s
+/// second answer: no immediate converts with `to_ary`).
+///
+/// The block is the same one — required parameters only, a body that
+/// needs no frame — and what differs is the fill: which parameter gets
+/// what is decided at run time, from the value
+/// (`AsmInst::YieldExpandWindow`). The parameters are then values the
+/// block's compile knows nothing about, where a simple call's are the
+/// arguments' own states.
+///
+pub(super) fn yield_expand_eligible(
+    store: &Store,
+    block_fid: FuncId,
+    iseq_id: ISeqId,
+    callid: CallSiteId,
+    imm_scalar: bool,
+) -> Option<WindowFill> {
+    let cs = &store[callid];
+    let callee = &store[block_fid];
+    if cs.block_fid.is_some() {
+        return None;
+    }
+    let fill = if !cs.no_expand && super::method_call::yield_expand_site(cs, callee) {
+        if cs.has_splat() {
+            WindowFill::Splat { imm_scalar }
+        } else {
+            WindowFill::Lone { imm_scalar }
+        }
+    } else if super::method_call::yield_spread_site(cs, callee) {
+        WindowFill::Spread
+    } else {
+        return None;
+    };
+    (callee_shape_ok(store, block_fid, iseq_id, false) && body_ok(store, iseq_id, true, false))
+        .then_some(fill)
 }
 
 ///
@@ -525,6 +590,22 @@ fn body_ok(store: &Store, iseq_id: ISeqId, block: bool, given: bool) -> bool {
                                 && block_could_run_frameless(store, fid)
                         }
                     }
+            }
+            // The operand of the `*splat` of a `yield(*xs)`, the next
+            // instruction: an Array as it is, anything else a deopt
+            // (`TraceIr::ToA` in `compile_instruction`), until one has
+            // been met there. Any other splat is an argument of a call
+            // that needs a frame.
+            TraceIr::ToA { .. } => {
+                !block
+                    && given
+                    && !pc.impure_helper()
+                    && i + 1 < iseq.bytecode().len()
+                    && matches!(
+                        TraceIr::from_pc(iseq.get_pc(BcIndex::from(i + 1)), store),
+                        TraceIr::Yield { callid }
+                            if store[callid].pos_num == 1 && store[callid].splat_pos() == [0]
+                    )
             }
             TraceIr::LoadDynVar(..) | TraceIr::StoreDynVar(..) => block,
             // The method's own `&block` parameter, read in place: what the
@@ -922,7 +1003,8 @@ impl<'a> JitContext<'a> {
     /// Compile the `yield` at `callid` to the block *iseq* as a frameless
     /// specialized call — the yield counterpart of [`Self::try_frameless_iseq`],
     /// with the same rollback when the block turns out not to be frameless.
-    /// Only called when [`yield_eligible`] passed.
+    /// Only called when [`yield_eligible`] passed, or, with *expand*,
+    /// [`yield_expand_eligible`].
     ///
     pub(super) fn try_frameless_yield(
         &mut self,
@@ -931,6 +1013,9 @@ impl<'a> JitContext<'a> {
         callid: CallSiteId,
         block: &JitBlockInfo,
         iseq: ISeqId,
+        // The one argument is expanded at run time
+        // ([`yield_expand_eligible`]).
+        expand: Option<WindowFill>,
     ) -> Option<CompileResult> {
         let site = self.frameless_site(state, callid, iseq, None);
         if self.frameless_refused(iseq) || self.frameless.failed.contains_key(&site) {
@@ -949,7 +1034,7 @@ impl<'a> JitContext<'a> {
         loop {
             let outer_prune = std::mem::replace(&mut self.frameless.prune_cold_branches, prune);
             self.frameless.violation_at = None;
-            let res = self.compile_yield_frameless(state, ir, callid, block, iseq);
+            let res = self.compile_yield_frameless(state, ir, callid, block, iseq, expand);
             self.frameless.prune_cold_branches = outer_prune;
             if let Ok(res) = res {
                 return Some(res);
@@ -992,6 +1077,7 @@ impl<'a> JitContext<'a> {
         callid: CallSiteId,
         block: &JitBlockInfo,
         iseq: ISeqId,
+        expand: Option<WindowFill>,
     ) -> JitResult<CompileResult> {
         let dst = self.store[callid].dst;
         // Where the block's home is: up the control-frame chain from the
@@ -1004,10 +1090,27 @@ impl<'a> JitContext<'a> {
             self_class,
             outer,
         } = block.add(1);
-        debug_assert!(self.store.is_simple_call(callee_fid, callid));
-        let (modes, _, ranges) =
-            LinkMode::from_caller_yield(&self.store, callee_fid, callid, state, self_class, None);
-        let args_info = JitArgumentInfo::new(modes, vec![], ranges);
+        let args_info = if expand.is_some() {
+            // Which parameter gets what is decided at run time: `self`,
+            // then a value nothing is known about in every parameter.
+            let mut modes = vec![LinkMode::S(Guarded::Class(self_class))];
+            modes.resize(
+                1 + self.store[callee_fid].req_num(),
+                LinkMode::S(Guarded::Value),
+            );
+            JitArgumentInfo::new(modes, vec![], vec![])
+        } else {
+            debug_assert!(self.store.is_simple_call(callee_fid, callid));
+            let (modes, _, ranges) = LinkMode::from_caller_yield(
+                &self.store,
+                callee_fid,
+                callid,
+                state,
+                self_class,
+                None,
+            );
+            JitArgumentInfo::new(modes, vec![], ranges)
+        };
         // A frameless callee never asks for a stage-2 splice landing
         // (`specialized_iseq`).
         self.current_frame_mut().landing_sink = false;
@@ -1058,6 +1161,12 @@ impl<'a> JitContext<'a> {
         let using_fpr = frozen_using_fpr;
         debug_assert!(using_fpr.is_superset_of(&live), "{using_fpr:?} < {live:?}");
         self.record_call_site_fpr_save(spec_id, using_fpr);
+        // Where the expansion leaves when the value is not one it binds
+        // in line: the interpreter performs the yield, and a site that
+        // keeps coming here is stamped and yields to a framed block from
+        // its recompile on (`RecompileReason::ImpureHelper`,
+        // `compile_yield_specialized`).
+        let expand = expand.map(|fill| (fill, self.pure_helper_miss(state, ir)));
         state.yield_frameless(
             ir,
             &self.store,
@@ -1070,6 +1179,7 @@ impl<'a> JitContext<'a> {
             home,
             reads_header,
             lazy_home,
+            expand,
         );
         let res = state.def_rax2acc_return(ir, dst, return_state, float_return);
         state.capture_guard_after_call(ir, &self.store, dst);
@@ -1344,11 +1454,30 @@ impl AbstractState {
         // `JitContext::compile_yield_frameless`'s decision: the home is
         // left out of the window, this many bytes above it.
         lazy_home: Option<i32>,
+        // The one argument is expanded at run time
+        // (`yield_expand_eligible`): how, and the exit for a value that
+        // is not bound in line.
+        expand: Option<(WindowFill, AsmDeopt)>,
     ) {
         // The redo: deopt to this very `yield`, with this frame as it
         // stands before it. Made after `get_using_fpr`'s flush, as in
         // `send_frameless`.
         let redo = ir.new_deopt(self);
+        // Ahead of the save: the expansion saves the FP pool itself
+        // around the one call it may make, so its exit leaves with the
+        // registers and the stack pointer as the state has them.
+        if let Some((fill, deopt)) = expand {
+            let callsite = &store[callid];
+            debug_assert_eq!(delta % 8, 0);
+            self.load(ir, callsite.args, GP::Rdi);
+            ir.push(AsmInst::YieldExpandWindow {
+                dst: SlotId((1 + delta / 8) as u16),
+                len: store[callee_fid].req_num(),
+                fill,
+                using_fpr,
+                deopt,
+            });
+        }
         ir.fpr_save(using_fpr);
         self.fill_yield_window(
             store,
@@ -1360,6 +1489,7 @@ impl AbstractState {
             home,
             reads_header,
             lazy_home.is_some(),
+            expand.is_some(),
         );
         let dst = store[callid].dst;
         self.discard(dst);
@@ -1387,6 +1517,10 @@ impl AbstractState {
     /// last the block's home: its LFP as the `LFP_OUTER` word and its
     /// `self` as slot 0, both from `YieldOuterLfp`.
     ///
+    /// A yield whose one argument is expanded at run time
+    /// (`yield_expand_eligible`) has filled the parameters before this
+    /// (*expanded*).
+    ///
     fn fill_yield_window(
         &mut self,
         store: &Store,
@@ -1398,11 +1532,17 @@ impl AbstractState {
         home: YieldHome,
         reads_header: bool,
         lazy_home: bool,
+        // The parameters are filled already (`AsmInst::YieldExpandWindow`).
+        expanded: bool,
     ) {
         let callee = &store[callee_fid];
         let callsite = &store[callid];
         let args = callsite.args;
-        let filled = callsite.pos_num.min(callee.req_num());
+        let filled = if expanded {
+            0
+        } else {
+            callsite.pos_num.min(callee.req_num())
+        };
         debug_assert_eq!(delta % 8, 0);
         let window = |s: i32| SlotId((s + delta / 8) as u16);
 

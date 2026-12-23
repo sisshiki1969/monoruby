@@ -60,7 +60,12 @@ Fiber はスレッドの中でスタックを切り替える機構。スレッ�
 - Ruby のフレームは `Executor::stack_limit` で止まるが、Rust の再帰(入れ子のデータを辿る
   `Marshal.dump` / `Array#hash` / `join`、ソースを辿るパーサとバイトコード生成)は
   `machine_stack::check()` で止まる(`src/machine_stack.rs`)。スレッドのスタックなら底から
-  256 KiB、Fiber のスタックなら 128 KiB を残して `SystemStackError` を返す。`Executor` を
+  256 KiB、Fiber のスタックなら 128 KiB を残して `SystemStackError` を返す。
+  CRuby が再帰せずに辿るもの(`Array#flatten`)と、深さの上限を引数で外せるもの
+  (`JSON.parse` の `max_nesting: false`)は、こちらでも自前のスタックで辿り、マシンスタックの
+  深さに縛られない。`Marshal` は CRuby と同じく再帰するので、1 段あたりのフレームを
+  小さく保ってある(`builtins/marshal.rs`: エラーを `Box` で返し、型ごとの処理を
+  `#[inline(never)]` の関数に分ける)。`Executor` を
   持たないコードからも呼べるよう、どのスタックにいるかは sp だけで決める: スレッドの
   スタックの範囲はスレッドローカルに持ち、それ以外は Fiber のスタックで、マッピングを
   `FIBER_STACK_SIZE` の倍数に揃えてあるので sp を切り下げれば底になる。検査を入れられない
