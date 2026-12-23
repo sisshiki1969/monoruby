@@ -108,6 +108,7 @@ mod encode_fallback_carrier_binary;
 mod encode_ibm_euc_tables;
 mod encode_kddi_ibm037;
 mod encode_same_encoding;
+mod encode_xml_code_pages;
 mod encode_xml_invalid;
 mod encoding_locale;
 mod ensure_end_deferral_gate;

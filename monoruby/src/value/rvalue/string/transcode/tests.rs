@@ -713,6 +713,80 @@ mod tables {
 
     /// `encoding_to_rs` names the codecs directly; every one must be the
     /// codec `encoding_rs` itself finds under the label.
+    /// The code pages read off CRuby in #2936: how many cells each
+    /// leaves unassigned, that `encoding_rs` no longer answers for
+    /// them, and the three ways `table_encode` finds a cell.
+    #[test]
+    fn code_page_tables_have_cruby_s_holes() {
+        use crate::value::Encoding as E;
+        let enc = |n: &str| E::try_from_str(n).unwrap();
+        for (name, holes) in [
+            ("Windows-1250", 5),
+            ("Windows-1251", 1),
+            ("Windows-1252", 5),
+            ("Windows-1253", 17),
+            ("Windows-1254", 7),
+            ("Windows-1255", 22),
+            ("Windows-1257", 12),
+            ("ISO-8859-3", 7),
+            ("ISO-8859-6", 45),
+            ("ISO-8859-7", 3),
+            ("ISO-8859-8", 36),
+            ("KOI8-U", 0),
+        ] {
+            let table = single_byte_table(enc(name)).unwrap();
+            assert_eq!(
+                table.iter().filter(|c| c.is_none()).count(),
+                holes,
+                "{name}"
+            );
+            assert!(encoding_to_rs(enc(name)).is_none(), "{name}");
+            assert!(has_codec(enc(name)), "{name}");
+        }
+        let cp1252 = single_byte_table(enc("Windows-1252")).unwrap();
+        assert_eq!(
+            table_decode(b"a\x80\xe9", cp1252).unwrap(),
+            "a\u{20ac}\u{e9}"
+        );
+        assert_eq!(table_decode(b"a\x81", cp1252), Err((1, 0x81)));
+        assert_eq!(table_decode_lossy(b"a\x81b", cp1252, "?"), "a?b");
+        // A character in the cell Latin-1 has it in, one found by a
+        // walk of the table, and — after enough walks — by a search
+        // of the sorted table.
+        assert_eq!(table_encode("\u{e9}\u{20ac}", cp1252).unwrap(), b"\xe9\x80");
+        let long = "\u{20ac}\u{160}\u{2122}\u{e9}".repeat(40);
+        let bytes = table_encode(&long, cp1252).unwrap();
+        assert_eq!(bytes.len(), 160);
+        assert_eq!(&bytes[156..], b"\x80\x8a\x99\xe9");
+        assert_eq!(
+            table_encode(&format!("{long}\u{81}"), cp1252),
+            Err('\u{81}')
+        );
+        assert_eq!(table_encode("a\u{3042}", cp1252), Err('\u{3042}'));
+        assert!(table_holds(cp1252, 'a') && table_holds(cp1252, '\u{e9}'));
+        assert!(table_holds(cp1252, '\u{20ac}') && !table_holds(cp1252, '\u{81}'));
+        // Windows-1255 alone writes characters it does not read back.
+        let cp1255 = single_byte_table(enc("Windows-1255")).unwrap();
+        assert_eq!(
+            table_encode("\u{fb2e}\u{fb2c}", cp1255).unwrap(),
+            b"\xe0\xc7\xf9\xcc\xd1"
+        );
+        let heb = "\u{5d0}\u{20aa}".repeat(20) + "\u{fb1d}";
+        assert!(
+            table_encode(&heb, cp1255)
+                .unwrap()
+                .ends_with(b"\xe0\xa4\xe9\xc4")
+        );
+        assert_eq!(table_encode("\u{fb37}", cp1255), Err('\u{fb37}'));
+        assert!(table_holds(cp1255, '\u{fb2e}') && !table_holds(cp1255, '\u{fb37}'));
+        let iso8 = single_byte_table(enc("ISO-8859-8")).unwrap();
+        assert_eq!(table_encode("\u{fb2e}", iso8), Err('\u{fb2e}'));
+        // KOI8-U is not the WHATWG table of that name (KOI8-RU).
+        let koi8u = single_byte_table(enc("KOI8-U")).unwrap();
+        assert_eq!(koi8u[0x2e], Some('\u{255d}'));
+        assert_eq!(koi8u[0x3e], Some('\u{256c}'));
+    }
+
     #[test]
     fn encoding_to_rs_is_the_codec_of_its_label() {
         use crate::value::Encoding as E;
