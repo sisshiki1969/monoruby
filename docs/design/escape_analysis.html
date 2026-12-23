@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-107023eb.js";
+            window.path_to_searchindex_js = "../searchindex-e89d4200.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -530,10 +530,18 @@ from, never this one. Any other <code>yield</code> builds the frame’s objects
 first (§10).</p>
 <p>This is what <code>Enumerable</code>’s gathering blocks are written for
 (<code>builtins/enumerable.rb</code>):</p>
-<pre><code class="language-ruby">def __gather_each                 # select, find, group_by, min_by, ...
+<pre><code class="language-ruby">def __gather_each                 # inject, each_slice, sum, include?, ...
   self.each do |*__ys|
     __ys = __ys.__values_pack     # nil / the value / the Array
     yield __ys
+  end
+end
+
+def select                        # reject, find, group_by, min_by, ...
+  each do |*x|
+    n = x.__values_size           # a constant
+    x = x.__values_pack           # the element these methods keep
+    res &lt;&lt; x if (n == 1 ? yield(x) : n == 0 ? yield : ...)
   end
 end
 
@@ -548,6 +556,11 @@ def any?(...)                     # map, all?, none?, one?, count, ...
   false
 end
 </code></pre>
+<p>The second kind is CRuby’s <code>enum_yield</code>: the packed element is what the
+method keeps, and the block it was given is called with no argument for a
+yield of no value, so the count is read too (a lambda given as the block
+binds several values the way a block does, <code>rb_yield_force_blockarg</code>,
+through <code>Kernel#__block_lambda?</code> / <code>#__lambda_args</code>).</p>
 <p>The rest is read and its slot written again in the block’s first basic
 block, so the object is consumed before anything could make it cross a
 block boundary (§3). The readers are <code>Array</code> methods of the core’s own
