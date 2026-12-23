@@ -1,4 +1,5 @@
 use super::*;
+use crate::value::coerce::CInt;
 use crate::codegen::jitgen::deopt_log::DeoptCause;
 use crate::value::rvalue::{
     BUF_EXTERNAL, BUF_INTERNAL, BUF_LOCKED, BUF_MAPPED, BUF_PRIVATE, BUF_READONLY, BUF_SHARED,
@@ -121,6 +122,10 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(IO_BUFFER_CLASS, builtin_sig("slice", SLICE_SIG));
     globals.define_builtin(IO_BUFFER_CLASS, builtin_sig("clear", CLEAR_SIG));
     globals.define_builtin_func(IO_BUFFER_CLASS, "__address", __address, 0);
+    globals.define_builtin(
+        IO_BUFFER_CLASS,
+        builtin_sig("__alloc", __ALLOC_SIG).class_method(),
+    );
     globals.define_builtin_func(IO_BUFFER_CLASS, "to_s", to_s, 0);
     globals.define_builtin_func(IO_BUFFER_CLASS, "inspect", inspect, 0);
     globals.define_builtin(IO_BUFFER_CLASS, builtin_sig("<=>", CMP_SIG));
@@ -375,10 +380,8 @@ fn mask(width: usize) -> u64 {
 /// Coerce an integer argument for `set_value` the way CRuby's per-type
 /// converters do (io_buffer.c): widths below 8 go through
 /// `NUM2UINT`/`NUM2INT` and then truncate, the 64-bit types through
-/// `NUM2ULL`/`NUM2LL` — so `:u64` accepts the whole `[-2^63, 2^64)`
-/// window (negative values wrap), and each type raises CRuby's own
-/// RangeError message beyond its window. Returns the value's low bits,
-/// already masked to `width`.
+/// `NUM2ULL`/`NUM2LL`. Returns the value's low bits, already masked to
+/// `width`.
 fn coerce_int_for_type(
     vm: &mut Executor,
     globals: &mut Globals,
@@ -386,95 +389,13 @@ fn coerce_int_for_type(
     width: usize,
     kind: ValKind,
 ) -> Result<u64> {
-    use num::ToPrimitive;
-    // Reduce to an i128 (every representable argument fits; a bignum
-    // outside i128 is beyond every window below, and the messages there
-    // don't depend on how far out it is, so i128::MAX stands in).
-    let i: i128 = match v.unpack() {
-        RV::Fixnum(i) => i as i128,
-        RV::BigInt(b) => b.to_i128().unwrap_or(i128::MAX),
-        RV::Float(f) => {
-            // C double→integer conversion window of the underlying
-            // converter; a float inside it truncates and then takes the
-            // integer checks below.
-            let (lo, hi, what) = match (width, kind) {
-                (8, ValKind::Unsigned) => (-(2f64.powi(63)), 2f64.powi(64), "unsigned long long"),
-                (8, _) => (-(2f64.powi(63)), 2f64.powi(63), "long long"),
-                (_, ValKind::Unsigned) => (-(2f64.powi(63)), 2f64.powi(64), "integer"),
-                _ => (-(2f64.powi(63)), 2f64.powi(63), "integer"),
-            };
-            if f.is_nan() || f < lo || f >= hi {
-                return Err(MonorubyErr::rangeerr(format!(
-                    "float {} out of range of {what}",
-                    crate::executor::format::float_g_image(f)
-                )));
-            }
-            f.trunc() as i128
-        }
-        _ => match v.coerce_to_int(vm, globals)?.unpack() {
-            RV::Fixnum(i) => i as i128,
-            RV::BigInt(b) => b.to_i128().unwrap_or(i128::MAX),
-            _ => unreachable!(),
-        },
+    let kind = match (width, kind) {
+        (8, ValKind::Unsigned) => CInt::ULongLong,
+        (8, _) => CInt::LongLong,
+        (_, ValKind::Unsigned) => CInt::UInt,
+        _ => CInt::Int,
     };
-    match (width, kind) {
-        (8, ValKind::Unsigned) => {
-            // NUM2ULL: [-2^63, 2^64), negative wraps two's-complement.
-            if (-(1i128 << 63)..(1i128 << 64)).contains(&i) {
-                Ok(i as u64)
-            } else if i < 0 && i > -(1i128 << 64) {
-                Err(MonorubyErr::rangeerr(
-                    "bignum out of range of unsigned long long",
-                ))
-            } else {
-                Err(MonorubyErr::rangeerr(
-                    "bignum too big to convert into 'unsigned long long'",
-                ))
-            }
-        }
-        (8, _) => {
-            // NUM2LL: strict i64.
-            if let Ok(i) = i64::try_from(i) {
-                Ok(i as u64)
-            } else {
-                Err(MonorubyErr::rangeerr(
-                    "bignum too big to convert into 'long long'",
-                ))
-            }
-        }
-        (_, ValKind::Unsigned) => {
-            // NUM2UINT: the combined int/uint window wraps, anything
-            // else that still fits the ulong converter reports the
-            // value, and only a true ulong overflow blames the bignum.
-            if (-(1i128 << 31)..(1i128 << 32)).contains(&i) {
-                Ok((i as u64) & mask(width))
-            } else if (-(1i128 << 63)..(1i128 << 64)).contains(&i) {
-                let side = if i > 0 { "big" } else { "small" };
-                Err(MonorubyErr::rangeerr(format!(
-                    "integer {i} too {side} to convert to 'unsigned int'"
-                )))
-            } else if i < 0 && i > -(1i128 << 64) {
-                Err(MonorubyErr::rangeerr("bignum out of range of unsigned long"))
-            } else {
-                Err(MonorubyErr::rangeerr(
-                    "bignum too big to convert into 'unsigned long'",
-                ))
-            }
-        }
-        _ => {
-            // NUM2INT: strict i32 window before truncating to width.
-            if (-(1i128 << 31)..(1i128 << 31)).contains(&i) {
-                Ok((i as u64) & mask(width))
-            } else if i64::try_from(i).is_ok() {
-                let side = if i > 0 { "big" } else { "small" };
-                Err(MonorubyErr::rangeerr(format!(
-                    "integer {i} too {side} to convert to 'int'"
-                )))
-            } else {
-                Err(MonorubyErr::rangeerr("bignum too big to convert into 'long'"))
-            }
-        }
-    }
+    Ok(v.num2cint(vm, globals, kind)? as u64 & mask(width))
 }
 
 fn encode_value(
@@ -490,24 +411,7 @@ fn encode_value(
     }
     let raw: u64 = match kind {
         ValKind::Float => {
-            let f = if let Some(f) = v.try_float() {
-                f
-            } else if matches!(v.unpack(), RV::Fixnum(_) | RV::BigInt(_)) {
-                // Integer#to_f semantics — a bignum beyond i64 still
-                // converts (losing precision), it does not raise.
-                v.coerce_to_f64(vm, globals)?
-            } else {
-                // CRuby's rb_to_float message, with the lowercased
-                // class word ("string", "nil", ...).
-                let desc = if v.is_nil() {
-                    "nil".to_string()
-                } else {
-                    v.get_real_class_name(globals).to_lowercase()
-                };
-                return Err(MonorubyErr::typeerr(format!(
-                    "no implicit conversion to float from {desc}"
-                )));
-            };
+            let f = super::thread::num2dbl(vm, globals, v)?;
             if width == 4 {
                 (f as f32).to_bits() as u64
             } else {
@@ -755,7 +659,7 @@ fn get_value_inline(
 /// The window itself is the emitter's: `[-2^31, 2^32)` unsigned,
 /// `[-2^31, 2^31)` signed, read off the untagged value.
 ///
-fn constant_fits_write_window(state: &AbstractState, slot: SlotId, signed: bool) -> bool {
+pub(super) fn constant_fits_write_window(state: &AbstractState, slot: SlotId, signed: bool) -> bool {
     let Some(v) = state.is_fixnum_literal(slot) else {
         return false;
     };
@@ -1124,32 +1028,58 @@ fn initialize(
         _ => None,
     };
 
-    let inner = if size == 0 {
-        IoBufferInner::null()
-    } else {
-        let flags = match flags {
-            None => {
-                if size < page_size() {
-                    BUF_INTERNAL
-                } else {
-                    BUF_MAPPED
-                }
+    let inner = match flags {
+        Some(f) if size != 0 => {
+            if f & (BUF_INTERNAL | BUF_MAPPED) == 0 {
+                return Err(buffer_err(
+                    globals,
+                    "AllocationError",
+                    "Could not allocate buffer!",
+                ));
             }
-            Some(f) => {
-                if f & (BUF_INTERNAL | BUF_MAPPED) == 0 {
-                    return Err(buffer_err(
-                        globals,
-                        "AllocationError",
-                        "Could not allocate buffer!",
-                    ));
-                }
-                f
-            }
-        };
-        IoBufferInner::owned(vec![0u8; size], flags)
+            IoBufferInner::owned(vec![0u8; size], f)
+        }
+        _ => zeroed(size),
     };
     *lfp.self_val().as_iobuffer_inner_mut() = inner;
     Ok(lfp.self_val())
+}
+
+/// `size` bytes of zeros, with the flags `IO::Buffer.new(size)` gives them.
+fn zeroed(size: usize) -> IoBufferInner {
+    if size == 0 {
+        return IoBufferInner::null();
+    }
+    let flags = if size < page_size() {
+        BUF_INTERNAL
+    } else {
+        BUF_MAPPED
+    };
+    IoBufferInner::owned(vec![0u8; size], flags)
+}
+
+///
+/// ### IO::Buffer.__alloc
+///
+/// - __alloc(size) -> IO::Buffer
+///
+/// `IO::Buffer.new(size)` for monoruby's own libraries (`stdlib/fiddle.rb`,
+/// `gem/ffi_c.rb`, `gem/gosu.rb`), whose memory a buffer happens to hold:
+/// the program did not ask for the experimental class, so it is not warned
+/// of it.
+///
+#[monoruby_builtin]
+fn __alloc(
+    _: &mut Executor,
+    _: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    size: i64,
+) -> Result<Value> {
+    let Ok(size) = usize::try_from(size) else {
+        return Err(MonorubyErr::argumenterr("Size can't be negative!"));
+    };
+    Ok(Value::new_io_buffer(zeroed(size)))
 }
 
 ///

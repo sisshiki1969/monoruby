@@ -825,3 +825,29 @@ fn io_buffer_experimental_warning() {
             "##,
     );
 }
+
+// A value goes through the converter of its C type (`NUM2INT`, `NUM2ULL`,
+// `NUM2DBL`, …), with that converter's words for what it refuses.
+#[test]
+fn io_buffer_set_value_conversions() {
+    run_test_once(
+        r##"
+            Warning[:experimental] = false
+            b = IO::Buffer.new(32)
+            to_f = Class.new { def to_f = 2.5 }.new
+            r = []
+            [1.23456789e30, -1e30, 0.0 / 0, 2.0**63, -2.0**63 - 2048, -1.5, nil, "x", :a, true, false, [], 3.5r, 1i,
+             to_f, 2**31, -2**31 - 1, 2**32, 2**63, -2**63 - 1, 2**64, -2**64, 2**200, -2**200].each do |v|
+              %i[U8 S8 u16 s16 u32 S32 u64 s64 f32 F64].each do |ty|
+                r << begin
+                  b.set_value(ty, 0, v)
+                  b.get_value(ty, 0)
+                rescue Exception => e
+                  [e.class, e.message.gsub(/#<Class:.*?>/, "C")]
+                end
+              end
+            end
+            r
+            "##,
+    );
+}

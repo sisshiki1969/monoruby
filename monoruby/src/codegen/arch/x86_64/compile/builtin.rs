@@ -1809,13 +1809,33 @@ impl Codegen {
     /// `Fiddle.___write` integer store: save the tagged pointer (the return
     /// value) in rax, untag the pointer in rdi, deopt on NULL, untag the value
     /// in rsi and store its low `width` bytes.
-    pub(crate) fn emit_fiddle_write_int(&mut self, width: u8, deopt: &DestLabel) {
+    ///
+    /// With `check_range`, a value outside the window of `NUM2INT` /
+    /// `NUM2UINT` deopts, for the builtin to raise. Clobbers rcx and rdx.
+    pub(crate) fn emit_fiddle_write_int(
+        &mut self,
+        width: u8,
+        signed: bool,
+        check_range: bool,
+        deopt: &DestLabel,
+    ) {
         monoasm! { &mut self.jit,
             movq rax, rdi;
             sarq rdi, 1;
             testq rdi, rdi;
             jz deopt;
             sarq rsi, 1;
+        }
+        if check_range {
+            // As in `emit_io_buffer_write_int`.
+            let limit: i64 = if signed { 1 << 32 } else { (1 << 32) + (1 << 31) };
+            monoasm! { &mut self.jit,
+                movq rcx, (1i64 << 31);
+                addq rcx, rsi;
+                movq rdx, (limit);
+                cmpq rcx, rdx;
+                jae deopt;
+            }
         }
         match width {
             1 => monoasm! { &mut self.jit, movb [rdi], rsi; },

@@ -1974,7 +1974,13 @@ impl Codegen {
     /// value) in Rax (x0), untag the pointer in Rdi (x4), deopt on NULL, untag
     /// the value in Rsi (x3) and store its low `width` bytes. aarch64 twin of
     /// x86 `emit_fiddle_write_int`.
-    pub(crate) fn emit_fiddle_write_int(&mut self, width: u8, deopt: &DestLabel) {
+    pub(crate) fn emit_fiddle_write_int(
+        &mut self,
+        width: u8,
+        signed: bool,
+        check_range: bool,
+        deopt: &DestLabel,
+    ) {
         let deopt = deopt.clone();
         monoasm_arm64!(&mut self.jit,
             mov x0, x4;           // rax = tagged ptr (return value)
@@ -1982,6 +1988,17 @@ impl Codegen {
             cbz x4, deopt;        // NULL -> deopt
             asr x3, x3, #(1);     // untag value (Rsi == x3)
         );
+        if check_range {
+            // As in `emit_io_buffer_write_int`.
+            let limit: u64 = if signed { 1 << 32 } else { (1 << 32) + (1 << 31) };
+            monoasm_arm64!(&mut self.jit,
+                mov x9, (1u64 << 31);
+                add x9, x9, x3;
+                mov x10, (limit);
+                cmp x9, x10;
+            );
+            self.jit.bcond_label(monoasm::Cond::Hs, &deopt);
+        }
         match width {
             1 => monoasm_arm64!(&mut self.jit, strb w3, [x4];),
             2 => monoasm_arm64!(&mut self.jit, strh w3, [x4];),

@@ -998,14 +998,16 @@ module Gosu
     # The (pixel IO::Buffer, width, height) of an Image or of anything
     # shaped like `Image::BlobHelper`, the two things Gosu's #insert
     # accepts. An Image's own buffer is handed over directly (no copy);
-    # a blob-shaped source is wrapped in a read-only String view.
+    # the bytes of a blob-shaped source are copied into one.
     def self._pixels_of(source)
       if source.is_a?(Image)
         [source._pixel_buffer, source.width.to_i, source.height.to_i]
       elsif source.respond_to?(:to_blob) && source.respond_to?(:columns) &&
             source.respond_to?(:rows)
-        [GcBuffer.for(source.to_blob.to_s.b),
-         source.columns.to_i, source.rows.to_i]
+        blob = source.to_blob.to_s.b
+        pixels = GcBuffer.__alloc(blob.bytesize)
+        pixels.set_string(blob) unless blob.empty?
+        [pixels, source.columns.to_i, source.rows.to_i]
       else
         [nil, 0, 0]
       end
@@ -1057,7 +1059,7 @@ module Gosu
         raise ArgumentError,
               "blob too small: got #{blob.bytesize} bytes, need #{needed}"
       end
-      pixels = GcBuffer.new(needed)
+      pixels = GcBuffer.__alloc(needed)
       pixels.set_string(blob, 0, needed, 0)
       @width  = @columns = w
       @height = @rows    = h

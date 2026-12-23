@@ -408,7 +408,7 @@ fn fiddle_prepare_accepts_every_arg_type_code() {
             TY_ULLONG = -6
             TY_CHAR   =  2
             TY_FLOAT  =  7
-            TY_BOOL   =  9
+            TY_BOOL   = 11
             abs = Fiddle.___dlsym(LIBC, "abs")
 
             codes = [TY_CHAR, TY_UCHAR, TY_SHORT, TY_USHORT, TY_INT, TY_UINT,
@@ -454,21 +454,23 @@ fn fiddle_integer_arg_conversion() {
             llabs = Fiddle.___dlsym(LIBC, "llabs")
             p_abs   = Fiddle.___prepare(abs,   [TY_INT],   TY_INT)
             p_llabs = Fiddle.___prepare(llabs, [TY_LLONG], TY_LLONG)
+            p_ullabs = Fiddle.___prepare(llabs, [-TY_LLONG], TY_LLONG)
 
             # Fixnum, and a BigInt that fits i64 (2**62 is already a BigInt here)
             raise unless Fiddle.___invoke(p_llabs, -5) == 5
             raise unless Fiddle.___invoke(p_llabs, 2**62) == 2**62
             raise unless Fiddle.___invoke(p_llabs, 9223372036854775807) == 9223372036854775807
 
-            # A BigInt in [2**63, 2**64) is a valid unsigned 64-bit value; it
-            # reaches C with the same bit pattern, so `int` truncation gives -1.
-            raise unless Fiddle.___invoke(p_abs, 18446744073709551615) == 1
+            # A BigInt in [2**63, 2**64) is a valid unsigned 64-bit value
+            raise unless Fiddle.___invoke(p_ullabs, 18446744073709551615) == 1
 
-            # Genuinely out of range for any C integer
-            begin
-              Fiddle.___invoke(p_llabs, 2**80)
-              raise "expected RangeError"
-            rescue RangeError
+            # Out of range for the C type
+            [[p_llabs, 2**80], [p_llabs, 2**63], [p_abs, 2**31], [p_abs, 18446744073709551615]].each do |f, v|
+              begin
+                Fiddle.___invoke(f, v)
+                raise "expected RangeError"
+              rescue RangeError
+              end
             end
 
             # Not an Integer at all
@@ -741,4 +743,22 @@ fn fiddle_function_returns_pointer() {
             :ok
             "##
     ));
+}
+
+// fiddle's memory is held by an `IO::Buffer`, which is the stand-in's own
+// business: no warning that the class is experimental, and the warning is
+// still there for a program that uses the class.
+#[test]
+fn fiddle_memory_does_not_warn() {
+    run_test_no_result_check(
+        r##"
+            require "fiddle"
+            log = []
+            Warning.define_singleton_method(:warn) { |m, category: nil| log << category }
+            Fiddle::Pointer.malloc(8)
+            raise "warned" unless log.empty?
+            IO::Buffer.new(8)
+            raise "not warned" unless log == [:experimental]
+            "##,
+    );
 }
