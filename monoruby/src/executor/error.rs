@@ -52,6 +52,36 @@ impl Executor {
         self.exception = None
     }
 
+    /// Whether any call into C that this executor is inside has an error
+    /// of a callback waiting (`callback_errors`): the one test a call
+    /// makes when it returns.
+    #[inline(always)]
+    pub(crate) fn has_callback_error(&self) -> bool {
+        !self.callback_errors.is_empty()
+    }
+
+    /// Whether a callback made under the call into C `call` has failed.
+    pub(crate) fn callback_failed(&self, call: usize) -> bool {
+        self.callback_errors.last().is_some_and(|(c, _)| *c == call)
+    }
+
+    /// A callback made under the call into C `call` failed with `err`.
+    pub(crate) fn stash_callback_error(&mut self, call: usize, err: MonorubyErr) {
+        self.callback_errors.push((call, err));
+    }
+
+    /// The error of a callback made under the call into C `call`, which
+    /// has returned.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn take_callback_error(&mut self, call: usize) -> Option<MonorubyErr> {
+        if self.callback_failed(call) {
+            self.callback_errors.pop().map(|(_, err)| err)
+        } else {
+            None
+        }
+    }
+
     /// The exception currently being handled (`$!`), fiber-local.
     pub(crate) fn errinfo(&self) -> Value {
         self.errinfo

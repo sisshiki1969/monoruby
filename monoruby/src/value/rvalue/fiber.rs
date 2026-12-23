@@ -343,6 +343,7 @@ impl Fiber {
                 let invoker = CODEGEN.with(|codegen| codegen.borrow().transfer_fiber);
                 #[cfg(feature = "prof")]
                 crate::prof::set_executor(self.executor_ptr());
+                crate::builtins::fiddle::fiber_running(self.executor_mut());
                 let res = invoker(vm as _, self.executor_mut(), val);
                 self.receive_switch_back(vm, globals, res)
             }
@@ -433,6 +434,7 @@ impl Fiber {
             let invoker: RawSwitch = unsafe { std::mem::transmute(invoker) };
             #[cfg(feature = "prof")]
             crate::prof::set_executor(self.executor_ptr());
+            crate::builtins::fiddle::fiber_running(self.executor_mut());
             let res = invoker(vm as _, self.executor_mut(), 0);
             self.receive_switch_back(vm, globals, res)
         } else {
@@ -459,6 +461,7 @@ impl Fiber {
             let invoker: RawSwitch = unsafe { std::mem::transmute(invoker) };
             #[cfg(feature = "prof")]
             crate::prof::set_executor(self.executor_ptr());
+            crate::builtins::fiddle::fiber_running(self.executor_mut());
             let res = invoker(vm as _, self.executor_mut(), 0);
             self.receive_switch_back(vm, globals, res)
         }
@@ -631,6 +634,7 @@ impl Fiber {
         handle.enter_root_svar_scope(root_lep);
         #[cfg(feature = "prof")]
         crate::prof::set_executor(handle);
+        crate::builtins::fiddle::fiber_running(handle);
         let res = invoker(
             vm,
             globals,
@@ -664,6 +668,7 @@ impl Fiber {
         let invoker = CODEGEN.with(|codegen| codegen.borrow().resume_fiber);
         #[cfg(feature = "prof")]
         crate::prof::set_executor(self.executor_ptr());
+        crate::builtins::fiddle::fiber_running(self.executor_mut());
         let res = invoker(vm as _, self.executor_mut(), val);
         self.receive_switch_back(vm, globals, res)
     }
@@ -749,6 +754,7 @@ impl Fiber {
     fn switched_back(&mut self, vm: &mut Executor, res: Option<Value>) -> Result<Value> {
         #[cfg(feature = "prof")]
         crate::prof::set_executor(vm);
+        crate::builtins::fiddle::fiber_running(vm);
         vm.set_resuming_fiber(None);
         if self.stack.is_some() && self.is_terminated() {
             self.release_stack();

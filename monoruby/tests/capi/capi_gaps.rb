@@ -289,3 +289,47 @@ p protect_fn.call(0)
 GC.start
 G.fc_set(proc { |x| "a" * x; GC.start; x })
 p call_fn.call(3)
+
+# A Fiddle::Closure whose address a method of the extension calls (#2608).
+def closure(args = [Fiddle::TYPE_INT], ret = Fiddle::TYPE_INT, &block)
+  c = Fiddle::Closure::BlockCaller.new(ret, args, &block)
+  ($closures ||= []) << c
+  c.to_i
+end
+called = 0
+G.fp_void(closure([], Fiddle::TYPE_VOID) { called += 1 })
+p called
+inc = closure { |x| x + 1 }
+p G.fp_int(inc, 10, 3), Thread.new { G.fp_int(inc, 1, 1) }.value
+# What the block raises, throws or breaks out with leaves the method.
+p t { G.fp_int(closure { |x| raise ArgumentError, "boom #{x}" }, 5, 1) }
+p catch(:out) { G.fp_int(closure { |x| throw :out, x }, 6, 1) }
+log = []
+p t { G.fp_int(closure { |x| log << x; raise "first" }, 1, 3) }, log
+p G.fp_int(inc, 1, 1)
+# Nested: a closure called by the extension calls the extension, and
+# rescues what comes out of there.
+bad = closure { |x| raise "inner #{x}" }
+p G.fp_int(closure { |x| (G.fp_int(bad, x, 1) rescue -1) + G.fp_int(inc, x, 1) }, 7, 2)
+# Through Fiddle and the extension in turns.
+fn = Fiddle::Function.new(closure { |x| G.fp_int(inc, x, 2) }, [Fiddle::TYPE_INT], Fiddle::TYPE_INT, need_gvl: true)
+p G.fp_int(closure { |x| fn.call(x) * 2 }, 3, 1)
+p t { Fiddle::Function.new(bad, [Fiddle::TYPE_INT], Fiddle::TYPE_INT, need_gvl: true).call(8) }
+# A closure that creates garbage while the extension's method runs.
+p G.fp_int(closure { |x| s = "a" * x; GC.start; s.size }, 5, 3)
+# In a fiber, across a switch away from inside the method, and after a
+# fiber was left suspended inside another one.
+p Fiber.new { G.fp_int(inc, 1, 1) }.resume
+f = Fiber.new { G.fp_int(closure { |x| Fiber.yield(x) + 1 }, 7, 1) }
+p f.resume, G.fp_int(inc, 100, 1), f.resume(41)
+gen = G.to_enum(:yield_twice)
+nxt = closure { |x| gen.next + x }
+p G.fp_int(closure { |x| G.fp_int(nxt, x, 1) + G.fp_int(inc, x, 1) }, 10, 2)
+f = Fiber.new { G.fp_int(closure { |x| Fiber.yield; raise "in fiber #{x}" }, 2, 1) }
+f.resume
+p G.fp_int(inc, 0, 1), t { f.resume }, G.fp_int(inc, 0, 1)
+# From the hooks of a global variable.
+seen = []
+G.fp_gvar(closure { |x| seen << x; x * 3 })
+$capi_gaps_fp = 9
+p $capi_gaps_fp, seen
