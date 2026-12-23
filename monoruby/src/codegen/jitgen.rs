@@ -38,6 +38,17 @@ pub(in crate::codegen) type FramelessSite = (CallSiteId, ISeqId, u64);
 /// frame only on branch sides that run rarely (`FramelessPolicy::watch`).
 pub(in crate::codegen) type FramelessFailed = std::rc::Rc<HashMap<FramelessSite, bool>>;
 
+/// What a call seen by the interpreter would cost the frameless chain it
+/// joined, by call site and callee: the bytecodes of the callee's tree
+/// (`frameless_call::tree_cost`), or `None` when the callee is not one to
+/// try there (`frameless_call::eligible`).
+///
+/// One table serves a whole compilation, its analysis walks included: it
+/// is a function of the bytecode, the inline caches and the branch counts,
+/// none of which moves while the compiler runs.
+type FramelessCosts =
+    std::rc::Rc<std::cell::RefCell<HashMap<(CallSiteId, FuncId), Option<usize>>>>;
+
 pub mod asmir;
 mod compile;
 pub(in crate::codegen) mod context;
@@ -847,7 +858,12 @@ impl Codegen {
             }
             // Only now: every walk of this compilation answered from the
             // same set (`FramelessPolicy::failed`).
-            self.note_frameless_failures(std::mem::take(&mut ctx.frameless.new_failures));
+            // The snapshot goes first: while it shares the set, adding to the
+            // set copies all of it.
+            let frameless = std::mem::take(&mut ctx.frameless);
+            let failures = frameless.new_failures;
+            drop(frameless.failed);
+            self.note_frameless_failures(failures);
             let mut frame = frame?;
 
             // Now that every frame's `stack_offset` has been finalised

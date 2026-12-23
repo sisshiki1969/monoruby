@@ -56,6 +56,9 @@ pub(in crate::codegen) struct FramelessPolicy {
     /// See `failed`. Only the code generation pass's list is
     /// kept; an analysis walk abandons the same compiles.
     pub(in crate::codegen) new_failures: Vec<(FramelessSite, bool)>,
+    /// What the calls looked at so far would cost a frameless chain, for
+    /// the whole compilation (`compile/frameless_call.rs`).
+    pub(in crate::codegen::jitgen) costs: FramelessCosts,
 }
 
 impl FramelessPolicy {
@@ -63,14 +66,15 @@ impl FramelessPolicy {
     /// The policy an analysis walk starts with: the decisions are per
     /// walk, like the code they shape, so a walk makes the same frameless
     /// calls the code generation pass will; what carries over is the
-    /// chain the walk may start inside, the pruning mode, and the earlier
-    /// compilations' failures.
+    /// chain the walk may start inside, the pruning mode, the earlier
+    /// compilations' failures, and the cost estimates.
     ///
     pub(super) fn walk_clone(&self) -> Self {
         Self {
             chain_bc: self.chain_bc,
             prune_cold_branches: self.prune_cold_branches,
             failed: self.failed.clone(),
+            costs: self.costs.clone(),
             ..Default::default()
         }
     }

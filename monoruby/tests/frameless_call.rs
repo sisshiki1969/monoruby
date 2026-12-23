@@ -2439,3 +2439,141 @@ fn frameless_window_self_after_a_handed_back_call() {
         "#,
     );
 }
+
+// A callee is sized up from the inline caches before it is compiled
+// frameless (`tree_cost` in `jitgen/compile/frameless_call.rs`): the tests
+// below are the shapes it refuses, or could get wrong.
+
+#[test]
+fn frameless_deep_chain() {
+    // Forty methods deep: the top of the chain is over the budget, its
+    // bottom is not. The side of each branch that never runs has no cache.
+    run_test_with_prelude(
+        r#"
+        o = DeepChain.new
+        30.times.map { |i| [o.f0(5), o.f20(i + 1), o.f35(i)] }
+        "#,
+        r#"
+        class DeepChain
+          40.times do |n|
+            class_eval <<~RUBY
+              def f#{n}(x)
+                if x < 1
+                  g#{n}(x)
+                else
+                  f#{n + 1}(x)
+                end
+              end
+              def g#{n}(x) = x - #{n}
+            RUBY
+          end
+          def f40(x) = x + 1
+        end
+        "#,
+    );
+}
+
+#[test]
+fn frameless_mutual_recursion() {
+    run_test_with_prelude(
+        r#"
+        30.times.map { |i| [ev?(i), od?(i), down(i)] }
+        "#,
+        r#"
+        def ev?(n) = n == 0 ? true : od?(n - 1)
+        def od?(n) = n == 0 ? false : ev?(n - 1)
+        def down(n) = n < 2 ? n : down(n - 2)
+        "#,
+    );
+}
+
+#[test]
+fn frameless_refused_for_a_call_that_needs_a_frame() {
+    // The innermost call names the frames it was reached through.
+    run_test_with_prelude(
+        r#"
+        30.times.map { |i| outer(i) }
+        "#,
+        r#"
+        def labels(x) = x < 0 ? x : caller(0, 4).map { |l| l[/'.*'/] }
+        def inner(x) = labels(x)
+        def outer(x) = inner(x)
+        "#,
+    );
+}
+
+#[test]
+fn frameless_caches_of_another_receiver_class() {
+    // `twice` is shared by three classes, so the cache in it is of whichever
+    // the interpreter last ran: one `step` is a leaf, one needs a frame and
+    // one is missing.
+    run_test_with_prelude(
+        r#"
+        os = [Leaf.new, Framed.new, Missing.new]
+        res = []
+        40.times { |i| res << os[0].twice(i) << os[1].twice(i) }
+        40.times { |i| res << os[i % 3].twice(i) }
+        40.times { |i| res << os[2].twice(i) << os[0].twice(i) }
+        res
+        "#,
+        r#"
+        class Shared
+          def twice(x) = step(step(x))
+        end
+        class Leaf < Shared
+          def step(x) = x + 1
+        end
+        class Framed < Shared
+          def step(x) = Integer(x.to_s + "0")
+        end
+        class Missing < Shared
+          def method_missing(name, x) = name == :step ? x * 2 : super
+          def respond_to_missing?(*) = true
+        end
+        "#,
+    );
+}
+
+#[test]
+fn frameless_memoized_reader() {
+    // The side of `||=` that needs a frame runs once per object: too often
+    // to be cold.
+    run_test_with_prelude(
+        r#"
+        res = []
+        60.times { |i| m = Memo.new(i); 3.times { res << m.get.size << m.name } }
+        res
+        "#,
+        r#"
+        class Memo
+          def initialize(n) = @n = n
+          def get = @get ||= build(@n)
+          def name = self.class.label
+          def self.label = @label ||= to_s.downcase
+          def build(n) = n.to_s.center(9)
+        end
+        "#,
+    );
+}
+
+#[test]
+fn frameless_iterator_with_a_large_block() {
+    // The iterator fits a chain, and so does the block; not both with what
+    // the block calls.
+    run_test_with_prelude(
+        r#"
+        res = []
+        30.times do |i|
+          s = 0
+          [1, 2, i].each { |x| s += mix(x, i) + mix(i, x) + mix(x, x) + mix(s, 1) }
+          3.times { |x| s = small(s, x) }
+          res << s
+        end
+        res
+        "#,
+        r#"
+        def mix(a, b) = (a * 3 + b * 5 - a * b + 7) % 1000 + (a - b) * (a + b) - (a & b) + (a | b)
+        def small(a, b) = a + b
+        "#,
+    );
+}

@@ -2199,7 +2199,7 @@ impl<'a> JitContext<'a> {
                     && self.frameless_allowed_in_arm()
                     && !callee_forwards_block
                     && !self.iseq_on_specialization_stack(iseq)
-                    && frameless_call::eligible(&self.store, func_id, iseq, callid)
+                    && self.frameless_eligible(func_id, iseq, callid)
                     && let Some(res) =
                         self.try_frameless_iseq(state, ir, callid, recv_class, func_id, iseq)
                 {
@@ -2396,7 +2396,7 @@ impl<'a> JitContext<'a> {
                     // gate above).
                     if callee_loops
                         && !callee_in_unit
-                        && frameless_call::eligible(&self.store, func_id, iseq, callid)
+                        && self.frameless_eligible(func_id, iseq, callid)
                         && let Some(res) =
                             self.try_frameless_iseq(state, ir, callid, recv_class, func_id, iseq)
                     {
@@ -3303,7 +3303,8 @@ impl<'a> JitContext<'a> {
                     // stays framed: its frame would find the block one
                     // frame further up than the `Class#new` it folds.
                     && self.store[init_callid].block_fid.is_none()
-                    && frameless_call::eligible(&self.store, init_fid, init_iseq, init_callid) =>
+                    && self.frameless_eligible(init_fid, init_iseq, init_callid)
+                    && self.frameless_fits(init_fid, init_iseq, init_callid) =>
             {
                 InitPlan::Frameless(init_callid, init_iseq)
             }
