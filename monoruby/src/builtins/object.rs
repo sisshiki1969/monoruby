@@ -281,50 +281,36 @@ fn bo_method_missing(
     // exists means the call violated visibility (a private method called
     // with an explicit receiver, or an inaccessible protected method).
     // CRuby reports these as "private/protected method … called" rather
-    // than "undefined method".
+    // than "undefined method". The method is the one the call found:
+    // looked up under the refinements the call was (#2907).
     use crate::executor::Visibility;
-    let visibility = match globals.store.check_method_for_class(recv.class(), name) {
+    let set = vm.take_method_missing_refinements(name);
+    let visibility = match globals
+        .store
+        .check_method_with_refinements(recv.class(), name, set)
+    {
         Some(entry) if entry.func_id().is_some() => Some(entry.visibility()),
         _ => None,
     };
-    match visibility {
-        Some(Visibility::Private) => Err(MonorubyErr::no_method_error(
-            &globals.store,
-            "private method '",
-            name,
-            recv,
-            "' called for ",
-        )),
-        Some(Visibility::Protected) => Err(MonorubyErr::no_method_error(
-            &globals.store,
-            "protected method '",
-            name,
-            recv,
-            "' called for ",
-        )),
-        _ => {
-            // A genuine NoMethodError carries the call arguments on
-            // `#args` (`args[0]` is the method name; the rest are the
-            // call arguments).
-            let err = MonorubyErr::no_method_error(
-                &globals.store,
-                "undefined method '",
-                name,
-                recv,
-                "' for ",
-            );
-            let call_args = Value::array_from_iter(args.iter().skip(1).cloned());
-            // `private_call?`: the call was written as a function call
-            // (CRuby's `last_call_status & MISSING_FCALL`).
-            let private_call = style == MethodMissingStyle::FCall;
-            Err(no_method_error_with_args(
-                globals,
-                err,
-                call_args,
-                private_call,
-            ))
-        }
-    }
+    let (before, mid) = match visibility {
+        Some(Visibility::Private) => ("private method '", "' called for "),
+        Some(Visibility::Protected) => ("protected method '", "' called for "),
+        _ => ("undefined method '", "' for "),
+    };
+    let err = MonorubyErr::no_method_error(&globals.store, before, name, recv, mid);
+    // A NoMethodError carries the call arguments on `#args` (`args[0]`
+    // is the method name; the rest are the call arguments), for a
+    // refused call as for a method that does not exist.
+    let call_args = Value::array_from_iter(args.iter().skip(1).cloned());
+    // `private_call?`: the call was written as a function call
+    // (CRuby's `last_call_status & MISSING_FCALL`).
+    let private_call = style == MethodMissingStyle::FCall;
+    Err(no_method_error_with_args(
+        globals,
+        err,
+        call_args,
+        private_call,
+    ))
 }
 
 /// Re-materialize a NoMethodError so it also carries `#args`. The

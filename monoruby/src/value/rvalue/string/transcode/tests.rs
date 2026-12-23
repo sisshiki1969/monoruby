@@ -37,6 +37,42 @@ mod tests {
         );
         is("CP50220", "UTF-8", "CP50220 to cp51932 to UTF-8");
         assert_eq!(path("UTF-8", "UTF-8"), None);
+        // The answer is remembered for the last few questions, and a
+        // remembered answer is the searched one whatever was asked in
+        // between (#2904: the `fallback:` walk asks once a piece).
+        let names = [
+            "UTF-8",
+            "Shift_JIS",
+            "EUC-JP",
+            "ISO-2022-JP",
+            "UTF-16LE",
+            "IBM037",
+            "SJIS-KDDI",
+            "UTF8-DoCoMo",
+            "ISO-2022-JP-KDDI",
+            "CP50221",
+            "Windows-1252",
+            "Big5",
+            "US-ASCII",
+        ];
+        let first: Vec<_> = names
+            .iter()
+            .flat_map(|a| names.iter().map(move |b| path(a, b)))
+            .collect();
+        let again: Vec<_> = names
+            .iter()
+            .rev()
+            .flat_map(|a| names.iter().rev().map(move |b| path(a, b)))
+            .collect();
+        assert!(first.iter().eq(again.iter().rev()));
+        is("Windows-1252", "Big5", "WINDOWS-1252 to UTF-8 to Big5");
+        is("Windows-1252", "Big5", "WINDOWS-1252 to UTF-8 to Big5");
+        is("Big5", "UTF-8", "Big5 to UTF-8");
+        is(
+            "ISO-2022-JP-KDDI",
+            "SJIS-DoCoMo",
+            "ISO-2022-JP-KDDI to stateless-ISO-2022-JP-KDDI to UTF8-KDDI to UTF8-DoCoMo to SJIS-DOCOMO",
+        );
         // No transcoder at all: nothing to walk to.
         assert_eq!(path("UTF-8", "UTF-7"), None);
         assert_eq!(path("UTF-7", "EUC-JP"), None);

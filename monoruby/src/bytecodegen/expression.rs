@@ -245,7 +245,7 @@ impl<'a> BytecodeGen<'a> {
                 self.gen_binop(op, lhs, rhs, UseMode2::Store(dst), loc)?;
             }
             NodeKind::MulAssign(mut mlhs, mut mrhs) => {
-                if mlhs.len() == 1 && mrhs.len() == 1 {
+                if mlhs.len() == 1 && mrhs.len() == 1 && !is_nested_target(&mlhs[0]) {
                     let (lhs, rhs) = (mlhs.remove(0), mrhs.remove(0));
                     if let Some(src) = self.is_assign_local(&lhs) {
                         self.gen_store_expr(src.into(), rhs)?;
@@ -667,7 +667,7 @@ impl<'a> BytecodeGen<'a> {
                 return self.assign_with_mode(use_mode, src, lhs_kind, temp, lhs_loc);
             }
             NodeKind::MulAssign(mut mlhs, mut mrhs) => {
-                if mlhs.len() == 1 && mrhs.len() == 1 {
+                if mlhs.len() == 1 && mrhs.len() == 1 && !is_nested_target(&mlhs[0]) {
                     let (lhs, rhs) = (mlhs.remove(0), mrhs.remove(0));
                     if let Some(local) = self.is_assign_local(&lhs) {
                         self.gen_store_expr(local.into(), rhs)?;
@@ -1697,6 +1697,7 @@ impl<'a> BytecodeGen<'a> {
     ) -> Result<()> {
         let mlhs_len = mlhs.len();
         let mrhs_len = mrhs.len();
+        let lone_nested = mlhs_len == 1 && is_nested_target(&mlhs[0]);
         let loc = mlhs[0].loc().merge(mrhs.last().unwrap().loc());
 
         let temp = self.temp;
@@ -1734,7 +1735,9 @@ impl<'a> BytecodeGen<'a> {
         // true parallel assignment (which keeps `a, b = b, a` swap
         // semantics). The whole assignment expression evaluates to the rhs
         // array in either case.
-        let use_expand = rest_pos.is_some() || mlhs_len != mrhs_len;
+        // `((a, b)) = x`: a lone nested group is the one target of a
+        // multiple assignment, so it takes the first element of `x`.
+        let use_expand = rest_pos.is_some() || mlhs_len != mrhs_len || lone_nested;
         let (rhs_reg, ret_val) = if use_expand {
             // A single source value to expand: the lone rhs itself when
             // there is one, otherwise the collected `[rhs0, rhs1, ..]` array.
@@ -2874,4 +2877,10 @@ fn literal_truthiness(kind: &NodeKind) -> Option<bool> {
         | NodeKind::Symbol(_) => Some(true),
         _ => None,
     }
+}
+
+/// Whether *lhs* is a parenthesized group of targets (`(a, b)`), which
+/// only a multiple assignment can assign to.
+fn is_nested_target(lhs: &Node) -> bool {
+    matches!(lhs.kind, NodeKind::MulAssignNested(_))
 }

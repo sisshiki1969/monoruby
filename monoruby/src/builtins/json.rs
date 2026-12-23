@@ -631,6 +631,24 @@ struct Parser<'a> {
     nesting: i64,
 }
 
+/// What `Parser::parse_value` found.
+enum Parsed {
+    /// A whole value, pushed.
+    Value(Value),
+    /// The start of an array or an object (then the offset of its `{`)
+    /// with something in it.
+    Open(Option<usize>),
+}
+
+/// An array or an object the parser is inside of.
+struct Container {
+    /// Where its values start on the temp stack.
+    stack_head: usize,
+    /// For an object, the offset of its `{` (a duplicated key is reported
+    /// there); `None` for an array.
+    object_start: Option<usize>,
+}
+
 const PARSE_ERROR_FRAGMENT_LEN: usize = 32;
 
 impl<'a> Parser<'a> {
@@ -828,12 +846,118 @@ impl<'a> Parser<'a> {
         Err(self.error(vm, globals, "unexpected token %s"))
     }
 
-    /// `json_parse_any`.
+    /// `json_parse_any`: one JSON value, pushed on the temp stack.
+    ///
+    /// The arrays and objects the cursor is inside of are kept in
+    /// `open`, not on the machine stack: the nesting `max_nesting: 0`
+    /// allows is limited by memory alone, as in the json gem since 3.0
+    /// (its parser was a recursive descent before; #2865).
     fn parse_any(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
+        let mut open: Vec<Container> = vec![];
+        loop {
+            // A value. An array or an object with something in it is
+            // opened and its first value read in the next turn.
+            let mut value = match self.parse_value(vm, globals)? {
+                Parsed::Value(value) => value,
+                Parsed::Open(object_start) => {
+                    self.open_container(vm, globals, object_start, &mut open)?;
+                    continue;
+                }
+            };
+            // What comes after a value, in the container it is in: the
+            // next value (back to the top), or the end of the container,
+            // which is then a value in the one around it.
+            loop {
+                let Some(container) = open.last() else {
+                    return Ok(value);
+                };
+                let stack_head = container.stack_head;
+                self.eat_whitespace(vm, globals)?;
+                match container.object_start {
+                    None => match self.peek() {
+                        b',' => {
+                            self.cur += 1;
+                            if self.config.allow_trailing_comma {
+                                self.eat_whitespace(vm, globals)?;
+                                if self.peek() == b']' {
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                        b']' => {
+                            self.cur += 1;
+                            self.nesting -= 1;
+                            open.pop();
+                            let array = self.decode_array(vm, stack_head);
+                            value = self.push(vm, globals, array)?;
+                        }
+                        _ => {
+                            return Err(self.error(
+                                vm,
+                                globals,
+                                "expected ',' or ']' after array value",
+                            ));
+                        }
+                    },
+                    Some(object_start) => match self.peek() {
+                        b'}' => {
+                            self.cur += 1;
+                            self.nesting -= 1;
+                            open.pop();
+                            let object =
+                                self.decode_object(vm, globals, stack_head, object_start)?;
+                            value = self.push(vm, globals, object)?;
+                        }
+                        b',' => {
+                            self.cur += 1;
+                            self.eat_whitespace(vm, globals)?;
+
+                            if self.config.allow_trailing_comma && self.peek() == b'}' {
+                                continue;
+                            }
+
+                            if self.peek() != b'"' {
+                                return Err(self.error(
+                                    vm,
+                                    globals,
+                                    "expected object key, got: %s",
+                                ));
+                            }
+                            self.parse_string(vm, globals, true)?;
+
+                            self.eat_whitespace(vm, globals)?;
+                            if self.peek() != b':' {
+                                return Err(self.error(
+                                    vm,
+                                    globals,
+                                    "expected ':' after object key, got: %s",
+                                ));
+                            }
+                            self.cur += 1;
+                            break;
+                        }
+                        _ => {
+                            return Err(self.error(
+                                vm,
+                                globals,
+                                "expected ',' or '}' after object value, got: %s",
+                            ));
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    /// A value that is whole once the cursor is past it: a literal, a
+    /// number, a string, `[]` or `{}`. `Parsed::Open` past the `[` or `{`
+    /// of a container with something in it, for `open_container`.
+    fn parse_value(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Parsed> {
         self.eat_whitespace(vm, globals)?;
 
         let allow_nan = self.config.allow_nan;
-        match self.peek() {
+        let value = match self.peek() {
             b'n' => self.literal(vm, globals, b"null", true, Value::nil()),
             b't' => self.literal(vm, globals, b"true", true, Value::bool(true)),
             b'f' => self.literal(vm, globals, b"false", true, Value::bool(false)),
@@ -847,35 +971,83 @@ impl<'a> Parser<'a> {
             ),
             b'-' => {
                 if self.rest() >= 9 && &self.src[self.cur + 1..self.cur + 9] == b"Infinity" {
-                    return self.literal(
+                    self.literal(
                         vm,
                         globals,
                         b"-Infinity",
                         allow_nan,
                         Value::float(f64::NEG_INFINITY),
-                    );
+                    )
+                } else {
+                    let start = self.cur;
+                    self.cur += 1;
+                    let number = self.parse_number(vm, globals, true, start)?;
+                    self.push(vm, globals, number)
                 }
-                let start = self.cur;
-                self.cur += 1;
-                let number = self.parse_number(vm, globals, true, start)?;
-                self.push(vm, globals, number)
             }
             b'0'..=b'9' => {
                 let number = self.parse_number(vm, globals, false, self.cur)?;
                 self.push(vm, globals, number)
             }
             b'"' => self.parse_string(vm, globals, false),
-            b'[' => self.parse_array(vm, globals),
-            b'{' => self.parse_object(vm, globals),
+            open @ (b'[' | b'{') => {
+                let object_start = self.cur;
+                let close = if open == b'[' { b']' } else { b'}' };
+                self.cur += 1;
+                self.eat_whitespace(vm, globals)?;
+                if self.peek() != close {
+                    return Ok(Parsed::Open((open == b'{').then_some(object_start)));
+                }
+                self.cur += 1;
+                let stack_head = vm.temp_len();
+                let empty = if open == b'[' {
+                    self.decode_array(vm, stack_head)
+                } else {
+                    self.decode_object(vm, globals, stack_head, object_start)?
+                };
+                self.push(vm, globals, empty)
+            }
             0 => Err(self.error(vm, globals, "unexpected end of input")),
             _ => Err(self.error(vm, globals, "unexpected character: %s")),
+        }?;
+        Ok(Parsed::Value(value))
+    }
+
+    /// Inside a container that is not empty (an object when
+    /// `object_start` is the offset of its `{`): one level deeper, and up
+    /// to where its first value starts (past the first key and its `:`
+    /// in an object).
+    fn open_container(
+        &mut self,
+        vm: &mut Executor,
+        globals: &mut Globals,
+        object_start: Option<usize>,
+        open: &mut Vec<Container>,
+    ) -> Result<()> {
+        let stack_head = vm.temp_len();
+        self.enter(vm, globals)?;
+
+        if object_start.is_some() {
+            if self.peek() != b'"' {
+                return Err(self.error(vm, globals, "expected object key, got %s"));
+            }
+            self.parse_string(vm, globals, true)?;
+
+            self.eat_whitespace(vm, globals)?;
+            if self.peek() != b':' {
+                return Err(self.error(vm, globals, "expected ':' after object key"));
+            }
+            self.cur += 1;
         }
+        open.push(Container {
+            stack_head,
+            object_start,
+        });
+        Ok(())
     }
 
     /// One level deeper, within `max_nesting`.
     fn enter(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<()> {
-        // `max_nesting: 0` leaves the machine stack as the only limit.
-        crate::machine_stack::check()?;
         self.nesting += 1;
         if self.config.max_nesting != 0 && self.config.max_nesting < self.nesting {
             let message = format!("nesting of {} is too deep", self.nesting);
@@ -890,46 +1062,6 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn parse_array(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
-        self.cur += 1;
-        self.eat_whitespace(vm, globals)?;
-        let stack_head = vm.temp_len();
-
-        if self.peek() == b']' {
-            self.cur += 1;
-            let array = self.decode_array(vm, stack_head);
-            return self.push(vm, globals, array);
-        }
-        self.enter(vm, globals)?;
-        self.parse_any(vm, globals)?;
-
-        loop {
-            self.eat_whitespace(vm, globals)?;
-
-            match self.peek() {
-                b',' => {
-                    self.cur += 1;
-                    if self.config.allow_trailing_comma {
-                        self.eat_whitespace(vm, globals)?;
-                        if self.peek() == b']' {
-                            continue;
-                        }
-                    }
-                    self.parse_any(vm, globals)?;
-                }
-                b']' => {
-                    self.cur += 1;
-                    self.nesting -= 1;
-                    let array = self.decode_array(vm, stack_head);
-                    return self.push(vm, globals, array);
-                }
-                _ => {
-                    return Err(self.error(vm, globals, "expected ',' or ']' after array value"));
-                }
-            }
-        }
-    }
-
     fn decode_array(&self, vm: &mut Executor, stack_head: usize) -> Value {
         let values: Vec<Value> = (stack_head..vm.temp_len()).map(|i| vm.temp_at(i)).collect();
         vm.temp_clear(stack_head);
@@ -938,79 +1070,6 @@ impl<'a> Parser<'a> {
             array.set_frozen();
         }
         array
-    }
-
-    fn parse_object(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
-        let object_start = self.cur;
-
-        self.cur += 1;
-        self.eat_whitespace(vm, globals)?;
-        let stack_head = vm.temp_len();
-
-        if self.peek() == b'}' {
-            self.cur += 1;
-            let object = self.decode_object(vm, globals, stack_head, object_start)?;
-            return self.push(vm, globals, object);
-        }
-        self.enter(vm, globals)?;
-
-        if self.peek() != b'"' {
-            return Err(self.error(vm, globals, "expected object key, got %s"));
-        }
-        self.parse_string(vm, globals, true)?;
-
-        self.eat_whitespace(vm, globals)?;
-        if self.peek() != b':' {
-            return Err(self.error(vm, globals, "expected ':' after object key"));
-        }
-        self.cur += 1;
-
-        self.parse_any(vm, globals)?;
-
-        loop {
-            self.eat_whitespace(vm, globals)?;
-
-            match self.peek() {
-                b'}' => {
-                    self.cur += 1;
-                    self.nesting -= 1;
-                    let object = self.decode_object(vm, globals, stack_head, object_start)?;
-                    return self.push(vm, globals, object);
-                }
-                b',' => {
-                    self.cur += 1;
-                    self.eat_whitespace(vm, globals)?;
-
-                    if self.config.allow_trailing_comma && self.peek() == b'}' {
-                        continue;
-                    }
-
-                    if self.peek() != b'"' {
-                        return Err(self.error(vm, globals, "expected object key, got: %s"));
-                    }
-                    self.parse_string(vm, globals, true)?;
-
-                    self.eat_whitespace(vm, globals)?;
-                    if self.peek() != b':' {
-                        return Err(self.error(
-                            vm,
-                            globals,
-                            "expected ':' after object key, got: %s",
-                        ));
-                    }
-                    self.cur += 1;
-
-                    self.parse_any(vm, globals)?;
-                }
-                _ => {
-                    return Err(self.error(
-                        vm,
-                        globals,
-                        "expected ',' or '}' after object value, got: %s",
-                    ));
-                }
-            }
-        }
     }
 
     /// `json_decode_object`: a duplicated key is reported at the

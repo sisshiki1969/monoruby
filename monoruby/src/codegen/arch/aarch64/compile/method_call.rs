@@ -1236,6 +1236,180 @@ impl Codegen {
         self.jit.bind_label(done);
     }
 
+    /// Lower `YieldExpandWindow`: aarch64 twin of the x86
+    /// `gen_yield_expand_window` — see there for the semantics. The value
+    /// (or the operand of `*splat`) is in Rdi (x4); the parameters are the
+    /// frame slots from *dst* down. Every conditional branch that leaves
+    /// goes through one local label, so the exit itself is reached by an
+    /// unconditional branch.
+    ///
+    /// ### destroy
+    /// - x0 (Rax), x1 (Rcx), x2 (Rdx), x4 (Rdi), x9, x10, x11 (+ caller-save
+    ///   where the value is asked about)
+    pub(in crate::codegen::jitgen) fn gen_yield_expand_window(
+        &mut self,
+        dst: SlotId,
+        len: usize,
+        fill: WindowFill,
+        using_fpr: UsingFpr,
+        deopt: &DestLabel,
+    ) {
+        let (splat, lone) = match fill {
+            WindowFill::Lone { imm_scalar } => (false, Some(imm_scalar)),
+            WindowFill::Splat { imm_scalar } => (true, Some(imm_scalar)),
+            WindowFill::Spread => (true, None),
+        };
+        let done = self.jit.label();
+        let miss = self.jit.label();
+        let spread = self.jit.label();
+        let lfp = GP::R14.a64().0; // x22
+        // `dst` descends: parameter `i` sits `i * 8` below `&dst`.
+        let off = |i: usize| dst.0 as u32 * 8 + LFP_SELF as u32 + (8 * i) as u32;
+        if splat {
+            let plain = self.jit.label();
+            monoasm_arm64!(&mut self.jit,
+                mov x9, (0b111u64);
+                and x9, x4, x9;
+                cbnz x9, miss;
+                ldrb w9, [x4, #(RVALUE_OFFSET_TY as u32)];
+                cmp x9, #(ObjTy::ARRAY.get() as u32);
+            );
+            self.jit.bcond_label(monoasm::Cond::Ne, &miss);
+            monoasm_arm64!(&mut self.jit,
+                ldr x0, [x4, #(RVALUE_OFFSET_ARY_CAPA as u32)];
+                ldr x9, [x4, #(RVALUE_OFFSET_HEAP_LEN as u32)];
+                cmp x0, #(ARRAY_INLINE_CAPA as u32);
+                csel x0, x9, x0, gt;
+                add x1, x4, #(RVALUE_OFFSET_INLINE as u32);
+                ldr x9, [x4, #(RVALUE_OFFSET_HEAP_PTR as u32)];
+                csel x1, x9, x1, gt;
+                cbz x0, spread;
+                // A last element that is a `ruby2_keywords` Hash is
+                // keywords in flight: the runtime decides what it becomes.
+                sub x9, x0, #(1);
+                lsl x9, x9, #(3);
+                add x9, x1, x9;
+                ldr x2, [x9];
+                mov x9, (0b111u64);
+                and x9, x2, x9;
+                cbnz x9, plain;
+                ldrb w9, [x2, #(RVALUE_OFFSET_TY as u32)];
+                cmp x9, #(ObjTy::HASH.get() as u32);
+            );
+            self.jit.bcond_label(monoasm::Cond::Ne, &plain);
+            monoasm_arm64!(&mut self.jit,
+                ldrb w9, [x2, #((RVALUE_OFFSET_TY + 1) as u32)];
+                mov x11, #(HASH_R2K_BIT as u32);
+                and x9, x9, x11;
+                cbnz x9, miss;
+            plain:
+            );
+            if lone.is_some() {
+                monoasm_arm64!(&mut self.jit,
+                    cmp x0, #(1);
+                );
+                self.jit.bcond_label(monoasm::Cond::Ne, &spread);
+                monoasm_arm64!(&mut self.jit,
+                    // One element stands for itself.
+                    ldr x4, [x1];
+                );
+            }
+        }
+        let ask = self.jit.label();
+        let scalar = self.jit.label();
+        let packed = match lone {
+            Some(true) => self.jit.label(),
+            _ => ask.clone(),
+        };
+        if lone.is_some() {
+            monoasm_arm64!(&mut self.jit,
+                mov x9, (0b111u64);
+                and x9, x4, x9;
+                cmp x9, #(0);
+            );
+            self.jit.bcond_label(monoasm::Cond::Ne, &packed);
+            monoasm_arm64!(&mut self.jit,
+                ldrb w9, [x4, #(RVALUE_OFFSET_TY as u32)];
+                cmp x9, #(ObjTy::ARRAY.get() as u32);
+            );
+            self.jit.bcond_label(monoasm::Cond::Ne, &ask);
+            monoasm_arm64!(&mut self.jit,
+                // len -> x0, data ptr -> x1 (inline vs heap storage select)
+                ldr x0, [x4, #(RVALUE_OFFSET_ARY_CAPA as u32)];
+                ldr x9, [x4, #(RVALUE_OFFSET_HEAP_LEN as u32)];
+                cmp x0, #(ARRAY_INLINE_CAPA as u32);
+                csel x0, x9, x0, gt;
+                add x1, x4, #(RVALUE_OFFSET_INLINE as u32);
+                ldr x9, [x4, #(RVALUE_OFFSET_HEAP_PTR as u32)];
+                csel x1, x9, x1, gt;
+            );
+        }
+        self.jit.bind_label(spread);
+        for i in 0..len {
+            let fill_nil = self.jit.label();
+            let store = self.jit.label();
+            monoasm_arm64!(&mut self.jit,
+                cmp x0, #(i as u32);
+            );
+            self.jit.bcond_label(monoasm::Cond::Le, &fill_nil);
+            monoasm_arm64!(&mut self.jit,
+                ldr x2, [x1, #((8 * i) as u32)];
+                b store;
+            fill_nil:
+                mov x2, #(NIL_VALUE);
+            store:
+            );
+            // x10 is a64_frame_store's scratch.
+            self.a64_frame_store(2, lfp, off(i));
+        }
+        let Some(imm_scalar) = lone else {
+            // The elements one for one: nothing else to tell apart.
+            monoasm_arm64!(&mut self.jit,
+                b done;
+            miss:
+            );
+            self.jit.b_label(deopt);
+            self.jit.bind_label(done);
+            return;
+        };
+        monoasm_arm64!(&mut self.jit, b done;);
+        if imm_scalar {
+            self.jit.bind_label(packed);
+            self.a64_frame_store(4, lfp, off(0));
+            monoasm_arm64!(&mut self.jit, b scalar;);
+        }
+        // The value goes into its parameter before the question
+        // (`yield_arg_is_scalar(globals, v)`), so nothing has to survive
+        // the call but the FP pool, which the exit's write-back reads.
+        let f = crate::runtime::yield_arg_is_scalar as *const () as u64;
+        self.jit.bind_label(ask);
+        self.a64_frame_store(4, lfp, off(0));
+        self.emit_fpr_save(using_fpr, false);
+        monoasm_arm64!(&mut self.jit,
+            mov x0, x20;                       // globals
+            mov x1, x4;                        // the value
+            str x30, [sp, #-16]!;              // save LR
+            mov x9, (f);
+            blr x9;
+            ldr x30, [sp], #16;                // restore LR
+        );
+        self.emit_fpr_restore(using_fpr, false);
+        monoasm_arm64!(&mut self.jit,
+            cbz x0, miss;
+        scalar:
+            mov x2, #(NIL_VALUE);
+        );
+        for i in 1..len {
+            self.a64_frame_store(2, lfp, off(i));
+        }
+        monoasm_arm64!(&mut self.jit,
+            b done;
+        miss:
+        );
+        self.jit.b_label(deopt);
+        self.jit.bind_label(done);
+    }
+
     /// Lower the D1 source-routed `SetArgumentsForwarded` fast path (the
     /// deferred `...`-rest case). The trampoline `f`'s `...` rest `Array` was
     /// elided at frame entry, so the forwarded positionals are copied straight

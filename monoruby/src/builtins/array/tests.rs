@@ -3589,6 +3589,76 @@ fn to_h_keeps_pair_across_key_hash() {
     );
 }
 
+/// `flatten` walks with a stack of its own (#2865). A recursive Array is
+/// an error only when every level is flattened, however deep the cycle
+/// is and wherever it leads; with a level, it is walked that many
+/// levels deep, as in CRuby. An Array met twice is not recursive.
+#[test]
+fn flatten_recursive_arrays() {
+    run_test(
+        r##"
+        def nested(n, leaf = []) = (a = leaf; n.times { a = [a] }; a)
+        def outcome = yield.inspect rescue "#{$!.class}: #{$!.message}"
+        r = []
+        [1, 2, 7, 8, 9, 10, 17, 40].each do |n|
+          inner = []
+          a = nested(n, inner)
+          inner << a                       # back to the outermost Array
+          r << outcome { a.flatten } << outcome { a.flatten! }
+          r << outcome { a.flatten(n + 2).size } << outcome { a.dup.flatten!(3).size }
+          inner.clear << inner             # to itself
+          r << outcome { a.flatten }
+          mid = a
+          (n / 2).times { mid = mid[0] }
+          inner.clear << mid               # to one in between
+          r << outcome { a.flatten }
+          shared = [1, 2]
+          inner.clear << shared << shared << [shared, [shared]]
+          r << outcome { a.flatten }
+          x = nested(n, [:x])
+          r << outcome { [x, x, nested(n, [x])].flatten }
+        end
+        a = [1]
+        a << a
+        r << outcome { a.flatten(2) } << outcome { a.flatten(0).size } << outcome { a.flatten(-1) }
+        # A cycle through `#to_ary`.
+        ring = []
+        via = Object.new
+        via.define_singleton_method(:to_ary) { ring }
+        ring << via
+        r << outcome { ring.flatten } << outcome { [[[via]]].flatten } << outcome { ring.flatten(3).size }
+        r
+        "##,
+    );
+}
+
+/// The levels of `flatten`, counted from the receiver through nested
+/// Arrays and `#to_ary` answers alike.
+#[test]
+fn flatten_levels_deep() {
+    run_test(
+        r##"
+        k = Class.new { def initialize(v) = @v = v; def to_ary = @v }
+        b = [0]
+        12.times { |i| b = i.odd? ? [b, i] : [k.new(b), i] }
+        r = (0..14).map do |l|
+          c = b.dup
+          [b.flatten(l).size, b.flatten(l).count { |e| e.is_a?(Array) }, c.flatten!(l).nil?, c.size]
+        end
+        r << b.flatten << b.flatten(nil) << b.flatten(-3) << b.flatten(2**31 - 1).size
+        # The level is an `int`.
+        [2**31, -2**31 - 1, 2**40, 2**70, 2.0**40].each do |l|
+          r << ([[1]].flatten(l) rescue "#{$!.class}: #{$!.message}")
+          r << ([[1]].flatten!(l) rescue "#{$!.class}: #{$!.message}")
+        end
+        r << [[1]].flatten(-2**31) << [[1]].flatten(1.9) << [[[1]]].flatten(1.9)
+        deep = [k.new([1, k.new([2, [k.new([3, [4, [k.new([5])]]])]])])]
+        r << deep.flatten << deep.flatten(3).size << deep.flatten(5).size
+        r
+        "##,
+    );
+}
+
 /// `flatten`, `flatten!`, `join` and `*` keep a fresh Array an
 /// element's `#to_ary` answered (as ActiveRecord's `Relation#to_ary`
 /// answers `records.dup`) rooted while its own elements are probed,

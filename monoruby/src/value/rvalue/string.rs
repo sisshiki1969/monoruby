@@ -1,7 +1,7 @@
 use super::*;
 use transcode::carrier::{
     CarrierPair, SjisCarrier, Utf8Carrier, carrier_base, carrier_pair, carrier_route,
-    carrier_vendor, sjis_carrier, utf8_carrier,
+    carrier_utf8_form, carrier_vendor, sjis_carrier, utf8_carrier,
 };
 use transcode::{
     JisCell, JisWrapper, StreamConvertResult, TranscodeOpts, carrier_no_unicode_message,
@@ -6690,7 +6690,9 @@ fn transcode_bytes_one_level(
         if opts.invalid_replace
             && let Some(mid) = insert_text_encoding(dst_enc)
             && mid != src_enc
-            && broken_jis_line_source(src_enc, src_bytes)
+            && (broken_jis_line_source(src_enc, src_bytes)
+                || (carrier_vendor(src_enc).is_some()
+                    && well_formed_prefix(src_enc, src_bytes) < src_bytes.len()))
         {
             let text = transcode_bytes_with_opts(src_bytes, src_enc, mid, opts, store)
                 .map_err(|e| name_pivot_destination(e, src_enc, dst_enc))?;
@@ -6744,18 +6746,47 @@ fn transcode_bytes_one_level(
                 }
                 return Ok(text);
             }
-            return transcode_bytes_with_opts(&text, kddi, dst_enc, opts, store).map_err(|e| {
-                // A refusal further down the line is named against
-                // the whole chain, which the stream knows how to say.
-                let (kind, _, _, meta) =
-                    stream_convert(src_bytes, src_enc, dst_enc, None, false, opts, store);
-                match (kind, meta.message) {
-                    (StreamConvertResult::UndefinedConversion, Some(msg)) => {
-                        MonorubyErr::undefined_conversion_error(store, msg)
+            // A refusal further down the line is worded by the hop
+            // that refused, and put into the whole chain where the
+            // conversion's own error is finished (`transcode_whole`).
+            return transcode_bytes_with_opts(&text, kddi, dst_enc, opts, store);
+        }
+        // A carrier source settles a malformed run where it is read,
+        // like the sources on the JIS lines: each well-formed run
+        // converts on its own — through the carrier's tables, emoji
+        // included — and the destination's replacement goes between
+        // them. Without `invalid: :replace` the run is the error, and
+        // it is the source's own (#2902).
+        if carrier_vendor(src_enc).is_some() && !kddi_wrapper(dst_enc) {
+            let good = well_formed_prefix(src_enc, src_bytes);
+            if good < src_bytes.len() {
+                if !opts.invalid_replace {
+                    let mut e = invalid_byte_sequence(store, src_enc, dst_enc, src_bytes);
+                    // The table into `SJIS-DOCOMO` spells its source
+                    // in capitals, as the one out of it spells its
+                    // destination (`canonical_econv_message`).
+                    if dst_enc.name() == "SJIS-DoCoMo"
+                        && let Some(what) = e.message().strip_suffix(" on UTF8-DoCoMo")
+                    {
+                        e.set_msg(format!("{what} on UTF8-DOCOMO"));
                     }
-                    _ => e,
+                    return Err(e);
                 }
-            });
+                let mut out =
+                    transcode_bytes_with_opts(&src_bytes[..good], src_enc, dst_enc, opts, store)?;
+                out.extend_from_slice(&opts.replace_bytes(dst_enc, store));
+                let run = first_bad_sequence(src_enc, &src_bytes[good..])
+                    .map(|(e, _, _)| e.len().max(1))
+                    .unwrap_or(1);
+                out.extend_from_slice(&transcode_bytes_with_opts(
+                    &src_bytes[(good + run).min(src_bytes.len())..],
+                    src_enc,
+                    dst_enc,
+                    opts,
+                    store,
+                )?);
+                return Ok(out);
+            }
         }
         if dst_enc == stateless_kddi_enc() && !kddi_wrapper(src_enc) {
             let kddi = utf8_kddi_enc();
@@ -6798,9 +6829,21 @@ fn transcode_bytes_one_level(
         // the pair, and each hop is one table read in the two sides'
         // base readings (#1573).
         if carrier_vendor(src_enc).is_some() && carrier_vendor(dst_enc).is_some() {
+            // The newline decorators come behind the last transcoder,
+            // once, whatever the number of hops.
+            let hop_opts = TranscodeOpts {
+                universal_newline: false,
+                crlf_newline: false,
+                cr_newline: false,
+                lf_newline: false,
+                ..opts.clone()
+            };
             let mut bytes = src_bytes.to_vec();
             for (from, to) in carrier_route(src_enc, dst_enc) {
-                bytes = carrier_hop(&bytes, from, to, src_enc, dst_enc, opts, store)?;
+                bytes = carrier_hop(&bytes, from, to, src_enc, dst_enc, &hop_opts, store)?;
+            }
+            if opts.has_newline() {
+                bytes = apply_newline_bytes(&bytes, opts);
             }
             return Ok(bytes);
         }
@@ -6837,6 +6880,16 @@ fn transcode_bytes_one_level(
                 }
                 Err(c) => {
                     let mut buf = [0u8; 4];
+                    if let Some(e) = refused_earlier(
+                        src_bytes,
+                        c.encode_utf8(&mut buf).as_bytes(),
+                        src_enc,
+                        dst_enc,
+                        opts,
+                        store,
+                    ) {
+                        return Err(e);
+                    }
                     return Err(MonorubyErr::undefined_conversion_error(
                         store,
                         carrier_no_unicode_message(
@@ -6882,6 +6935,11 @@ fn transcode_bytes_one_level(
         }
         if let crate::value::Encoding::Sjis(i) = src_enc
             && let Some(table) = sjis_carrier(i)
+            // ISO-2022-JP-KDDI is written from the stateless form, which
+            // is written from UTF8-KDDI, which the carrier reaches by
+            // its own transcoders: an emoji gets there without ever
+            // being Unicode (#2902).
+            && !kddi_wrapper(dst_enc)
         {
             // The same for a cell the carrier holds no character for.
             let replaced;
@@ -6918,20 +6976,28 @@ fn transcode_bytes_one_level(
                 }
                 Err(Some(cell)) => {
                     let bytes = [(cell >> 8) as u8, cell as u8];
+                    if let Some(e) =
+                        refused_earlier(src_bytes, &bytes, src_enc, dst_enc, opts, store)
+                    {
+                        return Err(e);
+                    }
                     if let Some(pua) = carrier_pua_bytes(&bytes, src_enc, store) {
                         return Err(MonorubyErr::undefined_conversion_error(
                             store,
                             carrier_no_unicode_message(&pua, src_enc, dst_enc),
                         ));
                     }
+                    // A cell the carrier holds nothing for is refused
+                    // by the hop that reads it, into the vendor's
+                    // `UTF8-*` form (#2902).
                     return Err(MonorubyErr::undefined_conversion_error(
                         store,
-                        format!(
-                            "{} to UTF-8 in conversion from {} to UTF-8 to {}",
+                        transcode::canonical_econv_message(format!(
+                            "{} from {} to {}",
                             quote_error_bytes(&bytes),
                             src_enc.name(),
-                            dst_enc.name()
-                        ),
+                            carrier_utf8_form(src_enc).unwrap_or(dst_enc).name()
+                        )),
                     ));
                 }
                 // The walk itself refused the bytes: the pipeline
@@ -6941,6 +7007,8 @@ fn transcode_bytes_one_level(
         }
         if let crate::value::Encoding::Sjis(i) = dst_enc
             && let Some(table) = sjis_carrier(i)
+            // …and is read the same way back (#2902).
+            && !kddi_wrapper(src_enc)
         {
             let utf8 = to_pivot_for(src_bytes, src_enc, dst_enc, opts, store)?;
             return match unicode_to_carrier_sjis(&utf8, table, store) {
@@ -7084,7 +7152,15 @@ fn transcode_bytes_one_level(
                 apply_newline_bytes(src_bytes, opts)
             } else {
                 transcode_bytes_with_opts(src_bytes, src_enc, w.inner, opts, store).map_err(
-                    |e| wrapper_dst_error(e, src_bytes, src_enc, dst_enc, w, opts, store),
+                    |e| {
+                        // A carrier reaches the KDDI line by its own
+                        // transcoders, and the hop that refused an
+                        // emoji has already said so (#2902).
+                        if kddi_wrapper(dst_enc) && carrier_vendor(src_enc).is_some() {
+                            return e;
+                        }
+                        wrapper_dst_error(e, src_bytes, src_enc, dst_enc, w, opts, store)
+                    },
                 )?
             };
             if opts.invalid_replace && (w.write)(&stateless, None, true).map(|(o, _)| o).is_err() {
@@ -7494,96 +7570,20 @@ fn transcode_bytes_one_level(
     // reinterpret-these-bytes operations; `#encode("BINARY")` asks for
     // a conversion, and handing back the decoded pivot's UTF-8 bytes
     // would silently rewrite the caller's EUC-JP bytes as UTF-8.
-    if dst_enc == E::Ascii8 {
-        // Decode to the UTF-8 pivot first: the error names a character
-        // (`U+3042`), and `undef: :replace` substitutes per character.
-        let decoded: String = if is_utf16_or_32(src_enc) {
-            let (decoded, decode_err) = decode_utf16_32(src_bytes, src_enc);
-            if decode_err && !opts.invalid_replace {
-                return Err(invalid_byte_sequence(store, src_enc, dst_enc, src_bytes));
-            }
-            decoded
-        } else if let Some(table) = source_byte_table(src_enc) {
-            if opts.undef_replace {
-                table_decode_lossy(src_bytes, table, &opts.replace_str(dst_enc))
-            } else {
-                match table_decode(src_bytes, table) {
-                    Ok(s) => s,
-                    Err((at, b)) => {
-                        encode_hop_first(src_bytes, at, src_enc, dst_enc, opts, store)?;
-                        return Err(MonorubyErr::undefined_conversion_error(
-                            store,
-                            undefined_byte_message(b, src_enc, dst_enc),
-                        ));
-                    }
-                }
-            }
-        } else if let Some(src_rs) = encoding_to_rs(src_enc) {
-            let (decoded, decode_err) = if let Some(fx) = jp_fixup(src_enc) {
-                let d = jp_decode(fx, src_bytes, None);
-                if let Some(cell) = d.unmapped {
-                    encode_hop_first(
-                        src_bytes,
-                        d.unmapped_at.unwrap_or(0),
-                        src_enc,
-                        dst_enc,
-                        opts,
-                        store,
-                    )?;
-                    return Err(MonorubyErr::undefined_conversion_error(
-                        store,
-                        undefined_cell_message(&cell, src_enc, dst_enc),
-                    ));
-                }
-                (d.text, d.had_invalid)
-            } else {
-                src_rs.decode_without_bom_handling(src_bytes)
-            };
-            if decode_err && !opts.invalid_replace {
-                return Err(invalid_byte_sequence(store, src_enc, dst_enc, src_bytes));
-            }
-            decoded.into_owned()
-        } else if src_enc == E::UsAscii && opts.invalid_replace {
-            usascii_decode_lossy(src_bytes, &opts.replace_str(dst_enc))
-        } else {
-            // No decoder for the source: nothing to say about which
-            // character is undefined, so the bytes go through as they
-            // always did.
-            return Ok(src_bytes.to_vec());
-        };
-        // `invalid: :replace` substitutes at the invalid bytes, which
-        // `encoding_rs` has already turned into U+FFFD — and U+FFFD is
-        // itself undefined in BINARY, so it has to go now rather than
-        // resurface below as an undefined conversion.
-        let decoded = if decoded.contains('\u{FFFD}') && opts.invalid_replace {
-            decoded.replace('\u{FFFD}', &opts.replace_str(dst_enc))
-        } else {
-            decoded
-        };
-        let decoded = if opts.has_newline() {
-            opts.apply_newline(&decoded)
-        } else {
-            decoded
-        };
-        if let Some(bad) = decoded.chars().find(|c| !c.is_ascii()) {
-            if !opts.undef_replace {
-                return Err(MonorubyErr::undefined_conversion_error(
-                    store,
-                    undefined_char_message(bad, opts.report_src.unwrap_or(src_enc), dst_enc),
-                ));
-            }
-            let replace = opts.replace_str(dst_enc);
-            let mut out = String::with_capacity(decoded.len());
-            for c in decoded.chars() {
-                if c.is_ascii() {
-                    out.push(c);
-                } else {
-                    out.push_str(&replace);
-                }
-            }
-            return Ok(out.into_bytes());
-        }
-        return Ok(decoded.into_bytes());
+    // The conversion is the one into US-ASCII under another name: the
+    // source is read by the same tables as for every other destination
+    // (#2903), and what comes out of them either is ASCII or has no
+    // place to go.
+    if dst_enc == E::Ascii8
+        && !is_utf16_or_32(src_enc)
+        && source_byte_table(src_enc).is_none()
+        && encoding_to_rs(src_enc).is_none()
+        && src_enc != E::UsAscii
+    {
+        // No decoder for the source: nothing to say about which
+        // character is undefined, so the bytes go through as they
+        // always did.
+        return Ok(src_bytes.to_vec());
     }
     // Decode the source through encoding_rs (UsAscii is decoded as
     // UTF-8 since 7-bit ASCII bytes are identical in both — the
@@ -7737,7 +7737,8 @@ fn transcode_bytes_one_level(
     // UsAscii destination: only ASCII characters are representable.
     // Non-ASCII content raises UndefinedConversionError unless
     // `undef: :replace` was given (in which case we substitute).
-    if dst_enc == E::UsAscii {
+    // BINARY is the same destination to a converter.
+    if dst_enc == E::UsAscii || dst_enc == E::Ascii8 {
         if !decoded.chars().all(|c| c.is_ascii()) {
             if !opts.undef_replace {
                 let bad = decoded.chars().find(|c| !c.is_ascii()).unwrap();
@@ -8059,7 +8060,7 @@ fn undefined_byte_message(
 /// UTF-8 for the UTF-16 / UTF-32 forms, the stateless form for the
 /// encodings that write escape sequences. `None` for a destination
 /// that is ASCII-compatible itself.
-fn insert_text_encoding(dst: crate::value::Encoding) -> Option<crate::value::Encoding> {
+pub(crate) fn insert_text_encoding(dst: crate::value::Encoding) -> Option<crate::value::Encoding> {
     if is_utf16_or_32(dst) || dummy_wide_target(dst).is_some() {
         return Some(crate::value::Encoding::UTF8);
     }
@@ -8266,7 +8267,7 @@ fn usascii_decode_lossy(src_bytes: &[u8], repl: &str) -> String {
 /// Byte-level [`TranscodeOpts::apply_newline`], sound for any
 /// ASCII-compatible encoding (no multibyte sequence contains the 0x0A /
 /// 0x0D bytes in those encodings).
-fn apply_newline_bytes(bytes: &[u8], opts: &TranscodeOpts) -> Vec<u8> {
+pub(crate) fn apply_newline_bytes(bytes: &[u8], opts: &TranscodeOpts) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -8320,13 +8321,52 @@ fn carrier_hop(
             .map_err(|_| invalid_byte_sequence(store, src_enc, dst_enc, bytes))?
             .to_string()
     } else {
-        let pivot = transcode_bytes_with_opts(
-            bytes,
-            from_base,
-            crate::value::Encoding::UTF8,
-            &TranscodeOpts::default(),
-            store,
-        )?;
+        let utf8 = crate::value::Encoding::UTF8;
+        let plain = TranscodeOpts::default();
+        let pivot = match transcode_bytes_with_opts(bytes, from_base, utf8, &plain, store) {
+            Ok(pivot) => pivot,
+            // A cell with no character in it is this hop's to refuse,
+            // and so this hop's to replace (#2902).
+            Err(e)
+                if opts.undef_replace
+                    && transcode::is_econv_error(store, &e, "UndefinedConversionError") =>
+            {
+                let Some((_, precise)) = conversion_walker(from_base) else {
+                    return Err(e);
+                };
+                let replace = opts.replace_str(dst_enc);
+                let mut out = Vec::with_capacity(bytes.len());
+                let mut at = 0;
+                while at < bytes.len() {
+                    let n = match precise(bytes, at) {
+                        crate::value::PreciseLen::Char(n) if n > 0 => n,
+                        _ => return Err(e),
+                    };
+                    match transcode_bytes_with_opts(
+                        &bytes[at..at + n],
+                        from_base,
+                        utf8,
+                        &plain,
+                        store,
+                    ) {
+                        Ok(piece) => out.extend_from_slice(&piece),
+                        Err(_) => out.extend_from_slice(replace.as_bytes()),
+                    }
+                    at += n;
+                }
+                out
+            }
+            Err(mut e) => {
+                // The cell was read by the carrier's own hop, whatever
+                // table stands behind it.
+                let base_hop = format!(" from {} to UTF-8", from_base.name());
+                if let Some(what) = e.message().strip_suffix(&base_hop) {
+                    let hop = format!("{what} from {} to {}", from.name(), to.name());
+                    e.set_msg(transcode::canonical_econv_message(hop));
+                }
+                return Err(e);
+            }
+        };
         String::from_utf8(pivot)
             .map_err(|_| invalid_byte_sequence(store, src_enc, dst_enc, bytes))?
     };
@@ -8354,7 +8394,7 @@ fn carrier_hop(
                 Some(None) => {
                     return Err(MonorubyErr::undefined_conversion_error(
                         store,
-                        undefined_char_message(c, opts.report_src.unwrap_or(src_enc), dst_enc),
+                        carrier_hop_refusal(c, from, to),
                     ));
                 }
                 // `text` is already Unicode, so what is left is the
@@ -8400,7 +8440,7 @@ fn carrier_hop(
             Err(c) => {
                 return Err(MonorubyErr::undefined_conversion_error(
                     store,
-                    undefined_char_message(c, opts.report_src.unwrap_or(src_enc), dst_enc),
+                    carrier_hop_refusal(c, from, to),
                 ));
             }
         },
@@ -8416,6 +8456,65 @@ fn carrier_hop(
             store,
         )
     }
+}
+
+/// An emoji the next carrier has no counterpart for. The hop reads
+/// the vendor's `UTF8-*` form, not UTF-8, so the character is quoted
+/// as its bytes, and the hop is the one named:
+/// `"\xEE\x9C\xB5" to UTF8-SoftBank in conversion from SJIS-DOCOMO
+/// to UTF8-DOCOMO to UTF8-SoftBank to SJIS-SoftBank` once
+/// `name_whole_chain` has put the hop into the conversion it is part
+/// of (#2902).
+fn carrier_hop_refusal(
+    c: char,
+    from: crate::value::Encoding,
+    to: crate::value::Encoding,
+) -> String {
+    let mut buf = [0u8; 4];
+    format!(
+        "{} from {} to {}",
+        quote_error_bytes(c.encode_utf8(&mut buf).as_bytes()),
+        from.name(),
+        to.name()
+    )
+}
+
+/// The error of the text in front of `refused`, a character of
+/// `src_bytes` that the source's own hop has no Unicode for.
+///
+/// CRuby converts as a stream, so of two characters refused at
+/// different hops the one that comes first in the text is the error,
+/// whichever hop refuses it: `"a\u3042"` and an emoji in SJIS-DoCoMo,
+/// to US-ASCII, is `U+3042 to US-ASCII`, not the emoji that comes
+/// after it. A conversion of the whole text per hop meets the emoji
+/// first, so the text in front of it is asked on its own (#2902).
+fn refused_earlier(
+    src_bytes: &[u8],
+    refused: &[u8],
+    src_enc: crate::value::Encoding,
+    dst_enc: crate::value::Encoding,
+    opts: &TranscodeOpts,
+    store: &Store,
+) -> Option<MonorubyErr> {
+    let at = if let crate::value::Encoding::Utf8(_) = src_enc {
+        std::str::from_utf8(src_bytes)
+            .ok()?
+            .find(std::str::from_utf8(refused).ok()?)?
+    } else {
+        let (_, precise) = conversion_walker(src_enc)?;
+        let mut at = 0;
+        while at < src_bytes.len() && !src_bytes[at..].starts_with(refused) {
+            match precise(src_bytes, at) {
+                crate::value::PreciseLen::Char(n) if n > 0 => at += n,
+                _ => return None,
+            }
+        }
+        at
+    };
+    if at == 0 {
+        return None;
+    }
+    transcode_bytes_with_opts(&src_bytes[..at], src_enc, dst_enc, opts, store).err()
 }
 
 /// An `SJIS-*` carrier source read as Unicode.

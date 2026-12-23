@@ -261,9 +261,45 @@ impl Executor {
         std::mem::take(&mut self.method_missing_style)
     }
 
-    /// Mark the method_missing dispatch being set up as a plain one.
+    /// Read-and-clear the refinements the failed call of *name*, whose
+    /// method_missing dispatch is being executed, was looked up under.
+    pub(crate) fn take_method_missing_refinements(&mut self, name: IdentId) -> RefinementSetId {
+        match self.method_missing_refinements.take() {
+            Some((called, set)) if called == name => set,
+            _ => RefinementSetId::EMPTY,
+        }
+    }
+
+    /// Say how the call of *name*, whose method_missing dispatch is being
+    /// set up, was written, and under which refinements it was looked up.
+    /// The two are always set together, so neither is a previous
+    /// dispatch's.
+    pub(crate) fn set_method_missing_call(
+        &mut self,
+        style: MethodMissingStyle,
+        name: IdentId,
+        refinements: RefinementSetId,
+    ) {
+        self.method_missing_style = style;
+        self.method_missing_refinements =
+            (refinements != RefinementSetId::EMPTY).then_some((name, refinements));
+    }
+
+    /// Mark the method_missing dispatch being set up as a plain one, of a
+    /// call of *name* looked up under *refinements*.
+    pub(crate) fn reset_method_missing_vcall_in(
+        &mut self,
+        name: IdentId,
+        refinements: RefinementSetId,
+    ) {
+        self.set_method_missing_call(MethodMissingStyle::Plain, name, refinements);
+    }
+
+    /// Mark the method_missing dispatch being set up as a plain one, of a
+    /// call no refinement was consulted for.
     pub(crate) fn reset_method_missing_vcall(&mut self) {
         self.method_missing_style = MethodMissingStyle::Plain;
+        self.method_missing_refinements = None;
     }
 
     pub(crate) fn take_ex_obj(&mut self, globals: &mut Globals) -> Value {

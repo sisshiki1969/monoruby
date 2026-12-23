@@ -58,6 +58,7 @@ pub(crate) use string::{
     unicode_unit_codepoint, unicode_unit_encode, unicode_unit_precise_len, utf8_const_name,
     utf8_to_cesu8, utf8_to_mac, walk_mbc, walk_mbc_with,
 };
+pub(crate) use string::{apply_newline_bytes, insert_text_encoding};
 pub(crate) use string::{define_dynamic_dummy_encoding, is_dynamic_dummy_name};
 pub(crate) use string::{is_utf8_char_head, utf8_char_count, utf8_nth_char_offset};
 pub use string::{
