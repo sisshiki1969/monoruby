@@ -167,3 +167,65 @@ fn iso_2022_jp_keeps_its_designation_across_calls() {
         "##,
     );
 }
+
+/// CP50220 and CP50221: which lead bytes start a cell depends on the
+/// JIS X 0208 set in effect, and one that starts none is an invalid
+/// sequence of that one byte, not an undefined conversion of the cell
+/// it would have made in CP51932 (#2976). Rows 1 to 8 and 16 to 84 are
+/// in both sets; row 13 and rows 89 to 92 only in the 1983 one.
+#[test]
+fn cp5022x_lead_bytes_of_the_set_in_effect() {
+    run_test_once(
+        r##"
+        t = ->(&b) { begin; v = b.call; [v.unpack1("H*"), v.encoding.to_s]; rescue => e; [e.class, e.message]; end }
+        res = []
+        %w[CP50220 CP50221].each do |e|
+          ["\e$@", "\e$B"].each do |set|
+            # Every lead byte: a cell (.), an invalid sequence (i), an undefined conversion (u).
+            res << (0x20..0x7f).map do |lead|
+              s = (set + lead.chr + "\x21\e(B").b.force_encoding(e)
+              begin
+                s.encode("CP51932")
+                "."
+              rescue Encoding::InvalidByteSequenceError
+                "i"
+              rescue Encoding::UndefinedConversionError
+                "u"
+              end
+            end.join
+            [0x28, 0x29, 0x2d, 0x2f, 0x30, 0x74, 0x75, 0x78, 0x79, 0x7c, 0x7d, 0x7e].each do |lead|
+              s = (set + lead.chr + "\x21\e(BA").b.force_encoding(e)
+              res << [lead, t.() { s.encode("UTF-8") }, t.() { s.encode("UTF-8", invalid: :replace) },
+                      t.() { s.encode("UTF-8", undef: :replace) }, t.() { s.encode("Windows-31J", invalid: :replace) },
+                      t.() { s.encode("CP51932") }]
+            end
+            # The byte after the refused one starts over as a lead byte,
+            # in one piece and with the bytes coming one at a time.
+            [0x29, 0x2d, 0x79, 0x7e].each do |lead|
+              ec = Encoding::Converter.new(e, "UTF-8")
+              src = (set + lead.chr + "\x21\x30\x21\e(BA").b
+              dst = +""
+              steps = []
+              4.times do
+                r = ec.primitive_convert(src, dst)
+                steps << [r, ec.primitive_errinfo.map { |x| x.is_a?(String) ? x.unpack1("H*") : x }]
+                break if r == :finished
+              end
+              res << [lead, steps, dst.unpack1("H*")]
+              ec = Encoding::Converter.new(e, "UTF-8")
+              res << [set, lead.chr, "\x21", "\x30", "\x21", "\e(B"].map do |piece|
+                begin
+                  ec.convert(piece.b).unpack1("H*")
+                rescue => err
+                  [err.class, err.message]
+                end
+              end
+              ec = Encoding::Converter.new(e, "UTF-8", invalid: :replace)
+              res << ec.convert((set + lead.chr + "\x21" + lead.chr + "\x21\e(BA").b).unpack1("H*")
+            end
+          end
+        end
+        res
+        "##,
+    );
+}

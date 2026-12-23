@@ -1052,9 +1052,15 @@ fn cp50220_kana_fold_pair(kana: u8, mark: u8) -> Option<u16> {
 ///
 /// `start` is the designation in effect from the previous chunk and
 /// the result carries the one this chunk leaves: `None` for ASCII,
-/// `0x92` inside JIS X 0208, `0x8E` after `ESC ( I` and `0x0E` after
+/// `0x90` inside JIS X 0208-1978 (`ESC $ @`) and `0x92` inside JIS X
+/// 0208-1983 (`ESC $ B`), `0x8E` after `ESC ( I` and `0x0E` after
 /// Shift Out, which Shift In ends (CRuby returns to ASCII from it, not
 /// to the set designated before).
+///
+/// The two JIS X 0208 sets come out as the same cells and differ in the
+/// rows they have ([`cp5022x_has_row`]): a lead byte of a row the set
+/// in effect lacks is an invalid sequence of that one byte, and the
+/// byte after it starts over as a lead byte (#2976).
 pub(crate) fn cp5022x_to_eucjp_from(
     bytes: &[u8],
     start: Option<u8>,
@@ -1068,7 +1074,8 @@ pub(crate) fn cp5022x_to_eucjp_from(
             let rest = &bytes[pos..];
             match (rest.get(1), rest.get(2)) {
                 (Some(b'('), Some(b'B' | b'J')) => state = None,
-                (Some(b'$'), Some(b'@' | b'B')) => state = Some(0x92),
+                (Some(b'$'), Some(b'@')) => state = Some(0x90),
+                (Some(b'$'), Some(b'B')) => state = Some(0x92),
                 (Some(b'('), Some(b'I')) => state = Some(0x8e),
                 (Some(&b1), Some(&b2)) => {
                     return Err(Iso2022JpStop {
@@ -1131,8 +1138,8 @@ pub(crate) fn cp5022x_to_eucjp_from(
                 }
                 pos += 1;
             }
-            Some(_) => {
-                if !(0x21..=0x7e).contains(&b) {
+            Some(set) => {
+                if !cp5022x_has_row(set, b) {
                     return Err(Iso2022JpStop {
                         at: pos,
                         error: vec![b],
@@ -1162,6 +1169,20 @@ pub(crate) fn cp5022x_to_eucjp_from(
         }
     }
     Ok((out, state))
+}
+
+/// Whether `lead` starts a cell of the JIS X 0208 set `set` (`0x90`
+/// for 1978, `0x92` for 1983) as CP50220 / CP50221 read it, which is
+/// CRuby's `fun_si_cp50221_decoder`: rows 1 to 8 and the kanji rows 16
+/// to 84 in both, and in the 1983 set also row 13 (NEC's special
+/// characters) and rows 89 to 92 (NEC's selection of IBM extensions).
+/// No row in between has a character in CP51932.
+fn cp5022x_has_row(set: u8, lead: u8) -> bool {
+    match lead {
+        0x21..=0x28 | 0x30..=0x74 => true,
+        0x2d | 0x79..=0x7c => set == 0x92,
+        _ => false,
+    }
 }
 
 /// The CP50220 (`fold_kana`) or CP50221 bytes for the CP51932 (EUC)
