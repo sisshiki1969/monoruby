@@ -125,6 +125,9 @@ pub(super) fn init(globals: &mut Globals) {
         builtin("__block_splits_pair?", block_splits_pair, 0)
             .inline(inline_gen2!(hash_block_splits_pair)),
     );
+    // How the methods Hash has in place of Enumerable's (`find`, `min_by`,
+    // `flat_map`) are to hand a pair to their block.
+    globals.define_builtin_func(HASH_CLASS, "__pair_block", pair_block, 0);
     // A fresh, empty Hash pre-sized for n entries — the result-hash
     // allocation for the Ruby-side bulk builders (to_h / transform_*),
     // skipping the inline→boxed→indexed growth ladder.
@@ -1625,48 +1628,53 @@ fn block_splits_pair(
     let Some(bh) = caller.lfp().yield_home().block() else {
         return Ok(Value::bool(false));
     };
-    // The handler is not always a Proc — monoruby carries most block shapes
-    // unmaterialized — so each is asked in its own terms, and none of them is
-    // converted here.
-    let split = if let Some(proc) = bh.try_proc() {
+    let split = lambda_block_arity(vm, globals, bh)?.is_some_and(|ar| ar >= 2 || ar <= -3);
+    Ok(Value::bool(split))
+}
+
+/// `Proc#arity` of the block *bh* when calling it binds its parameters the
+/// way a lambda's are bound (strictly), `None` for a block that binds them
+/// as a block does.
+///
+/// The handler is not always a Proc — monoruby carries most block shapes
+/// unmaterialized — so each is asked in its own terms, and none of them is
+/// converted here.
+pub(super) fn lambda_block_arity(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    bh: BlockHandler,
+) -> Result<Option<i64>> {
+    let lambda_arity = |globals: &Globals, fid: FuncId| {
+        (!globals[fid].is_block_style()).then(|| globals[fid].arity() as i64)
+    };
+    let arity = if let Some(proc) = bh.try_proc() {
         // A materialized Proc answers as `Proc#lambda?` / `#arity` do, curry
         // and `Method#to_proc` indirections included.
-        super::proc::proc_is_lambda(globals, &proc) && {
-            let ar = super::proc::proc_arity_value(globals, &proc);
-            ar >= 2 || ar <= -3
-        }
+        super::proc::proc_is_lambda(globals, &proc)
+            .then(|| super::proc::proc_arity_value(globals, &proc))
     } else if let Some((fid, _)) = bh.try_proxy() {
         // Still a proxy: a literal block, or a lambda literal written straight
         // at the call site. It names its func, where block-style is exactly
         // the not-a-lambda flag.
-        !globals[fid].is_block_style() && {
-            let ar = globals[fid].arity();
-            ar >= 2 || ar <= -3
-        }
+        lambda_arity(globals, fid)
     } else if let Some(m) = bh.get().is_method() {
         // `&method(:m)`: `Method#to_proc` is applied lazily at the yield and
         // produces a lambda reporting the *method's* arity (`Proc#arity`).
-        let ar = if m.method_missing_name().is_some() {
+        Some(if m.method_missing_name().is_some() {
             -1
         } else {
-            globals[m.func_id()].arity()
-        };
-        ar >= 2 || ar <= -3
+            globals[m.func_id()].arity() as i64
+        })
     } else {
-        // `&:sym` — a lambda of arity -2, so never split — or an object whose
-        // `#to_proc` must run to say. Resolve it the way the yield will;
-        // that resolution already happens on every yield to such a handler.
+        // `&:sym` — a lambda of arity -2 — or an object whose `#to_proc`
+        // must run to say. Resolve it the way the yield will; that
+        // resolution already happens on every yield to such a handler.
         match vm.get_block_data(globals, bh)?.func_id() {
-            Some(fid) => {
-                !globals[fid].is_block_style() && {
-                    let ar = globals[fid].arity();
-                    ar >= 2 || ar <= -3
-                }
-            }
-            None => false,
+            Some(fid) => lambda_arity(globals, fid),
+            None => None,
         }
     };
-    Ok(Value::bool(split))
+    Ok(arity)
 }
 
 /// The block of the method frame being compiled, when the JIT can name it
@@ -1715,6 +1723,49 @@ fn hash_block_splits_pair(
     });
     def_bool(state, store, callid, b);
     true
+}
+
+///
+/// ### Hash#__pair_block (internal)
+///
+/// How a method Hash has of its own in place of Enumerable's is to hand
+/// each `[key, value]` to the *caller's* block, as one small Integer:
+///
+/// - `1`: the block takes a lone pair apart over its parameters itself
+///   (`{ |k, v| }`, `{ |k, (a, b)| }`, a `proc` of that shape:
+///   `FuncInfo::single_arg_expand`). Yielding key and value as two values
+///   binds exactly what yielding the pair binds, so the walk need not build
+///   a pair per entry.
+/// - `2`: the block is a lambda written in Ruby, which `Hash#find` has to
+///   call as `rb_yield_force_blockarg` does (`Kernel#__lambda_args`).
+/// - `3`: any other block — one parameter, a lone rest, a Symbol, a
+///   Method — which is given the pair.
+/// - `0`: `each` is not `Hash#each` any more (a subclass's or a
+///   singleton's, which may yield anything): the caller leaves the walk to
+///   Enumerable's method.
+///
+#[monoruby_builtin]
+fn pair_block(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    if !globals.store.hash_each_is_basic(lfp.self_val().class()) {
+        return Ok(Value::integer(0));
+    }
+    let kind = (|| {
+        let bh = vm.cfp().prev()?.lfp().yield_home().block()?;
+        let fid = match bh.try_proxy() {
+            Some((fid, _)) => fid,
+            None => bh.try_proc()?.func_id(),
+        };
+        let info = &globals.store[fid];
+        info.is_iseq()?;
+        if !info.is_block_style() {
+            Some(2)
+        } else if info.single_arg_expand() {
+            Some(1)
+        } else {
+            None
+        }
+    })();
+    Ok(Value::integer(kind.unwrap_or(3)))
 }
 
 /// ### Hash#__key_at (internal)
@@ -3803,7 +3854,7 @@ fn env_to_h(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
             let Some(arr) = result.check_array_type(vm, globals)? else {
                 return Err(MonorubyErr::typeerr(format!(
                     "wrong element type {} (expected array)",
-                    result.get_real_class_name(&globals.store),
+                    result.builtin_class_name(&globals.store),
                 )));
             };
             if arr.len() != 2 {

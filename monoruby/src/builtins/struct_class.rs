@@ -133,7 +133,7 @@ fn to_h_inner(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<Valu
             let Some(ary) = pair.check_array_type(vm, globals)? else {
                 return Err(MonorubyErr::typeerr(format!(
                     "wrong element type {} (expected array)",
-                    pair.get_real_class_name(&globals.store),
+                    pair.builtin_class_name(&globals.store),
                 )));
             };
             if ary.len() != 2 {
