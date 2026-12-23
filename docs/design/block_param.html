@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-0c55672c.js";
+            window.path_to_searchindex_js = "../searchindex-dcf88c6b.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -267,7 +267,18 @@ never moves its own caller’s frame.</p>
 <p>Not counted in <code>ISeqInfo::has_block_arg</code>: neither instruction reads the
 handler as a value, so a method using only these can still be specialized
 for its block.</p>
-<p>Measured (instructions per call, release, JIT warm): <code>def f(x, &amp;b) = b.call(x)</code> with a block literal 1,141 → 107; the caller’s loop after
+<p>Nor do they keep a small method from running without a frame of its own
+(<code>compile/frameless_call.rs</code>, “A <code>&amp;block</code> parameter”). A method that only
+tests or calls its parameter and never assigns it — itself or from a block
+in it — is inlined at a call site that passes a literal block or none, and
+there the call site answers all three at compile time: <code>if blk</code> is a
+constant, and <code>blk.call(x)</code> is the <code>yield</code> alone, behind one inline test
+that <code>Proc#call</code> is still the builtin (<code>AsmInst::GuardProcCall</code>, whose exit
+recompiles the unit once the mark is up). A method that assigns the
+parameter keeps its frame and reads the slot as above.</p>
+<p>Measured (instructions per call, release, JIT warm): <code>def f(x, &amp;b) = b.call(x)</code> with a block literal 1,141 → 108 with the instructions above and
+→ 35 frameless (<code>def f(x) = yield(x)</code> is 32); <code>def f(x, &amp;b) = yield(x)</code>
+77 → 33; <code>b ? yield(x) : 0</code> 93 → 34; the caller’s loop after
 <code>(1..3).map { }</code> 213 → 17.</p>
 <h2 id="cost"><a class="header" href="#cost">Cost</a></h2>
 <p>Nothing changes for a method that only <code>yield</code>s. A method that names its
