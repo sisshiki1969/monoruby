@@ -1382,6 +1382,19 @@ impl<'a> JitContext<'a> {
                 state.unset_side_effect_guard();
             }
 
+            // The operand of a `*splat` in a frameless body, which may not
+            // call the helper (it can run `#to_a`): an Array passes as it
+            // is, as on the helper's own fast path, and anything else
+            // leaves. A site that keeps leaving is stamped and takes the
+            // helper from its recompile on (`RecompileReason::ImpureHelper`).
+            TraceIr::ToA { dst, src } if self.wants_pure_helper(state) => {
+                state.flush_gp(ir);
+                state.load(ir, src, GP::Rax);
+                let deopt = self.pure_helper_miss(state, ir);
+                let array = CachedClass::from_class(ARRAY_CLASS);
+                state.guard_class(ir, src, GP::Rax, array, deopt);
+                state.def_reg2acc_class(ir, GP::Rax, dst, ARRAY_CLASS);
+            }
             TraceIr::ToA { dst, src } => {
                 state.flush_gp(ir);
                 let error = ir.new_error(state);

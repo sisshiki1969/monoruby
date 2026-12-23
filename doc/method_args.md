@@ -57,7 +57,23 @@ JIT がコンパイルしたコードの呼び出しは、この節の 1・2 を
 - **JIT、ブロックがコンパイル時に分かっている場合**: `YieldArrayExpand` を splat の対象に使う（`LoneArgFill::splat`）。対象が Array で、最後の要素が `ruby2_keywords` の Hash でなければ、要素 1 個ならその要素を「1 個の値」として上の経路に流し、それ以外の個数なら（必須仮引数だけのブロックでは）そのまま展開する。
 - **JIT、ブロックが分からない場合**（汎用の `yield`、`AsmInst::Yield::splat`）: 引数が `*v` だけのとき、ブロックが必須仮引数だけで `v` の要素数がその個数に等しく、最後の要素が `ruby2_keywords` の Hash でなければ、要素を機械語でコピーする。必須仮引数だけのブロックに同じ個数の値を渡すなら展開は起きない（1 個の値は 1 個の仮引数に入る）ので、`to_ary` を尋ねる場面は無い。それ以外は `jit_handle_arguments_no_block` に進む。 `f.call(*v)` も `Proc#call` が汎用の `yield` としてコンパイルされる（`doc/block_call.md`）ので同じ経路を通り、lambda は個数が一致したときだけコピーされる（一致しなければ汎用の束縛が ArgumentError を出す）。
 
-JIT の 2 つは「クラスが変換されない」という前提をコードに焼き込むので、`no_conversion` が見た 4 つのメソッド解決を `JitContext::assume_no_conversion` で記録し、クラスバージョンのガードを置く。あとから `to_ary` や `method_missing` が定義されると、サルベージ（`doc/jit_invalidation.md` §3）がその解決を問い直して再コンパイルになる。オブジェクトが特異クラスを得る場合は `doc/singleton_class_facts.md` の仕組みがクラスの証明ごと取り消す。
+### ブロックがフレームなしで走る場合
+
+上の JIT の経路はどれもブロックのフレームを作る。ブロックの本体がフレームを必要としないとき（`compile/frameless_call.rs`）は、単純な呼び出しでなくても、引数の展開だけが理由ならフレームなしで走らせる（`frameless_call::yield_expand_eligible`）。対象は必須仮引数だけのブロックへの次の 3 つで、ブロックの窓にある仮引数のスロットを `AsmInst::YieldExpandWindow` が直接埋める（`WindowFill`）。
+
+| `yield` | ブロック | 埋め方 |
+|---|---|---|
+| `yield x` | `{ \|a, b\| }` | Array なら要素（足りない分は nil、余りは捨てる）。変換されないクラスの値なら最初の仮引数に書き、残りは nil（`Lone`） |
+| `yield(*xs)` | `{ \|a, b\| }` | `xs` の要素が 1 個ならその要素を上と同じに扱い、それ以外の個数なら要素をそのまま並べる（`Splat`） |
+| `yield(*xs)` | `{ \|a\| }`、`{ }` | 要素をそのまま並べる（`Spread`） |
+
+窓にはランタイムへ渡すフレームが無いので、インラインで決められないもの（`to_ary` を尋ねる必要のある値、Array でない splat 対象、`ruby2_keywords` の Hash で終わる Array の splat）は、`yield` に何も手を付けないうちにインタプリタへ抜けて、インタプリタが `yield` を実行する。この出口はサイトに印を付け（`RecompileReason::ImpureHelper`。出口が 50 回使われると再コンパイルされる）、印の付いたサイトは次のコンパイルからフレームつきのブロック（上の `YieldArrayExpand`）に戻る。印は `yield` のあるバイトコードに付くので、組み込みのイテレータ（`Array#each` など）の `yield` は、そういう値が一度通ると、どの呼び出し元からもフレームつきになる。
+
+`yield(*xs)` だけが理由でフレームなしになれないメソッドも同じ扱いで、splat の `to_a`（`TraceIr::ToA`）を「Array ならそのまま、それ以外は同じ出口」としてコンパイルする。
+
+1 回の `yield` あたりの命令数（x86-64）は、`yield(*a)` を `{ |x, y| }` へが 190 → 61、`yield(a)`（`a` は Array）を `{ |x, y| }` へが 171 → 52、`PAIRS.each { |a, b| }` が 98 → 54、`yield(*a)` を `{ |x| }` へが 187 → 53。
+
+JIT の経路は「クラスが変換されない」という前提をコードに焼き込むので、`no_conversion` が見た 4 つのメソッド解決を `JitContext::assume_no_conversion` で記録し、クラスバージョンのガードを置く。あとから `to_ary` や `method_missing` が定義されると、サルベージ（`doc/jit_invalidation.md` §3）がその解決を問い直して再コンパイルになる。オブジェクトが特異クラスを得る場合は `doc/singleton_class_facts.md` の仕組みがクラスの証明ごと取り消す。
 
 ### 末尾が splat のメソッド呼び出し
 

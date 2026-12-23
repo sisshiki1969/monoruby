@@ -1463,6 +1463,16 @@ impl Codegen {
                 let deopt = self.deopt_label(labels, deopt, DeoptCause::Value(GP::Rdx));
                 self.emit_expand_array_guarded(dst, len, &deopt);
             }
+            AsmInst::YieldExpandWindow {
+                dst,
+                len,
+                fill,
+                using_fpr,
+                deopt,
+            } => {
+                let deopt = self.deopt_label(labels, deopt, DeoptCause::Static("yield expansion"));
+                self.gen_yield_expand_window(dst, len, fill, using_fpr, &deopt);
+            }
             // Float C-function calls (Math.sqrt/sin/…): save the live FP pool
             // around the call.
             AsmInst::CFunc_F_F {
