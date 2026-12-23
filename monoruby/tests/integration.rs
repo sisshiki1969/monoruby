@@ -134,6 +134,7 @@ mod fixpoint_chain;
 mod flip_flop;
 mod float_across_block_call;
 mod float_call_convention;
+mod float_copy_literal_merge;
 mod float_home_exits;
 mod float_imm_operand;
 mod float_literal_carry;

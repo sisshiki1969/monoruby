@@ -253,7 +253,8 @@ enum JoinAction {
     Discard,
     /// registers disagree across branches: try to rebind to a fresh fpr so each
     /// bridge is a single move; keep the current `F` binding if no phys fpr is
-    /// free (the bridge then swaps). [`F`/`F` arm]
+    /// free (the bridge then swaps) and no other slot is bound to it.
+    /// [`F`/`F` arm; the `F`/`C` arm when the register is another slot's too]
     TryFreshFKeep,
     /// try fresh-fpr `F`; fall back to `S(Float)` if no phys fpr is free.
     /// [`C`/`F` and `C`/`C`-both-float arms]
@@ -261,8 +262,10 @@ enum JoinAction {
     /// rebind to `Sf(x, guarded)` with the current fpr `x` (registers agree, or
     /// the `Sf`/`C` arm folding a literal into the guard).
     SetSf(FPReg, SfGuarded),
-    /// try fresh-fpr `Sf(guarded)`; keep `Sf(x, guarded)` if no phys fpr is free.
-    /// [`F`|`Sf` / `Sf`|`F` arm, registers disagree]
+    /// try fresh-fpr `Sf(guarded)`; keep `Sf(x, guarded)` if no phys fpr is free
+    /// and no other slot is bound to `x`.
+    /// [`F`|`Sf` / `Sf`|`F` arm, registers disagree; the `Sf`/`C` arm when the
+    /// register is another slot's too]
     TryFreshSfElseKeep(FPReg, SfGuarded),
     /// try fresh-fpr `Sf(guarded)`; fall back to `S(guarded)` if no phys fpr.
     /// [`C` / `Sf` arm]
@@ -319,7 +322,20 @@ impl AbstractFrame {
                     Nop
                 }
             }
-            (LinkMode::F(_), LinkMode::C(r)) if r.is_float() => Nop,
+            // The literal goes into this side's register on its edge —
+            // unless another slot of this side is bound to it too (a
+            // copy, `copy_slot`): the other side has this slot as a
+            // literal, so it does not have the two slots equal, and a
+            // merge with both on the one register would have that edge
+            // put two values in it (#2703). A register of its own then,
+            // as when the two sides disagree on the register (#1915).
+            (LinkMode::F(l), LinkMode::C(r)) if r.is_float() => {
+                if self.fpr_shared(l, i) {
+                    TryFreshFKeep
+                } else {
+                    Nop
+                }
+            }
             // Stage 1'' deferred boxing: `F(h)` against the same *spill*
             // home's `Sf` meets to `F(h)` — the home (the spill slot) is
             // the canonical copy on both sides, and only the slot-current
@@ -354,7 +370,12 @@ impl AbstractFrame {
             }
             (LinkMode::Sf(x, mut guarded), LinkMode::C(r)) if r.is_float() || r.is_fixnum() => {
                 guarded.join(SfGuarded::from_concrete_value(r));
-                SetSf(x, guarded)
+                if self.fpr_shared(x, i) {
+                    // As the `F` / `C` arm above.
+                    TryFreshSfElseKeep(x, guarded)
+                } else {
+                    SetSf(x, guarded)
+                }
             }
             (LinkMode::C(v), LinkMode::F(_)) if v.is_float() => TryFreshFElseS,
             (LinkMode::C(v), LinkMode::Sf(_, r)) if v.is_float() || v.is_fixnum() => {
