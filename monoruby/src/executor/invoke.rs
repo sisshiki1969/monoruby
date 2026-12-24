@@ -245,6 +245,32 @@ impl Executor {
     }
 
     ///
+    /// [`Self::invoke_method_site`] for `send`: a function call whatever
+    /// its receiver (`rb_f_send`: `CALL_FCALL`), which is what the
+    /// `NoMethodError` it may end in says (`private_call?`).
+    ///
+    pub(crate) fn invoke_method_fcall(
+        &mut self,
+        globals: &mut Globals,
+        method: IdentId,
+        receiver: Value,
+        args: &[Value],
+        bh: Option<BlockHandler>,
+    ) -> Option<Value> {
+        self.invoke_method_styled(
+            globals,
+            method,
+            true,
+            receiver,
+            args,
+            bh,
+            None,
+            MethodMissingStyle::FCall,
+            true,
+        )
+    }
+
+    ///
     /// [`Self::invoke_method`], with the way the call was written for
     /// the `method_missing` a failed lookup falls back to (`missing`),
     /// and whether it resolves as a call site of the running frame does

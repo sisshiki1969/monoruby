@@ -4014,12 +4014,7 @@ fn kernel_array(
         if result.is_nil() {
             return Ok(Value::array1(arg));
         }
-        return Err(MonorubyErr::typeerr(format!(
-            "can't convert {} to Array ({}#to_a gives {})",
-            arg.get_real_class_name(globals),
-            arg.get_real_class_name(globals),
-            result.get_real_class_name(globals),
-        )));
+        return Err(MonorubyErr::cant_convert_error_to_a(globals, arg, result));
     };
     if arg.is_nil() {
         Ok(Value::array_empty())

@@ -305,3 +305,57 @@ fn backtrace_labels_of_receiver_evals() {
         "##,
     );
 }
+
+/// An argument error starts at the callee's frame when the arguments do
+/// not fit its parameters. Everything else that goes wrong before the
+/// callee is entered is the caller's: keywords passed to a `**nil` callee
+/// (#3024), and a splatted object that does not convert.
+#[test]
+fn errors_of_a_call_that_reached_no_callee() {
+    run_test_with_prelude(
+        r##"
+        CALLS.map do |call|
+          begin
+            call.call
+          rescue ArgumentError, TypeError => e
+            [e.message, e.backtrace.map { |l| l[/in .*/] }.take_while { |l| !l.include?("map") }]
+          end
+        end
+        "##,
+        r##"
+        def arg(a, **nil) = a
+        def rest(*a, **nil) = a
+        def kw(*a, k: 1) = a
+        def req(k:) = k
+        def fwd(...) = arg(...)
+        ruby2_keywords def r2k(*a) = rest(*a)
+        def yielder(**o) = yield(1, **o)
+        class ToHash; def to_hash = raise(ArgumentError, "to_hash"); end
+        class NotHash; def to_hash = 3; end
+        class ToA; def to_a = raise(ArgumentError, "to_a"); end
+        class NotA; def to_a = 3; end
+        class ToAry; def to_ary = raise(ArgumentError, "to_ary"); end
+        CALLS = [
+          -> { arg(1, k: 2) },
+          -> { h = { k: 2 }; arg(1, **h) },
+          -> { rest(*[1], k: 2) },
+          -> { fwd(1, k: 2) },
+          -> { r2k(1, k: 2) },
+          -> { send(:arg, 1, k: 2) },
+          -> { yielder(k: 2) { |a, **nil| a } },
+          -> { ->(a, **nil) { a }.call(1, k: 2) },
+          -> { kw(1, **ToHash.new) },
+          -> { arg(1, **ToHash.new) },
+          -> { kw(1, **NotHash.new) },
+          -> { kw(1, **1) },
+          -> { kw(*ToA.new) },
+          -> { kw(*NotA.new) },
+          -> { [ToAry.new].each { |a, b| a } },
+          -> { arg },
+          -> { arg(1, 2) },
+          -> { req },
+          -> { kw(z: 1) },
+        ]
+        "##,
+    );
+}
