@@ -487,6 +487,20 @@ CRuby と同じ)。CRuby はオブジェクトの内部フィールドに持つ�
 CRuby との違い: 死んだオブジェクトの中身とそこから辿れるものが、収集 1 回分(旧世代なら
 次のメジャーまで)長く残る。CRuby は中身をすぐ解放し、セルだけを保持する。
 
+### 6.8 ヒープの集計(`ObjectSpace.count_objects`, `builtins/object_space.rs`)
+
+`count_objects` と objspace の `count_tdata_objects` は、`each_object` と同じ走査
+(`Allocator::for_each_live`。先に残りのスイープを終わらせる)でセルを数える。普段の割り当てと
+GC には何も足していない。
+
+- 型の名前は CRuby のもの(`HeapTypes::of`)。`ObjTy` だけでは決まらないものが 2 つある。Set は
+  `ObjTy::HASH` だが `T_DATA`、クラスが Ruby で書かれた `Thread::Mutex` や `Random` などの
+  インスタンスは `ObjTy::OBJECT` だが `T_DATA` と数える(`DATA_CLASSES_IN_RUBY`)。
+- 退避したフレームは `T_IMEMO`(CRuby の imemo_env)。共有バッファの隠れた根は、CRuby と同じく
+  `T_STRING` / `T_ARRAY` に入る。
+- Symbol はすべて即値なので `T_SYMBOL` はなく、`count_symbols` では全部が static になる。
+- `TOTAL` は `GC.stat(:heap_available_slots)` と同じ、使用中のページのセル数。
+
 ---
 
 ## 7. 書き込みバリア

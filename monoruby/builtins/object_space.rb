@@ -5,8 +5,6 @@
 # whose pairs it breaks as their halves die. The class, its allocator and
 # the primitives below it are defined in `src/builtins/object_space.rs`;
 # this file only adds the methods derived from them.
-#
-# Object iteration is still unsupported: `each_object` answers nothing.
 module ObjectSpace
   # The functions of ObjectSpace are module functions in CRuby: each has
   # a private instance copy for `include ObjectSpace`.
@@ -142,10 +140,13 @@ module ObjectSpace
     __id2ref(__to_int(id))
   end
 
+  # How many cells the heap has, by the type of the object in them. The
+  # types are CRuby's (`T_STRING`, `T_DATA`, …); the numbers are of
+  # monoruby's heap, where every cell has one size and a program starts
+  # with other objects.
   def self.count_objects(result_hash = {})
+    # Before the walk, whose own objects would be counted.
     raise TypeError, "non-hash given" unless ::Hash === result_hash
-    result_hash[:TOTAL] = 0
-    result_hash[:FREE] = 0
-    result_hash
+    __store_counts(result_hash, __count_objects)
   end
 end

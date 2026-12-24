@@ -274,6 +274,7 @@ mod numbered_param;
 mod numeric_compare_matrix;
 mod numeric_step_keywords;
 mod object_id_unique;
+mod objspace;
 mod opt_case_huge_unit;
 mod outer_float_write_through;
 mod outgoing_block_reach;

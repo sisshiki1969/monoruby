@@ -83,6 +83,21 @@ pub(super) fn init(globals: &mut Globals) {
         object_space,
         builtin_sig("__address", ADDRESS_SIG).module_function(),
     );
+    // The counts behind `ObjectSpace.count_objects` and objspace's
+    // `count_*`: each answers `[key, count, …]`, which `__store_counts`
+    // puts into the Hash of the caller.
+    globals.define_builtin(
+        object_space,
+        builtin("__count_objects", count_objects, 0).module_function(),
+    );
+    globals.define_builtin(
+        object_space,
+        builtin("__count_tdata_objects", count_tdata_objects, 0).module_function(),
+    );
+    globals.define_builtin(
+        object_space,
+        builtin_sig("__store_counts", STORE_COUNTS_SIG).module_function(),
+    );
 }
 
 ///
@@ -313,6 +328,240 @@ fn live_objects(
     // is holding what the walk found.
     let result = Value::array_from_vec(found);
     Globals::gc_enable(gc_was_on);
+    Ok(result)
+}
+
+/// CRuby's `ruby_value_type` of a heap object, as `count_objects` names
+/// it. The types monoruby has no cell for (`T_SYMBOL`: every Symbol is an
+/// immediate; `T_NODE`, `T_MOVED`, `T_ZOMBIE`, …) are left out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeapType {
+    Object,
+    Class,
+    Module,
+    Float,
+    String,
+    Regexp,
+    Array,
+    Hash,
+    Struct,
+    Bignum,
+    File,
+    Data,
+    Match,
+    Complex,
+    Rational,
+    Imemo,
+    IClass,
+}
+
+/// The names of [`HeapType`], in its order (CRuby's order of the types).
+const HEAP_TYPE_NAMES: [&str; 17] = [
+    "T_OBJECT",
+    "T_CLASS",
+    "T_MODULE",
+    "T_FLOAT",
+    "T_STRING",
+    "T_REGEXP",
+    "T_ARRAY",
+    "T_HASH",
+    "T_STRUCT",
+    "T_BIGNUM",
+    "T_FILE",
+    "T_DATA",
+    "T_MATCH",
+    "T_COMPLEX",
+    "T_RATIONAL",
+    "T_IMEMO",
+    "T_ICLASS",
+];
+
+/// The core classes whose instances are plain objects here, since the
+/// class is written in Ruby, and `T_DATA` in CRuby.
+const DATA_CLASSES_IN_RUBY: [&[&str]; 14] = [
+    &["Thread", "Mutex"],
+    &["Thread", "Queue"],
+    &["Thread", "SizedQueue"],
+    &["Thread", "ConditionVariable"],
+    &["Monitor"],
+    &["ThreadGroup"],
+    &["TracePoint"],
+    &["Random"],
+    &["Dir"],
+    &["File", "Stat"],
+    &["Encoding"],
+    &["Enumerator", "Lazy"],
+    &["Enumerator", "Chain"],
+    &["Enumerator", "Product"],
+];
+
+/// Tells the [`HeapType`] of the cells of a heap walk.
+struct HeapTypes {
+    /// The loaded ones of [`DATA_CLASSES_IN_RUBY`].
+    data_classes: Vec<ClassId>,
+    /// Whether the instances of a class are of one of those.
+    is_data: HashMap<ClassId, bool>,
+}
+
+impl HeapTypes {
+    fn new(store: &Store) -> Self {
+        let data_classes = DATA_CLASSES_IN_RUBY
+            .iter()
+            .filter_map(|path| {
+                path.iter().try_fold(OBJECT_CLASS, |class, name| {
+                    let v = store.get_constant_noautoload(class, IdentId::get_id(name))?;
+                    v.is_class_or_module().map(|m| m.id())
+                })
+            })
+            .collect();
+        Self {
+            data_classes,
+            is_data: HashMap::default(),
+        }
+    }
+
+    fn of(&mut self, store: &Store, rv: &RValue) -> HeapType {
+        match rv.ty() {
+            ObjTy::CLASS | ObjTy::MODULE => {
+                let module = Value::from_rvalue_ref(rv).as_class();
+                if module.is_iclass() {
+                    HeapType::IClass
+                } else if rv.ty() == ObjTy::CLASS {
+                    HeapType::Class
+                } else {
+                    HeapType::Module
+                }
+            }
+            ObjTy::OBJECT => {
+                let is_data = *self.is_data.entry(rv.class()).or_insert_with(|| {
+                    let v = Value::from_rvalue_ref(rv);
+                    self.data_classes.iter().any(|c| v.is_kind_of(store, *c))
+                });
+                if is_data {
+                    HeapType::Data
+                } else {
+                    HeapType::Object
+                }
+            }
+            ObjTy::EXCEPTION => HeapType::Object,
+            ObjTy::BIGNUM => HeapType::Bignum,
+            ObjTy::FLOAT => HeapType::Float,
+            ObjTy::STRING => HeapType::String,
+            ObjTy::ARRAY => HeapType::Array,
+            ObjTy::RANGE | ObjTy::STRUCT => HeapType::Struct,
+            // A Set is a Hash's table under another class.
+            ObjTy::HASH if Value::from_rvalue_ref(rv).is_kind_of(store, SET_CLASS) => {
+                HeapType::Data
+            }
+            ObjTy::HASH => HeapType::Hash,
+            ObjTy::REGEXP => HeapType::Regexp,
+            ObjTy::IO => HeapType::File,
+            ObjTy::MATCHDATA => HeapType::Match,
+            ObjTy::COMPLEX => HeapType::Complex,
+            ObjTy::RATIONAL => HeapType::Rational,
+            // CRuby's captured environments are imemo_env.
+            ObjTy::FRAME => HeapType::Imemo,
+            _ => HeapType::Data,
+        }
+    }
+}
+
+///
+/// Internal: how many cells the heap has, how many of them are free and
+/// how many hold an object of each type, `[:TOTAL, n, :FREE, n, :T_OBJECT,
+/// n, …]`. As in CRuby, a type there is no object of is left out, and the
+/// objects no program can reach (frames, the hidden roots of shared
+/// buffers) are counted.
+///
+#[monoruby_builtin]
+fn count_objects(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    let mut types = HeapTypes::new(&globals.store);
+    let mut counts = [0usize; HEAP_TYPE_NAMES.len()];
+    let total = crate::alloc::ALLOC.with(|alloc| {
+        let mut alloc = alloc.borrow_mut();
+        alloc.for_each_live(|rv| counts[types.of(&globals.store, rv) as usize] += 1);
+        alloc.available_slots()
+    });
+    let free = total - counts.iter().sum::<usize>();
+    let pairs = [("TOTAL", total), ("FREE", free)].into_iter().chain(
+        HEAP_TYPE_NAMES
+            .into_iter()
+            .zip(counts)
+            .filter(|(_, n)| *n != 0),
+    );
+    Ok(Value::array_from_iter(pairs.flat_map(|(name, n)| {
+        [Value::symbol_from_str(name), Value::integer(n as i64)]
+    })))
+}
+
+///
+/// Internal: how many `T_DATA` objects there are of each class, `[class,
+/// n, …]`.
+///
+#[monoruby_builtin]
+fn count_tdata_objects(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    let store = &globals.store;
+    let mut types = HeapTypes::new(store);
+    let mut counts: indexmap::IndexMap<ClassId, usize> = Default::default();
+    crate::alloc::ALLOC.with(|alloc| {
+        alloc.borrow_mut().for_each_live(|rv| {
+            if types.of(store, rv) == HeapType::Data {
+                *counts.entry(rv.class()).or_default() += 1;
+            }
+        });
+    });
+    let mut by_class: indexmap::IndexMap<ClassId, usize> = Default::default();
+    for (class, n) in counts {
+        // A class `extend`ed objects share is not one a program may see.
+        let mut module = store[class].get_module();
+        while module.is_extension() || module.is_iclass() {
+            module = module.superclass().unwrap();
+        }
+        *by_class.entry(module.id()).or_default() += n;
+    }
+    Ok(Value::array_from_iter(by_class.into_iter().flat_map(
+        |(class, n)| [store[class].get_module().as_val(), Value::integer(n as i64)],
+    )))
+}
+
+///
+/// Internal: put *counts*, `[key, count, …]`, into the Hash *result* and
+/// answer it. The values it already has become 0 first, whatever their
+/// keys are, as in CRuby.
+///
+#[monoruby_builtin]
+fn store_counts(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    result: Value,
+    counts: Value,
+) -> Result<Value> {
+    if !result.is_kind_of(&globals.store, HASH_CLASS) {
+        return Err(MonorubyErr::typeerr("non-hash given"));
+    }
+    let mut hash = result.as_hash();
+    let counts = counts.as_array();
+    if !hash.is_empty() || !counts.is_empty() {
+        result.ensure_not_frozen(&globals.store)?;
+    }
+    for key in hash.keys() {
+        hash.insert(key, Value::integer(0), vm, globals)?;
+    }
+    for pair in counts.chunks(2) {
+        hash.insert(pair[0], pair[1], vm, globals)?;
+    }
     Ok(result)
 }
 
