@@ -2450,17 +2450,18 @@ pub(super) fn line_split(
     src: SepSrc,
     ext: crate::value::Encoding,
     intl: Option<crate::value::Encoding>,
+    universal: bool,
 ) -> Result<Option<WideLines>> {
     use crate::value::Encoding as E;
     // The default separator on a stream that is not UTF-16 / UTF-32 —
     // nearly every line read — is settled by this test.
     if matches!(src, SepSrc::Default)
         && !matches!(ext, E::Utf16Le | E::Utf16Be | E::Utf32Le | E::Utf32Be)
-        && reads_in_steps(ext, intl).is_none()
+        && reads_in_steps(ext, intl, universal).is_none()
     {
         return Ok(None);
     }
-    line_split_of(globals, sep, src, ext, intl)
+    line_split_of(globals, sep, src, ext, intl, universal)
 }
 
 fn line_split_of(
@@ -2469,6 +2470,7 @@ fn line_split_of(
     src: SepSrc,
     ext: crate::value::Encoding,
     intl: Option<crate::value::Encoding>,
+    universal: bool,
 ) -> Result<Option<WideLines>> {
     use crate::value::Encoding as E;
     let read_enc = intl.unwrap_or(ext);
@@ -2495,7 +2497,7 @@ fn line_split_of(
                 enc_rs.name()
             )));
         }
-        if !converts || reads_in_steps(ext, intl).is_some() {
+        if !converts || reads_in_steps(ext, intl, universal).is_some() {
             in_ext = true;
         } else if !(ascii && ext.is_ascii_compatible())
             && let Some(t) = transcode(s, read_enc)
@@ -2505,19 +2507,17 @@ fn line_split_of(
             in_ext = true;
         }
     }
+    // Such a stream is split by its converted characters.
+    if let Some(intl) = reads_in_steps(ext, intl, universal) {
+        if !in_ext && let Some(s) = sep {
+            *s = ascii_in(s, intl, &globals.store);
+        }
+        return Ok(None);
+    }
     let unit = match ext {
         E::Utf16Le | E::Utf16Be => 2,
         E::Utf32Le | E::Utf32Be => 4,
-        _ => {
-            // Such a stream is split by its converted characters.
-            if let Some(intl) = reads_in_steps(ext, intl)
-                && !in_ext
-                && let Some(s) = sep
-            {
-                *s = ascii_in(s, intl, &globals.store);
-            }
-            return Ok(None);
-        }
+        _ => return Ok(None),
     };
     // What is left is 7-bit: the default separator, paragraph mode, or a
     // separator the stream's own encoding has no character for.
@@ -2925,7 +2925,8 @@ fn gets_inner(
 ) -> Result<Value> {
     let (mut sep, limit, chomp, src) = getline_args(vm, globals, arg0, arg1, arg2)?;
     let (ext, intl) = io_encodings(globals, self_);
-    let wide = line_split(globals, &mut sep, src, ext, intl)?;
+    let universal = self_.as_io_inner().universal_newline();
+    let wide = line_split(globals, &mut sep, src, ext, intl, universal)?;
     let args = LineArgs {
         sep: sep.as_deref(),
         limit,
@@ -2976,7 +2977,7 @@ pub(super) fn read_line(
         intl,
         wide,
     } = args;
-    if let Some(intl) = reads_in_steps(ext, intl) {
+    if let Some(intl) = reads_in_steps(ext, intl, io.as_io_inner().universal_newline()) {
         return read_line_in_steps(vm, globals, io, (ext, intl), args);
     }
     if let Some(sep) = sep
@@ -3074,9 +3075,11 @@ fn read_line_of_chars(
     }
     let mut line = vec![];
     let mut ended = false;
+    let mut eof = false;
     while !ended && limit.is_none_or(|l| line.len() < l) {
         let c = read_char(vm, globals, io)?;
         if c.is_nil() {
+            eof = true;
             break;
         }
         line.extend_from_slice(c.as_rstring_inner().as_bytes());
@@ -3089,7 +3092,7 @@ fn read_line_of_chars(
         return Ok(None);
     }
     let counts = line_counts(ended, line.len(), limit);
-    if ended && paragraph {
+    if paragraph && !eof {
         swallow_newlines(vm, globals, io, &newline)?;
     }
     if ended && chomp {
@@ -3102,14 +3105,20 @@ fn read_line_of_chars(
 }
 
 /// The internal encoding of a stream that is read through one converter
-/// from its start on, because what it holds cannot be converted a piece
-/// at a time ([`super::encoding::has_read_state`]).
+/// from its start on: what it holds cannot be converted a piece at a time
+/// ([`super::encoding::has_read_state`]), or its newlines are converted
+/// (`universal`) and are not the bytes `"\r"` and `"\n"`, as those of
+/// UTF-16 are not.
 #[inline]
 pub(super) fn reads_in_steps(
     ext: crate::value::Encoding,
     intl: Option<crate::value::Encoding>,
+    universal: bool,
 ) -> Option<crate::value::Encoding> {
-    intl.filter(|&i| i != ext && super::encoding::has_read_state(ext))
+    intl.filter(|&i| {
+        i != ext
+            && (super::encoding::has_read_state(ext) || universal && !ext.is_ascii_compatible())
+    })
 }
 
 /// How far [`fill_chars`] reads the stream before it converts.
@@ -3118,9 +3127,10 @@ enum Fill {
     /// Until there is a character: a byte-oriented read after it goes on
     /// where the character ended.
     Char,
-    /// Through the next byte `"\n"`, which ends a line or is part of
-    /// another character; from there on as `Char`.
-    Line,
+    /// Through the next byte that a line feed is written with (or
+    /// `"\r"`, when newlines are converted), which ends a line or is part
+    /// of another character; from there on as `Char`.
+    Line(u8),
     /// To the end of the stream.
     Rest,
 }
@@ -3152,7 +3162,7 @@ fn fill_chars(
             let io = io.as_io_inner_mut();
             match fill {
                 Fill::Char => io.read_buffered(Some(1)),
-                Fill::Line => io.read_line_bytes().map(Option::unwrap_or_default),
+                Fill::Line(newline) => io.read_to_newline_byte(newline),
                 Fill::Rest => io.read_buffered(None),
             }
         })?;
@@ -3251,6 +3261,7 @@ fn read_line_in_steps(
     // Up to where `line` has been looked through.
     let mut at = 0;
     let mut ended = false;
+    let mut eof = false;
     // A line that ends with a line feed is converted whole. When the
     // byte `"\n"` did not end it, the end can be a few bytes away (the
     // zeros of a little-endian line feed): those are read one by one.
@@ -3266,12 +3277,15 @@ fn read_line_in_steps(
                 Fill::Rest
             } else if by_lines && near == 0 {
                 near = 4;
-                Fill::Line
+                // The byte that is not a zero: 0x25 in IBM037.
+                let newline = ascii_in(b"\n", encs.0, &globals.store);
+                Fill::Line(newline.into_iter().rfind(|&b| b != 0).unwrap_or(b'\n'))
             } else {
                 near = near.max(1) - 1;
                 Fill::Char
             };
             if !fill_chars(vm, globals, io, encs, fill)? {
+                eof = true;
                 break;
             }
             continue;
@@ -3300,7 +3314,7 @@ fn read_line_in_steps(
         return Ok(None);
     }
     let counts = line_counts(ended, line.len(), limit);
-    if ended && paragraph {
+    if paragraph && !eof {
         swallow_newlines(vm, globals, io, &newline)?;
     }
     if ended && chomp {
@@ -3744,7 +3758,8 @@ fn read(
     if length.is_none()
         && !lfp.self_val().as_io_inner().is_closed()
         && let encs = io_encodings(globals, lfp.self_val())
-        && let Some(intl) = reads_in_steps(encs.0, encs.1)
+        && let universal = lfp.self_val().as_io_inner().universal_newline()
+        && let Some(intl) = reads_in_steps(encs.0, encs.1, universal)
     {
         return vm.with_temp_scope(|vm| {
             if let Some(mut b) = outbuf {
@@ -3997,9 +4012,6 @@ fn io_class_read_with(
     let mut buf = Vec::new();
     file.read_to_end(&mut buf)
         .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "io_fread", &filename))?;
-    if universal {
-        buf = crate::value::rvalue::io::universal_newline_bytes(buf);
-    }
 
     use crate::value::Encoding as E;
     let ext = match ext_obj {
@@ -4015,6 +4027,14 @@ fn io_class_read_with(
         .or_else(|| enc_default_internal_obj(globals))
         .and_then(|o| enc_obj_to_enum(globals, o))
         .filter(|_| !matches!(ext, E::Ascii8));
+    // The newlines of a source that is not ASCII-compatible are only
+    // seen once it is converted (#3049).
+    let newlines_after = universal && read_converts(ext, intl) && !ext.is_ascii_compatible();
+    if universal && !newlines_after {
+        buf = crate::value::rvalue::io::universal_newline_bytes(buf);
+    }
+    let mut topts = super::encoding::io_transcode_opts(&globals.store, &ecopts);
+    topts.universal_newline = newlines_after;
     let (out, final_enc) = match intl {
         converts
             if let to = converts.unwrap_or(ext)
@@ -4022,7 +4042,7 @@ fn io_class_read_with(
                 && let Some(mode) = ecopts.xml() =>
         {
             let mut out =
-                super::encoding::read_with_xml(vm, globals, &buf, (ext, to), mode, &ecopts)?;
+                super::encoding::read_with_xml(vm, globals, &buf, (ext, to), mode, &topts)?;
             if matches!(mode, XmlMode::Attr) {
                 let quote = super::encoding::xml_quote(&globals.store, to);
                 out.splice(0..0, quote.iter().copied());
@@ -4030,13 +4050,10 @@ fn io_class_read_with(
             }
             (out, to)
         }
-        Some(i) if i != ext => {
-            let topts = super::encoding::io_transcode_opts(&globals.store, &ecopts);
-            match convert_read_bytes(globals, &buf, &[], ext, i, &topts) {
-                Ok(b) => (b, i),
-                Err(e) => return Err(e.0),
-            }
-        }
+        Some(i) if i != ext => match convert_read_bytes(globals, &buf, &[], ext, i, &topts) {
+            Ok(b) => (b, i),
+            Err(e) => return Err(e.0),
+        },
         _ => (buf, ext),
     };
     let mut s = Value::string_from_vec(out);
@@ -4156,7 +4173,7 @@ fn class_each_line(
         io_val.as_io_inner_mut().set_universal_newline(true);
     }
     let (ext, intl) = resolve_encs(globals, ext_obj, int_obj);
-    let wide = match line_split(globals, &mut sep, sep_src, ext, intl) {
+    let wide = match line_split(globals, &mut sep, sep_src, ext, intl, universal) {
         Ok(wide) => wide,
         Err(e) => {
             let _ = io_val.as_io_inner_mut().close(&globals.store);
@@ -4164,7 +4181,13 @@ fn class_each_line(
         }
     };
     if read_converts(ext, intl) {
-        // The stream can hold characters it has converted already.
+        // The stream can hold characters it has converted already, and
+        // is read a character at a time behind a paragraph.
+        if ext_obj.is_some() {
+            io_val
+                .as_io_inner_mut()
+                .set_ext_enc(ExtEnc::Fixed, ext_obj);
+        }
         let int = int_obj.or_else(|| enc_default_internal_obj(globals));
         io_val.as_io_inner_mut().set_int_enc(int);
     }
@@ -5718,7 +5741,8 @@ fn io_readlines(
     }
     let self_ = lfp.self_val();
     let (ext, intl) = io_encodings(globals, self_);
-    let wide = line_split(globals, &mut sep, src, ext, intl)?;
+    let universal = self_.as_io_inner().universal_newline();
+    let wide = line_split(globals, &mut sep, src, ext, intl, universal)?;
     // The lines go into an Array on the temp stack as they are read. Each
     // read can park the thread, letting another thread collect, or run
     // signal handlers, and a collection there would free the lines a Rust
@@ -6124,7 +6148,7 @@ fn read_char(vm: &mut Executor, globals: &mut Globals, self_: Value) -> Result<V
         s.as_rstring_inner_mut().set_encoding(enc);
         s
     };
-    let in_steps = reads_in_steps(ext, intl).is_some();
+    let in_steps = reads_in_steps(ext, intl, io.as_io_inner().universal_newline()).is_some();
     loop {
         // A character `ungetc` left converted comes out as it was given,
         // and so does one that was converted ahead.
@@ -8078,8 +8102,8 @@ fn read_conv_xml(
         s.as_rstring_inner_mut().set_encoding(intl);
         s
     };
-    let err = match super::encoding::read_with_xml(vm, globals, &bytes, (ext, intl), mode, &ecopts)
-    {
+    let opts = super::encoding::io_transcode_opts(&globals.store, &ecopts);
+    let err = match super::encoding::read_with_xml(vm, globals, &bytes, (ext, intl), mode, &opts) {
         Ok(out) => return Ok(tagged(out)),
         Err(err) => err,
     };

@@ -6256,3 +6256,100 @@ fn gets_with_arguments_from_a_slow_pipe() {
         "##,
     );
 }
+
+/// Text mode over an external encoding whose newlines are not the bytes
+/// `"\r"` and `"\n"`: they are converted once the text is (#3049).
+#[test]
+fn text_mode_of_wide_encodings() {
+    run_test_once(
+        r##"
+        path = "/tmp/monoruby_wide_text_mode_#{Process.pid}"
+        text = "a\r\nb\rc\n\r\n\r\r\u3042\u0A0D\u0D0A\r"
+        res = []
+        try = ->(&b) do
+          r = b.call
+          res << (r.is_a?(Array) ? r.map { |s| s.is_a?(String) ? s.b : s } : r.is_a?(String) ? r.b : r)
+        rescue EncodingError => e
+          res << [e.class, e.message]
+        end
+        %w[UTF-16LE:UTF-8 UTF-16BE:UTF-8 UTF-32LE:UTF-8 UTF-16LE:UTF-16BE UTF-16:UTF-8 IBM037:UTF-8].each do |encs|
+          ext, int = encs.split(":")
+          src = ext == "IBM037" ? text.tr("\u3042\u0A0D\u0D0A", "\u00E9") : text
+          [src, "", "\r", "\n\n\nx\r\n\r\ny"].each do |t|
+            t = t.encode(ext).b
+            [t, t[0..-2]].uniq.each do |data|
+              File.binwrite(path, data)
+              (data == t ? ["rt:#{encs}"] : ["r+t:#{encs}"]).each do |mode|
+                try.() { File.read(path, mode: mode) }
+                try.() { File.read(path, mode: mode, xml: :text) }
+                try.() { File.read(path, mode: mode, xml: :attr) }
+                try.() { File.readlines(path, mode: mode) }
+                try.() { File.open(path, mode) { |f| [f.read, f.read, f.gets, f.eof?] } }
+                try.() { File.open(path, mode) { |f| f.each_char.to_a } }
+                try.() { File.open(path, mode) { |f| [f.getc, f.getc, f.gets, f.getc, f.read] } }
+                try.() { File.open(path, mode) { |f| [f.gets, f.pos] } }
+                [[], [""], ["b"], [nil], [3], ["", 3], ["\r"]].each do |args|
+                  args = args.map { |a| a.is_a?(String) && !a.empty? ? a.encode(int) : a }
+                  try.() { File.foreach(path, *args, mode: mode).to_a }
+                  try.() { File.open(path, mode) { |f| f.each_line(*args, chomp: true).to_a << f.lineno } }
+                  try.() do
+                    File.open(path, mode) do |f|
+                      f.ungetc("z\r".encode(int))
+                      [f.gets(*args), f.gets(*args), f.read]
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+        File.binwrite(path, text.encode("UTF-16BE"))
+        [{ universal_newline: true }, { newline: :universal }].each do |opts|
+          try.() { File.read(path, mode: "r:UTF-16BE:UTF-8", **opts) }
+          try.() { File.read(path, nil, 2, mode: "r:UTF-16BE:UTF-8", **opts) }
+          try.() { File.open(path, "r:UTF-16BE:UTF-8", **opts) { |f| f.readlines } }
+        end
+        r, w = IO.pipe
+        r.set_encoding("UTF-16LE:UTF-8", universal_newline: true)
+        w.binmode
+        data = "a\r\nb\rc\r".encode("UTF-16LE").b
+        th = Thread.new { data.each_char { |c| w.write c; w.flush; sleep 0.0005 }; w.close }
+        res << r.readlines
+        th.join
+        r.close
+        File.delete(path)
+        res
+        "##,
+    );
+}
+
+/// A paragraph the limit cut is followed by the same skip over line feeds
+/// as one read to its end, on a stream read a character at a time too.
+#[test]
+fn gets_paragraph_with_a_limit() {
+    run_test_once(
+        r##"
+        path = "/tmp/monoruby_paragraph_limit_#{Process.pid}"
+        res = []
+        %w[ISO-2022-JP UTF-8 EUC-JP UTF-16LE].each do |ext|
+          File.binwrite(path, "abc\n\n\nb\n\n\ncd\n\n\n\ne\n\n\n\n".encode(ext))
+          mode = "rb:#{ext}:UTF-8"
+          res << File.foreach(path, "", mode: mode).to_a
+          (1..6).each do |limit|
+            [false, true].each do |unget|
+              File.open(path, mode) do |f|
+                f.ungetc("xy\n") if unget
+                a = []
+                while line = f.gets("", limit)
+                  a << line << f.eof?
+                end
+                res << a << f.lineno
+              end
+            end
+          end
+        end
+        File.delete(path)
+        res
+        "##,
+    );
+}
