@@ -265,12 +265,9 @@ fn time_and_date_compare_through_spaceship() {
 
 /// A finalized object's `object_id` must not be handed to another object
 /// before its finalizer has run: Tempfile's `FinalizerManager` keys its
-/// open files by it, and monoruby's ids are addresses, so a recycled cell
-/// handed a later Tempfile the same id and the finalizer `close`d nil
-/// (lobsters' request bodies go through `Rack::RewindableInput`). Once
-/// the finalizer has run the cell is free again, so the ids of dead
-/// objects repeat here and do not on CRuby; the count of clashes is what
-/// the two agree on.
+/// open files by it, and while monoruby's ids were addresses a recycled
+/// cell handed a later Tempfile the same id and the finalizer `close`d nil
+/// (lobsters' request bodies go through `Rack::RewindableInput`).
 #[test]
 fn finalized_object_ids_are_not_reused_before_the_finalizer() {
     run_test_once(

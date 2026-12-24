@@ -11,10 +11,9 @@ use smallvec::SmallVec;
 /// (`Executor::run_pending_finalizers`); what is left at exit runs then.
 ///
 /// A dead object is kept, with what it refers to, until its finalizers
-/// have returned: `object_id` is the object's address, a finalizer is
-/// handed that id, and Tempfile's `FinalizerManager` keys its open files
-/// by it, so the cell must not be given to another object before. The
-/// collection after that frees it (#2665).
+/// have returned: they are handed its `object_id`, which is looked up, or
+/// issued, when they run (`Globals::object_id`), and that takes the cell.
+/// The collection after that frees it (#2665).
 ///
 /// An object in the table carries the header bit
 /// [`RValue::has_finalizer`] (CRuby's `FL_FINALIZE`): `Kernel#dup` /
@@ -52,6 +51,14 @@ pub(crate) struct Key(u64);
 impl Key {
     fn of(obj: Value) -> Self {
         Key(obj.id().rotate_right(6))
+    }
+
+    pub(super) fn of_cell(cell: &RValue) -> Self {
+        Key((cell as *const RValue as u64).rotate_right(6))
+    }
+
+    pub(super) fn address(self) -> u64 {
+        self.0.rotate_left(6)
     }
 }
 
@@ -238,13 +245,13 @@ impl FinalizerTable {
         self.running = running;
     }
 
-    /// Take the next dead object out of the run queue: its id and its
+    /// Take the next dead object out of the run queue: it and its
     /// finalizers, in the order they were defined. The object and the
     /// finalizers stay rooted until the next call or [`Self::finish`].
-    pub(crate) fn start_next(&mut self) -> Option<(u64, SmallVec<[Value; 1]>)> {
+    pub(crate) fn start_next(&mut self) -> Option<(Value, SmallVec<[Value; 1]>)> {
         self.current = self.pending.pop_front();
         let entry = self.current.as_ref()?;
-        Some((entry.obj.id(), entry.callables.clone()))
+        Some((entry.obj, entry.callables.clone()))
     }
 
     /// The last entry [`Self::start_next`] handed out is done.

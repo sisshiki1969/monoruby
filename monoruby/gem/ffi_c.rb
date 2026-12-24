@@ -1095,7 +1095,7 @@ module FFI
     end
 
     def inspect
-      "#<FFI:Buffer:#{FFI.__address(__id__)} address=#{FFI.__address(@address)} size=#{@__rlimit}>"
+      "#<FFI:Buffer:#{FFI.__address(::ObjectSpace.__address(self))} address=#{FFI.__address(@address)} size=#{@__rlimit}>"
     end
     alias to_s inspect
   end

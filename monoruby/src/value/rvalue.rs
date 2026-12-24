@@ -106,7 +106,7 @@ mod weakmap;
 pub const OBJECT_INLINE_IVAR: usize = 6;
 /// Header flag bit 7: marks a chilled string as literal-born (see
 /// `Header::is_chilled_literal`). Must stay inside the low byte — bits
-/// 8..14 are the generational-GC age field, which `set_age` overwrites
+/// 8..13 are the generational-GC age field, which `set_age` overwrites
 /// wholesale (issue #975: this bit previously sat on bit 8 and
 /// corrupted / was corrupted by the age counter).
 const CHILLED_LITERAL_BIT: u16 = 0b1000_0000;
@@ -121,10 +121,16 @@ const FSTR_BIT: u16 = 0b0010_0000;
 /// Header flag bit 15: the object has an entry in the finalizer table
 /// (`globals::FinalizerTable`; CRuby's `FL_FINALIZE`), so `dup` / `clone`
 /// know without a lookup whether there are finalizers to hand to the
-/// copy. Taken from the top of the age byte, whose counter stops at
-/// `RGENGC_OLD_AGE`. Not in `NEWBORN_FLAG_MASK`: a copy starts without
+/// copy. Taken, like bit 14, from the top of the age byte, whose counter
+/// stops at `RGENGC_OLD_AGE`. Not in `NEWBORN_FLAG_MASK`: a copy starts without
 /// it and gets it when it inherits a finalizer.
 const FINALIZER_BIT: u16 = 0x8000;
+/// Header flag bit 14: the object has been given an `object_id`, and the
+/// entry of its address in `Globals`' table of them is its own
+/// (`globals::ObjectIdTable`). An entry whose cell lacks the bit is a dead
+/// object's, so the bit must start clear in every new object: it is not
+/// in `NEWBORN_FLAG_MASK`, and a copy gets an id of its own.
+const OBJECT_ID_BIT: u16 = 0x4000;
 /// `ty_flags` bit of a String (`ObjTy::STRING`): CRuby's `STR_TMPLOCK`,
 /// set by `rb_str_locktmp` while native code holds a pointer into the
 /// buffer (`IO::Buffer.for(string) { }`). A mutator refuses such a
@@ -143,10 +149,13 @@ const STR_TMPLOCK: u8 = 0b01;
 /// buffer (`ensure_shared_root`), which no program made. A copy is an
 /// object like any other.
 const SHARED_ROOT: u8 = 0b10;
-/// The age counter's share of the flag word: bits 8..14.
-const AGE_MAX: u8 = 0x7f;
+/// The age counter's share of the flag word: bits 8..13.
+const AGE_MAX: u8 = 0x3f;
+/// The bits of the age's byte that are not the age.
+const AGE_BYTE_FLAGS: u16 = FINALIZER_BIT | OBJECT_ID_BIT;
 const _: () = {
-    assert!(NEWBORN_FLAG_MASK & FINALIZER_BIT == 0);
+    assert!(NEWBORN_FLAG_MASK & AGE_BYTE_FLAGS == 0);
+    assert!(((AGE_MAX as u16) << 8) & AGE_BYTE_FLAGS == 0);
     assert!(alloc::RGENGC_OLD_AGE <= AGE_MAX);
 };
 pub const RVALUE_OFFSET_FLAG: usize = std::mem::offset_of!(RValue, header.meta.flag);
@@ -1524,6 +1533,20 @@ impl RValue {
     /// `globals::FinalizerTable`, the only writer.
     pub(crate) fn has_finalizer(&self) -> bool {
         self.header.has_finalizer()
+    }
+
+    pub(crate) fn has_object_id(&self) -> bool {
+        self.header.has_object_id()
+    }
+
+    pub(crate) fn set_has_object_id(&mut self) {
+        self.header.set_has_object_id()
+    }
+
+    /// Whether the cell, which may have been freed or reused since its
+    /// address was taken, holds an object that has been given an id.
+    pub(crate) fn is_live_with_object_id(&self) -> bool {
+        self.header.is_live() && self.header.has_object_id() && !alloc::is_unswept_garbage(self)
     }
 
     pub(crate) fn set_has_finalizer(&mut self, on: bool) {
@@ -3449,8 +3472,8 @@ impl Header {
 
     /// A copy of this header for a newborn object (`#dup` / `#clone` /
     /// literal instantiation): the generational-GC state — age (bits
-    /// 8..14), OLD, WB_ARMED — and the finalizer bit are reset so the
-    /// copy starts
+    /// 8..13), OLD, WB_ARMED — and the finalizer and object-id bits are
+    /// reset so the copy starts
     /// young and unbarriered, instead of inheriting the source's GC
     /// state without being registered in the page-side `old_bits` /
     /// remembered-set bookkeeping (issue #977). LIVE, WB_UNPROTECTED,
@@ -3613,19 +3636,28 @@ impl Header {
     }
 
     /// Generational GC age (number of collections survived), stored in
-    /// bits 8..14 of `flag` (the byte next to `ty` belongs to the
-    /// per-type metadata, `Metadata::ty_flags`; bit 15 is
-    /// `FINALIZER_BIT`). The low byte holds the
+    /// bits 8..13 of `flag` (the byte next to `ty` belongs to the
+    /// per-type metadata, `Metadata::ty_flags`; bits 14 and 15 are
+    /// `OBJECT_ID_BIT` and `FINALIZER_BIT`). The low byte holds the
     /// live/frozen/chilled/OLD/WB_ARMED flags and is read by the write
     /// barrier; the age is untouched by those byte-wide flag tests. It
     /// saturates at `AGE_MAX`.
     fn age(&self) -> u8 {
-        unsafe { ((self.meta.flag & !FINALIZER_BIT) >> 8) as u8 }
+        unsafe { ((self.meta.flag & !AGE_BYTE_FLAGS) >> 8) as u8 }
     }
 
     fn set_age(&mut self, age: u8) {
         let age = age.min(AGE_MAX) as u16;
-        unsafe { self.meta.flag = (self.meta.flag & (0x00ff | FINALIZER_BIT)) | (age << 8) }
+        unsafe { self.meta.flag = (self.meta.flag & (0x00ff | AGE_BYTE_FLAGS)) | (age << 8) }
+    }
+
+    /// The object has been given an `object_id` (`OBJECT_ID_BIT`).
+    fn has_object_id(&self) -> bool {
+        unsafe { self.meta.flag & OBJECT_ID_BIT != 0 }
+    }
+
+    fn set_has_object_id(&mut self) {
+        unsafe { self.meta.flag |= OBJECT_ID_BIT }
     }
 
     /// The object has an entry in the finalizer table (`FINALIZER_BIT`).
@@ -3714,6 +3746,28 @@ mod header_flag_tests {
         assert_eq!(h.age(), AGE_MAX, "clearing the bit changed the age");
         h.set_age(u8::MAX);
         assert!(!h.has_finalizer(), "a saturated age set the finalizer bit");
+    }
+
+    // #3061: so does the object-id bit, next to both.
+    #[test]
+    fn object_id_bit_age_and_finalizer_bit_are_independent() {
+        let mut h = string_header();
+        assert!(!h.has_object_id());
+        h.set_has_object_id();
+        assert_eq!(h.age(), 0, "the object-id bit read as an age");
+        assert!(!h.has_finalizer());
+        for age in [1, 3, AGE_MAX, 200, u8::MAX] {
+            h.set_age(age);
+            assert!(h.has_object_id(), "aging cleared the object-id bit");
+            assert_eq!(h.age(), age.min(AGE_MAX));
+        }
+        h.set_has_finalizer(true);
+        h.set_has_finalizer(false);
+        assert!(h.has_object_id());
+        assert!(!h.newborn().has_object_id(), "a copy inherited the bit");
+        let mut h = string_header();
+        h.set_age(u8::MAX);
+        assert!(!h.has_object_id(), "a saturated age set the object-id bit");
     }
 
     // A `Symbol#to_s` chilled string (chilled, not literal-born) must not

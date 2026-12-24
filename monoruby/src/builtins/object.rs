@@ -648,16 +648,15 @@ fn case_eq(
 #[monoruby_builtin]
 pub(super) fn object_id(
     _: &mut Executor,
-    _: &mut Globals,
+    globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    Ok(Value::integer(lfp.self_val().object_id() as i64))
+    Ok(Value::integer(globals.object_id(lfp.self_val()) as i64))
 }
 
 /// Reads only the receiver Value, so it keeps firing where the class is
-/// unproven: `Value::object_id()` works
-/// on the raw Value bits, correct for any receiver.
+/// unproven: `Globals::object_id` answers for any receiver.
 pub(super) fn object_object_id(
     state: &mut AbstractState,
     ir: &mut AsmIr,

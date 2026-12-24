@@ -11,6 +11,7 @@ mod error;
 mod finalizer;
 mod gvar;
 pub(crate) mod method;
+mod object_id;
 pub(crate) mod prng;
 mod require;
 mod store;
@@ -18,6 +19,7 @@ mod store;
 pub(crate) use dump::log_deoptimize;
 pub(crate) use finalizer::FinalizerTable;
 pub(crate) use method::{BuiltinSig, builtin, builtin_sig};
+use object_id::ObjectIdTable;
 pub use error::*;
 
 /// The class-variable resolution state (CRuby's `global_cvar_state`).
@@ -741,6 +743,9 @@ pub struct Globals {
     /// termination. The callables are GC roots, the objects are held
     /// weakly (see [`FinalizerTable`]).
     pub(crate) finalizers: FinalizerTable,
+    /// The ids `#object_id` has issued ([`Globals::object_id`]). Not a GC
+    /// root, and nothing the collector maintains.
+    object_ids: ObjectIdTable,
     /// The program-argument array: the single object behind the `ARGV`
     /// constant, `$*`, and the file-name queue that `ARGF` and
     /// `Kernel#gets` consume. CRuby keeps it in a C global (`rb_argv`)
@@ -1358,6 +1363,7 @@ impl Globals {
             exit_trap_handler: None,
             at_exit_handlers: Vec::new(),
             finalizers: Default::default(),
+            object_ids: Default::default(),
             argv: Value::array_empty(),
             argf: None,
             argf_gets: None,

@@ -1189,8 +1189,8 @@ fn queue_exception_report(globals: &mut Globals, thread: Thread) {
         .spawn_location
         .and_then(|v| v.is_str().map(|s| format!(" {s}")))
         .unwrap_or_default();
-    // `object_id << 1`, exactly as the Ruby-side `Thread#to_s` prints
-    // the address.
+    // The cell's address `<< 1`, exactly as the Ruby-side `Thread#to_s` prints
+    // it.
     let mut text = format!(
         "#<Thread:0x{:016x}{}{} run> terminated with exception (report_on_exception is true):\n",
         thread.id() << 1,
