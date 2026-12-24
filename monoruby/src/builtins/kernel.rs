@@ -2034,8 +2034,13 @@ pub(crate) fn is_hidden_builtin_helper(globals: &Globals, cfp: crate::executor::
 /// default `Module#const_missing` is the same: it pops its own frame
 /// before raising (`rb_vm_pop_cfunc_frame`), so an explicit
 /// `Object.const_missing(:Zork)` starts its backtrace at the caller,
-/// as a missing constant does.
+/// as a missing constant does. So does the default
+/// `BasicObject#method_missing` (`raise_method_missing`): the error of a
+/// missing method starts at the call.
 pub(crate) fn is_raise_like(globals: &Globals, func_id: FuncId) -> bool {
+    if globals.store.method_missing_fid() == Some(func_id) {
+        return true;
+    }
     let info = &globals.store[func_id];
     info.is_iseq().is_none()
         && info.name().is_some_and(|n| {

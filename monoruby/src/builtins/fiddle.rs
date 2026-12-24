@@ -1446,24 +1446,32 @@ fn callback_target() -> Option<&'static CallbackTarget> {
 
 /// Run `f`, a callback made from the C code of `target`'s call, and keep
 /// its error for that call to raise. Whether `f` ran and did not fail.
+///
+/// `f` gets raw pointers, and no `&mut` of the two is live while it runs:
+/// one that runs C code ([`call_with_gvl`]) has them modified behind its
+/// back, through the `MrContext` that code finds for itself. A `&mut`
+/// parameter would tell the compiler that this does not happen, and it did
+/// use the `has_error()` read here for the error taken after the C code
+/// had raised (#3027).
 #[inline]
 fn call_back(
     target: &CallbackTarget,
-    f: impl FnOnce(&mut Executor, &mut Globals) -> Result<()>,
+    f: impl FnOnce(*mut Executor, *mut Globals) -> Result<()>,
 ) -> bool {
     let call = target as *const CallbackTarget as usize;
-    // SAFETY: the caller of the call into C holds these two exclusively
-    // and does not touch them until it returns.
-    let (vm, globals) = unsafe { (&mut *target.vm, &mut *target.globals) };
+    let (vm, globals) = (target.vm, target.globals);
     // After a callback of this call has failed, and under an extension's
     // method that goes on after a C API function has: Ruby does not run.
-    if vm.callback_failed(call) || vm.has_error() {
+    // SAFETY: the caller of the call into C holds the executor exclusively
+    // and does not touch it until it returns. (The same below.)
+    if unsafe { (*vm).callback_failed(call) || (*vm).has_error() } {
         return false;
     }
     match f(vm, globals) {
         Ok(()) => true,
         Err(err) => {
-            vm.stash_callback_error(call, err);
+            // SAFETY: as above; `f` has returned.
+            unsafe { (*vm).stash_callback_error(call, err) };
             false
         }
     }
@@ -1474,7 +1482,7 @@ fn call_back(
 /// is not inside such a call; otherwise with the extension's call it is
 /// (none for one of Fiddle's).
 pub(crate) fn call_with_gvl(
-    f: impl FnOnce(&mut Executor, &mut Globals) -> Result<()>,
+    f: impl FnOnce(*mut Executor, *mut Globals) -> Result<()>,
 ) -> Option<(bool, Option<BlockingCall>)> {
     use crate::scheduler;
     scheduler::with_gvl_again(|| {
@@ -1482,6 +1490,8 @@ pub(crate) fn call_with_gvl(
         let target = callback_target()?;
         let ok = call_back(target, |vm, globals| {
             f(vm, globals)?;
+            // SAFETY: `call_back`'s pointers, and `f` has returned.
+            let (vm, globals) = unsafe { (&mut *vm, &mut *globals) };
             // What was queued since the last poll point: the thread is
             // about to block again, where it would be noticed late.
             let cur = scheduler::current_thread(vm);
@@ -1596,9 +1606,11 @@ unsafe extern "C" fn closure_handler(
     data: &ClosureData,
 ) {
     *result = 0;
-    let f = |vm: &mut Executor, globals: &mut Globals| {
-        // SAFETY: libffi's own arguments, for a closure of this signature.
-        unsafe { run_closure(vm, globals, result, args, data) }
+    let f = |vm: *mut Executor, globals: *mut Globals| {
+        // SAFETY: `call_back`'s pointers, which only `run_closure` uses
+        // until it returns; libffi's own arguments, for a closure of this
+        // signature.
+        unsafe { run_closure(&mut *vm, &mut *globals, result, args, data) }
     };
     if let Some(target) = callback_target() {
         call_back(target, f);

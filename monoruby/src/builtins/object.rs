@@ -102,10 +102,11 @@ pub(super) fn init(globals: &mut Globals) {
             .inline(inline_gen2!(crate::builtins::object_send)),
     );
     globals.store.record_object_send_fid(send_fid);
-    globals.define_builtin(
+    let method_missing_fid = globals.define_builtin(
         BASIC_OBJECT_CLASS,
         builtin_sig("method_missing", BO_METHOD_MISSING_SIG).private(),
     );
+    globals.store.set_method_missing_fid(method_missing_fid);
     // hook methods (no-op by default, overridden by startup.rb)
     globals.define_builtin(
         BASIC_OBJECT_CLASS,
