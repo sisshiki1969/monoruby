@@ -580,3 +580,66 @@ fn argf_readpartial_eof_error_survives_gc_in_close() {
              `readpartial` and this test needs another way to raise one"
     );
 }
+
+/// ARGF reads its files with their encodings: `read` converts once, and
+/// lines and characters come out as from the file itself (#3033, #3041).
+#[test]
+fn argf_reads_converted_files() {
+    run_test_once(&with_two_files(
+        r##"
+              text = "\u3042\u3044\n\u3046\u3048\n\n\u304a"
+              r = []
+              %w[EUC-JP UTF-16LE UTF-16 ISO-2022-JP UTF-8].each do |ext|
+                [f1, f2].each { |f| File.binwrite(f, text.encode(ext)) }
+                [nil, "UTF-8", "EUC-JP"].each do |int|
+                  next if ext.start_with?("UTF-16", "ISO") && !int
+                  {
+                    read: ->(a) { s = a.read; [s.b, s.encoding.to_s] },
+                    gets: ->(a) { l = []; while x = a.gets; l << x.b << a.lineno << $.; end; l },
+                    limit: ->(a) { l = []; while x = a.gets(3); l << x.b << a.lineno; end; l },
+                    chomp: ->(a) { a.each_line(chomp: true).map(&:b) },
+                    chars: ->(a) { a.each_char.map(&:b) },
+                    mixed: ->(a) { [a.getc.b, a.gets.b, a.getc.b, a.gets.b, a.eof?] },
+                  }.each do |name, f|
+                    a = ARGF.class.new(f1, f2)
+                    a.set_encoding([ext, int].compact.join(":"))
+                    r << [name, ext, int, f.(a)]
+                  end
+                end
+              end
+              r
+        "##,
+    ));
+}
+
+/// `Kernel#gets`, `#readline` and `#readlines` take the arguments of
+/// ARGF's and set the caller's `$_` (#3043).
+#[test]
+fn kernel_gets_arguments() {
+    run_test_once(&with_two_files(
+        r##"
+              File.write(f1, "a\u3042b\n\ncd\nef\n\ngh\n")
+              # Each block reads its files to the end: past it is $stdin.
+              r = []
+              run = ->(&b) { ARGV.replace([f1, f2]); b.() }
+              r << run.() { [gets(2), $_, gets(nil), gets, readlines(nil)] }
+              r << run.() { [gets(chomp: true), $_, readline(3), $_, readlines(2)] }
+              r << run.() { [gets("b", chomp: true), readline("", chomp: true), $_, readline, readlines(chomp: true)] }
+              r << run.() { readlines("b", 3) }
+              r << run.() { [gets("", 100), gets(0), Kernel.gets, Kernel.readline(chomp: true), Kernel.readlines(chomp: true)] }
+              r << run.() { [[1, 2, 3], ["a", "b"]].map { |a| begin; gets(*a); rescue => e; e.class; end } + readlines }
+              def ARGF.gets(*a, **k) = [a, k]
+              r << gets << gets(1, chomp: true)
+              ARGF.singleton_class.remove_method(:gets)
+              require "stringio"
+              begin
+                $stdin = StringIO.new("abc\ndef\nghi\n")
+                ARGV.clear
+                r << [gets(2), gets(chomp: true), readline(1), $_, readlines]
+              ensure
+                $stdin = STDIN
+              end
+              r
+        "##,
+    ));
+}

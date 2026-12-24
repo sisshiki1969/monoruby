@@ -4249,17 +4249,38 @@ fn convert_chunk(
             "converter already finished".to_string(),
         ));
     }
+    let step = convert_step(globals, &mut conv, &bytes);
+    if let Some((result, msg)) = step.error {
+        return Err(converter_last_error_raise(vm, globals, conv, result, msg));
+    }
+    Ok(Value::string_from_inner(
+        crate::value::RStringInner::from_encoding_scanned(&step.out, conv.dst()),
+    ))
+}
+
+/// What one chunk came to ([`convert_step`]).
+pub(super) struct ConvertStep {
+    /// The text it converted to, up to the error if there was one.
+    pub out: Vec<u8>,
+    pub error: Option<(StreamConvertResult, String)>,
+    /// The end of the chunk the converter did not take: what follows the
+    /// bytes of the error.
+    pub rest: Vec<u8>,
+}
+
+/// Convert `bytes`, a chunk of the input of `conv` with more to come.
+fn convert_step(globals: &Globals, conv: &mut ConverterInner, bytes: &[u8]) -> ConvertStep {
     let src = conv.src();
     let dst = conv.dst();
     // Honour the configured replacement + `invalid:`/`undef:
     // :replace` flags (a user-set `#replacement=` too).
-    let opts = converter_transcode_opts(&globals.store, &mut conv);
+    let opts = converter_transcode_opts(&globals.store, conv);
     // The destination's stream: a dummy writes its BOM, once, and then
     // the big-endian form CRuby writes.
     let dst_stream = dummy_wide_target(dst).unwrap_or(dst);
     // Decorators run over the converted text, replacements apart
     // (#2682), and so does a converter that replaces (#2941).
-    let deco = Decorators::of(&conv, dst_stream);
+    let deco = Decorators::of(conv, dst_stream);
     // Streamed conversion: prepend bytes buffered by a previous
     // partial call, convert with `partial_input` semantics (a
     // trailing incomplete character is buffered, not an error), and
@@ -4270,7 +4291,7 @@ fn convert_chunk(
     // is empty.
     let mut input: Vec<u8> = conv.pending().to_vec();
     input.extend(conv.take_readagain());
-    input.extend_from_slice(&bytes);
+    input.extend_from_slice(bytes);
     // A dummy `UTF-16` / `UTF-32` source is read in whatever
     // endianness its BOM named; until one has arrived whole there is
     // nothing to read the chunk as (#1576).
@@ -4278,12 +4299,12 @@ fn convert_chunk(
     // converter's own only for the dummies, which stay the names every
     // error message uses — CRuby reports "from UTF-16", not from
     // whichever end its BOM turned out to name.
-    let src_stream = converter_resolve_src_bom(&mut conv, src, &input);
+    let src_stream = converter_resolve_src_bom(conv, src, &input);
     let mut opts = opts;
     opts.iso_state = conv.iso_state();
     let (result, consumed, out, meta) = match &deco {
         Some(deco) => decorated_stream(
-            &mut conv,
+            conv,
             deco,
             &input,
             src_stream,
@@ -4305,11 +4326,11 @@ fn convert_chunk(
         ),
     };
     conv.set_iso_state(meta.iso_state_out);
-    converter_note_late_bom(&mut conv, src, &input, consumed);
+    converter_note_late_bom(conv, src, &input, consumed);
     let out = if out.is_empty() {
         out
     } else {
-        let mut bom = converter_take_dst_bom(&mut conv, dst);
+        let mut bom = converter_take_dst_bom(conv, dst);
         bom.extend_from_slice(&out);
         bom
     };
@@ -4328,7 +4349,7 @@ fn convert_chunk(
             conv.set_pending(pending);
             store_conversion_outcome(
                 &globals.store,
-                &mut conv,
+                conv,
                 StreamConvertResult::SourceBufferEmpty,
                 &ErrMeta::default(),
                 src,
@@ -4339,14 +4360,20 @@ fn convert_chunk(
             // What the decoder was holding when it stopped is still
             // its: the next call reads it first (#1617).
             conv.set_pending(meta.hold_src.clone());
-            let msg = store_conversion_outcome(&globals.store, &mut conv, result, &meta, src, dst)
+            let msg = store_conversion_outcome(&globals.store, conv, result, &meta, src, dst)
                 .unwrap_or_default();
-            return Err(converter_last_error_raise(vm, globals, conv, result, msg));
+            return ConvertStep {
+                out,
+                error: Some((result, msg)),
+                rest: input[consumed.min(input.len())..].to_vec(),
+            };
         }
     }
-    Ok(Value::string_from_inner(
-        crate::value::RStringInner::from_encoding_scanned(&out, dst),
-    ))
+    ConvertStep {
+        out,
+        error: None,
+        rest: vec![],
+    }
 }
 
 ///
@@ -4447,6 +4474,17 @@ fn converter_insert_output(
 
 /// `#finish`'s end of the stream.
 fn finish_stream(vm: &mut Executor, globals: &mut Globals, mut conv: Converter) -> Result<Value> {
+    let step = finish_step(globals, &mut conv);
+    if let Some((result, msg)) = step.error {
+        return Err(converter_last_error_raise(vm, globals, conv, result, msg));
+    }
+    Ok(Value::string_from_inner(
+        crate::value::RStringInner::from_encoding_scanned(&step.out, conv.dst()),
+    ))
+}
+
+/// Convert what `conv` still holds, its input having ended.
+fn finish_step(globals: &Globals, conv: &mut ConverterInner) -> ConvertStep {
     conv.set_finished();
     let src_enc = conv.src();
     let dst = conv.dst();
@@ -4456,9 +4494,9 @@ fn finish_stream(vm: &mut Executor, globals: &mut Globals, mut conv: Converter) 
     // read-again bytes (#1617).
     let mut pending: Vec<u8> = conv.pending().to_vec();
     pending.extend(conv.take_readagain());
-    let src_stream = converter_resolve_src_bom(&mut conv, src_enc, &pending);
+    let src_stream = converter_resolve_src_bom(conv, src_enc, &pending);
     let dst_stream = dummy_wide_target(dst).unwrap_or(dst);
-    let deco = Decorators::of(&conv, dst_stream);
+    let deco = Decorators::of(conv, dst_stream);
     let mut out: Vec<u8> = vec![];
     if !pending.is_empty() || conv.iso_state().owes_error() {
         conv.set_pending(vec![]);
@@ -4468,13 +4506,13 @@ fn finish_stream(vm: &mut Executor, globals: &mut Globals, mut conv: Converter) 
         // have no cell in the destination, which is that error and not
         // an incomplete one. Only a tail that is still half a
         // character is incomplete input.
-        let mut opts = converter_transcode_opts(&globals.store, &mut conv);
+        let mut opts = converter_transcode_opts(&globals.store, conv);
         opts.iso_state = conv.iso_state();
         let (result, consumed, flushed, meta) = if let Some(deco) = &deco {
             // What the decorators end with is written below, behind
             // the escape that closes an ISO-2022-JP destination.
             decorated_stream(
-                &mut conv,
+                conv,
                 deco,
                 &pending,
                 src_stream,
@@ -4519,10 +4557,13 @@ fn finish_stream(vm: &mut Executor, globals: &mut Globals, mut conv: Converter) 
                     },
                 ),
             };
-            let msg =
-                store_conversion_outcome(&globals.store, &mut conv, kind, &meta, src_enc, dst)
-                    .unwrap_or_default();
-            return Err(converter_last_error_raise(vm, globals, conv, kind, msg));
+            let msg = store_conversion_outcome(&globals.store, conv, kind, &meta, src_enc, dst)
+                .unwrap_or_default();
+            return ConvertStep {
+                out: flushed,
+                error: Some((kind, msg)),
+                rest: vec![],
+            };
         }
     }
     // The end of the input is where ISO-2022-JP designates ASCII
@@ -4543,7 +4584,7 @@ fn finish_stream(vm: &mut Executor, globals: &mut Globals, mut conv: Converter) 
         conv.set_decorators(decorators);
     }
     if !out.is_empty() {
-        let mut bom = converter_take_dst_bom(&mut conv, dst);
+        let mut bom = converter_take_dst_bom(conv, dst);
         bom.extend_from_slice(&out);
         out = bom;
     }
@@ -4552,15 +4593,125 @@ fn finish_stream(vm: &mut Executor, globals: &mut Globals, mut conv: Converter) 
     // reported and already consumed.
     store_conversion_outcome(
         &globals.store,
-        &mut conv,
+        conv,
         StreamConvertResult::Finished,
         &ErrMeta::default(),
         src_enc,
         dst,
     );
-    Ok(Value::string_from_inner(
-        crate::value::RStringInner::from_encoding_scanned(&out, dst),
-    ))
+    ConvertStep {
+        out,
+        error: None,
+        rest: vec![],
+    }
+}
+
+/// How many bytes at the end of `bytes`, a sequence that is not a
+/// character of `src`, a converter to `dst` reads again after it has
+/// called the rest malformed; `None` when it would read on first.
+pub(super) fn malformed_tail(
+    bytes: &[u8],
+    src: Encoding,
+    dst: Encoding,
+    store: &Store,
+) -> Option<usize> {
+    use StreamConvertResult as R;
+    let opts = TranscodeOpts::default();
+    let (result, consumed, out, meta) = stream_convert(bytes, src, dst, None, true, &opts, store);
+    match result {
+        R::Finished | R::SourceBufferEmpty if out.is_empty() && consumed < bytes.len() => None,
+        R::InvalidByteSequence if consumed == bytes.len() => Some(meta.source_readagain().len()),
+        _ => Some(0),
+    }
+}
+
+/// Whether text in `enc` cannot be converted a piece at a time without
+/// what came before the piece: ISO-2022-JP and its like (the designation
+/// in effect), UTF-16 and UTF-32 (the byte order their BOM named) and
+/// UTF8-MAC (a character may still be composed with the next one). A
+/// stream in one of them is read through one converter
+/// ([`stream_step`]).
+pub(super) fn has_read_state(enc: Encoding) -> bool {
+    match enc {
+        Encoding::Utf8(v) => v == crate::value::UTF8_MAC,
+        Encoding::Iso2022Jp | Encoding::Other(_) => {
+            jis_wrapper(enc).is_some() || dummy_wide_target(enc).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// The converter a stream with these encodings and options reads
+/// through: CRuby's `make_readconv`.
+pub(super) fn stream_converter(
+    globals: &Globals,
+    ext: Encoding,
+    intl: Encoding,
+    ecopts: &IoEcopts,
+    universal_newline: bool,
+) -> Result<ConverterInner> {
+    let mut decorators = match ecopts.xml() {
+        None | Some(XmlMode::References) => 0,
+        Some(XmlMode::Text) => ECONV_XML_TEXT,
+        Some(XmlMode::Attr) => ECONV_XML_ATTR_CONTENT | ECONV_XML_ATTR_QUOTE,
+    };
+    if universal_newline {
+        decorators |= ECONV_UNIVERSAL_NEWLINE;
+    }
+    validate_converter_pair(ext, intl, decorators, &globals.store)?;
+    let mut flags = ConverterFlag::default();
+    if ecopts.flags & IO_INVALID_REPLACE != 0 {
+        flags.set_invalid_replace();
+    }
+    if ecopts.flags & IO_UNDEF_REPLACE != 0 {
+        flags.set_undef_replace();
+    }
+    if ecopts.xml().is_some() {
+        flags.set_undef_hex_charref();
+    }
+    flags.set_raw_flag(decorators);
+    let mut conv = ConverterInner::new(ext, intl);
+    conv.set_flags(flags);
+    if let Some(given) = ecopts.replace {
+        let text = replacement_of(globals, given.as_rstring_inner(), ext, intl, false).ok_or_else(
+            || converter_not_found_named(&globals.store, ext.name(), intl.name(), decorators),
+        )?;
+        conv.set_replacement(text.as_bytes().to_vec(), text.encoding());
+    }
+    Ok(conv)
+}
+
+/// One step of a stream's read converter: `bytes` is the next chunk, or
+/// `None` at the end of the stream.
+pub(super) fn stream_step(
+    globals: &Globals,
+    conv: &mut ConverterInner,
+    bytes: Option<&[u8]>,
+) -> ConvertStep {
+    match bytes {
+        Some(bytes) => convert_step(globals, conv, bytes),
+        None => finish_step(globals, conv),
+    }
+}
+
+/// The exception for the error `conv` stopped at last.
+pub(super) fn stream_error(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    conv: ConverterInner,
+) -> MonorubyErr {
+    let (result, msg) = match conv.outcome() {
+        Some(o) => (
+            o.result,
+            o.error
+                .as_ref()
+                .map(|e| e.message.clone())
+                .unwrap_or_default(),
+        ),
+        None => (StreamConvertResult::InvalidByteSequence, String::new()),
+    };
+    let conv = Converter::new(Value::new_converter(OBJECT_CLASS, conv));
+    converter_last_error_raise(vm, globals, conv, result, msg)
 }
 
 ///

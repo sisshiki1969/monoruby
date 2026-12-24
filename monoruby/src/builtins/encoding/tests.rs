@@ -7040,3 +7040,35 @@ fn scrub_replacement_compatibility() {
         "##,
     );
 }
+
+/// A `UTF8-MAC` source holds the letters of a Hangul syllable together,
+/// and UTF-16BE the two bytes of a lone low surrogate, however the input
+/// is cut (#3033).
+#[test]
+fn converter_keeps_split_units_together() {
+    run_test_once(
+        r##"
+        l, v, t = "\u1112", "\u1161", "\u11ab"
+        res = [l + v + t + "x", l + v + "x", l + "x", l + v, l, l + l + v, v + t, l + v + t + t, "\uAC00" + t + "x",
+               "\uD55C" + t, l + v + l + v + t, "a" + l + v + t + "b", l + v + "e\u0301", l + "\u1175\u11c2y", l + "\u1176",
+               l + v + "\u11a7x"].map do |s|
+          steps = [1, 3].map do |n|
+            ec = Encoding::Converter.new("UTF8-MAC", "UTF-8")
+            r = s.b.each_char.each_slice(n).map { |c| d = +""; ec.primitive_convert(c.join, d, nil, nil, partial_input: true); d }
+            r << ec.finish
+          end
+          ec = Encoding::Converter.new("UTF8-MAC", "EUC-JP")
+          c, d, r = s.b, +"", []
+          8.times { r << [ec.primitive_convert(c, d), d.b, ec.primitive_errinfo[3]]; break if r[-1][0] == :finished }
+          [steps, r]
+        end
+        ["\xDE\x00\x00\x0A", "\xD8\x00\x00\x0A", "\x00a\xDE\x00"].each do |s|
+          ec = Encoding::Converter.new("UTF-16BE", "UTF-8")
+          d = +""
+          r = s.b.each_char.map { |c| [ec.primitive_convert(c, d, nil, nil, partial_input: true), ec.primitive_errinfo[3..]] }
+          res << [r, ec.primitive_convert(+"", d), ec.primitive_errinfo[3..], d]
+        end
+        res
+        "##,
+    );
+}

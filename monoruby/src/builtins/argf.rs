@@ -413,38 +413,23 @@ pub(crate) fn argf_getline_raw(
                 pair
             }
         };
-        let complete_utf8 = matches!(ext, crate::value::Encoding::Utf8(_));
         // Checked against, and put into, the encoding of each stream of
         // the walk in turn.
         let mut stream_sep = sep.map(<[u8]>::to_vec);
         let wide = super::io::line_split(globals, &mut stream_sep, sep_src, ext, intl)?;
-        let sep = stream_sep.as_deref();
-        let conv = super::io::conv_pair(ext, intl);
-        let line = super::io::blocking_io_region(vm, globals, stream, libc::POLLIN, |store| {
-            super::io::getline_with(
-                stream,
-                sep,
-                limit,
-                complete_utf8,
-                wide.as_ref(),
-                conv,
-                store,
-            )
-        })?;
-        match line {
-            Some(mut buf) => {
-                let ended = limit.is_some() && super::io::ends_with_sep(&buf, sep, wide.as_ref());
-                let tail = if chomp {
-                    let converts = super::io::read_converts(ext, intl);
-                    super::io::chomp_line_for(&mut buf, sep, limit, converts, wide.as_ref())
-                } else {
-                    vec![]
-                };
-                let s = super::io::read_conv(vm, globals, stream, buf, &tail, ext, intl)?;
+        let args = super::io::LineArgs {
+            sep: stream_sep.as_deref(),
+            limit,
+            chomp,
+            ext,
+            intl,
+            wide: wide.as_ref(),
+        };
+        match super::io::read_line(vm, globals, stream, &args)? {
+            Some((s, counts)) => {
                 // The file counts the line in its own `lineno` as
                 // `IO#gets` does (`rb_io_getline` on the current file),
                 // leaving out a line the limit cut short (#2262).
-                let counts = super::io::line_counts(ended, s.as_rstring_inner().len(), limit);
                 let file_lineno = if counts {
                     let mut stream = stream;
                     Some(stream.as_io_inner_mut().bump_lineno())
@@ -528,20 +513,27 @@ fn forward_call_to_stdin(
     kw: Option<(IdentId, Value)>,
     bh: Option<BlockHandler>,
 ) -> Result<Value> {
-    let kw_args = match kw {
-        Some((k, v)) => {
-            let mut map = RubyMap::default();
-            map.insert(Value::symbol(k), v, vm, globals)?;
-            Some(Hashmap::new(Value::hash(map)))
-        }
-        None => None,
+    let kw = keyword_args(vm, globals, kw)?;
+    vm.invoke_method_public(globals, IdentId::get_id(method), stdin, args, bh, kw)
+}
+
+/// The keywords of a forwarded call, from [`forwarded_args`].
+pub(super) fn keyword_args(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    kw: Option<(IdentId, Value)>,
+) -> Result<Option<Hashmap>> {
+    let Some((k, v)) = kw else {
+        return Ok(None);
     };
-    vm.invoke_method_public(globals, IdentId::get_id(method), stdin, args, bh, kw_args)
+    let mut map = RubyMap::default();
+    map.insert(Value::symbol(k), v, vm, globals)?;
+    Ok(Some(Hashmap::new(Value::hash(map))))
 }
 
 /// The call's own arguments, as given, for forwarding: the positional
 /// ones and `chomp:` when it was passed.
-fn forwarded_args(
+pub(super) fn forwarded_args(
     arg0: Option<Value>,
     arg1: Option<Value>,
     arg2: Option<Value>,
@@ -562,12 +554,23 @@ fn gets(
     #[kw] chomp: Option<Value>,
     #[kw_rest] _kw_rest: Option<Value>,
 ) -> Result<Value> {
-    let argf = lfp.self_val();
+    gets_with(vm, globals, lfp.self_val(), arg0, arg1, chomp)
+}
+
+/// `ARGF.gets` with the arguments of the call.
+pub(super) fn gets_with(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    argf: Value,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+    chomp: Option<Value>,
+) -> Result<Value> {
     if let Some(stdin) = foreign_stdin(vm, globals, argf)? {
         let (args, kw) = forwarded_args(arg0, arg1, chomp);
         return forward_to_stdin(vm, globals, argf, stdin, "gets", &args, kw);
     }
-    Ok(getline_from_lfp(vm, globals, lfp.self_val(), arg0, arg1, chomp)?.unwrap_or_default())
+    Ok(getline_from_lfp(vm, globals, argf, arg0, arg1, chomp)?.unwrap_or_default())
 }
 
 #[monoruby_builtin]
@@ -621,6 +624,10 @@ fn readlines(
         {
             vm.temp_array_push(line);
         }
+        // Unlike the other reads that end the walk, this one lets the
+        // next start over, from `$stdin` when `ARGV` is empty (CRuby's
+        // `ARGF.init = 0`).
+        expect_inner(argf)?.state = ArgfState::Init;
         Ok(vm.temp_pop())
     })
 }
@@ -698,7 +705,8 @@ fn read(
     };
     let outbuf = arg1.filter(|v| !v.is_nil());
     let mut collected: Vec<u8> = vec![];
-    let mut enc: Option<(crate::value::Encoding, Option<crate::value::Encoding>)> = None;
+    // What the text of the first stream comes in.
+    let mut enc = None;
     let mut had_stream = false;
     let mut read_any = false;
     if length != Some(0) {
@@ -713,7 +721,8 @@ fn read(
             };
             had_stream = true;
             if enc.is_none() {
-                enc = Some(super::io::io_encodings(globals, stream));
+                let (ext, intl) = super::io::io_encodings(globals, stream);
+                enc = Some(intl.unwrap_or(ext));
             }
             let need = length.map(|l| l - collected.len());
             let chunk = match need {
@@ -754,30 +763,20 @@ fn read(
     } else {
         read_any.then_some(collected)
     };
-    let strval = result
-        .map(|bytes| match (length, enc) {
-            // An unbounded read is text in the stream's encoding; a
-            // bounded read is binary, like `IO#read(len)`.
-            (None, Some((ext, intl))) => super::io::read_conv_detached(globals, bytes, ext, intl),
-            (None, None) => {
-                let (ext, intl) = default_encodings(globals);
-                super::io::read_conv_detached(globals, bytes, ext, intl)
-            }
-            _ => Ok(Value::bytes(bytes)),
-        })
-        .transpose()?;
+    let strval = result.map(|bytes| {
+        // An unbounded read is text, converted as it was read; a bounded
+        // read is binary, like `IO#read(len)`.
+        let mut s = Value::bytes(bytes);
+        if length.is_none() {
+            let enc = enc.unwrap_or_else(|| {
+                let ext = super::io::enc_default_external_obj(globals);
+                super::io::enc_obj_to_enum(globals, ext).unwrap_or(crate::value::Encoding::UTF8)
+            });
+            s.as_rstring_inner_mut().set_encoding(enc);
+        }
+        s
+    });
     finish_read(vm, globals, strval, outbuf)
-}
-
-/// The (external, internal) encoding pair `Encoding.default_external` /
-/// `default_internal` currently name.
-fn default_encodings(
-    globals: &mut Globals,
-) -> (crate::value::Encoding, Option<crate::value::Encoding>) {
-    use crate::value::Encoding as E;
-    let ext_v = super::io::enc_default_external_obj(globals);
-    let ext = super::io::enc_obj_to_enum(globals, ext_v).unwrap_or(E::UTF8);
-    (ext, None)
 }
 
 /// Whether `e` is an `EOFError` (raised by the delegated stream read).

@@ -522,15 +522,6 @@ module Kernel
     require "pp"
     pp(*objs)
   end
-
-  # Console-input conveniences over ARGF (like Kernel#gets).
-  def readline(*args)
-    ARGF.readline(*args)
-  end
-
-  def readlines(*args)
-    ARGF.readlines(*args)
-  end
 end
 
 module Kernel

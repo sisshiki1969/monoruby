@@ -5857,7 +5857,10 @@ fn bad_source_outcome(
     else {
         return (StreamConvertResult::InvalidByteSequence, ErrMeta::default());
     };
-    let kind = if !incomplete {
+    // CRuby reports whole code units: the first byte of a lone low
+    // surrogate waits for the second.
+    let half_unit = src_enc == crate::value::Encoding::Utf16Be && error_bytes.len() == 1;
+    let kind = if !incomplete && (last || !half_unit) {
         StreamConvertResult::InvalidByteSequence
     } else if last {
         StreamConvertResult::IncompleteInput
