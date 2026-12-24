@@ -293,6 +293,21 @@ fn bad_type_byte(tag: u8) -> MonorubyErr {
     cold_arg_err(format!("dump format error(0x{tag:x})"))
 }
 
+/// An index into the symbol table that names no symbol.
+#[cold]
+#[inline(never)]
+fn bad_symbol_link() -> MonorubyErr {
+    cold_arg_err("bad symbol")
+}
+
+/// `rb_obj_alloc` of a class that has no allocator.
+#[cold]
+#[inline(never)]
+fn no_allocator_err(globals: &Globals, class_id: ClassId) -> MonorubyErr {
+    let name = globals.store.get_class_name(class_id);
+    cold_type_err(format!("allocator undefined for {name}"))
+}
+
 /// A member of an `S` is not the one its class declares there.
 #[cold]
 #[inline(never)]
@@ -334,9 +349,6 @@ struct ObjectHead {
     module: Module,
     /// The instance, still empty.
     obj: Value,
-    /// A class with storage of its own (Range, an exception, …): the
-    /// object is rebuilt from the instance variables.
-    native_class: bool,
     is_set: bool,
 }
 
@@ -395,6 +407,9 @@ struct MarshalReader<'a> {
     /// entries go in, so a String key is stored as the object read (not
     /// as a frozen copy).
     identity_hash_next: bool,
+    /// The `c` / `m` about to be read is wrapped in an `I`: its name is
+    /// UTF-8 rather than bare bytes.
+    class_name_is_utf8: bool,
 }
 
 impl<'a> MarshalReader<'a> {
@@ -413,6 +428,7 @@ impl<'a> MarshalReader<'a> {
             extmod: Vec::new(),
             extmod_armed: false,
             identity_hash_next: false,
+            class_name_is_utf8: false,
         }
     }
 
@@ -427,7 +443,7 @@ impl<'a> MarshalReader<'a> {
 
     #[inline]
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
-        if self.pos + n > self.data.len() {
+        if n > self.data.len() - self.pos {
             return Err(cold_arg_err("marshal data too short"));
         }
         let slice = &self.data[self.pos..self.pos + n];
@@ -444,7 +460,7 @@ impl<'a> MarshalReader<'a> {
     /// - 0x01..0x04 → positive multi-byte (1..4 LE bytes follow)
     /// - 0xfc..0xff → negative multi-byte (1..4 LE bytes follow, count = -n)
     #[inline]
-    fn read_fixnum(&mut self) -> Result<i32> {
+    fn read_fixnum(&mut self) -> Result<i64> {
         let b = self.read_byte()? as i8;
         if b == 0 {
             return Ok(0);
@@ -454,14 +470,14 @@ impl<'a> MarshalReader<'a> {
                 // 1..4 positive bytes follow
                 let nbytes = b as usize;
                 let bytes = self.read_bytes(nbytes)?;
-                let mut result: u32 = 0;
+                let mut result: i64 = 0;
                 for i in 0..nbytes {
-                    result |= (bytes[i] as u32) << (i * 8);
+                    result |= (bytes[i] as i64) << (i * 8);
                 }
-                Ok(result as i32)
+                Ok(result)
             } else {
                 // small positive: b - 5
-                Ok(b as i32 - 5)
+                Ok(b as i64 - 5)
             }
         } else {
             // b < 0
@@ -469,25 +485,52 @@ impl<'a> MarshalReader<'a> {
                 // -1..-4: negative multi-byte
                 let nbytes = (-b) as usize;
                 let bytes = self.read_bytes(nbytes)?;
-                let mut result: u32 = 0xffffffff;
+                let mut result: i64 = -1;
                 for i in 0..nbytes {
                     // Clear byte position and set from data
                     result &= !(0xff << (i * 8));
-                    result |= (bytes[i] as u32) << (i * 8);
+                    result |= (bytes[i] as i64) << (i * 8);
                 }
-                Ok(result as i32)
+                Ok(result)
             } else {
                 // small negative: b + 5
-                Ok(b as i32 + 5)
+                Ok(b as i64 + 5)
             }
         }
+    }
+
+    /// A byte string: its length and that many bytes (CRuby's `r_bytes`).
+    fn read_byte_string(&mut self) -> Result<&'a [u8]> {
+        match usize::try_from(self.read_fixnum()?) {
+            Ok(len) => self.read_bytes(len),
+            Err(_) => Err(cold_arg_err(
+                "negative string size (or size too big)",
+            )),
+        }
+    }
+
+    /// How many elements, pairs, members or digits follow (`r_length`).
+    fn read_length(&mut self) -> Result<usize> {
+        usize::try_from(self.read_fixnum()?).map_err(|_| cold_arg_err("negative length"))
+    }
+
+    /// How many instance variables follow: none when the count is
+    /// negative, which CRuby's loop over them takes without a word.
+    fn read_ivar_count(&mut self) -> Result<usize> {
+        Ok(self.read_fixnum()?.max(0) as usize)
+    }
+
+    /// The capacity to give a container of *len* elements up front: each
+    /// takes a byte of the data at least, so a length the data cannot
+    /// hold reserves no more than what is left of it.
+    fn capacity_for(&self, len: usize) -> usize {
+        len.min(self.data.len() - self.pos)
     }
 
     /// Read a symbol (type ':') and register it in the symbol table.
     #[inline(never)]
     fn read_new_symbol(&mut self) -> Result<IdentId> {
-        let len = self.read_fixnum()? as usize;
-        let bytes = self.read_bytes(len)?.to_vec();
+        let bytes = self.read_byte_string()?.to_vec();
         // A plain ':' symbol with only ASCII bytes is a normal identifier;
         // one carrying non-ASCII bytes with no encoding wrapper is binary
         // (ASCII-8BIT), matching CRuby's `loads a binary encoded Symbol`.
@@ -505,23 +548,24 @@ impl<'a> MarshalReader<'a> {
     /// and `I:` (a new symbol carrying an encoding ivar, e.g. a non-ASCII
     /// instance-variable name).
     fn read_symbol(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<IdentId> {
-        let tag = self.read_byte()?;
+        let mut tag = self.read_byte()?;
+        let wrapped = tag == b'I';
+        while tag == b'I' {
+            tag = self.read_byte()?;
+        }
         match tag {
-            b':' => self.read_new_symbol(),
-            b';' => {
-                let idx = self.read_fixnum()? as usize;
-                self.symbols.get(idx).copied().ok_or_else(|| {
-                    cold_arg_err(format!("bad symbol reference in marshal data: {}", idx))
-                })
-            }
-            b'I' => {
+            b':' if wrapped => {
                 // Encoding-wrapped symbol: reuse the 'I' reader, which
                 // interns the symbol and registers its symlink slot.
                 self.pos -= 1;
-                let v = self.read_value_inner(vm, globals)?;
-                v.try_symbol()
-                    .ok_or_else(|| cold_arg_err("expected symbol in marshal data"))
+                let v = self.read_ivar_wrapped(vm, globals)?;
+                Ok(v.try_symbol().unwrap())
             }
+            b':' => self.read_new_symbol(),
+            b';' if wrapped => Err(cold_arg_err(
+                "dump format error (symlink with encoding)",
+            )),
+            b';' => self.read_symbol_index(),
             _ => Err(cold_arg_err(format!(
                 "dump format error for symbol(0x{:x})",
                 tag
@@ -673,24 +717,23 @@ impl<'a> MarshalReader<'a> {
         }
     }
 
-    /// `i`: an Integer of up to 31 bits.
+    /// `i`: an Integer of up to 31 bits, or of 32 when the data is not
+    /// `Marshal.dump`'s.
     #[inline(never)]
     fn read_small_integer(&mut self) -> Result<Value> {
         let n = self.read_fixnum()?;
-        Ok(Value::integer(n as i64))
+        Ok(Value::integer(n))
     }
 
     /// `;`: a Symbol read before, by its index.
     #[inline(never)]
     fn read_symbol_link(&mut self) -> Result<Value> {
+        self.read_symbol_index().map(Value::symbol)
+    }
+
+    fn read_symbol_index(&mut self) -> Result<IdentId> {
         let idx = self.read_fixnum()? as usize;
-        match self.symbols.get(idx) {
-            Some(id) => Ok(Value::symbol(*id)),
-            None => Err(cold_arg_err(format!(
-                "bad symbol reference in marshal data: {}",
-                idx
-            ))),
-        }
+        self.symbols.get(idx).copied().ok_or_else(bad_symbol_link)
     }
 
     /// `@`: an object read before, by its index.
@@ -700,10 +743,7 @@ impl<'a> MarshalReader<'a> {
         self.last_link_slot = idx;
         match self.objects.get(idx) {
             Some(val) => Ok(*val),
-            None => Err(cold_arg_err(format!(
-                "bad object reference in marshal data: {}",
-                idx
-            ))),
+            None => Err(cold_arg_err("dump format error (unlinked)")),
         }
     }
 
@@ -712,13 +752,12 @@ impl<'a> MarshalReader<'a> {
     #[inline(never)]
     fn read_bignum(&mut self) -> Result<Value> {
         let sign_byte = self.read_byte()?;
-        let word_count = self.read_fixnum()? as usize;
-        let byte_count = word_count * 2;
-        let bytes = self.read_bytes(byte_count)?;
-        let sign = if sign_byte == b'-' {
-            num::bigint::Sign::Minus
-        } else {
-            num::bigint::Sign::Plus
+        let word_count = self.read_length()?;
+        let bytes = self.read_bytes(word_count * 2)?;
+        let sign = match sign_byte {
+            b'+' => num::bigint::Sign::Plus,
+            b'-' => num::bigint::Sign::Minus,
+            _ => return Err(cold_arg_err("invalid Bignum sign")),
         };
         let n = BigInt::from_bytes_le(sign, bytes);
         let val = Value::bigint(n);
@@ -730,8 +769,7 @@ impl<'a> MarshalReader<'a> {
     /// Format: marshal_int(string_length) + string_bytes
     #[inline(never)]
     fn read_float(&mut self) -> Result<Value> {
-        let len = self.read_fixnum()? as usize;
-        let bytes = self.read_bytes(len)?;
+        let bytes = self.read_byte_string()?;
         // CRuby's float payload is a NUL-terminated decimal string; any
         // bytes after the first '\0' are a legacy mantissa extension
         // (raw, non-UTF-8) used for exact reconstruction. We parse the
@@ -740,17 +778,11 @@ impl<'a> MarshalReader<'a> {
             Some(nul) => &bytes[..nul],
             None => bytes,
         };
-        let s = std::str::from_utf8(text)
-            .map_err(|_| cold_arg_err("invalid float encoding in marshal data"))?;
-        let f = match s {
-            "inf" => f64::INFINITY,
-            "-inf" => f64::NEG_INFINITY,
-            "nan" => f64::NAN,
-            "-0" => -0.0_f64,
-            "0" => 0.0_f64,
-            _ => s
-                .parse::<f64>()
-                .map_err(|_| cold_arg_err(format!("invalid float value in marshal data: {}", s)))?,
+        let f = match text {
+            b"inf" => f64::INFINITY,
+            b"-inf" => f64::NEG_INFINITY,
+            b"nan" => f64::NAN,
+            _ => leading_float(text),
         };
         let val = Value::float(f);
         self.objects.push(val);
@@ -761,8 +793,7 @@ impl<'a> MarshalReader<'a> {
     /// Format: marshal_int(length) + bytes
     #[inline(never)]
     fn read_raw_string(&mut self, globals: &mut Globals, encoding: Encoding) -> Result<Value> {
-        let len = self.read_fixnum()? as usize;
-        let bytes = self.read_bytes(len)?;
+        let bytes = self.read_byte_string()?;
         if self.freeze && !self.no_intern {
             // `freeze: true` hands back *interned* Strings, so two equal
             // ones load as the same object (CRuby's
@@ -801,8 +832,7 @@ impl<'a> MarshalReader<'a> {
             b'"' => {
                 // String with instance variables (encoding + optional
                 // user ivars).
-                let len = self.read_fixnum()? as usize;
-                let bytes = self.read_bytes(len)?.to_vec();
+                let bytes = self.read_byte_string()?.to_vec();
                 // The dumper gives the String its link slot *before* it
                 // writes the ivars, so an ivar value holding an object
                 // takes the next slot, not this one. Reserving the slot
@@ -831,8 +861,7 @@ impl<'a> MarshalReader<'a> {
                 // The source's declared encoding only arrives with those
                 // ivars, so the pattern is built once they are read —
                 // behind a reserved slot, as for a String.
-                let len = self.read_fixnum()? as usize;
-                let bytes = self.read_bytes(len)?.to_vec();
+                let bytes = self.read_byte_string()?.to_vec();
                 let opt_byte = self.read_byte()? as u32;
                 let idx = self.objects.len();
                 self.objects.push(Value::nil());
@@ -851,8 +880,7 @@ impl<'a> MarshalReader<'a> {
                 // Reserve the symlink slot before reading the encoding
                 // symbol so the two land in the same order they were
                 // written.
-                let len = self.read_fixnum()? as usize;
-                let bytes = self.read_bytes(len)?.to_vec();
+                let bytes = self.read_byte_string()?.to_vec();
                 let idx = self.symbols.len();
                 self.symbols.push(IdentId::get_id(""));
                 let (encoding, _user_ivars) = self.read_encoding_ivars(vm, globals)?;
@@ -881,8 +909,7 @@ impl<'a> MarshalReader<'a> {
                 // trailing ivar block. For Time the block also carries the
                 // `:offset` / `:zone` (and any user) ivars.
                 let class_sym = self.read_symbol(vm, globals)?;
-                let len = self.read_fixnum()? as usize;
-                let bytes = self.read_bytes(len)?.to_vec();
+                let bytes = self.read_byte_string()?.to_vec();
                 let (encoding, user_ivars) = self.read_encoding_ivars(vm, globals)?;
                 let result = self.finish_user_marshal(vm, globals, class_sym, &bytes, encoding)?;
                 // Apply the extra ivars: `:offset` restores a Time's fixed
@@ -962,6 +989,7 @@ impl<'a> MarshalReader<'a> {
             }
             _ => {
                 self.pos -= 1;
+                self.class_name_is_utf8 = matches!(inner_tag, b'c' | b'm');
                 self.read_ivar_wrapped_object(vm, globals)
             }
         }
@@ -979,7 +1007,7 @@ impl<'a> MarshalReader<'a> {
         globals: &mut Globals,
     ) -> Result<Value> {
         let val = self.read_value_inner(vm, globals)?;
-        let ivar_count = self.read_fixnum()? as usize;
+        let ivar_count = self.read_ivar_count()?;
         let mut set = vec![];
         for _ in 0..ivar_count {
             let sym = self.read_symbol(vm, globals)?;
@@ -1007,11 +1035,11 @@ impl<'a> MarshalReader<'a> {
     /// Format: marshal_int(length) + elements
     #[inline(never)]
     fn read_array(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
-        let len = self.read_fixnum()? as usize;
+        let len = self.read_length()?;
         // Create the array up-front and register it so a self-reference
         // encountered while reading the elements links back to this very
         // object (CRuby resolves cyclic arrays this way).
-        let arr = self.begin_container(Value::array_with_capacity(len));
+        let arr = self.begin_container(Value::array_with_capacity(self.capacity_for(len)));
         let mut array = arr.as_array();
         for _ in 0..len {
             let val = self.read_value(vm, globals)?;
@@ -1055,7 +1083,7 @@ impl<'a> MarshalReader<'a> {
         globals: &mut Globals,
         has_default: bool,
     ) -> Result<Value> {
-        let len = self.read_fixnum()? as usize;
+        let len = self.read_length()?;
         // Create the hash up-front and register it so a self-reference in
         // a key or value links back to this object (cyclic hashes).
         let hash = self.begin_container(Self::new_hash());
@@ -1134,7 +1162,7 @@ impl<'a> MarshalReader<'a> {
     fn read_user_object(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
         let head = self.read_object_head(vm, globals)?;
         // Read instance variables.
-        let mut ivars: Vec<(IdentId, Value)> = Vec::with_capacity(head.ivar_count);
+        let mut ivars: Vec<(IdentId, Value)> = Vec::with_capacity(self.capacity_for(head.ivar_count));
         for _ in 0..head.ivar_count {
             let ivar_sym = self.read_symbol(vm, globals)?;
             let val = self.read_value(vm, globals)?;
@@ -1148,23 +1176,28 @@ impl<'a> MarshalReader<'a> {
     #[inline(never)]
     fn read_object_head(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<ObjectHead> {
         let class_sym = self.read_symbol(vm, globals)?;
-        let ivar_count = self.read_fixnum()? as usize;
         // Reserve an object slot
         let obj_idx = self.objects.len();
         self.objects.push(Value::nil());
-        let class_name = class_sym.get_name();
 
         // Look up the class, walking a `::`-separated path so nested
         // classes (e.g. `MarshalSpec::Foo`) resolve correctly.
-        let module = resolve_class(vm, globals, &class_name)?;
-        // Classes with a custom allocator have internal storage (e.g.
-        // Range, Time, Exception). Creating a generic Value::object for
-        // them would violate later invariants and cause native panics when
-        // methods run. Flag them so we can reconstruct or raise.
-        let native_class = !globals.store[module.id()]
-            .alloc_func()
-            .map(|f| f as *const () == crate::default_alloc_func as *const ())
-            .unwrap_or(true);
+        let module = resolve_class(vm, globals, class_sym)?;
+        // A class with an allocator of its own has internal storage (a
+        // Range, an Array, …), which a plain `Value::object` would lack:
+        // its methods would panic. A Range, a Set or an exception is
+        // rebuilt from the instance variables; no dump writes an instance
+        // of the others this way.
+        match globals.store[module.id()].alloc_func() {
+            Some(f) if f as *const () == crate::default_alloc_func as *const () => {}
+            None if !cruby_allocates(module) => {
+                return Err(no_allocator_err(globals, module.id()));
+            }
+            _ if class_sym.get_name() == "Range"
+                || is_exception_class(globals, module)
+                || module_inherits(module, SET_CLASS) => {}
+            _ => return Err(cold_arg_err("dump format error")),
+        }
         // A Set arrives as an object whose `@hash` holds its members
         // (see `marshal_dump_set`). The real, still empty, Set is what
         // gets registered, so that a member linking back to the set
@@ -1180,13 +1213,13 @@ impl<'a> MarshalReader<'a> {
         // `read_value`s below, and a self-reference resolves to the
         // instance rather than nil.
         self.objects[obj_idx] = obj;
+        let ivar_count = self.read_ivar_count()?;
         Ok(ObjectHead {
             obj_idx,
             ivar_count,
             class_sym,
             module,
             obj,
-            native_class,
             is_set,
         })
     }
@@ -1205,14 +1238,13 @@ impl<'a> MarshalReader<'a> {
             class_sym,
             module,
             obj,
-            native_class,
             is_set,
             ..
         } = head;
         let class_name = class_sym.get_name();
         // Built-in classes with internal storage (e.g. Range, Exception)
         // can't be represented as generic 'o' objects; reconstruct the
-        // real value from its ivars, or raise for the ones we can't.
+        // real value from its ivars.
         let built_obj = if class_name == "Range" {
             let mut begin = Value::nil();
             let mut end = Value::nil();
@@ -1370,11 +1402,6 @@ impl<'a> MarshalReader<'a> {
             // here has none.
             set.set_defalut_value(Value::nil(), vm, globals)?;
             obj
-        } else if native_class {
-            return Err(cold_arg_err(format!(
-                "can't load instance of {} from generic marshal object",
-                class_name
-            )));
         } else {
             let has_fields = has_object_fields(&class_name);
             for (name, val) in &ivars {
@@ -1415,8 +1442,7 @@ impl<'a> MarshalReader<'a> {
     #[inline(never)]
     fn read_user_marshal(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
         let class_sym = self.read_symbol(vm, globals)?;
-        let len = self.read_fixnum()? as usize;
-        let bytes = self.read_bytes(len)?.to_vec();
+        let bytes = self.read_byte_string()?.to_vec();
         self.finish_user_marshal(vm, globals, class_sym, &bytes, Encoding::Ascii8)
     }
 
@@ -1433,21 +1459,27 @@ impl<'a> MarshalReader<'a> {
         bytes: &[u8],
         encoding: Encoding,
     ) -> Result<Value> {
-        // Hand the payload string to `_load` in its recorded encoding.
-        let payload = Value::string_from_inner(RStringInner::from_encoding(bytes, encoding));
+        // The payload string is handed to `_load` in its recorded encoding.
+        let payload = || Value::string_from_inner(RStringInner::from_encoding(bytes, encoding));
         let class_name = class_sym.get_name();
         // A NameError's deferred message (CRuby's `NameError::message`,
         // a class no Ruby code can name) loads as the String it was
         // dumped as, which is what its `_load` answers (#2013).
         if class_name == "NameError::message" {
             self.user_protocol_slots.insert(self.objects.len());
+            let payload = payload();
             self.objects.push(payload);
             return Ok(payload);
         }
-        let module = resolve_class(vm, globals, &class_name)?;
+        let module = resolve_class(vm, globals, class_sym)?;
         let load_id = IdentId::get_id("_load");
+        if !crate::coerce::obj_respond_to(vm, globals, module.as_val(), load_id)? {
+            return Err(cold_type_err(format!(
+                "class {class_name} needs to have method '_load'"
+            )));
+        }
         let mut result =
-            vm.invoke_method_inner(globals, load_id, module.as_val(), &[payload], None, None)?;
+            vm.invoke_method_inner(globals, load_id, module.as_val(), &[payload()], None, None)?;
         // `Encoding._load` hands the name back; the encoding it names is
         // looked up here, as CRuby's compat loader does, so an unknown
         // name is the same ArgumentError `Encoding.find` raises.
@@ -1473,7 +1505,7 @@ impl<'a> MarshalReader<'a> {
         vm: &mut Executor,
         globals: &mut Globals,
     ) -> Result<(Encoding, Vec<(IdentId, Value)>)> {
-        let ivar_count = self.read_fixnum()? as usize;
+        let ivar_count = self.read_ivar_count()?;
         let mut encoding = Encoding::Ascii8;
         let mut user_ivars = Vec::new();
         for _ in 0..ivar_count {
@@ -1528,8 +1560,8 @@ impl<'a> MarshalReader<'a> {
         extended: bool,
     ) -> Result<Value> {
         let class_sym = self.read_symbol(vm, globals)?;
+        let module = resolve_class(vm, globals, class_sym)?;
         let class_name = class_sym.get_name();
-        let module = resolve_class(vm, globals, &class_name)?;
         // Rational / Complex dump via #marshal_dump but are immutable
         // numerics with no Ruby-level allocator or #marshal_load; rebuild
         // them through their Kernel constructor (`Rational(n, d)` /
@@ -1541,7 +1573,25 @@ impl<'a> MarshalReader<'a> {
             let value = self.read_value(vm, globals)?;
             let parts = value
                 .try_array_ty()
-                .ok_or_else(|| cold_arg_err(format!("dump format error for {}", class_name)))?;
+                .ok_or_else(|| MonorubyErr::wrong_argument_type(&globals.store, value, "Array"))?;
+            if parts.len() != 2 {
+                return Err(cold_arg_err(format!(
+                    "marshaled {} must have an array whose length is 2 but {}",
+                    class_name.to_lowercase(),
+                    parts.len()
+                )));
+            }
+            // The constructor converts (a String, nil's TypeError, …);
+            // the loader takes the parts of the number as they are.
+            if class_name == "Rational" {
+                if !parts.iter().all(|v| v.is_integer()) {
+                    return Err(cold_type_err("not an integer"));
+                }
+            } else {
+                for v in parts.iter() {
+                    Real::try_from(&globals.store, *v)?;
+                }
+            }
             let ctor = IdentId::get_id(&class_name);
             let args: Vec<Value> = parts.iter().copied().collect();
             let recv = globals.main_object;
@@ -1564,10 +1614,15 @@ impl<'a> MarshalReader<'a> {
         if extended {
             self.apply_extmod(vm, globals, instance, 0)?;
         }
+        let marshal_load_id = IdentId::get_id("marshal_load");
+        if !crate::coerce::obj_respond_to(vm, globals, instance, marshal_load_id)? {
+            return Err(cold_type_err(format!(
+                "instance of {class_name} needs to have method 'marshal_load'"
+            )));
+        }
         let value = self.read_value(vm, globals)?;
         // Drive `instance.marshal_load(value)`. The return value is
         // discarded; the spec checks the receiver's resulting state.
-        let marshal_load_id = IdentId::get_id("marshal_load");
         vm.invoke_method_inner(globals, marshal_load_id, instance, &[value], None, None)?;
         Ok(instance)
     }
@@ -1581,8 +1636,8 @@ impl<'a> MarshalReader<'a> {
     fn read_data(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
         let class_sym = self.read_symbol(vm, globals)?;
         let value = self.read_value(vm, globals)?;
+        let module = resolve_class(vm, globals, class_sym)?;
         let class_name = class_sym.get_name();
-        let module = resolve_class(vm, globals, &class_name)?;
         // `_load_data` must be defined (CRuby raises TypeError with
         // this exact message when it is missing).
         let load_data_id = IdentId::get_id("_load_data");
@@ -1591,7 +1646,7 @@ impl<'a> MarshalReader<'a> {
             .is_none()
         {
             return Err(cold_type_err(format!(
-                "class {} needs to have instance method `_load_data'",
+                "class {} needs to have instance method '_load_data'",
                 class_name
             )));
         }
@@ -1611,6 +1666,14 @@ impl<'a> MarshalReader<'a> {
     #[inline(never)]
     fn read_user_class(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
         let class_sym = self.read_symbol(vm, globals)?;
+        // The name is a qualified path, exactly as it is for every other
+        // tag that names a class: walk the `::` segments rather than
+        // asking `Object` for one constant of that whole spelling. A
+        // nested subclass of a built-in — `ActiveSupport::SafeBuffer`,
+        // the one Rails hands `Marshal.dump` for every cached template —
+        // never resolved, so `Marshal.load` raised `undefined
+        // class/module` on a dump monoruby had written itself.
+        let module = resolve_class(vm, globals, class_sym)?;
         // Read the base value without freezing it (under `freeze: true`)
         // so its class can still be swapped; the outer `read_value`
         // freezes the final wrapped result.
@@ -1620,15 +1683,6 @@ impl<'a> MarshalReader<'a> {
         let inner = self.read_value_inner(vm, globals);
         self.no_intern = saved_no_intern;
         let mut inner = inner?;
-        let class_name = class_sym.get_name();
-        // The name is a qualified path, exactly as it is for every other
-        // tag that names a class: walk the `::` segments rather than
-        // asking `Object` for one constant of that whole spelling. A
-        // nested subclass of a built-in — `ActiveSupport::SafeBuffer`,
-        // the one Rails hands `Marshal.dump` for every cached template —
-        // never resolved, so `Marshal.load` raised `undefined
-        // class/module` on a dump monoruby had written itself.
-        let module = resolve_class(vm, globals, &class_name)?;
         // A `C :Hash` wrapper around a Hash is CRuby's marker for a
         // compare_by_identity hash (not an actual class change).
         if module.id() == HASH_CLASS && inner.ty() == Some(ObjTy::HASH) {
@@ -1653,6 +1707,13 @@ impl<'a> MarshalReader<'a> {
             payload_ty,
             None | Some(ObjTy::OBJECT) | Some(ObjTy::CLASS) | Some(ObjTy::MODULE)
         );
+        // The class CRuby allocates an instance of to compare with.
+        if swappable
+            && globals.store[module.id()].alloc_func().is_none()
+            && !cruby_allocates(module)
+        {
+            return Err(no_allocator_err(globals, module.id()));
+        }
         // A Set shares a Hash's storage here but is no Hash: CRuby's
         // `T_SET` never matches a `T_HASH` payload.
         if !swappable || class_ty != payload_ty || module_inherits(module, SET_CLASS) {
@@ -1672,8 +1733,7 @@ impl<'a> MarshalReader<'a> {
     /// CRuby byte can be passed through verbatim.
     #[inline(never)]
     fn read_regexp(&mut self) -> Result<Value> {
-        let len = self.read_fixnum()? as usize;
-        let bytes = self.read_bytes(len)?.to_vec();
+        let bytes = self.read_byte_string()?.to_vec();
         let opt_byte = self.read_byte()? as u32;
         // A bare `/` payload carries no encoding ivar, which — as for a
         // bare `"` string — means ASCII-8BIT, not US-ASCII.
@@ -1694,7 +1754,7 @@ impl<'a> MarshalReader<'a> {
     fn read_extended(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
         let module_sym = self.read_symbol(vm, globals)?;
         let module_name = module_sym.get_name();
-        let module = resolve_class_path(vm, globals, &module_name)?;
+        let module = resolve_class_path(vm, globals, &module_sym.get_ident_name_clone())?;
         if module.as_val().is_class().is_some() {
             // CRuby: a Class here records a module prepended to the
             // object's own class; it must name that very class.
@@ -1798,14 +1858,14 @@ impl<'a> MarshalReader<'a> {
     #[inline(never)]
     fn read_struct_head(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<StructHead> {
         let class_sym = self.read_symbol(vm, globals)?;
-        let member_count = self.read_fixnum()? as usize;
+        let member_count = self.read_length()?;
         // Reserve the object slot up front so any backrefs from member
         // values resolve to the (still-empty) instance.
         let obj_idx = self.objects.len();
         self.objects.push(Value::nil());
 
+        let module = resolve_class(vm, globals, class_sym)?;
         let class_name = class_sym.get_name();
-        let module = resolve_class(vm, globals, &class_name)?;
 
         // The declared member list lives on the class (or an
         // ancestor — direct `class A < SomeStruct` subclasses
@@ -1846,13 +1906,15 @@ impl<'a> MarshalReader<'a> {
     }
 
     /// Read a 'c' (TYPE_CLASS) or 'm' (TYPE_MODULE) payload: a
-    /// length-prefixed UTF-8 name string.
-    fn read_class_or_module_name(&mut self) -> Result<String> {
-        let len = self.read_fixnum()? as usize;
-        let bytes = self.read_bytes(len)?;
-        std::str::from_utf8(bytes)
-            .map(|s| s.to_string())
-            .map_err(|_| cold_arg_err("invalid class/module name in marshal data"))
+    /// length-prefixed name. It is UTF-8 inside an `I` wrapper, which is
+    /// how a name that is not ASCII is dumped, and plain bytes otherwise.
+    fn read_class_or_module_name(&mut self) -> Result<IdentName> {
+        let is_utf8 = std::mem::take(&mut self.class_name_is_utf8);
+        let bytes = self.read_byte_string()?;
+        Ok(match std::str::from_utf8(bytes) {
+            Ok(s) if is_utf8 || s.is_ascii() => IdentName::Utf8(s.to_string()),
+            _ => IdentName::Bytes(bytes.to_vec()),
+        })
     }
 
     /// Read a 'c' (TYPE_CLASS) reference. The payload names a class
@@ -1865,7 +1927,10 @@ impl<'a> MarshalReader<'a> {
         let name = self.read_class_or_module_name()?;
         let module = resolve_class_path(vm, globals, &name)?;
         if module.as_val().ty() == Some(ObjTy::MODULE) {
-            return Err(cold_arg_err(format!("{} does not refer to class", name)));
+            return Err(cold_arg_err(format!(
+                "{} does not refer to class",
+                name.to_string_lossy()
+            )));
         }
         let val = module.as_val();
         self.objects.push(val);
@@ -1879,7 +1944,10 @@ impl<'a> MarshalReader<'a> {
         let name = self.read_class_or_module_name()?;
         let module = resolve_class_path(vm, globals, &name)?;
         if module.as_val().ty() != Some(ObjTy::MODULE) {
-            return Err(cold_arg_err(format!("{} does not refer to module", name)));
+            return Err(cold_arg_err(format!(
+                "{} does not refer to module",
+                name.to_string_lossy()
+            )));
         }
         let val = module.as_val();
         self.objects.push(val);
@@ -1909,34 +1977,131 @@ impl<'a> MarshalReader<'a> {
 /// to class/module`. A segment registered as an autoload is loaded, as
 /// `rb_const_search` does there — several builtin classes (`Pathname`,
 /// `Monitor`, …) are autoloads until first named.
-fn resolve_class_path(vm: &mut Executor, globals: &mut Globals, path: &str) -> Result<Module> {
-    let mut current_class_id = OBJECT_CLASS;
-    let mut last: Option<Module> = None;
-    let mut end = 0;
-    for segment in path.split("::") {
-        end += if last.is_some() { 2 } else { 0 } + segment.len();
-        let name = IdentId::get_id(segment);
-        let val = vm
-            .get_constant(globals, current_class_id, name)?
-            .ok_or_else(|| {
-                MonorubyErr::argumenterr(format!("undefined class/module {}", &path[..end]))
-            })?;
-        let module = val.is_class_or_module().ok_or_else(|| {
-            MonorubyErr::typeerr(format!("{} does not refer to class/module", path))
-        })?;
-        current_class_id = module.id();
-        last = Some(module);
+fn resolve_class_path(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    path: &IdentName,
+) -> Result<Module> {
+    let bytes = path.as_bytes();
+    if matches!(bytes.first(), None | Some(b'#')) {
+        return Err(MonorubyErr::argumenterr(format!(
+            "can't retrieve anonymous class {}",
+            path.to_string_lossy()
+        )));
     }
-    last.ok_or_else(|| MonorubyErr::argumenterr(format!("undefined class/module {path}")))
+    let mut current: Option<Module> = None;
+    let mut start = 0;
+    while start < bytes.len() {
+        let len = bytes[start..].iter().position(|b| *b == b':');
+        let name_end = len.map_or(bytes.len(), |len| start + len);
+        // What the message names goes up to and with the `::`.
+        let end = match &bytes[name_end..] {
+            [] => name_end,
+            [_, b':', ..] => name_end + 2,
+            _ => return Err(undefined_path_err(globals, path, name_end)),
+        };
+        // No constant is found by a name that is not UTF-8.
+        let name = std::str::from_utf8(&bytes[start..name_end])
+            .ok()
+            .filter(|name| path.is_utf8() || name.is_ascii());
+        let val = match name {
+            Some(name) => {
+                let class_id = current.map_or(OBJECT_CLASS, |m| m.id());
+                vm.get_constant(globals, class_id, IdentId::get_id(name))?
+            }
+            None => None,
+        };
+        let module = val
+            .ok_or_else(|| undefined_path_err(globals, path, end))?
+            .is_class_or_module()
+            .ok_or_else(|| {
+                MonorubyErr::typeerr(format!(
+                    "{} does not refer to class/module",
+                    path.to_string_lossy()
+                ))
+            })?;
+        current = Some(module);
+        start = end;
+    }
+    current.ok_or_else(|| undefined_path_err(globals, path, bytes.len()))
+}
+
+/// Nothing is found at the first *end* bytes of *path*. The message shows
+/// them as they are when every character prints in the result encoding of
+/// `inspect`, and escapes all but printable ASCII otherwise
+/// (`rb_str_escape`).
+#[cold]
+#[inline(never)]
+fn undefined_path_err(globals: &mut Globals, path: &IdentName, end: usize) -> MonorubyErr {
+    use std::fmt::Write;
+    let mut msg = "undefined class/module ".to_string();
+    let bytes = &path.as_bytes()[..end];
+    let text = match std::str::from_utf8(bytes) {
+        Ok(s) if path.is_utf8() && !path.as_bytes().is_ascii() => Some(s),
+        _ => None,
+    };
+    if let Some(s) = text
+        && super::encoding::inspect_resenc(globals) == Encoding::UTF8
+        && s.chars()
+            .all(|c| c == '\u{85}' || crate::value::rvalue::unicode_prints(c))
+    {
+        msg.push_str(s);
+        return MonorubyErr::argumenterr(msg);
+    }
+    let chars: Vec<u32> = match text {
+        Some(s) => s.chars().map(|c| c as u32).collect(),
+        None => bytes.iter().map(|b| *b as u32).collect(),
+    };
+    for c in chars {
+        let _ = match c {
+            0x20..=0x7e => write!(msg, "{}", c as u8 as char),
+            0x00 => write!(msg, "\\0"),
+            0x07 => write!(msg, "\\a"),
+            0x08 => write!(msg, "\\b"),
+            0x09 => write!(msg, "\\t"),
+            0x0a => write!(msg, "\\n"),
+            0x0b => write!(msg, "\\v"),
+            0x0c => write!(msg, "\\f"),
+            0x0d => write!(msg, "\\r"),
+            0x1b => write!(msg, "\\e"),
+            0x7f => write!(msg, "\\c?"),
+            _ if text.is_none() => write!(msg, "\\x{c:02X}"),
+            0x10000.. => write!(msg, "\\u{{{c:X}}}"),
+            _ => write!(msg, "\\u{c:04X}"),
+        };
+    }
+    MonorubyErr::argumenterr(msg)
+}
+
+/// The number a Float's text starts with (CRuby reads it with
+/// `strtod`): what follows it is ignored, and it is 0.0 when the text
+/// starts with none.
+fn leading_float(text: &[u8]) -> f64 {
+    let blank = |b: &u8| b.is_ascii_whitespace() || *b == 0x0b;
+    let text = &text[text.iter().take_while(|b| blank(b)).count()..];
+    let is_decimal = |b: &u8| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E');
+    let len = text.iter().position(|b| !is_decimal(b));
+    let decimal = std::str::from_utf8(&text[..len.unwrap_or(text.len())]).unwrap();
+    if let Some(len) = len
+        && matches!(&text[..len], b"0" | b"+0" | b"-0")
+        && matches!(text[len], b'x' | b'X')
+    {
+        let f = super::kernel::leading_hex_float(&text[len + 1..]).unwrap_or(0.0);
+        return if text[0] == b'-' && f != 0.0 { -f } else { f };
+    }
+    decimal
+        .parse()
+        .unwrap_or_else(|_| super::parse_f64(decimal).0)
 }
 
 /// `path2class`: [`resolve_class_path`], and a module where a class is
 /// wanted is the ArgumentError `… does not refer to class`.
-fn resolve_class(vm: &mut Executor, globals: &mut Globals, path: &str) -> Result<Module> {
-    let module = resolve_class_path(vm, globals, path)?;
+fn resolve_class(vm: &mut Executor, globals: &mut Globals, path: IdentId) -> Result<Module> {
+    let module = resolve_class_path(vm, globals, &path.get_ident_name_clone())?;
     if module.as_val().ty() == Some(ObjTy::MODULE) {
         return Err(MonorubyErr::argumenterr(format!(
-            "{path} does not refer to class"
+            "{} does not refer to class",
+            path.get_name()
         )));
     }
     Ok(module)
@@ -2121,6 +2286,15 @@ pub(crate) const EXTRA_FIELD_PREFIX: &str = "/marshal/";
 /// Return true if `class` is `Exception` or one of its subclasses.
 fn is_exception_class(_globals: &Globals, class: Module) -> bool {
     module_inherits(class, EXCEPTION_CLASS)
+}
+
+/// Whether `class` is one of those CRuby has an allocator for although
+/// `new` is undefined (or, for Module, takes another way here), and that
+/// have none in monoruby.
+fn cruby_allocates(class: Module) -> bool {
+    [MODULE_CLASS, MATCHDATA_CLASS, COMPLEX_CLASS, RATIONAL_CLASS]
+        .into_iter()
+        .any(|c| module_inherits(class, c))
 }
 
 /// Is `class` the class `ancestor` or one of its subclasses?
