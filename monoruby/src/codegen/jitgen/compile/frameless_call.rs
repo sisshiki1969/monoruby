@@ -136,9 +136,9 @@
 //! its outer frame: a `yield` or `block_given?` of its own, `break`, a
 //! non-local `return`.
 //!
-//! A `yield` need not be a simple call for this. `yield x` and
-//! `yield(*xs)` into `{ |a, b| .. }`, and `yield(*xs)` into `{ |a| .. }`,
-//! decide at run time which parameter gets what, and nothing else about
+//! A `yield` need not be a simple call for this. `yield x` into
+//! `{ |a, b| .. }`, and `yield(*xs)` and `yield(x, *xs)`, decide at run
+//! time which parameter gets what, and nothing else about
 //! them needs a frame (`yield_expand_eligible`): the window's parameter
 //! slots are filled in line by `AsmInst::YieldExpandWindow` instead of
 //! from the argument registers — the elements of an Array, or the value
@@ -349,10 +349,9 @@ pub(super) fn yield_eligible(
 ///
 /// Can the `yield` at `callid` run the block *iseq_id* frameless although
 /// it is not a simple call ([`yield_eligible`]), because all that stands
-/// in the way is how its one argument becomes the parameters: `yield x`
-/// or `yield(*xs)` into `{ |a, b| .. }`, which takes a lone value apart,
-/// or `yield(*xs)` into `{ |a| .. }`, which takes the elements as they
-/// are? The answer is the fill, given *imm_scalar* (`yield_lone_arg`'s
+/// in the way is how its arguments become the parameters: `yield x` into
+/// `{ |a, b| .. }`, which takes a lone value apart, or `yield(*xs)` and
+/// `yield(x, *xs)`? The answer is the fill, given *imm_scalar* (`yield_lone_arg`'s
 /// second answer: no immediate converts with `to_ary`).
 ///
 /// The block is the same one — required parameters only, a body that
@@ -368,23 +367,16 @@ pub(super) fn yield_expand_eligible(
     iseq_id: ISeqId,
     callid: CallSiteId,
     imm_scalar: bool,
-) -> Option<WindowFill> {
+) -> Option<YieldFill> {
     let cs = &store[callid];
     let callee = &store[block_fid];
     if cs.block_fid.is_some() {
         return None;
     }
-    let fill = if !cs.no_expand && super::method_call::yield_expand_site(cs, callee) {
-        if cs.has_splat() {
-            WindowFill::Splat { imm_scalar }
-        } else {
-            WindowFill::Lone { imm_scalar }
-        }
-    } else if super::method_call::yield_spread_site(cs, callee) {
-        WindowFill::Spread
-    } else {
+    let fill = super::method_call::yield_fill(cs, callee, imm_scalar)?;
+    if cs.no_expand && fill.splat.is_none() {
         return None;
-    };
+    }
     (callee_shape_ok(store, block_fid, iseq_id, false) && body_ok(store, iseq_id, true, false))
         .then_some(fill)
 }
@@ -610,7 +602,7 @@ fn body_ok(store: &Store, iseq_id: ISeqId, block: bool, given: bool) -> bool {
                         }
                     }
             }
-            // The operand of the `*splat` of a `yield(*xs)`, the next
+            // The operand of the `*splat` of a `yield(x, *xs)`, the next
             // instruction: an Array as it is, anything else a deopt
             // (`TraceIr::ToA` in `compile_instruction`), until one has
             // been met there. Any other splat is an argument of a call
@@ -626,7 +618,8 @@ fn body_ok(store: &Store, iseq_id: ISeqId, block: bool, given: bool) -> bool {
                     matches!(
                         at(i),
                         Some(TraceIr::Yield { callid })
-                            if store[callid].pos_num == 1 && store[callid].splat_pos() == [0]
+                            if store[callid].pos_num != 0
+                                && store[callid].splat_pos() == [store[callid].pos_num - 1]
                     )
                 };
                 !block
@@ -1228,7 +1221,7 @@ impl<'a> JitContext<'a> {
         iseq: ISeqId,
         // The one argument is expanded at run time
         // ([`yield_expand_eligible`]).
-        expand: Option<WindowFill>,
+        expand: Option<YieldFill>,
     ) -> Option<CompileResult> {
         let site = self.frameless_site(state, callid, iseq, None);
         if self.frameless_refused(iseq) || self.frameless.failed.contains_key(&site) {
@@ -1290,7 +1283,7 @@ impl<'a> JitContext<'a> {
         callid: CallSiteId,
         block: &JitBlockInfo,
         iseq: ISeqId,
-        expand: Option<WindowFill>,
+        expand: Option<YieldFill>,
     ) -> JitResult<CompileResult> {
         let dst = self.store[callid].dst;
         // Where the block's home is: up the control-frame chain from the
@@ -1672,7 +1665,7 @@ impl AbstractState {
         // The one argument is expanded at run time
         // (`yield_expand_eligible`): how, and the exit for a value that
         // is not bound in line.
-        expand: Option<(WindowFill, AsmDeopt)>,
+        expand: Option<(YieldFill, AsmDeopt)>,
     ) {
         // The redo: deopt to this very `yield`, with this frame as it
         // stands before it. Made after `get_using_fpr`'s flush, as in
@@ -1682,9 +1675,14 @@ impl AbstractState {
         // around the one call it may make, so its exit leaves with the
         // registers and the stack pointer as the state has them.
         if let Some((fill, deopt)) = expand {
-            let callsite = &store[callid];
+            let args = store[callid].args;
             debug_assert_eq!(delta % 8, 0);
-            self.load(ir, callsite.args, GP::Rdi);
+            // First: boxing a float calls out. The operand of a splat is
+            // an Array, or an exit.
+            if fill.lone_lead() {
+                self.load(ir, args, GP::Rsi);
+            }
+            self.load(ir, args + fill.lead(), GP::Rdi);
             ir.push(AsmInst::YieldExpandWindow {
                 dst: SlotId((1 + delta / 8) as u16),
                 len: store[callee_fid].req_num(),
@@ -1704,7 +1702,7 @@ impl AbstractState {
             home,
             reads_header,
             lazy_home.is_some(),
-            expand.is_some(),
+            expand.map(|(fill, _)| fill),
         );
         let dst = store[callid].dst;
         self.discard(dst);
@@ -1732,9 +1730,9 @@ impl AbstractState {
     /// last the block's home: its LFP as the `LFP_OUTER` word and its
     /// `self` as slot 0, both from `YieldOuterLfp`.
     ///
-    /// A yield whose one argument is expanded at run time
+    /// A yield whose last argument is expanded at run time
     /// (`yield_expand_eligible`) has filled the parameters before this
-    /// (*expanded*).
+    /// (*expanded*), but for the arguments ahead of a splat.
     ///
     fn fill_yield_window(
         &mut self,
@@ -1747,17 +1745,18 @@ impl AbstractState {
         home: YieldHome,
         reads_header: bool,
         lazy_home: bool,
-        // The parameters are filled already (`AsmInst::YieldExpandWindow`).
-        expanded: bool,
+        // What `AsmInst::YieldExpandWindow` has filled already.
+        expanded: Option<YieldFill>,
     ) {
         let callee = &store[callee_fid];
         let callsite = &store[callid];
         let args = callsite.args;
-        let filled = if expanded {
-            0
-        } else {
-            callsite.pos_num.min(callee.req_num())
+        let given = match expanded {
+            None => callsite.pos_num,
+            Some(fill) if fill.lone_lead() => 0,
+            Some(fill) => fill.lead(),
         };
+        let filled = given.min(callee.req_num());
         debug_assert_eq!(delta % 8, 0);
         let window = |s: i32| SlotId((s + delta / 8) as u16);
 
@@ -1769,16 +1768,20 @@ impl AbstractState {
         };
         let mut direct_filled = vec![];
         for i in 0..filled {
-            if let Some(reg) = hinted(args + i) {
+            // (The expansion has had the registers since the snapshot.)
+            if expanded.is_none()
+                && let Some(reg) = hinted(args + i)
+            {
                 ir.push(AsmInst::RegToStack(reg, window(1 + i as i32)));
                 direct_filled.push(i);
             }
         }
         for i in 0..filled {
             // A constant is bound `C` in the block too; nothing is stored
-            // (see `fill_window`). An elided argument never reaches a yield
+            // (see `fill_window`) — but to a block whose parameters are
+            // expanded, which knows nothing about them. An elided argument never reaches a yield
             // (`from_caller_yield` hands none over).
-            let constant = matches!(self.mode(args + i), LinkMode::C(_));
+            let constant = expanded.is_none() && matches!(self.mode(args + i), LinkMode::C(_));
             debug_assert!(self.virtual_at(args + i).is_none());
             if !direct_filled.contains(&i) && !constant {
                 self.fetch_to_slot(ir, args + i, window(1 + i as i32));

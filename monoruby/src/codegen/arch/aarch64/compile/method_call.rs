@@ -1050,17 +1050,19 @@ impl Codegen {
         );
     }
 
-    /// Lower `YieldArrayExpand`: block-style single-Array auto-splat with the
-    /// yielded value in Rdi (x4). aarch64 twin of the x86
+    /// Lower `YieldArrayExpand`: block-style binding of the yielded value in
+    /// Rdi (x4), or of the arguments before a `*splat` and its operand in
+    /// Rdi. aarch64 twin of the x86
     /// `gen_yield_array_expand` — see there for the semantics.
     ///
     /// ### destroy
-    /// - x0 (Rax), x1 (Rcx), x2 (Rdx), x9, x10 (+ caller-save off the Array path)
+    /// - x0 (Rax), x1 (Rcx), x2 (Rdx), x9, x10 (+ caller-save where
+    ///   something is called)
     pub(in crate::codegen::jitgen) fn gen_yield_array_expand(
         &mut self,
         callid: CallSiteId,
         fid: FuncId,
-        fill: &LoneArgFill,
+        fill: &YieldFrameFill,
         offset: usize,
     ) {
         let slow = self.jit.label();
@@ -1069,16 +1071,37 @@ impl Codegen {
         let scalar = self.jit.label();
         let spread = self.jit.label();
         let slot = |i: usize| -(LFP_ARG0 + (8 * i) as i32);
+        let lead = fill.fill.lead();
+        let imm_scalar = fill.fill.lone == Some(true);
+        let lfp = GP::R14.a64().0; // x22
         // Where an immediate goes: straight to the scalar fill, or to the
         // question like any other value that is not an Array.
-        let packed = if fill.imm_scalar {
+        let packed = if imm_scalar {
             self.jit.label()
         } else {
             ask.clone()
         };
-        if fill.splat {
+        // Where an Array goes whose elements bind one for one.
+        let elements = if fill.spread.is_some() {
+            spread.clone()
+        } else {
+            slow.clone()
+        };
+        if fill.fill.splat.is_some() {
+            // The arguments before the splat, as far as there are
+            // parameters for them (they go to no rest: `yield_frame_fill`).
+            let reqopt = fill.spread.map_or(0, |to| to.reqopt);
+            for i in 0..lead.min(reqopt) {
+                self.a64_frame_load(2, lfp, conv(fill.args + i) as u32);
+                self.a64_rsp_slot_addr(slot(i), 10);
+                monoasm_arm64!(&mut self.jit, str x2, [x10];);
+            }
+            let empty = if fill.fill.lone_lead() {
+                self.jit.label()
+            } else {
+                elements.clone()
+            };
             // x4: the operand of `*splat`. Not an Array: the runtime.
-            let lone = self.jit.label();
             let plain = self.jit.label();
             monoasm_arm64!(&mut self.jit,
                 mov x9, (0b111u64);
@@ -1096,7 +1119,7 @@ impl Codegen {
                 add x1, x4, #(RVALUE_OFFSET_INLINE as u32);
                 ldr x9, [x4, #(RVALUE_OFFSET_HEAP_PTR as u32)];
                 csel x1, x9, x1, gt;
-                cbz x0, spread;
+                cbz x0, empty;
                 // A last element that is a `ruby2_keywords` Hash is
                 // keywords in flight: the runtime decides what it becomes.
                 sub x9, x0, #(1);
@@ -1116,31 +1139,38 @@ impl Codegen {
                 and x9, x9, x11;
                 cbnz x9, slow;
             plain:
-                cmp x0, #(1);
             );
-            self.jit.bcond_label(monoasm::Cond::Eq, &lone);
-            if fill.array_req.is_some() {
-                monoasm_arm64!(&mut self.jit, b spread;);
+            if fill.fill.lone_lead() {
+                // Nothing in the splat: `x` is a lone argument.
+                monoasm_arm64!(&mut self.jit,
+                    b elements;
+                empty:
+                );
+                self.a64_frame_load(4, lfp, conv(fill.args) as u32);
+            } else if fill.fill.lone.is_some() {
+                // One element stands for itself.
+                monoasm_arm64!(&mut self.jit, cmp x0, #(1););
+                self.jit.bcond_label(monoasm::Cond::Ne, &elements);
+                monoasm_arm64!(&mut self.jit, ldr x4, [x1];);
             } else {
-                monoasm_arm64!(&mut self.jit, b slow;);
+                monoasm_arm64!(&mut self.jit, b elements;);
             }
-            monoasm_arm64!(&mut self.jit,
-            lone:
-                ldr x4, [x1];
-            );
         }
-        monoasm_arm64!(&mut self.jit,
-            mov x9, (0b111u64);
-            and x9, x4, x9;
-            cmp x9, #(0);
-        );
-        self.jit.bcond_label(monoasm::Cond::Ne, &packed);
-        monoasm_arm64!(&mut self.jit,
-            ldrb w9, [x4, #(RVALUE_OFFSET_TY as u32)];
-            cmp x9, #(ObjTy::ARRAY.get() as u32);
-        );
-        self.jit.bcond_label(monoasm::Cond::Ne, &ask);
-        if let Some(req_num) = fill.array_req {
+        if fill.fill.lone.is_some() {
+            // An Array before an empty splat: rare, and its elements would
+            // go to other parameters than those of the splat.
+            let array = if lead == 0 { elements } else { slow.clone() };
+            monoasm_arm64!(&mut self.jit,
+                mov x9, (0b111u64);
+                and x9, x4, x9;
+                cmp x9, #(0);
+            );
+            self.jit.bcond_label(monoasm::Cond::Ne, &packed);
+            monoasm_arm64!(&mut self.jit,
+                ldrb w9, [x4, #(RVALUE_OFFSET_TY as u32)];
+                cmp x9, #(ObjTy::ARRAY.get() as u32);
+            );
+            self.jit.bcond_label(monoasm::Cond::Ne, &ask);
             monoasm_arm64!(&mut self.jit,
                 // len -> x0, data ptr -> x1 (inline vs heap storage select)
                 ldr x0, [x4, #(RVALUE_OFFSET_ARY_CAPA as u32)];
@@ -1150,99 +1180,152 @@ impl Codegen {
                 add x1, x4, #(RVALUE_OFFSET_INLINE as u32);
                 ldr x9, [x4, #(RVALUE_OFFSET_HEAP_PTR as u32)];
                 csel x1, x9, x1, gt;
+                b array;
             );
-            self.jit.bind_label(spread);
-            for i in 0..req_num {
-                let fill_nil = self.jit.label();
-                let store = self.jit.label();
+            if imm_scalar {
+                self.jit.bind_label(packed);
+                self.a64_rsp_slot_addr(slot(fill.value), 10);
                 monoasm_arm64!(&mut self.jit,
-                    cmp x0, #(i as u32);
+                    str x4, [x10];
+                    b scalar;
                 );
-                self.jit.bcond_label(monoasm::Cond::Le, &fill_nil);
-                monoasm_arm64!(&mut self.jit,
-                    ldr x2, [x1, #((8 * i) as u32)];
-                    b store;
-                fill_nil:
-                    mov x2, #(NIL_VALUE);
-                store:
-                );
-                // x10 <- &callee_slot(1 + i); x9 is a64_rsp_slot_addr's scratch.
-                self.a64_rsp_slot_addr(slot(i), 10);
+            }
+            // The value goes into its parameter before the question
+            // (`yield_arg_is_scalar(globals, v)`), so nothing has to survive
+            // the call; the callee frame is kept clear of it as in
+            // `a64_set_arguments`.
+            let f = crate::runtime::yield_arg_is_scalar as *const () as u64;
+            self.jit.bind_label(ask);
+            self.a64_rsp_slot_addr(slot(fill.value), 10);
+            monoasm_arm64!(&mut self.jit,
+                str x4, [x10];
+                mov x0, x20;                       // globals
+                mov x1, x4;                        // the value
+                str x30, [sp, #-16]!;              // save LR
+            );
+            self.a64_sp_sub(offset as u32);        // reserve callee scratch
+            monoasm_arm64!(&mut self.jit,
+                mov x9, (f);
+                blr x9;
+            );
+            self.a64_sp_add(offset as u32);
+            monoasm_arm64!(&mut self.jit,
+                ldr x30, [sp], #16;                // restore LR
+                cmp x0, #(0);
+            );
+            self.jit.bcond_label(monoasm::Cond::Eq, &slow);
+            monoasm_arm64!(&mut self.jit,
+            scalar:
+                mov x2, #(NIL_VALUE);
+            );
+            for i in &fill.nil {
+                self.a64_rsp_slot_addr(slot(*i), 10);
                 monoasm_arm64!(&mut self.jit, str x2, [x10];);
+            }
+            if !fill.unset.is_empty() {
+                monoasm_arm64!(&mut self.jit, mov x2, (0u64););
+                for i in &fill.unset {
+                    self.a64_rsp_slot_addr(slot(*i), 10);
+                    monoasm_arm64!(&mut self.jit, str x2, [x10];);
+                }
+            }
+            if let Some(rest) = fill.rest {
+                // An empty Array, with the stack pointer below the frame
+                // being built in case the allocation goes to the runtime.
+                self.a64_sp_sub(offset as u32);
+                self.emit_create_array(SlotId(0), 0);
+                self.a64_sp_add(offset as u32);
+                self.a64_rsp_slot_addr(slot(rest), 10);
+                monoasm_arm64!(&mut self.jit, str x0, [x10];);
             }
             monoasm_arm64!(&mut self.jit,
                 mov x0, #(NIL_VALUE);
                 b done;
             );
-        } else {
-            // An Array into optional / rest / post parameters: every
-            // distribution is the runtime's.
-            self.jit.bind_label(spread);
-            monoasm_arm64!(&mut self.jit, b slow;);
         }
-        if fill.imm_scalar {
-            self.jit.bind_label(packed);
-            self.a64_rsp_slot_addr(slot(fill.value), 10);
+        if let Some(to) = fill.spread {
+            self.jit.bind_label(spread);
+            self.bind_block_elements(to, lead, offset);
             monoasm_arm64!(&mut self.jit,
-                str x4, [x10];
-                b scalar;
+                mov x0, #(NIL_VALUE);
+                b done;
             );
         }
-        // The value goes into its parameter before the question
-        // (`yield_arg_is_scalar(globals, v)`), so nothing has to survive
-        // the call; the callee frame is kept clear of it as in
-        // `a64_set_arguments`.
-        let f = crate::runtime::yield_arg_is_scalar as *const () as u64;
-        self.jit.bind_label(ask);
-        self.a64_rsp_slot_addr(slot(fill.value), 10);
-        monoasm_arm64!(&mut self.jit,
-            str x4, [x10];
-            mov x0, x20;                       // globals
-            mov x1, x4;                        // the value
-            str x30, [sp, #-16]!;              // save LR
-        );
-        self.a64_sp_sub(offset as u32);        // reserve callee scratch
-        monoasm_arm64!(&mut self.jit,
-            mov x9, (f);
-            blr x9;
-        );
-        self.a64_sp_add(offset as u32);
-        monoasm_arm64!(&mut self.jit,
-            ldr x30, [sp], #16;                // restore LR
-            cmp x0, #(0);
-        );
-        self.jit.bcond_label(monoasm::Cond::Eq, &slow);
-        monoasm_arm64!(&mut self.jit,
-        scalar:
-            mov x2, #(NIL_VALUE);
-        );
-        for i in &fill.nil {
-            self.a64_rsp_slot_addr(slot(*i), 10);
-            monoasm_arm64!(&mut self.jit, str x2, [x10];);
-        }
-        if !fill.unset.is_empty() {
-            monoasm_arm64!(&mut self.jit, mov x2, (0u64););
-            for i in &fill.unset {
-                self.a64_rsp_slot_addr(slot(*i), 10);
-                monoasm_arm64!(&mut self.jit, str x2, [x10];);
-            }
-        }
-        if let Some(rest) = fill.rest {
-            // An empty Array, with the stack pointer below the frame
-            // being built in case the allocation goes to the runtime.
-            self.a64_sp_sub(offset as u32);
-            self.emit_create_array(SlotId(0), 0);
-            self.a64_sp_add(offset as u32);
-            self.a64_rsp_slot_addr(slot(rest), 10);
-            monoasm_arm64!(&mut self.jit, str x0, [x10];);
-        }
-        monoasm_arm64!(&mut self.jit,
-            mov x0, #(NIL_VALUE);
-            b done;
-        slow:
-        );
+        self.jit.bind_label(slow);
         self.a64_set_arguments(callid, fid, offset);
         self.jit.bind_label(done);
+    }
+
+    /// Bind the elements of an Array (length in x0, first element at x1)
+    /// to the parameters of a block from the *lead*th on: aarch64 twin of
+    /// the x86 `bind_block_elements`.
+    ///
+    /// ### destroy
+    /// - x0, x1, x2, x9, x10 (+ caller-save for an explicit rest)
+    fn bind_block_elements(&mut self, to: SpreadFill, lead: usize, offset: usize) {
+        let slot = |i: usize| -(LFP_ARG0 + (8 * i) as i32);
+        let fixed = to.reqopt.saturating_sub(lead);
+        for i in 0..fixed {
+            let short = self.jit.label();
+            let store = self.jit.label();
+            let missing = if lead + i < to.req { NIL_VALUE } else { 0 };
+            monoasm_arm64!(&mut self.jit,
+                cmp x0, #(i as u32);
+            );
+            self.jit.bcond_label(monoasm::Cond::Le, &short);
+            monoasm_arm64!(&mut self.jit,
+                ldr x2, [x1, #((8 * i) as u32)];
+                b store;
+            short:
+                mov x2, (missing);
+            store:
+            );
+            // x10 <- the parameter; x9 is a64_rsp_slot_addr's scratch.
+            self.a64_rsp_slot_addr(slot(lead + i), 10);
+            monoasm_arm64!(&mut self.jit, str x2, [x10];);
+        }
+        match to.rest {
+            None => {}
+            Some((pos, false)) => {
+                self.a64_rsp_slot_addr(slot(pos), 10);
+                monoasm_arm64!(&mut self.jit,
+                    mov x2, #(NIL_VALUE);
+                    str x2, [x10];
+                );
+            }
+            Some((pos, true)) => {
+                let f = runtime::splat_rest_array as *const () as u64;
+                let empty = self.jit.label();
+                let built = self.jit.label();
+                monoasm_arm64!(&mut self.jit,
+                    cmp x0, #(fixed as u32);
+                );
+                self.jit.bcond_label(monoasm::Cond::Le, &empty);
+                monoasm_arm64!(&mut self.jit,
+                    sub x9, x0, #(fixed as u32);
+                    add x0, x1, #((8 * fixed) as u32);
+                    mov x1, x9;
+                    str x30, [sp, #-16]!;              // save LR
+                );
+                self.a64_sp_sub(offset as u32);
+                monoasm_arm64!(&mut self.jit,
+                    mov x9, (f);
+                    blr x9;
+                );
+                self.a64_sp_add(offset as u32);
+                monoasm_arm64!(&mut self.jit,
+                    ldr x30, [sp], #16;                // restore LR
+                    b built;
+                empty:
+                );
+                self.a64_sp_sub(offset as u32);
+                self.emit_create_array(SlotId(0), 0);
+                self.a64_sp_add(offset as u32);
+                self.jit.bind_label(built);
+                self.a64_rsp_slot_addr(slot(pos), 10);
+                monoasm_arm64!(&mut self.jit, str x0, [x10];);
+            }
+        }
     }
 
     /// Lower `YieldExpandWindow`: aarch64 twin of the x86
@@ -1259,23 +1342,31 @@ impl Codegen {
         &mut self,
         dst: SlotId,
         len: usize,
-        fill: WindowFill,
+        fill: YieldFill,
         using_fpr: UsingFpr,
         deopt: &DestLabel,
     ) {
-        let (splat, lone) = match fill {
-            WindowFill::Lone { imm_scalar } => (false, Some(imm_scalar)),
-            WindowFill::Splat { imm_scalar } => (true, Some(imm_scalar)),
-            WindowFill::Spread => (true, None),
-        };
+        let YieldFill { splat, lone } = fill;
+        let lead = fill.lead();
         let done = self.jit.label();
         let miss = self.jit.label();
         let spread = self.jit.label();
         let lfp = GP::R14.a64().0; // x22
         // `dst` descends: parameter `i` sits `i * 8` below `&dst`.
         let off = |i: usize| dst.0 as u32 * 8 + LFP_SELF as u32 + (8 * i) as u32;
-        if splat {
+        let ask = self.jit.label();
+        let scalar = self.jit.label();
+        let packed = match lone {
+            Some(true) => self.jit.label(),
+            _ => ask.clone(),
+        };
+        if splat.is_some() {
             let plain = self.jit.label();
+            let empty = if fill.lone_lead() {
+                self.jit.label()
+            } else {
+                spread.clone()
+            };
             monoasm_arm64!(&mut self.jit,
                 mov x9, (0b111u64);
                 and x9, x4, x9;
@@ -1292,7 +1383,7 @@ impl Codegen {
                 add x1, x4, #(RVALUE_OFFSET_INLINE as u32);
                 ldr x9, [x4, #(RVALUE_OFFSET_HEAP_PTR as u32)];
                 csel x1, x9, x1, gt;
-                cbz x0, spread;
+                cbz x0, empty;
                 // A last element that is a `ruby2_keywords` Hash is
                 // keywords in flight: the runtime decides what it becomes.
                 sub x9, x0, #(1);
@@ -1313,7 +1404,26 @@ impl Codegen {
                 cbnz x9, miss;
             plain:
             );
-            if lone.is_some() {
+            if fill.lone_lead() {
+                self.a64_frame_store(3, lfp, off(0));
+                monoasm_arm64!(&mut self.jit,
+                    b spread;
+                empty:
+                    // Nothing in the splat: `x` (Rsi, x3) is a lone
+                    // argument.
+                    mov x4, x3;
+                    mov x9, (0b111u64);
+                    and x9, x4, x9;
+                    cmp x9, #(0);
+                );
+                self.jit.bcond_label(monoasm::Cond::Ne, &packed);
+                monoasm_arm64!(&mut self.jit,
+                    ldrb w9, [x4, #(RVALUE_OFFSET_TY as u32)];
+                    cmp x9, #(ObjTy::ARRAY.get() as u32);
+                );
+                self.jit.bcond_label(monoasm::Cond::Ne, &ask);
+                monoasm_arm64!(&mut self.jit, b miss;);
+            } else if lone.is_some() {
                 monoasm_arm64!(&mut self.jit,
                     cmp x0, #(1);
                 );
@@ -1324,13 +1434,7 @@ impl Codegen {
                 );
             }
         }
-        let ask = self.jit.label();
-        let scalar = self.jit.label();
-        let packed = match lone {
-            Some(true) => self.jit.label(),
-            _ => ask.clone(),
-        };
-        if lone.is_some() {
+        if lone.is_some() && !fill.lone_lead() {
             monoasm_arm64!(&mut self.jit,
                 mov x9, (0b111u64);
                 and x9, x4, x9;
@@ -1354,7 +1458,7 @@ impl Codegen {
             );
         }
         self.jit.bind_label(spread);
-        for i in 0..len {
+        for i in 0..len.saturating_sub(lead) {
             let fill_nil = self.jit.label();
             let store = self.jit.label();
             monoasm_arm64!(&mut self.jit,
@@ -1369,7 +1473,7 @@ impl Codegen {
             store:
             );
             // x10 is a64_frame_store's scratch.
-            self.a64_frame_store(2, lfp, off(i));
+            self.a64_frame_store(2, lfp, off(lead + i));
         }
         let Some(imm_scalar) = lone else {
             // The elements one for one: nothing else to tell apart.
