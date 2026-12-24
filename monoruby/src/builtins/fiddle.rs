@@ -4,7 +4,7 @@ use super::*;
 use crate::ext::BlockingCall;
 use crate::value::coerce::CInt;
 use jitgen::{AbstractState, JitContext};
-use libffi::middle::{Arg, Cif, CodePtr, Type};
+use libffi::middle::{Arg, Cif, CodePtr, Ret, Type};
 use smallvec::SmallVec;
 use crate::codegen::jitgen::deopt_log::DeoptCause;
 
@@ -41,6 +41,15 @@ const TYPE_CONST_STRING: i64 = 10;
 // it is true / false (any object is taken by its truth, as CRuby's Fiddle
 // does); `___read` / `___write` deal in the byte.
 const TYPE_BOOL:       i64 = 11;
+// C's `long double`. It has no Ruby counterpart, so a value read comes back
+// as its decimal digits in a String, and one to pass or store is a String of
+// digits or a number.
+const TYPE_LONG_DOUBLE: i64 = 12;
+// A struct or union by value. In the arrays of types and as a return type it
+// is written as an Array, `[size, alignment, element types...]` (see
+// `c_type`), never as this number; the value is the address of the struct as
+// an argument, and its bytes in a String as a result.
+const TYPE_STRUCT:     i64 = 13;
 
 // ---------------------------------------------------------------------------
 // Argument storage (keeps values alive while libffi call is running)
@@ -61,6 +70,9 @@ enum CArg {
     U64(u64),
     F32(f32),
     F64(f64),
+    LongDouble(Box<LongDouble>),
+    /// The address, never NULL, of a struct passed by value.
+    Struct(*const u8),
 }
 
 impl CArg {
@@ -78,21 +90,10 @@ impl CArg {
             CArg::U64(v) => Arg::new(v),
             CArg::F32(v) => Arg::new(v),
             CArg::F64(v) => Arg::new(v),
-        }
-    }
-
-    fn to_ffi_type(&self) -> Type {
-        match self {
-            CArg::I8(_) => Type::i8(),
-            CArg::U8(_) => Type::u8(),
-            CArg::I16(_) => Type::i16(),
-            CArg::U16(_) => Type::u16(),
-            CArg::I32(_) => Type::i32(),
-            CArg::U32(_) => Type::u32(),
-            CArg::I64(_) => Type::i64(),
-            CArg::U64(_) => Type::u64(),
-            CArg::F32(_) => Type::f32(),
-            CArg::F64(_) => Type::f64(),
+            CArg::LongDouble(v) => Arg::new(&**v),
+            // SAFETY: not NULL (`value_to_carg`), and only its address is
+            // used: libffi copies the struct from there.
+            CArg::Struct(p) => Arg::new(unsafe { &**p }),
         }
     }
 }
@@ -118,10 +119,210 @@ fn type_code_to_ret_ffi_type(ty: i64) -> Result<Type> {
         TYPE_ULONG | TYPE_ULONG_LONG => Ok(Type::u64()),
         TYPE_FLOAT => Ok(Type::f32()),
         TYPE_DOUBLE => Ok(Type::f64()),
+        TYPE_LONG_DOUBLE => Ok(LongDouble::ffi_type()),
         _ => Err(MonorubyErr::runtimeerr(format!(
             "Fiddle: unsupported return type code {}",
             ty
         ))),
+    }
+}
+
+/// A C type as the Ruby side writes it, for an argument or an element of a
+/// struct (`ret` for a result, which may be void too): a type code, or the
+/// Array `[size, alignment, element types...]` for a struct by value, whose
+/// code is `TYPE_STRUCT`.
+///
+/// The size and the alignment are given rather than left for libffi to work
+/// out, since a layout may place its fields elsewhere than C would (packed,
+/// or at explicit offsets); libffi takes the elements to classify the struct
+/// for the calling convention.
+fn c_type(globals: &Globals, ty: Value, ret: bool) -> Result<(i64, Type)> {
+    let Some(desc) = ty.try_array_ty() else {
+        let code = ty.expect_integer(globals)?;
+        let ffi_type = if ret {
+            type_code_to_ret_ffi_type(code)?
+        } else {
+            type_code_to_arg_ffi_type(code)?
+        };
+        return Ok((code, ffi_type));
+    };
+    let bad = || MonorubyErr::argumenterr("Fiddle: malformed struct type");
+    let [size, alignment, elements @ ..] = &desc[..] else {
+        return Err(bad());
+    };
+    let size = size.expect_integer(globals)?;
+    let alignment = alignment.expect_integer(globals)?;
+    if size <= 0 || !(1..=1 << 15).contains(&alignment) || elements.is_empty() {
+        return Err(bad());
+    }
+    let elements = elements
+        .iter()
+        .map(|&e| c_type(globals, e, false).map(|(_, t)| t))
+        .collect::<Result<Vec<_>>>()?;
+    let ffi_type = Type::structure(elements);
+    // SAFETY: `Type::structure` has just allocated the record, and nothing
+    // else refers to it.
+    unsafe {
+        let raw = ffi_type.as_raw_ptr();
+        (*raw).size = size as usize;
+        (*raw).alignment = alignment as u16;
+    }
+    Ok((TYPE_STRUCT, ffi_type))
+}
+
+/// The types of a list of arguments, as `c_type` has them.
+fn c_arg_types(globals: &Globals, types: Array) -> Result<(Vec<i64>, Vec<Type>)> {
+    let mut codes = Vec::with_capacity(types.len());
+    let mut ffi_types = Vec::with_capacity(types.len());
+    for ty in types.iter() {
+        let (code, ffi_type) = c_type(globals, *ty, false)?;
+        codes.push(code);
+        ffi_types.push(ffi_type);
+    }
+    Ok((codes, ffi_types))
+}
+
+fn new_cif(args: Vec<Type>, ret: Type) -> Result<Cif> {
+    Cif::try_new(args, ret)
+        .map_err(|_| MonorubyErr::runtimeerr("Fiddle: libffi cannot make this call"))
+}
+
+/// The size of what a call through `cif` returns.
+fn ret_size(cif: &Cif) -> usize {
+    // SAFETY: a prepared CIF owns its types.
+    unsafe { (*(*cif.as_raw_ptr()).rtype).size }
+}
+
+// ---------------------------------------------------------------------------
+// long double
+// ---------------------------------------------------------------------------
+
+/// The bytes of a C `long double`: the 80-bit x87 format in 16 bytes on
+/// x86-64, IEEE binary128 on aarch64 Linux, a plain `double` on Apple's
+/// aarch64. Rust has no type for the first two; the C library, called
+/// through libffi, converts from and to decimal digits.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct LongDouble([u8; 16]);
+
+/// Whether `long double` is `double`.
+const LONG_DOUBLE_IS_DOUBLE: bool = cfg!(all(target_arch = "aarch64", target_vendor = "apple"));
+const LONG_DOUBLE_SIZE: usize = if LONG_DOUBLE_IS_DOUBLE { 8 } else { 16 };
+
+impl LongDouble {
+    fn ffi_type() -> Type {
+        // libffi has no `ffi_type_longdouble` where the two are the same.
+        #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+        return Type::f64();
+        #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
+        return Type::longdouble();
+    }
+
+    /// The same number as `f`: every double is a long double.
+    fn from_f64(f: f64) -> Self {
+        let bits = f.to_bits();
+        let mut buf = [0u8; 16];
+        if LONG_DOUBLE_IS_DOUBLE {
+            buf[..8].copy_from_slice(&bits.to_ne_bytes());
+            return Self(buf);
+        }
+        const FRACTION: u64 = (1 << 52) - 1;
+        const BIAS: u64 = 16383 - 1023;
+        let (exp, fraction) = match ((bits >> 52) & 0x7ff, bits & FRACTION) {
+            (0, 0) => (0, 0),
+            // Subnormal as a double, but not in the wider exponent.
+            (0, fraction) => {
+                let shift = fraction.leading_zeros() as u64 - 11;
+                (BIAS + 1 - shift, (fraction << shift) & FRACTION)
+            }
+            (0x7ff, fraction) => (0x7fff, fraction),
+            (exp, fraction) => (exp + BIAS, fraction),
+        };
+        let sign_exp = ((bits >> 63) << 15 | exp) as u128;
+        let wide: u128 = if cfg!(target_arch = "x86_64") {
+            // x87 writes out the leading 1 of the mantissa.
+            let one = u64::from(exp != 0) << 63;
+            sign_exp << 64 | (one | fraction << 11) as u128
+        } else {
+            sign_exp << 112 | (fraction as u128) << 60
+        };
+        Self(wide.to_ne_bytes())
+    }
+
+    /// A String of digits, as BigDecimal writes them, or a number.
+    #[cold]
+    fn from_value(vm: &mut Executor, globals: &mut Globals, val: Value) -> Result<Self> {
+        let Some(digits) = val.is_rstring_inner() else {
+            return Ok(Self::from_f64(super::thread::num2dbl(vm, globals, val)?));
+        };
+        let digits = std::ffi::CString::new(digits.as_bytes())
+            .map_err(|_| MonorubyErr::argumenterr("string contains null byte"))?;
+        // Only its address is used: Rust cannot spell its return type.
+        unsafe extern "C" {
+            fn strtold();
+        }
+        let cif = Cif::new([Type::pointer(), Type::pointer()], Self::ffi_type());
+        let mut res = Self([0; 16]);
+        // SAFETY: `long double strtold(const char *, char **)`, given a C
+        // string and NULL; `res` has room for a long double.
+        unsafe {
+            cif.call_return_into(
+                CodePtr(strtold as *mut c_void),
+                &[
+                    Arg::new(&digits.as_ptr()),
+                    Arg::new(&std::ptr::null::<c_void>()),
+                ],
+                Ret::new(&mut res),
+            );
+        }
+        Ok(res)
+    }
+
+    /// The digits, 36 of them as the ffi gem has it: enough for every
+    /// format.
+    #[cold]
+    fn to_value(self) -> Value {
+        let mut buf = [0u8; 128];
+        let cif = Cif::new_variadic(
+            [
+                Type::pointer(),
+                Type::usize(),
+                Type::pointer(),
+                Self::ffi_type(),
+            ],
+            3,
+            Type::i32(),
+        );
+        // SAFETY: `int snprintf(char *, size_t, const char *, ...)`, given
+        // the long double its format asks for.
+        let len: i32 = unsafe {
+            cif.call(
+                CodePtr(libc::snprintf as *mut c_void),
+                &[
+                    Arg::new(&buf.as_mut_ptr()),
+                    Arg::new(&buf.len()),
+                    Arg::new(&c"%.35Le".as_ptr()),
+                    Arg::new(&self),
+                ],
+            )
+        };
+        let len = (len.max(0) as usize).min(buf.len() - 1);
+        Value::bytes_from_slice(&buf[..len])
+    }
+
+    /// SAFETY: `ptr` must point to a long double; it need not be aligned.
+    unsafe fn read(ptr: *const u8) -> Self {
+        let mut buf = [0u8; 16];
+        // SAFETY: as above; `buf` has room for either size.
+        unsafe { std::ptr::copy_nonoverlapping(ptr, buf.as_mut_ptr(), LONG_DOUBLE_SIZE) };
+        Self(buf)
+    }
+
+    /// SAFETY: `ptr` must have room for a long double; it need not be
+    /// aligned.
+    unsafe fn write(&self, ptr: *mut u8) {
+        // SAFETY: as above.
+        unsafe { std::ptr::copy_nonoverlapping(self.0.as_ptr(), ptr, LONG_DOUBLE_SIZE) };
     }
 }
 
@@ -244,6 +445,15 @@ fn value_to_carg(
             let f = super::thread::num2dbl(vm, globals, val)?;
             Ok(CArg::F64(f))
         }
+        TYPE_LONG_DOUBLE => Ok(CArg::LongDouble(Box::new(LongDouble::from_value(
+            vm, globals, val,
+        )?))),
+        TYPE_STRUCT => match value_to_carg(vm, globals, val, TYPE_VOIDP)? {
+            CArg::U64(addr) if addr != 0 => Ok(CArg::Struct(addr as *const u8)),
+            _ => Err(MonorubyErr::argumenterr(
+                "Fiddle: NULL given for a struct passed by value",
+            )),
+        },
         _ => Err(MonorubyErr::runtimeerr(format!(
             "Fiddle: unsupported argument type code {}",
             ty
@@ -260,10 +470,12 @@ fn fiddle_call_inner(
     globals: &mut Globals,
     ptr: usize,
     args: &[Value],
-    arg_type_codes: &[i64],
-    ret_type_code: i64,
+    arg_types: Array,
+    ret_type: Value,
     fixed_args: Option<usize>,
 ) -> Result<Value> {
+    let (arg_type_codes, ffi_arg_types) = c_arg_types(globals, arg_types)?;
+    let (ret_type_code, ffi_ret_type) = c_type(globals, ret_type, true)?;
     if args.len() != arg_type_codes.len() {
         return Err(MonorubyErr::argumenterr(format!(
             "Fiddle: args length ({}) != arg_types length ({})",
@@ -279,23 +491,18 @@ fn fiddle_call_inner(
         .map(|(&val, &ty)| value_to_carg(vm, globals, val, ty))
         .collect::<Result<_>>()?;
 
-    // libffi argument types derived from c_args (preserves exact widths)
-    let ffi_arg_types: Vec<Type> = c_args.iter().map(|ca| ca.to_ffi_type()).collect();
-
-    let ffi_ret_type = type_code_to_ret_ffi_type(ret_type_code)?;
     let cif = match fixed_args {
-        None => Cif::new(ffi_arg_types.into_iter(), ffi_ret_type),
+        None => new_cif(ffi_arg_types, ffi_ret_type)?,
         // libffi refuses the types C promotes in this place (`char`, `float`).
-        Some(n) => Cif::try_new_variadic(ffi_arg_types.into_iter(), n, ffi_ret_type)
-            .map_err(|e| {
-                // The number is libffi's `ffi_status`.
-                let status = match e {
-                    libffi::low::Error::ArgType => 3,
-                    libffi::low::Error::Abi => 2,
-                    _ => 1,
-                };
-                MonorubyErr::runtimeerr(format!("error creating CIF {status}"))
-            })?,
+        Some(n) => Cif::try_new_variadic(ffi_arg_types, n, ffi_ret_type).map_err(|e| {
+            // The number is libffi's `ffi_status`.
+            let status = match e {
+                libffi::low::Error::ArgType => 3,
+                libffi::low::Error::Abi => 2,
+                _ => 1,
+            };
+            MonorubyErr::runtimeerr(format!("error creating CIF {status}"))
+        })?,
     };
 
     // Create Arg raw pointers into c_args.
@@ -325,7 +532,9 @@ fn fiddle_call_inner(
 /// the caller, holding the GVL again, turns them into a Value with
 /// [`bits_to_value`].
 /// Floating-point returns travel as `f64::to_bits`, everything else as the
-/// value widened to `i64` exactly the way its arm boxed it before.
+/// value widened to `i64` exactly the way its arm boxed it before. What does
+/// not fit, a struct or a long double, is left in a `malloc`ed buffer whose
+/// address the bits are, and which `bits_to_value` frees.
 ///
 /// SAFETY: the caller must keep the `CArg` storage that `ffi_args` points into
 /// alive until this returns, and `cif` must have been built from the same type
@@ -351,6 +560,15 @@ unsafe fn call_raw(cif: &Cif, func: CodePtr, ffi_args: &[Arg], ret_type_code: i6
         // would have received either way.
         TYPE_FLOAT => ((unsafe { cif.call::<f32>(func, &ffi_args) }) as f64).to_bits() as i64,
         TYPE_DOUBLE => (unsafe { cif.call::<f64>(func, &ffi_args) }).to_bits() as i64,
+        TYPE_STRUCT | TYPE_LONG_DOUBLE => unsafe {
+            // Whole words, since a small struct comes back in registers.
+            let buf = libc::malloc(ret_size(cif).next_multiple_of(16)) as *mut u8;
+            if buf.is_null() {
+                std::alloc::handle_alloc_error(std::alloc::Layout::new::<LongDouble>());
+            }
+            cif.call_return_into(func, ffi_args, Ret::new(&mut *buf));
+            buf as i64
+        },
         _ => {
             return Err(MonorubyErr::runtimeerr(format!(
                 "Fiddle: unsupported return type code {}",
@@ -365,9 +583,10 @@ unsafe fn call_raw(cif: &Cif, func: CodePtr, ffi_args: &[Arg], ret_type_code: i6
 /// `ret_as_string` reads a pointer return back as a String; see the field of
 /// the same name on [`PreparedFn`].
 ///
-/// SAFETY: with `ret_as_string` or `TYPE_CONST_STRING`, `bits` must be a pointer that is either NULL
-/// or a live NUL-terminated C string.
-unsafe fn bits_to_value(bits: i64, ret_type_code: i64, ret_as_string: bool) -> Value {
+/// SAFETY: `bits` must be what `call_raw` returned for the same `cif` and
+/// type code, boxed only once. With `ret_as_string` or `TYPE_CONST_STRING`,
+/// it must be a pointer that is either NULL or a live NUL-terminated C string.
+unsafe fn bits_to_value(cif: &Cif, bits: i64, ret_type_code: i64, ret_as_string: bool) -> Value {
     if ret_as_string || ret_type_code == TYPE_CONST_STRING {
         return unsafe { cstr_to_value(bits as u64) };
     }
@@ -376,6 +595,17 @@ unsafe fn bits_to_value(bits: i64, ret_type_code: i64, ret_as_string: bool) -> V
         TYPE_BOOL => Value::bool(bits != 0),
         TYPE_FLOAT | TYPE_DOUBLE => Value::float(f64::from_bits(bits as u64)),
         TYPE_VOIDP | TYPE_ULONG | TYPE_ULONG_LONG => Value::integer_from_u64(bits as u64),
+        // SAFETY: the buffer `call_raw` made for a result of this type.
+        TYPE_STRUCT | TYPE_LONG_DOUBLE => unsafe {
+            let buf = bits as *mut u8;
+            let val = if ret_type_code == TYPE_STRUCT {
+                Value::bytes_from_slice(std::slice::from_raw_parts(buf, ret_size(cif)))
+            } else {
+                LongDouble::read(buf).to_value()
+            };
+            libc::free(buf as *mut c_void);
+            val
+        },
         _ => Value::integer(bits),
     }
 }
@@ -391,7 +621,7 @@ unsafe fn call_with_cif(
     ret_as_string: bool,
 ) -> Result<Value> {
     let bits = unsafe { call_raw(cif, func, ffi_args, ret_type_code)? };
-    Ok(unsafe { bits_to_value(bits, ret_type_code, ret_as_string) })
+    Ok(unsafe { bits_to_value(cif, bits, ret_type_code, ret_as_string) })
 }
 
 // ---------------------------------------------------------------------------
@@ -517,6 +747,9 @@ fn type_code_to_arg_ffi_type(ty: i64) -> Result<Type> {
         TYPE_VOIDP | TYPE_CONST_STRING | TYPE_ULONG | TYPE_ULONG_LONG => Type::u64(),
         TYPE_FLOAT => Type::f32(),
         TYPE_DOUBLE => Type::f64(),
+        TYPE_LONG_DOUBLE => LongDouble::ffi_type(),
+        // Should not appear, and passed as `value_to_carg` has it.
+        TYPE_VOID => Type::i64(),
         _ => {
             return Err(MonorubyErr::runtimeerr(format!(
                 "Fiddle: unsupported argument type code {}",
@@ -553,7 +786,8 @@ fn fiddle_prepare(
         ));
     }
     let types_ary = arg1.expect_array_ty(globals)?;
-    let ret_code = arg2.expect_integer(globals)?;
+    // Rejects an unsupported return type here rather than per call.
+    let (ret_code, ret_type) = c_type(globals, arg2, true)?;
     let flags = match arg3 {
         Some(v) => v.expect_integer(globals)?,
         None => 0,
@@ -575,10 +809,7 @@ fn fiddle_prepare(
         ));
     }
 
-    let arg_codes: Vec<i64> = types_ary
-        .iter()
-        .map(|v| v.expect_integer(globals))
-        .collect::<Result<_>>()?;
+    let (arg_codes, arg_types) = c_arg_types(globals, types_ary)?;
 
     // `___invoke` passes arguments in fixed frame slots, so a signature wider
     // than that cannot be served. Reject it here rather than at call time: a
@@ -592,16 +823,9 @@ fn fiddle_prepare(
         )));
     }
 
-    let arg_types: Vec<Type> = arg_codes
-        .iter()
-        .map(|&ty| type_code_to_arg_ffi_type(ty))
-        .collect::<Result<_>>()?;
-    // Rejects an unsupported return code here rather than per call.
-    let ret_type = type_code_to_ret_ffi_type(ret_code)?;
-
     let prepared = Box::new(PreparedFn {
         ptr: CodePtr(ptr as *mut c_void),
-        cif: Cif::new(arg_types.into_iter(), ret_type),
+        cif: new_cif(arg_types, ret_type)?,
         arg_codes,
         ret_code,
         ret_as_string,
@@ -672,7 +896,7 @@ fn invoke_prepared(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result
         // SAFETY: the call has returned, so the pointer a string return
         // yields is whatever the C function produced — the same contract the
         // inline path relies on.
-        return Ok(unsafe { bits_to_value(bits, pf.ret_code, pf.ret_as_string) });
+        return Ok(unsafe { bits_to_value(&pf.cif, bits, pf.ret_code, pf.ret_as_string) });
     }
 
     let ffi_args: SmallVec<[Arg; PREPARED_INLINE_ARGS]> =
@@ -696,8 +920,8 @@ fn invoke_prepared(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result
 /// Low-level foreign-function call using libffi.
 /// - ptr       : Integer  – function address from dlsym
 /// - args      : Array    – Ruby argument values
-/// - arg_types : Array    – Fiddle type-code integers for each argument
-/// - ret_type  : Integer  – Fiddle type-code for the return value
+/// - arg_types : Array    – the type of each argument, as `c_type` reads it
+/// - ret_type  : the type of the return value, likewise
 /// - fixed     : Integer  – for a variadic function, how many of the arguments
 ///   are its fixed ones: some ABIs (arm64 macOS) pass the others differently
 ///
@@ -719,20 +943,14 @@ fn fiddle_call(
     let ptr = arg0.expect_integer(globals)? as usize;
     let args_ary = arg1.expect_array_ty(globals)?;
     let types_ary = arg2.expect_array_ty(globals)?;
-    let ret_type = arg3.expect_integer(globals)?;
     let fixed = match fixed {
         Some(n) => Some(n.expect_integer(globals)? as usize),
         None => None,
     };
-
     let args: Vec<Value> = args_ary.iter().copied().collect();
-    let arg_types: Vec<i64> = types_ary
-        .iter()
-        .map(|v| v.expect_integer(globals))
-        .collect::<Result<_>>()?;
 
     vm.with_temp_scope(|vm| {
-        fiddle_call_inner(vm, globals, ptr, &args, &arg_types, ret_type, fixed)
+        fiddle_call_inner(vm, globals, ptr, &args, types_ary, arg3, fixed)
     })
 }
 
@@ -794,6 +1012,7 @@ fn fiddle_read(
             }
             TYPE_FLOAT => Value::float(load::<f32>(ptr) as f64),
             TYPE_DOUBLE => Value::float(load::<f64>(ptr)),
+            TYPE_LONG_DOUBLE => LongDouble::read(ptr as *const u8).to_value(),
             _ => {
                 return Err(MonorubyErr::runtimeerr(format!(
                     "Fiddle.___read: unsupported type code {code}"
@@ -847,6 +1066,12 @@ fn fiddle_write(
                     store(ptr, f)
                 }
             }
+            return Ok(arg0);
+        }
+        TYPE_LONG_DOUBLE => {
+            let ld = LongDouble::from_value(vm, globals, val)?;
+            // SAFETY: as below.
+            unsafe { ld.write(ptr as *mut u8) };
             return Ok(arg0);
         }
         _ => {
@@ -1608,7 +1833,7 @@ impl FiddleClosure {
 ///
 /// SAFETY: `arg` points at a value of the C type `code` names, as libffi
 /// promises for a closure built from that signature.
-unsafe fn closure_arg_to_value(arg: *const c_void, code: i64) -> Value {
+unsafe fn closure_arg_to_value(arg: *const c_void, code: i64, size: usize) -> Value {
     unsafe {
         match code {
             TYPE_CHAR => Value::integer(*(arg as *const i8) as i64),
@@ -1624,6 +1849,10 @@ unsafe fn closure_arg_to_value(arg: *const c_void, code: i64) -> Value {
             }
             TYPE_FLOAT => Value::float(*(arg as *const f32) as f64),
             TYPE_DOUBLE => Value::float(*(arg as *const f64)),
+            TYPE_LONG_DOUBLE => LongDouble::read(arg as *const u8).to_value(),
+            TYPE_STRUCT => {
+                Value::bytes_from_slice(std::slice::from_raw_parts(arg as *const u8, size))
+            }
             _ => Value::nil(),
         }
     }
@@ -1639,9 +1868,19 @@ unsafe fn store_closure_result(
     globals: &mut Globals,
     result: *mut u64,
     code: i64,
+    size: usize,
     val: Value,
 ) -> Result<()> {
     if code == TYPE_VOID {
+        return Ok(());
+    }
+    if code == TYPE_STRUCT {
+        // Its bytes; anything else leaves the zeros that are there.
+        if let Some(bytes) = val.is_rstring_inner() {
+            let bytes = bytes.as_bytes();
+            let len = bytes.len().min(size);
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), result as *mut u8, len) };
+        }
         return Ok(());
     }
     let bits: u64 = match value_to_carg(vm, globals, val, code)? {
@@ -1658,23 +1897,34 @@ unsafe fn store_closure_result(
             return Ok(());
         }
         CArg::F64(v) => v.to_bits(),
+        CArg::LongDouble(v) => {
+            unsafe { v.write(result as *mut u8) };
+            return Ok(());
+        }
+        CArg::Struct(_) => unreachable!(),
     };
     unsafe { *result = bits };
     Ok(())
 }
 
 unsafe extern "C" fn closure_handler(
-    _cif: &libffi::low::ffi_cif,
+    cif: &libffi::low::ffi_cif,
     result: &mut u64,
     args: *const *const c_void,
     data: &ClosureData,
 ) {
-    *result = 0;
+    if data.ret_code == TYPE_STRUCT {
+        // The caller's own struct, maybe, which may be shorter than a word.
+        // SAFETY: libffi's buffer for a result of the closure's type.
+        unsafe { std::ptr::write_bytes(result as *mut u64 as *mut u8, 0, (*cif.rtype).size) };
+    } else {
+        *result = 0;
+    }
     let f = |vm: *mut Executor, globals: *mut Globals| {
         // SAFETY: `call_back`'s pointers, which only `run_closure` uses
         // until it returns; libffi's own arguments, for a closure of this
         // signature.
-        unsafe { run_closure(&mut *vm, &mut *globals, result, args, data) }
+        unsafe { run_closure(&mut *vm, &mut *globals, cif, result, args, data) }
     };
     if let Some(target) = callback_target() {
         call_back(target, f);
@@ -1695,6 +1945,7 @@ unsafe extern "C" fn closure_handler(
 unsafe fn run_closure(
     vm: &mut Executor,
     globals: &mut Globals,
+    cif: &libffi::low::ffi_cif,
     result: &mut u64,
     args: *const *const c_void,
     data: &ClosureData,
@@ -1703,7 +1954,9 @@ unsafe fn run_closure(
     let mut argv = Vec::with_capacity(n);
     for (i, &code) in data.arg_codes.iter().enumerate() {
         // SAFETY: libffi passes one pointer per declared argument.
-        let v = unsafe { closure_arg_to_value(*args.add(i), code) };
+        let v = unsafe {
+            closure_arg_to_value(*args.add(i), code, (**cif.arg_types.add(i)).size)
+        };
         vm.temp_push(v);
         argv.push(v);
     }
@@ -1719,7 +1972,7 @@ unsafe fn run_closure(
         vm.temp_pop();
     }
     // SAFETY: libffi's return buffer; written only on success.
-    unsafe { store_closure_result(vm, globals, result, data.ret_code, res?) }
+    unsafe { store_closure_result(vm, globals, result, data.ret_code, (*cif.rtype).size, res?) }
 }
 
 /// ### Fiddle.___closure_new(arg_codes, ret_code, callable) -> ClosureHandle
@@ -1734,16 +1987,9 @@ fn fiddle_closure_new(
     callable: Value,
 ) -> Result<Value> {
     let codes_ary = arg0.expect_array_ty(globals)?;
-    let arg_codes: Vec<i64> = codes_ary
-        .iter()
-        .map(|v| v.expect_integer(globals))
-        .collect::<Result<_>>()?;
-    let ret_code = arg1.expect_integer(globals)?;
-    let arg_types = arg_codes
-        .iter()
-        .map(|&c| type_code_to_arg_ffi_type(c))
-        .collect::<Result<Vec<_>>>()?;
-    let cif = Cif::new(arg_types.into_iter(), type_code_to_ret_ffi_type(ret_code)?);
+    let (arg_codes, arg_types) = c_arg_types(globals, codes_ary)?;
+    let (ret_code, ret_type) = c_type(globals, arg1, true)?;
+    let cif = new_cif(arg_types, ret_type)?;
     let data = Box::new(ClosureData {
         callable,
         arg_codes,

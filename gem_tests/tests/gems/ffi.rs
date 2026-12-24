@@ -1173,6 +1173,143 @@ fn ffi_function_objects() {
     );
 }
 
+// #3036: structs and unions passed and returned by value, by functions of
+// libc and through functions made from procs, which C code enters and
+// leaves by the platform's calling convention both ways.
+#[test]
+#[cfg(target_os = "linux")]
+fn ffi_struct_by_value() {
+    run_test_once(
+        r#"
+        require "rubygems"
+        require "ffi"
+        module FfiStubByValue
+          extend FFI::Library
+          ffi_lib FFI::Library::LIBC
+          class InAddr < FFI::Struct; layout :a, :uint32; end
+          class Div < FFI::Struct; layout :quot, :int, :rem, :int; end
+          class LDiv < FFI::Struct
+            attr_reader :given
+            def initialize(*args)
+              @given = args.map(&:class)
+              super
+            end
+            layout :quot, :long, :rem, :long
+          end
+          attach_function :inet_ntoa, [InAddr.by_value], :string
+          attach_function :div, [:int, :int], Div.by_value
+          attach_function :ldiv, [:long, :long], LDiv.by_value
+          attach_function :ldiv_blocking, :ldiv, [:long, :long], LDiv.by_value, blocking: true
+        end
+        lib = FfiStubByValue
+        err = ->(&b) { begin; b.call; rescue Exception => e; [e.class, e.message]; end }
+        addr = lib::InAddr.new
+        addr[:a] = 0x0100007f
+        r = [lib.inet_ntoa(addr), lib.inet_ntoa(addr.to_ptr), lib.inet_ntoa("\x7f\0\0\2")]
+        r << err.() { lib.inet_ntoa(3) } << err.() { lib.inet_ntoa(:a) } << err.() { lib.inet_ntoa(Object.new) }
+        d = lib.div(17, 5)
+        r << [d.class, d[:quot], d[:rem], d.pointer.class, d.pointer.size]
+        [lib.ldiv(-17, 5), lib.ldiv_blocking(17, -5)].each { |l| r << [l.class, l.given, l[:quot], l[:rem]] }
+
+        # The struct in and out, next to other arguments.
+        fields = ->(s) do
+          s.members.map do |m|
+            case v = s[m]
+            when FFI::Struct then fields.(v)
+            when FFI::Struct::InlineArray then v.to_a
+            else v
+            end
+          end
+        end
+        trip = ->(base, *layout, &fill) do
+          c = Class.new(base) { layout(*layout) }
+          by = c.by_value
+          fn = FFI::Function.new(by, [:int, by, :double, by]) { |i, a, x, b| i == 5 && x == 2.5 && fields.(a) == fields.(b) ? b : nil }
+          s = c.new
+          fill.(s)
+          [c.size, fields.(fn.call(5, s, 2.5, s)) == fields.(s), fields.(s), fields.(fn.call(4, s, 2.5, s)).flatten.uniq]
+        end
+        inner = Class.new(FFI::Struct) { layout :a, :short, :b, :float }
+        r << trip.(FFI::Struct, :a, :char) { |s| s[:a] = -3 }
+        r << trip.(FFI::Struct, :a, :float, :b, :float, :c, :float) { |s| s[:a], s[:b], s[:c] = 1.5, 2.5, 3.5 }
+        r << trip.(FFI::Struct, :a, :double, :b, :int) { |s| s[:a], s[:b] = 1.5, 7 }
+        r << trip.(FFI::Struct, :a, :int64, :b, :int64, :c, :int64) { |s| s[:a], s[:b], s[:c] = 1, 2, 3 }
+        r << trip.(FFI::Struct, :a, [:char, 5], :b, inner, :c, [:short, 2]) do |s|
+          s[:a][4] = 9
+          s[:b][:a], s[:b][:b] = 4, 0.5
+          s[:c][1] = -2
+        end
+        r << trip.(FFI::Union, :a, :float, :b, :float) { |s| s[:a] = 1.5 }
+        r << trip.(FFI::Union, :a, :float, :b, :double) { |s| s[:b] = 1.5 }
+        r << trip.(FFI::Union, :a, :int, :b, [:uchar, 12]) { |s| 12.times { |i| s[:b][i] = i } }
+
+        # More arguments than a prepared call takes; a wrong result.
+        by = lib::Div.by_value
+        many = FFI::Function.new(:int, [:int] * 8 + [by]) { |*a, s| a.sum + s[:quot] }
+        r << many.call(1, 2, 3, 4, 5, 6, 7, 8, d)
+        fn = FFI::Function.new(by, [:int]) { |i| [nil, 5, lib::Div.new(FFI::Pointer::NULL), d][i] }
+        r << 4.times.map { |i| fields.(fn.call(i)) }
+
+        # The type itself.
+        r << FFI::Type::Struct.equal?(FFI::StructByValue) << (FFI::StructByValue < FFI::Type)
+        r << [by.size, by.alignment, by.struct_class, by.layout.equal?(lib::Div.layout), FFI.find_type(by).equal?(by)]
+        r << err.() { Class.new(FFI::Struct).by_value } << err.() { FFI::StructByValue.new(3) }
+        outer = Class.new(FFI::Struct) { layout :d, lib::Div.by_value, :e, [lib::Div, 2] }
+        r << [outer.size, outer.layout[:d].type.class, outer.layout[:d].class]
+        r
+        "#,
+    );
+}
+
+// #3036: `:long_double` keeps its digits, as a BigDecimal.
+#[test]
+#[cfg(target_os = "linux")]
+fn ffi_long_double() {
+    run_test_once(
+        r#"
+        require "rubygems"
+        require "ffi"
+        require "bigdecimal"
+        module FfiStubLongDouble
+          extend FFI::Library
+          ffi_lib "libm.so.6"
+          enum :num, [:one, 1, :nine, 9]
+          attach_function :sqrtl, [:long_double], :long_double
+          attach_function :nextafterl, [:long_double, :long_double], :long_double
+          attach_function :sqrtl_blocking, :sqrtl, [:long_double], :long_double, blocking: true
+        end
+        lib = FfiStubLongDouble
+        err = ->(&b) { begin; b.call; rescue Exception => e; [e.class, e.message]; end }
+        r = [lib.sqrtl(2.0), lib.sqrtl_blocking(3), lib.sqrtl(BigDecimal("1.21")), lib.sqrtl(:nine), lib.nextafterl(1, 2)]
+        r << lib.sqrtl(1r / 4) << lib.sqrtl(2**70)
+        [nil, true, "1", :a, Object.new].each { |x| r << err.() { lib.sqrtl(x) } }
+        # Every double is a long double.
+        seen = nil
+        fn = FFI::Function.new(:long_double, [:int, :long_double, :float]) { |_, x, _| seen = x }
+        [0.1, -0.0, 1.0, -2.5e300, Float::MAX, Float::MIN, 5e-324, -3e-310].each do |f|
+          back = fn.call(1, f, 2.0)
+          r << [back.class, back == seen, back.to_f == f, back]
+        end
+        r << err.() { fn.call(1, Float::NAN, 1.0) } << err.() { fn.call(1, -Float::INFINITY, 1.0) }
+        # In memory.
+        s = Class.new(FFI::Struct) { layout :a, :char, :b, :long_double, :c, [:long_double, 2] }.new
+        s[:b] = 0.1
+        s[:c][1] = BigDecimal("1.234567890123456789")
+        r << [s.size, s[:b], s[:c].to_a, FFI::Type::LONGDOUBLE.size, FFI::Type::LONGDOUBLE.alignment]
+        fn = FFI::Function.new(s.class.by_value, [s.class.by_value]) { |x| x[:a] = 5; x }
+        t = fn.call(s)
+        r << [t[:a], t[:b], t[:c].to_a, s[:a]]
+        m = FFI::MemoryPointer.new(:long_double, 2)
+        r << m.put(:long_double, 16, 1.5) << m.get(:long_double, 16) << m.size << m.respond_to?(:get_long_double)
+        r << err.() { m.get(:long_double, 17) } << err.() { m.put(:long_double, -1, 1) } << err.() { s[:b] = nil }
+        r << FFI::Platform.constants.grep(/_(SIZE|ALIGN)\z/).sort.map { |c| [c, FFI::Platform.const_get(c)] }
+        # The harness cannot compare BigDecimals.
+        digits = ->(x) { x.is_a?(Array) ? x.map(&digits) : x.is_a?(BigDecimal) ? x.to_s : x }
+        digits.(r)
+        "#,
+    );
+}
+
 // A `:string` parameter: nil is the NULL pointer whichever way the
 // function is called, and nothing but a String is one.
 #[test]

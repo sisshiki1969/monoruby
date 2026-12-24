@@ -762,3 +762,87 @@ fn fiddle_memory_does_not_warn() {
             "##,
     );
 }
+
+// Structs by value: `[size, alignment, element types...]` in a signature,
+// an address or a String as the argument, the bytes in a String as the
+// result, through a prepared call, `___call` and a closure.
+#[test]
+fn fiddle_struct_by_value() {
+    run_test_no_result_check(&format!(
+        r##"{TYPE_PRELUDE}
+            eq = ->(a, b) {{ raise "#{{a.inspect}} != #{{b.inspect}}" unless a == b }}
+            err = ->(cls, &b) {{ begin; b.call; rescue cls; else raise "no #{{cls}}"; end }}
+            div_t = [8, 4, TY_INT, TY_INT]
+            div = Fiddle.___dlsym(LIBC, "div")
+            [0, 2].each do |flags|
+              id = Fiddle.___prepare(div, [TY_INT, TY_INT], div_t, flags)
+              eq.(Fiddle.___invoke(id, 17, 5).unpack("i2"), [3, 2])
+            end
+            eq.(Fiddle.___call(div, [-17, 5], [TY_INT, TY_INT], div_t).unpack("i2"), [-3, -2])
+
+            # [type, pack format, values]: in registers of either kind, in
+            # both, in memory, with a struct inside.
+            [
+              [[1, 1, 2], "c", [-3]],
+              [[12, 4, 7, 7, 7], "f3", [1.5, 2.5, 3.5]],
+              [[16, 8, TY_DOUBLE, TY_INT], "dix4", [1.5, 7]],
+              [[24, 8, TY_LLONG, TY_LLONG, TY_LLONG], "q3", [1, -2, 3]],
+              [[32, 8, TY_DOUBLE, TY_DOUBLE, TY_DOUBLE, TY_DOUBLE], "d4", [1.0, 2.0, 3.0, 4.0]],
+              [[24, 8, [16, 8, TY_INT, TY_DOUBLE], TY_INT], "ix4dix4", [1, 2.5, 3]],
+            ].each do |type, format, values|
+              bytes = values.pack(format)
+              eq.(bytes.bytesize, type[0])
+              seen = nil
+              closure = Fiddle.___closure_new([TY_INT, type, TY_DOUBLE, type], type, ->(*a) {{ seen = a; a[3] }})
+              address = Fiddle.___closure_addr(closure)
+              codes = [TY_INT, type, TY_DOUBLE, type]
+              id = Fiddle.___prepare(address, codes, type)
+              other = "\0" * type[0]
+              3.times do
+                eq.(Fiddle.___invoke(id, 5, other, 2.5, Fiddle.___str_addr(bytes)), bytes)
+                eq.(seen, [5, other, 2.5, bytes])
+              end
+              eq.(Fiddle.___call(address, [5, bytes, 2.5, other], codes, type), other)
+              eq.(seen, [5, bytes, 2.5, other])
+              err.(ArgumentError) {{ Fiddle.___invoke(id, 5, 0, 2.5, bytes) }}
+              nothing = Fiddle.___closure_new([], type, ->() {{ nil }})
+              eq.(Fiddle.___call(Fiddle.___closure_addr(nothing), [], [], type), other)
+            end
+            [[], [8], [8, 4], [0, 4, TY_INT], [8, 0, TY_INT], [8, 4, []]].each do |bad|
+              err.(ArgumentError) {{ Fiddle.___prepare(div, [bad], TY_INT) }}
+              err.(ArgumentError) {{ Fiddle.___prepare(div, [], bad) }}
+            end
+        "##
+    ));
+}
+
+// `long double`: a number or its digits in, digits out.
+#[test]
+fn fiddle_long_double() {
+    run_test_no_result_check(&format!(
+        r##"{TYPE_PRELUDE}
+            eq = ->(a, b) {{ raise "#{{a.inspect}} != #{{b.inspect}}" unless a == b }}
+            ld = 12
+            sqrtl = Fiddle.___dlsym(LIBM, "sqrtl")
+            [0, 2].each do |flags|
+              id = Fiddle.___prepare(sqrtl, [ld], ld, flags)
+              eq.(Fiddle.___invoke(id, 6.25).to_f, 2.5)
+              eq.(Fiddle.___invoke(id, "0.625e1").to_f, 2.5)
+            end
+            closure = Fiddle.___closure_new([ld, TY_INT, ld], ld, ->(a, _, b) {{ b }})
+            id = Fiddle.___prepare(Fiddle.___closure_addr(closure), [ld, TY_INT, ld], ld)
+            ptr = Fiddle.___str_addr(memory = "\0" * 33)
+            [0.1, -0.0, 1.0, -2.5e300, Float::MAX, Float::MIN, 5e-324, -3e-310, 1.0 / 0, -1.0 / 0].each do |f|
+              Fiddle.___write(ptr + 1, ld, f)
+              digits = Fiddle.___read(ptr + 1, ld)
+              eq.(digits, Fiddle.___invoke(id, 1, 2, f))
+              if f.infinite?
+                eq.(digits, f > 0 ? "inf" : "-inf")
+              else
+                eq.([digits.to_f, digits[0]], [f, f.to_s[0] == "-" ? "-" : digits[0]])
+              end
+            end
+            eq.(Fiddle.___invoke(id, 1, 2, 0.0 / 0).delete("-"), "nan")
+        "##
+    ));
+}
