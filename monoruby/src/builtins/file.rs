@@ -1507,7 +1507,7 @@ fn file_initialize(
     if !self_val.as_io_inner().is_uninit() {
         return Err(MonorubyErr::runtimeerr("reinitializing File"));
     }
-    file_init(vm, globals, arg0, arg1, arg2, kw_rest, self_val)?;
+    vm.with_temp_scope(|vm| file_init(vm, globals, arg0, arg1, arg2, kw_rest, self_val))?;
     Ok(self_val)
 }
 
@@ -1549,7 +1549,7 @@ fn file_init(
     // `rb_io_extract_modeenc` reads the conversion options before
     // anything is opened, so a bad `invalid:` / `undef:` / `replace:` is
     // reported even for a path that does not exist.
-    super::encoding::io_read_ecopts(globals, 0, kw)?;
+    let ecopts = super::encoding::io_read_ecopts(vm, globals, 0, kw)?;
 
     // Resolve the open mode into open(2) flags: the positional mode (an
     // Integer of `File::Constants` flags, through `to_int`, or else a
@@ -1694,6 +1694,7 @@ fn file_init(
         enc_names.is_some_and(|n| n.bom),
         binmode,
         kw_hash,
+        ecopts,
     )
 }
 

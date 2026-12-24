@@ -190,7 +190,7 @@ fn io_initialize(
     #[kw_rest] kw_rest: Option<Value>,
 ) -> Result<Value> {
     let kw = kw_rest.and_then(|v| v.try_hash_ty());
-    io_init_from_fd(vm, globals, lfp.self_val(), fd, mode, kw)?;
+    vm.with_temp_scope(|vm| io_init_from_fd(vm, globals, lfp.self_val(), fd, mode, kw))?;
     Ok(lfp.self_val())
 }
 
@@ -305,7 +305,7 @@ pub(super) fn io_init_from_fd(
     let fd_i32 = fd as i32;
 
     // `invalid:` / `undef:` / `replace:` for what the stream reads.
-    let ecopts = super::encoding::io_read_ecopts(globals, 0, kw)?;
+    let ecopts = super::encoding::io_read_ecopts(vm, globals, 0, kw)?;
 
     // Mode: positional arg vs `mode:` option — both given is an error.
     let pos_mode = pos_mode.filter(|v| !v.is_nil());
@@ -769,8 +769,12 @@ pub(super) fn to_encoding_obj(
     if super::encoding::is_encoding_object(globals, v) {
         return Ok(Some(v));
     }
-    let name = v.coerce_to_string(vm, globals)?;
-    enc_by_name_or_raise(globals, &name)
+    let name = super::encoding::encoding_name_arg(vm, globals, v)?;
+    match named_enc(globals, &name.to_str()?) {
+        NamedEnc::Found(v) => Ok(Some(v)),
+        NamedEnc::Unspecified => Ok(None),
+        NamedEnc::Unknown => Err(super::encoding::unknown_encoding_name(vm, globals, v)?),
+    }
 }
 
 /// A name where an unknown one is an `ArgumentError`.
@@ -1476,16 +1480,16 @@ fn class_read_ecopts(
         && let Some(ary) = oa.try_array_ty()
     {
         let inner = ary.iter().find_map(|v| v.try_hash_ty());
-        return super::encoding::io_read_ecopts(globals, 0, inner);
+        return super::encoding::io_read_ecopts(vm, globals, 0, inner);
     }
-    super::encoding::io_read_ecopts(globals, 0, Some(h))
+    super::encoding::io_read_ecopts(vm, globals, 0, Some(h))
 }
 
 /// Store the encodings an open settled on before it touched the file
 /// (`encs`, from [`resolve_open_encodings`]; `bom` and `binmode` as
 /// [`parse_open_encodings`] read them) on the freshly opened stream, with
 /// the rest of what the mode and the options ask of it, with the options
-/// Hash `opts`.
+/// Hash `opts` and the `ecopts` read from it already.
 pub(super) fn init_io_encodings(
     vm: &mut Executor,
     globals: &mut Globals,
@@ -1496,6 +1500,7 @@ pub(super) fn init_io_encodings(
     bom: bool,
     binmode: bool,
     opts: Option<Value>,
+    ecopts: IoEcopts,
 ) -> Result<()> {
     let base = mode.split(':').next().unwrap_or("");
     store_io_encodings(globals, io, slot, i);
@@ -1505,7 +1510,6 @@ pub(super) fn init_io_encodings(
     // `invalid:` / `undef:` / `replace:` for what the stream reads
     // (`rb_io_extract_modeenc` keeps them in `encs.ecflags` / `ecopts`).
     let hash = opts.and_then(|v| v.try_hash_ty());
-    let ecopts = super::encoding::io_read_ecopts(globals, 0, hash)?;
     set_io_ecopts(globals, io, ecopts)?;
     if let Some(h) = hash
         && let Some(nl) = newline_decorator_of(vm, globals, h)?
@@ -4060,24 +4064,26 @@ fn io_foreach(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePt
     // `$.` and `$_` per line (and leaves `$_` nil at EOF). A line the
     // limit cut leaves `$.` alone.
     let mut lineno = 0i64;
-    class_each_line(
-        vm,
-        globals,
-        lfp.try_arg(1),
-        lfp.try_arg(2),
-        lfp.try_arg(3),
-        path,
-        "foreach",
-        |vm, globals, line, counts| {
-            if counts {
-                lineno += 1;
-                globals.set_lineno(Value::integer(lineno));
-            }
-            vm.set_last_read_line(line);
-            vm.invoke_block(globals, &p, &[line])?;
-            Ok(())
-        },
-    )?;
+    vm.with_temp_scope(|vm| {
+        class_each_line(
+            vm,
+            globals,
+            lfp.try_arg(1),
+            lfp.try_arg(2),
+            lfp.try_arg(3),
+            path,
+            "foreach",
+            |vm, globals, line, counts| {
+                if counts {
+                    lineno += 1;
+                    globals.set_lineno(Value::integer(lineno));
+                }
+                vm.set_last_read_line(line);
+                vm.invoke_block(globals, &p, &[line])?;
+                Ok(())
+            },
+        )
+    })?;
     vm.set_last_read_line(Value::nil());
     Ok(Value::nil())
 }
@@ -4146,6 +4152,11 @@ fn io_sysopen(
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/s/pipe.html]
 #[monoruby_builtin]
 fn io_pipe(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    vm.with_temp_scope(|vm| pipe_body(vm, globals, lfp))
+}
+
+/// `IO.pipe` inside the scope that roots its temporaries.
+fn pipe_body(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<Value> {
     let class = lfp.self_val().as_class_id();
 
     // Optional read-end encodings: (ext), (ext, int), ("ext:int"), each a
@@ -4189,7 +4200,7 @@ fn io_pipe(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
         .filter_map(|i| lfp.try_arg(i))
         .find_map(|v| v.try_hash_ty())
         .filter(|_| takes_opts);
-    let ecopts = super::encoding::io_read_ecopts(globals, 0, opts_hash)?;
+    let ecopts = super::encoding::io_read_ecopts(vm, globals, 0, opts_hash)?;
     // The read end's encodings, checked as `io_encoding_set` checks them
     // (`validate_enc_binmode`; `binmode: true` is applied only afterwards
     // and does not help). CRuby closes the pipe it had made when this
@@ -4446,7 +4457,7 @@ fn popen_body(
     // `invalid:` / `undef:` / `replace:` for what the stream reads, as
     // for any other stream, and refused before the child starts when
     // they make no sense (#2682).
-    let ecopts = super::encoding::io_read_ecopts(globals, 0, io_hashmap)?;
+    let ecopts = super::encoding::io_read_ecopts(vm, globals, 0, io_hashmap)?;
     // The encodings for the read end, from the mode string's suffix or
     // the options, also before the child starts: an unknown
     // `external_encoding:` raises without running the command.
@@ -5026,7 +5037,7 @@ fn io_reopen(
             return io_reopen_io(globals, lfp.self_val(), conv);
         }
     }
-    io_reopen_path(vm, globals, lfp.self_val(), arg0, arg1, kw_rest)
+    vm.with_temp_scope(|vm| io_reopen_path(vm, globals, lfp.self_val(), arg0, arg1, kw_rest))
 }
 
 /// `IO#reopen(other_io)`: `dup2(2)` the other stream's fd onto the
@@ -5194,7 +5205,7 @@ fn reopen_extract(
     // `perm:` is not read at all here: `rb_io_reopen` hands the
     // extraction no `vperm` and opens with 0666.
     let names = open_enc_names(vm, globals, menc.as_deref(), kw)?;
-    let ecopts = super::encoding::io_read_ecopts(globals, 0, kw)?;
+    let ecopts = super::encoding::io_read_ecopts(vm, globals, 0, kw)?;
     let mut newline = match kw {
         Some(h) if !binmode => newline_decorator_of(vm, globals, h)?.unwrap_or(NewlineMode::None),
         _ => NewlineMode::None,
@@ -7349,6 +7360,13 @@ fn set_encoding(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
+    vm.with_temp_scope(|vm| set_encoding_body(vm, globals, lfp))
+}
+
+/// `IO#set_encoding` inside the scope that roots what `to_str` answers:
+/// a fresh String that only a Rust local holds, while the next
+/// conversion runs Ruby again.
+fn set_encoding_body(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<Value> {
     let self_ = lfp.self_val();
     self_.as_io_inner().check_initialized()?;
     // Signature: set_encoding(ext, int = nil, **opts) — a third
@@ -7365,13 +7383,8 @@ fn set_encoding(
         .rev()
         .find_map(|i| lfp.try_arg(i).and_then(|a| a.try_hash_ty()));
     validate_newline_option(vm, globals, self_, opts)?;
-    // A `#to_str` answer is a fresh String that only a Rust local holds,
-    // and the next coercion runs Ruby again: root each answer on the
-    // temp stack until the names have been resolved.
-    let len = vm.temp_len();
-    let res = set_encoding_names(vm, globals, lfp.arg(0), lfp.try_arg(1));
-    vm.temp_clear(len);
-    let (names, de, takes_opts) = res?;
+    let (names, de, takes_opts) =
+        set_encoding_names(vm, globals, lfp.arg(0), lfp.try_arg(1))?;
     let (ext, int) = (names.ext, names.int);
     let readable = self_.as_io_inner().is_readable();
     let writable = self_.as_io_inner().is_writable();
@@ -7388,7 +7401,7 @@ fn set_encoding(
     // way — CRuby only ever sets those bits.
     let prev = io_ecopts(globals, self_).flags;
     let ecopts =
-        super::encoding::io_read_ecopts(globals, prev, if takes_opts { opts } else { None })?;
+        super::encoding::io_read_ecopts(vm, globals, prev, if takes_opts { opts } else { None })?;
     // A readable text-mode stream cannot decode a non-ASCII-compatible
     // external encoding unless a conversion to an internal encoding is
     // set up (CRuby's `validate_enc_binmode`, which looks at the
@@ -7414,7 +7427,7 @@ fn set_encoding(
 }
 
 /// The coercion and name resolution of [`set_encoding`]'s arguments;
-/// the caller clears the temp stack this roots the coerced names on.
+/// the caller has the scope this roots the coerced names in.
 /// Answers the names, the default external encoding, and whether the
 /// options Hash is read (`io_encoding_set`; see the caller).
 fn set_encoding_names(
@@ -8019,7 +8032,7 @@ fn locate_read_error(
                 stream_convert(&full, ext, intl, None, false, opts, &globals.store);
             let rest = match res {
                 R::InvalidByteSequence | R::UndefinedConversion | R::IncompleteInput => {
-                    let mut rest = meta.readagain_bytes.clone();
+                    let mut rest = meta.source_readagain().to_vec();
                     rest.extend_from_slice(&full[consumed.min(full.len())..]);
                     rest
                 }

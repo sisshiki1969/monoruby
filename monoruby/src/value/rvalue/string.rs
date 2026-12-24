@@ -3560,6 +3560,11 @@ impl RStringInner {
             Encoding::Utf8(_) => {
                 let mut res = String::with_capacity(self.len());
                 utf8_inspect_with_lookahead(&mut res, self.as_bytes(), true);
+                // UTF8-MAC and its like are Unicode, but are not the
+                // result encoding, so no character shows as it is.
+                if self.ty != Encoding::UTF8 && !res.is_ascii() {
+                    res = crate::value::escape_nonascii_to_u(&res);
+                }
                 res
             }
             // UTF-16 / UTF-32 (not ASCII-compatible, Unicode): decode
@@ -6634,6 +6639,19 @@ fn transcode_bytes_one_level(
         }
         validate_replacement(opts, src_enc, dst_enc, None, store)?;
     }
+    // From here on a conversion between two encodings has the
+    // replacement as text: the hops it is made of are no scrub, though
+    // one of them can be between UTF-8 and itself.
+    let as_text;
+    let opts = if src_enc != dst_enc && opts.replace_given.is_some() {
+        as_text = TranscodeOpts {
+            replace_given: None,
+            ..opts.clone()
+        };
+        &as_text
+    } else {
+        opts
+    };
     // `invalid: :replace` has work to do even when the encodings match,
     // so a broken string with a usable codec skips the identity path
     // and goes through decode / re-encode to be scrubbed.
@@ -6680,6 +6698,22 @@ fn transcode_bytes_one_level(
     } else {
         None
     };
+    // A replacement no converter reads (`"a"` in EMACS-MULE) can suit
+    // the receiver all the same.
+    let readable;
+    let opts = if opts.replace.is_none()
+        && opts.replace_given.is_some()
+        && let Some(bytes) = &scrub_bytes
+        && let Ok(text) = std::str::from_utf8(bytes)
+    {
+        readable = TranscodeOpts {
+            replace: Some(text.to_string()),
+            ..opts.clone()
+        };
+        &readable
+    } else {
+        opts
+    };
     if src_enc == dst_enc
         && opts.invalid_replace
         && !opts.has_newline()
@@ -6703,7 +6737,7 @@ fn transcode_bytes_one_level(
     {
         let text = RStringInner::from_encoding(src_bytes, src_enc);
         // (The default replacement is still text at this point.)
-        let replace = match opts.replace_enc {
+        let replace = match opts.replace {
             Some(_) => replace.clone(),
             None => encode_utf16_32(opts.replace_str(src_enc), src_enc),
         };
@@ -8983,21 +9017,27 @@ fn scrub_replacement_bytes(
     enc: crate::value::Encoding,
     store: &Store,
 ) -> Result<Vec<u8>> {
-    let text = opts.replace_str(enc);
-    let Some(repl_enc) = opts.replace_enc else {
-        // The default replacement is the encoding's own.
-        return Ok(text.as_bytes().to_vec());
+    let Some((given, repl_enc)) = &opts.replace_given else {
+        let Some(text) = &opts.replace else {
+            // The default replacement is the encoding's own.
+            return Ok(opts.replace_str(enc).as_bytes().to_vec());
+        };
+        // One hop of a conversion between two encodings, not a scrub:
+        // the destination was found to have the replacement already.
+        return transcode_bytes_with_opts(
+            text.as_bytes(),
+            crate::value::Encoding::UTF8,
+            enc,
+            &TranscodeOpts::default(),
+            store,
+        );
     };
-    if repl_enc != enc && !(text.is_ascii() && enc.is_ascii_compatible()) {
-        return Err(MonorubyErr::incompatible_encoding(store, enc, repl_enc));
+    if *repl_enc != enc
+        && !(given.is_ascii() && repl_enc.is_ascii_compatible() && enc.is_ascii_compatible())
+    {
+        return Err(MonorubyErr::incompatible_encoding(store, enc, *repl_enc));
     }
-    transcode_bytes_with_opts(
-        text.as_bytes(),
-        crate::value::Encoding::UTF8,
-        enc,
-        &TranscodeOpts::default(),
-        store,
-    )
+    Ok(given.clone())
 }
 
 /// Whether a conversion opens a converter at all, which is when

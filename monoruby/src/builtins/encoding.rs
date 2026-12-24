@@ -933,15 +933,16 @@ fn enc_load(
 /// constant name via `enc_name_to_const`.  Returns the constant name on
 /// success or an ArgumentError on unknown encoding.
 fn resolve_enc_arg(vm: &mut Executor, globals: &mut Globals, arg: Value) -> Result<&'static str> {
-    let coerced = arg.is_str().is_none() && !is_encoding_object(globals, arg);
-    let name = if let Some(s) = arg.is_str() {
-        s.to_string()
-    } else if !coerced {
+    let name = if is_encoding_object(globals, arg) {
         let s = globals.store.get_ivar(arg, IdentId::_ENCODING).unwrap();
-        s.as_str().to_string()
+        Some(s.as_str().to_string())
     } else {
-        let s = arg.coerce_to_string(vm, globals)?;
-        s
+        let s = arg.coerce_to_rstring(vm, globals)?;
+        if s.encoding().is_ascii_compatible() {
+            Some(s.to_str()?.to_string())
+        } else {
+            None
+        }
     };
     // A name that stands for a setting names the encoding that setting
     // currently holds; the table below only knows fixed names. CRuby
@@ -951,15 +952,10 @@ fn resolve_enc_arg(vm: &mut Executor, globals: &mut Globals, arg: Value) -> Resu
     // `Encoding.find("locale")` answers, and an unset `"internal"`,
     // whose alias was never registered, is a converter that does not
     // exist rather than a conversion to BINARY (#1575).
-    let name = dynamic_alias_name(globals, &name).unwrap_or(name);
-    // The converters read a label through `StringValueCStr`: a NUL is
-    // reported as such, and as an ArgumentError even on the paths that
-    // lift an unknown name to `ConverterNotFoundError`.
-    if name.as_bytes().contains(&0) {
-        return Err(MonorubyErr::argumenterr("string contains null byte"));
-    }
-    if let Some(c) =
-        known_encoding_name(globals, &name).and_then(|canonical| enc_name_to_const(&canonical))
+    let name = name.map(|name| dynamic_alias_name(globals, &name).unwrap_or(name));
+    if let Some(c) = name
+        .and_then(|name| known_encoding_name(globals, &name))
+        .and_then(|canonical| enc_name_to_const(&canonical))
     {
         return Ok(c);
     }
@@ -968,14 +964,8 @@ fn resolve_enc_arg(vm: &mut Executor, globals: &mut Globals, arg: Value) -> Resu
     // fails, takes the label with `StringValueCStr`, so a `#to_str`
     // argument is converted once more — and the second answer is the
     // one the message names.
-    let name = if coerced {
-        arg.coerce_to_string(vm, globals)?
-    } else {
-        name
-    };
-    if name.as_bytes().contains(&0) {
-        return Err(MonorubyErr::argumenterr("string contains null byte"));
-    }
+    let label = arg.coerce_to_rstring(vm, globals)?;
+    let name = cstr_label(&label)?;
     // CRuby raises `Encoding::ConverterNotFoundError` (not
     // ArgumentError) for `String#encode("xyz")` when the label is
     // unknown. The encoding-search path below the call
@@ -986,6 +976,32 @@ fn resolve_enc_arg(vm: &mut Executor, globals: &mut Globals, arg: Value) -> Resu
         "unknown encoding name - {}",
         name
     )))
+}
+
+/// `name` as the converters read a label that is no known encoding's:
+/// `StringValueCStr`, so a NUL is reported as such, and as an
+/// ArgumentError even on the paths that lift an unknown name to
+/// `ConverterNotFoundError`. In UTF-16 and UTF-32 the NUL is a whole
+/// code unit; what is read is still a C string, which ends at its first
+/// zero byte (`"UTF-8"` in UTF-16LE is `"U"`, #2682).
+fn cstr_label(name: &crate::value::RStringInner) -> Result<String> {
+    use crate::value::Encoding as E;
+    let bytes = name.as_bytes();
+    let unit = match name.encoding() {
+        E::Utf16Le | E::Utf16Be => 2,
+        E::Utf32Le | E::Utf32Be => 4,
+        _ => {
+            if bytes.contains(&0) {
+                return Err(MonorubyErr::argumenterr("string contains null byte"));
+            }
+            return Ok(name.to_str()?.to_string());
+        }
+    };
+    if bytes.chunks_exact(unit).any(|c| c.iter().all(|b| *b == 0)) {
+        return Err(MonorubyErr::argumenterr("string contains null char"));
+    }
+    let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+    Ok(String::from_utf8_lossy(&bytes[..end]).into_owned())
 }
 
 /// The canonical name [`dynamic_alias_object`] resolves `name` to, for
@@ -1179,7 +1195,11 @@ fn xml_mode_of(
     // The decorator is work of its own, so a converter is opened even
     // for text that would otherwise pass straight through — and its
     // `replace:` is checked with it (#1566).
-    validate_replacement(opts, src_enc, dst_enc, Some(mode), &globals.store)?;
+    // (Between an encoding and itself the decorator is all there is, and
+    // it takes any replacement.)
+    if src_enc != dst_enc {
+        validate_replacement(opts, src_enc, dst_enc, Some(mode), &globals.store)?;
+    }
     if src_enc != dst_enc && (!has_codec(src_enc) || !has_codec(dst_enc)) {
         return Err(converter_not_found(
             &globals.store,
@@ -1580,8 +1600,9 @@ pub(super) fn encode_(
 /// Parse `String#encode`'s keyword options (`invalid:`, `undef:`,
 /// `replace:`) into a `TranscodeOpts`. Unknown keys are ignored
 /// (CRuby silently does the same) — `xml:` is handled separately.
-/// The `replace:` option as characters, whatever encoding it was
-/// given in.
+/// A replacement String, as its bytes and their encoding, as
+/// characters, whatever encoding it was given in. `None` when no
+/// converter reads it (`"\xFF".b`).
 ///
 /// CRuby converts the replacement into the destination as soon as it
 /// has one, so a replacement written in the source's encoding — or in
@@ -1590,20 +1611,17 @@ pub(super) fn encode_(
 /// those silently and left the default `"?"` in their place (#1583).
 /// The pipeline here carries the replacement as text and converts it
 /// with everything else, so this is that conversion one step earlier.
-fn replacement_text(v: Value, store: &Store) -> Option<String> {
-    let inner = v.is_rstring_inner()?;
-    replacement_text_bytes(inner.as_bytes(), inner.encoding(), store)
-}
-
-/// As `replacement_text`, for a replacement already taken apart into
-/// its bytes and their encoding — which is how a converter keeps it.
 fn replacement_text_bytes(
     bytes: &[u8],
     enc: crate::value::Encoding,
     store: &Store,
 ) -> Option<String> {
     // (7-bit bytes are the text only where the encoding reads them
-    // as ASCII: `"!"` in UTF-16LE is two of them, #2892.)
+    // as ASCII: `"!"` in UTF-16LE is two of them, #2892. One that has
+    // no converter, as EMACS-MULE, is not read at all.)
+    if !has_codec(enc) {
+        return None;
+    }
     if let Ok(s) = std::str::from_utf8(bytes)
         && ((bytes.is_ascii() && enc.is_ascii_compatible()) || enc.is_utf8_compatible())
     {
@@ -1627,10 +1645,24 @@ fn replacement_text_bytes(
 /// its own encoding (#2669).
 struct Replacement {
     /// The replacement as text, when it has one (see
-    /// [`replacement_text`]).
+    /// [`replacement_text_bytes`]).
     text: Option<String>,
-    /// The encoding it was given in.
-    enc: crate::value::Encoding,
+    /// Its bytes and the encoding it was given in.
+    given: (Vec<u8>, crate::value::Encoding),
+}
+
+/// The String that a `replace:` value (not nil) is, by `to_str`, which
+/// has to be a sound one.
+fn convert_replacement(vm: &mut Executor, globals: &mut Globals, v: Value) -> Result<Value> {
+    let s = v.coerce_to_rstring(vm, globals)?;
+    if !s.is_valid_encoding() {
+        return Err(MonorubyErr::argumenterr(format!(
+            "replacement string is broken: {} as {}",
+            s.dump_quoted(),
+            s.encoding().name()
+        )));
+    }
+    Ok(s.as_val())
 }
 
 /// [`Replacement`] of a `replace:` value. `to_str` re-enters Ruby,
@@ -1644,17 +1676,11 @@ fn prepare_replacement(
     let Some(v) = v.filter(|v| !v.is_nil()) else {
         return Ok(None);
     };
-    let s = v.coerce_to_rstring(vm, globals)?;
-    if !s.is_valid_encoding() {
-        return Err(MonorubyErr::argumenterr(format!(
-            "replacement string is broken: {} as {}",
-            s.dump_quoted(),
-            s.encoding().name()
-        )));
-    }
+    let s = convert_replacement(vm, globals, v)?;
+    let s = s.as_rstring_inner();
     Ok(Some(Replacement {
         text: replacement_text_bytes(s.as_bytes(), s.encoding(), &globals.store),
-        enc: s.encoding(),
+        given: (s.as_bytes().to_vec(), s.encoding()),
     }))
 }
 
@@ -1673,11 +1699,9 @@ fn transcode_opts_of(
     if keys.get(EconvKey::Undef).is_some_and(is_replace_sym) {
         out.undef_replace = true;
     }
-    if let Some(r) = replacement
-        && let Some(s) = &r.text
-    {
-        out.replace = Some(s.clone());
-        out.replace_enc = Some(r.enc);
+    if let Some(r) = replacement {
+        out.replace = r.text.clone();
+        out.replace_given = Some(r.given.clone());
         // CRuby's `econv_opts`: a bare `replace:` implies
         // `undef: :replace` — but only when `invalid: :replace`
         // was *not* given, so `invalid: :replace, replace: ""`
@@ -1744,9 +1768,12 @@ impl IoEcopts {
 /// default replacement.
 /// `hash` is `None` when no options were given. A value other than
 /// `:replace` (or nil) for `invalid:` / `undef:` is CRuby's
-/// ArgumentError, and a non-String `replace:` its TypeError.
+/// ArgumentError; `replace:` is a String by `to_str`, not broken in
+/// its own encoding. The answer has a copy of it, which the temporary
+/// stack keeps until the running builtin has stored it.
 pub(crate) fn io_read_ecopts(
-    globals: &Globals,
+    vm: &mut Executor,
+    globals: &mut Globals,
     prev_flags: i64,
     hash: Option<crate::value::Hashmap>,
 ) -> Result<IoEcopts> {
@@ -1780,14 +1807,11 @@ pub(crate) fn io_read_ecopts(
         if flags & IO_INVALID_REPLACE == 0 {
             flags |= IO_UNDEF_REPLACE;
         }
-        if v.is_rstring_inner().is_none() {
-            return Err(MonorubyErr::no_implicit_conversion(
-                &globals.store,
-                v,
-                STRING_CLASS,
-            ));
-        }
-        replace = Some(v);
+        let given = convert_replacement(vm, globals, v)?;
+        let mut copy = Value::string_from_inner(given.as_rstring_inner().clone());
+        copy.set_frozen();
+        vm.temp_push(copy);
+        replace = Some(copy);
     }
     // The value of `newline:` is checked here too, wherever the options
     // are read (`econv_opts`, #2682).
@@ -1881,8 +1905,10 @@ pub(crate) fn io_transcode_opts(store: &Store, ecopts: &IoEcopts) -> TranscodeOp
         ..TranscodeOpts::default()
     };
     if let Some(v) = ecopts.replace {
-        out.replace = replacement_text(v, store);
-        out.replace_enc = v.is_rstring_inner().map(|i| i.encoding());
+        let inner = v.as_rstring_inner();
+        let (bytes, enc) = (inner.as_bytes(), inner.encoding());
+        out.replace = replacement_text_bytes(bytes, enc, store);
+        out.replace_given = Some((bytes.to_vec(), enc));
     }
     out
 }
@@ -2017,6 +2043,7 @@ fn transcode_with_fallback(
     let last_opts = TranscodeOpts {
         replace: (opts.invalid_replace || opts.undef_replace)
             .then(|| opts.replace_str(dst_enc).to_string()),
+        replace_given: None,
         undef_replace: opts.undef_replace && xml.is_none(),
         universal_newline: false,
         crlf_newline: false,
@@ -2766,33 +2793,53 @@ pub(super) fn value_to_encoding(
     if let Some(enc) = globals.encoding_of_object(arg0) {
         return Ok(enc);
     }
-    check_ascii_compatible_name(arg0)?;
-    if let Some(s) = arg0.is_str() {
-        if let Some(enc) = special_encoding_name(globals, s) {
-            return Ok(enc);
-        }
-        // `rb_to_encoding` reads the name through `StringValueCStr`, so
-        // an embedded NUL is its own error rather than an unknown name.
-        if s.as_bytes().contains(&0) {
-            return Err(MonorubyErr::argumenterr("invalid encoding name (NUL byte)"));
-        }
-        // `try_from_str` folds separators and case, so it is the name's
-        // presence in `Encoding.name_list` that decides whether the
-        // name is one at all ("utf8" is not).
-        let canonical = known_encoding_name(globals, s)
-            .ok_or_else(|| MonorubyErr::argumenterr(format!("unknown encoding name - {}", s)))?;
-        Encoding::try_from_str(&canonical)
-    } else if is_encoding_object(globals, arg0) {
-        let s = globals.store.get_ivar(arg0, IdentId::_ENCODING).unwrap();
-        Encoding::try_from_str(s.as_str())
-    } else {
-        // Try to_str coercion
-        let s = arg0.coerce_to_string(vm, globals)?;
-        if let Some(enc) = special_encoding_name(globals, &s) {
-            return Ok(enc);
-        }
-        Encoding::try_from_str(&s)
+    let name = encoding_name_arg(vm, globals, arg0)?;
+    let name = name.to_str()?;
+    if let Some(enc) = special_encoding_name(globals, &name) {
+        return Ok(enc);
     }
+    // `try_from_str` folds separators and case, so it is the name's
+    // presence in `Encoding.name_list` that decides whether the
+    // name is one at all ("utf8" is not).
+    match known_encoding_name(globals, &name) {
+        Some(canonical) => Encoding::try_from_str(&canonical),
+        None => Err(unknown_encoding_name(vm, globals, arg0)?),
+    }
+}
+
+/// The encoding name `arg` holds: a String by `to_str`, of an
+/// ASCII-compatible encoding (`str_find_encindex_0` rejects a UTF-16 one
+/// before it is read as a C string) and without a NUL.
+pub(super) fn encoding_name_arg(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    arg: Value,
+) -> Result<RString> {
+    let name = arg.coerce_to_rstring(vm, globals)?;
+    if !name.encoding().is_ascii_compatible() {
+        return Err(MonorubyErr::argumenterr(
+            "invalid encoding name (non ASCII)",
+        ));
+    }
+    if name.as_bytes().contains(&0) {
+        return Err(MonorubyErr::argumenterr("invalid encoding name (NUL byte)"));
+    }
+    Ok(name)
+}
+
+/// The error for a name that is no encoding's, which shows the argument
+/// as it was given (`rb_to_encoding`: its `to_s`, not what `to_str`
+/// answered).
+pub(super) fn unknown_encoding_name(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    arg: Value,
+) -> Result<MonorubyErr> {
+    let shown = vm.obj_as_string(globals, arg)?;
+    Ok(MonorubyErr::argumenterr(format!(
+        "unknown encoding name - {}",
+        shown.as_rstring_inner().to_str()?
+    )))
 }
 
 ///
@@ -3873,31 +3920,21 @@ fn converter_new(
                     // object exists — holding the fresh object in a
                     // Rust local across `#to_str` left it invisible
                     // to the GC (caught by true `gc-stress`).
-                    let s = match prepare_replacement(vm, globals, Some(rep))?.and_then(|r| r.text)
-                    {
-                        Some(s) => s,
-                        None => rep.coerce_to_string(vm, globals)?,
-                    };
+                    let given = convert_replacement(vm, globals, rep)?;
                     // A converter is always opened here, so the
-                    // replacement is checked against the destination
-                    // now rather than at the first substitution
-                    // (#1566). The flags carry the decorators the
-                    // message names.
-                    let decorators = with_newline_flags(
-                        TranscodeOpts {
-                            replace: Some(s.clone()),
-                            ..Default::default()
-                        },
-                        flags.0,
+                    // replacement is checked now rather than at the
+                    // first substitution (#1566).
+                    replace_inner = Some(
+                        replacement_of(globals, given.as_rstring_inner(), src, dst, bare)
+                            .ok_or_else(|| {
+                                converter_not_found_named(
+                                    &globals.store,
+                                    src.name(),
+                                    dst.name(),
+                                    decorators,
+                                )
+                            })?,
                     );
-                    // The check converts the replacement into the
-                    // destination, which is also what `#replacement`
-                    // hands back — so the bytes are kept rather than
-                    // tagging the UTF-8 ones with the destination's
-                    // name (#1583).
-                    let in_dst = validate_replacement(&decorators, src, dst, None, &globals.store)?
-                        .unwrap_or_default();
-                    replace_inner = Some(replacement_in(&s, &in_dst, dst, &globals.store));
                 }
             }
         }
@@ -3944,7 +3981,8 @@ fn converter_of_convpath(
     let mut decorators = 0;
     let mut i = 0;
     // The conversions below run Ruby, which can change the Array, and
-    // what `to_ary` answered is held by nothing else.
+    // what `to_ary` answered is held by nothing else. (The caller has
+    // the scope these are let go at the end of.)
     vm.temp_push(path.as_val());
     while let Some(elt) = path.get(i).copied() {
         i += 1;
@@ -4097,47 +4135,48 @@ fn converter_replacement(
 /// ### Encoding::Converter#replacement=
 /// - replacement = str -> str
 ///
-/// Sets the replacement string. Must be a `String`; the bytes are
-/// validated by transcoding through the destination encoder so
-/// that calling `replacement = "..."` with characters
-/// unrepresentable in the destination raises
-/// `Encoding::UndefinedConversionError` instead of silently
-/// stashing an unusable replacement.
+/// Sets the replacement string, a `String` by `to_str`. One with
+/// characters the destination does not have raises
+/// `Encoding::UndefinedConversionError`.
 ///
 #[monoruby_builtin]
 fn converter_replacement_set(
-    _vm: &mut Executor,
+    vm: &mut Executor,
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
     arg: Value,
 ) -> Result<Value> {
+    let given = arg.coerce_to_rstring(vm, globals)?;
     let mut conv = Converter::new(lfp.self_val());
-    let dst = conv.dst();
-    let s = replacement_text(arg, &globals.store)
-        .ok_or_else(|| MonorubyErr::typeerr("no implicit conversion into String".to_string()))?;
-    let s = s.as_str();
-    // The new replacement has to be one the destination can spell.
-    // Asking the pipeline rather than the codec is what makes this
-    // agree with `#encode` — the codec's repertoire is wider than
-    // several of these encodings (#1544) — and CRuby names neither
-    // the character nor the pair here (#1566).
-    let Ok(in_dst) = transcode_bytes_with_opts(
-        s.as_bytes(),
-        crate::value::Encoding::UTF8,
-        dst,
-        &TranscodeOpts::default(),
-        &globals.store,
-    ) else {
+    let (src, dst, bare) = (conv.src(), conv.dst(), conv.is_bare());
+    // CRuby names neither the character nor the pair here (#1566).
+    let Some(inner) = replacement_of(globals, &given, src, dst, bare) else {
         return Err(MonorubyErr::undefined_conversion_error(
             &globals.store,
             "replacement character setup failed".to_string(),
         ));
     };
-    // Those are the bytes `#replacement` hands back (#1583).
-    let inner = replacement_in(s, &in_dst, dst, &globals.store);
     conv.set_replacement(inner.as_bytes().to_vec(), inner.encoding());
     Ok(arg)
+}
+
+/// `given` as the converter from `src` to `dst` keeps its replacement
+/// ([`replacement_in`]). A converter of decorators alone (`bare`) has
+/// no encoding to convert it to and takes it as it is.
+fn replacement_of(
+    globals: &Globals,
+    given: &crate::value::RStringInner,
+    src: Encoding,
+    dst: Encoding,
+    bare: bool,
+) -> Option<crate::value::RStringInner> {
+    if bare {
+        return Some(given.clone());
+    }
+    let (bytes, enc) = (given.as_bytes(), given.encoding());
+    let text = replacement_text_bytes(bytes, enc, &globals.store);
+    replacement_in((bytes, enc), text.as_deref(), (src, dst), &globals.store)
 }
 
 ///
@@ -4362,8 +4401,8 @@ fn converter_insert_output(
         let opts = TranscodeOpts {
             // Text of its own: the source is read from its start.
             iso_state: IsoState {
-                read: None,
-                ..state
+                write: state.write,
+                ..IsoState::ASCII
             },
             ..TranscodeOpts::default()
         };
@@ -4379,8 +4418,8 @@ fn converter_insert_output(
             return Err(MonorubyErr::argumenterr("too big string"));
         }
         conv.set_iso_state(IsoState {
-            read: state.read,
-            ..meta.iso_state_out
+            write: meta.iso_state_out.write,
+            ..state
         });
         // The decorators follow the designation for themselves, and
         // what closes it at the end is theirs to write.
@@ -4421,7 +4460,7 @@ fn finish_stream(vm: &mut Executor, globals: &mut Globals, mut conv: Converter) 
     let dst_stream = dummy_wide_target(dst).unwrap_or(dst);
     let deco = Decorators::of(&conv, dst_stream);
     let mut out: Vec<u8> = vec![];
-    if !pending.is_empty() {
+    if !pending.is_empty() || conv.iso_state().owes_error() {
         conv.set_pending(vec![]);
         // The end of the input settles what a chunk could not: a
         // cluster a `UTF8-MAC` source was holding in case a mark
@@ -4789,7 +4828,7 @@ fn store_conversion_outcome(
     // Read-again buffer, for `#putback`.
     recv.set_readagain(
         if matches!(result, StreamConvertResult::InvalidByteSequence) {
-            meta.readagain_bytes.clone()
+            meta.source_readagain().to_vec()
         } else {
             vec![]
         },
@@ -5139,6 +5178,7 @@ fn converter_primitive_convert(
 
     let mut conv_opts = converter_transcode_opts(&globals.store, &mut conv);
     conv_opts.iso_state = conv.iso_state();
+    let owed_error = conv.iso_state().owes_error();
     let (result, src_consumed, out_bytes, meta) = if already_finished {
         // An error ended the input before the decorators were told
         // of its end: the closing quote, a held CR, are still owed.
@@ -5384,7 +5424,12 @@ fn converter_primitive_convert(
         //
         // What an earlier call had taken out of `src` does not go back
         // into it either: it stays the converter's.
-        let split = if !src_arg.is_nil() {
+        let split = if owed_error {
+            // While a later transcoder reported what it read again, the
+            // first one has read on, by a character.
+            wrapper_unit_len(src_stream, &src_bytes, conv.iso_state())
+                .max(src_bytes.len() - new_src_bytes.len())
+        } else if !src_arg.is_nil() {
             (src_consumed + read_ahead).max(src_bytes.len() - new_src_bytes.len())
         } else if matches!(converted, StreamConvertResult::DestinationBufferFull) {
             src_bytes.len()
@@ -5417,7 +5462,7 @@ fn converter_primitive_convert(
             let new_src = crate::value::RStringInner::from_encoding_scanned(&leftover, src_tag);
             src_arg.replace_with_inner(new_src);
         }
-        if !buffered.is_empty() {
+        if !buffered.is_empty() || meta.iso_state_out.owes_error() {
             conv.reopen();
         }
         conv.set_pending(buffered);
@@ -5641,19 +5686,11 @@ fn converter_asciicompat_encoding(
     _: BytecodePtr,
     arg: Value,
 ) -> Result<Value> {
-    // Accept Encoding objects as well as String / Symbol names; a name
-    // is looked up as CRuby's `enc_arg` does, so an alias counts.
-    let enc_name: String = if is_encoding_object(globals, arg) {
-        globals
-            .store
-            .get_ivar(arg, IdentId::_ENCODING)
-            .and_then(|v| v.is_str().map(|s| s.to_string()))
-            .unwrap_or_default()
-    } else {
-        arg.coerce_to_string(vm, globals)?
-    };
-    let Some(partner) = crate::value::Encoding::try_from_str(&enc_name)
+    // Encoding objects as well as names; a name is looked up as CRuby's
+    // `enc_arg` does, so an alias counts.
+    let Some(partner) = resolve_enc_label(vm, globals, arg)?
         .ok()
+        .and_then(encoding_from_canonical_name)
         .and_then(asciicompat_encoding_of)
     else {
         return Ok(Value::nil());
@@ -6475,20 +6512,6 @@ pub(crate) fn alias_encoding(
     Ok(Some(index))
 }
 
-/// `str_find_encindex_0`: an encoding name held in a String of a
-/// non-ASCII-compatible encoding (UTF-16, UTF-32) is rejected before it
-/// is read as a C string.
-fn check_ascii_compatible_name(arg: Value) -> Result<()> {
-    if let Some(inner) = arg.is_rstring_inner()
-        && !inner.encoding().is_ascii_compatible()
-    {
-        return Err(MonorubyErr::argumenterr(
-            "invalid encoding name (non ASCII)",
-        ));
-    }
-    Ok(())
-}
-
 ///
 /// ### Encoding.find
 /// - find(name) -> Encoding
@@ -6509,8 +6532,8 @@ fn enc_find(
     if is_encoding_object(globals, arg0) {
         return Ok(arg0);
     }
-    check_ascii_compatible_name(arg0)?;
-    let name = arg0.coerce_to_string(vm, globals)?;
+    let name = encoding_name_arg(vm, globals, arg0)?;
+    let name = name.to_str()?;
     // Special names resolved at query time: the locale encoding follows
     // the locale charmap, the filesystem/external ones follow
     // `default_external`, and "internal" may name nothing. The lookup
@@ -6520,17 +6543,9 @@ fn enc_find(
     if name.eq_ignore_ascii_case("internal") {
         return Ok(dynamic_alias_object(globals, &name).unwrap_or_else(Value::nil));
     }
-    // `rb_to_encoding` goes through `StringValueCStr`, so an embedded
-    // NUL is its own error rather than an unknown name.
-    if name.as_bytes().contains(&0) {
-        return Err(MonorubyErr::argumenterr("invalid encoding name (NUL byte)"));
-    }
     match find_encoding_object(globals, &name) {
         Some(v) => Ok(v),
-        None => Err(MonorubyErr::argumenterr(format!(
-            "unknown encoding name - {}",
-            name
-        ))),
+        None => Err(unknown_encoding_name(vm, globals, arg0)?),
     }
 }
 

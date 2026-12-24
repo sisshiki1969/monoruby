@@ -6868,3 +6868,175 @@ fn converter_equality() {
     );
     assert!(res.as_bool());
 }
+
+/// A cell ISO-2022-JP-KDDI has no character for is three errors, a byte
+/// of it each: the second and the third are read again (#3010).
+#[test]
+fn kddi_cell_without_a_character() {
+    run_test_once(
+        r##"
+        res = []
+        src = "\e$B)!\e(BA".b
+        %w[UTF-8 EUC-JP Shift_JIS].each do |dst|
+          [{}, {invalid: :replace}, {invalid: :replace, replace: "!"}].each do |opts|
+            ec = Encoding::Converter.new("ISO-2022-JP-KDDI", dst, **opts)
+            s, out = src.dup, +""
+            5.times do
+              r = ec.primitive_convert(s, out)
+              res << [r, out.b, ec.primitive_errinfo]
+              break if r == :finished
+            end
+            ec = Encoding::Converter.new("ISO-2022-JP-KDDI", dst, **opts)
+            res << 4.times.map do
+              ec.convert(src).b
+            rescue => e
+              [e.class, e.message, e.error_bytes, e.readagain_bytes]
+            end
+            res << (src.encode(dst, "ISO-2022-JP-KDDI", **opts).b rescue [$!.class, $!.message])
+          end
+        end
+        res
+        "##,
+    );
+}
+
+/// The error of the character in front of such a cell comes first, and
+/// what was written before it keeps its designation.
+#[test]
+fn kddi_cell_behind_other_text() {
+    run_test_once(
+        r##"
+        kanji = "\u3042".encode("ISO-2022-JP").b[0, 5]
+        src = kanji + ")!\e(BA".b
+        %w[UTF-8 Shift_JIS ISO-2022-JP US-ASCII].flat_map do |dst|
+          [{invalid: :replace}, {invalid: :replace, undef: :replace}].map do |opts|
+            src.encode(dst, "ISO-2022-JP-KDDI", **opts).b
+          rescue => e
+            [e.class, e.message]
+          end
+        end
+        "##,
+    );
+}
+
+/// A `replace:` no converter reads, or the destination has no character
+/// for, is a converter that cannot be opened (#2892).
+#[test]
+fn replacement_that_cannot_be_converted() {
+    run_test_once(
+        r##"
+        mule = "a".dup.force_encoding("EMACS-MULE")
+        ask = ->(&b) { r = b.(); r.is_a?(String) ? [r.b, r.encoding.name] : r }
+        reps = ["\xFF".b, "a\xFF".b, "a".b, mule, "\x81".dup.force_encoding("Windows-1252"),
+                "!".dup.force_encoding("UTF-7"), "!".encode("UTF-16LE"), "\u3042".encode("EUC-JP"),
+                "\u00e9".encode("ISO-8859-1"), "", "".encode("UTF-16LE")]
+        srcs = ["abc", "a\u00e9", "a\xffb", "a\u00e9".encode("UTF-16LE")]
+        srcs.product(%w[US-ASCII EUC-JP UTF-8 UTF-16LE UTF8-MAC], reps).flat_map do |s, d, r|
+          [{undef: :replace}, {invalid: :replace}, {xml: :text}, {crlf_newline: true}].map do |o|
+            ask.() { s.encode(d, replace: r, **o) }
+          rescue => e
+            [e.class, e.message]
+          end
+        end
+        "##,
+    );
+}
+
+#[test]
+fn converter_replacement_conversion() {
+    run_test_once(
+        r##"
+        o = Object.new
+        def o.to_str = "\u3042".encode("EUC-JP")
+        bad = Object.new
+        def bad.to_str = 1
+        reps = ["a", "\xFF".b, "\u3042", "a".dup.force_encoding("EMACS-MULE"), o, bad, 1, nil, :a,
+                "\xE3", "", "!".encode("UTF-16LE"), "\xE9".dup.force_encoding("ISO-8859-1")]
+        dsts = %w[US-ASCII UTF-16 UTF-16LE IBM037 EUC-JP CESU-8 UTF8-MAC ISO-2022-JP]
+        dsts.product(reps).flat_map do |d, r|
+          set = begin
+            c = Encoding::Converter.new("UTF-8", d, undef: :replace)
+            c.replacement = r
+            [c.replacement.b, c.replacement.encoding.name, c.convert("x\u{1F600}").b]
+          rescue => e
+            [e.class, e.message]
+          end
+          new = begin
+            c = Encoding::Converter.new("UTF-8", d, undef: :replace, replace: r)
+            [c.replacement.b, c.replacement.encoding.name, c.convert("x\u{1F600}").b]
+          rescue => e
+            [e.class, e.message]
+          end
+          [set, new]
+        end
+        "##,
+    );
+}
+
+/// A name the converters read as a C string: a UTF-16 one ends at its
+/// first zero byte (#2682).
+#[test]
+fn encoding_name_in_utf16() {
+    run_test_once(
+        r##"
+        wrap = ->(s) { o = Object.new; o.define_singleton_method(:to_str) { s }
+                       o.define_singleton_method(:to_s) { "O" }; o }
+        names = ["UTF-8".encode("UTF-16LE"), "UTF-8".encode("UTF-16BE"), "UTF-8".encode("UTF-32LE"),
+                 "UTF-8".encode("UTF-16"), "UTF-8\0".encode("UTF-16LE"), "UTF-8\0x", "\0",
+                 "".encode("UTF-16LE"), "\u3042".encode("UTF-16LE"), "xx".encode("ISO-2022-JP"), "xx", "utf8"]
+        ec = Encoding::Converter
+        names.flat_map { |n| [n, wrap[n]] }.flat_map do |n|
+          [-> { "abc".encode(n) }, -> { "abc".encode("EUC-JP", n) },
+           -> { "abc".encode(n, crlf_newline: true) }, -> { "abc".dup.encode!(n) },
+           -> { ec.new(n, "EUC-JP") }, -> { ec.new("EUC-JP", n) },
+           -> { ec.search_convpath("EUC-JP", n) }, -> { ec.new([["EUC-JP", n]]) },
+           -> { ec.asciicompat_encoding(n) }, -> { Encoding.find(n) },
+           -> { "a".dup.force_encoding(n) }, -> { String.new("a", encoding: n) },
+           -> { File.open("/dev/null", external_encoding: n) { |f| f.external_encoding } },
+          ].map do |f|
+            f.().inspect
+          rescue => e
+            [e.class, e.message]
+          end
+        end
+        "##,
+    );
+}
+
+/// UTF8-MAC and its like are not the encoding `#inspect` answers in, so
+/// their characters are escaped.
+#[test]
+fn inspect_of_other_utf8_encodings() {
+    run_test_once(
+        r##"
+        %w[UTF8-MAC UTF8-DoCoMo UTF8-KDDI UTF-8].flat_map do |e|
+          s = "a\u3042\n\u{1F600}\u0085#x".dup.force_encoding(e)
+          t = "\u3042".dup.force_encoding(e)
+          [s.inspect, s.to_sym.inspect, t.to_sym.inspect, {t.to_sym => 1}.inspect,
+           [t].inspect, "ab".dup.force_encoding(e).inspect, "\xE3x".dup.force_encoding(e).inspect]
+        end
+        "##,
+    );
+}
+
+/// A same-encoding `invalid: :replace` is `String#scrub`, down to which
+/// replacements suit the receiver.
+#[test]
+fn scrub_replacement_compatibility() {
+    run_test_once(
+        r##"
+        reps = ["", "".encode("UTF-16LE"), "".b, "".dup.force_encoding("UTF-7"), "a", "a".b,
+                "!".encode("UTF-16LE"), "\u3042", "a".dup.force_encoding("EMACS-MULE"), "\xFF".b]
+        strs = %w[UTF-8 EUC-JP US-ASCII EMACS-MULE UTF8-MAC GBK].map { |e| "a\xFF".dup.force_encoding(e) }
+        strs << "a\0\0\xD8b\0".dup.force_encoding("UTF-16LE") << "a\xED".dup.force_encoding("CESU-8")
+        strs.product(reps).flat_map do |s, r|
+          [-> { s.encode(s.encoding, invalid: :replace, replace: r) }, -> { s.scrub(r) },
+           -> { s.scrub { r } }].map do |f|
+            f.().b
+          rescue => e
+            [e.class, e.message]
+          end
+        end
+        "##,
+    );
+}

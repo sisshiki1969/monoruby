@@ -5967,3 +5967,49 @@ fn line_reads_after_ungetc_on_a_wide_stream() {
         "##,
     );
 }
+
+/// `replace:` on a stream is a String by `to_str`, and one that cannot
+/// be converted is refused where the converter is opened: by the first
+/// read or write that needs it (#2892).
+#[test]
+fn stream_replacement_conversion() {
+    run_test_once(
+        r##"
+        path = "/tmp/monoruby_test_stream_replacement_#{Process.pid}"
+        out = path + ".out"
+        File.binwrite(path, "a\xFFb")
+        $calls = 0
+        o = Object.new
+        def o.to_str = ($calls += 1; GC.start; "<" + "\u3042".encode("EUC-JP").b.bytesize.to_s + ">")
+        bad = Object.new
+        def bad.to_str = 1
+        rd = {external_encoding: "UTF-8", internal_encoding: "EUC-JP", invalid: :replace}
+        wr = {external_encoding: "EUC-JP", undef: :replace}
+        reps = [o, bad, 1, :a, nil, "\xFF".b, "\u3042", "\xE3", "a".dup.force_encoding("EMACS-MULE")]
+        res = reps.flat_map do |r|
+          [-> { File.open(path, "rb", **rd, replace: r) { |io| GC.start; io.read } },
+           -> { File.new(path, "rb", **rd, replace: r).gets },
+           -> { File.read(path, mode: "rb", **rd, replace: r) },
+           -> { File.readlines(path, mode: "rb", **rd, replace: r)[0] },
+           -> { l = nil; File.foreach(path, mode: "rb", **rd, replace: r) { |x| l = x }; l },
+           -> { IO.popen(["cat", path], "rb", **rd, replace: r) { |io| io.read } },
+           -> { a, b = IO.pipe("UTF-8", "EUC-JP", invalid: :replace, replace: r); b << "\xFF"; b.close; a.read },
+           -> { File.open(path, "rb") { |io| io.set_encoding("UTF-8", "EUC-JP", invalid: :replace, replace: r); io.read } },
+           -> { File.open(path) { |io| io.reopen(path, "rb", **rd, replace: r); io.read } },
+           -> { File.open(path) { |io| IO.new(io.fileno, "rb", autoclose: false, **rd, replace: r).read } },
+           -> { File.open(out, "wb", **wr, replace: r) { |io| io << "x\u{1F600}" }; File.binread(out) },
+           -> { File.write(out, "x\u{1F600}", mode: "wb", **wr, replace: r); File.binread(out) },
+          ].map do |f|
+            f.().b
+          rescue => e
+            [e.class, e.message]
+          end
+        end
+        # What the stream keeps is a copy, taken when it is opened.
+        rep = +"!"
+        res << File.open(path, "rb", **rd, replace: rep) { |io| rep << "?"; io.read }
+        File.delete(path, out)
+        res << $calls
+        "##,
+    );
+}

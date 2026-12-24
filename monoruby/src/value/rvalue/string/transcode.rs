@@ -3810,6 +3810,14 @@ fn kddi_src_len(units: &[(usize, usize)], out_consumed: usize) -> usize {
     s_at
 }
 
+/// The hop stateless-ISO-2022-JP-KDDI is read by, as an error names it.
+fn kddi_read_stage() -> (String, String) {
+    (
+        "stateless-ISO-2022-JP-KDDI".to_string(),
+        "UTF8-KDDI".to_string(),
+    )
+}
+
 /// The outcome for the malformed run at `good`: consumed along with
 /// the bytes read to disprove it, which are held for `#putback`, and
 /// named against the hop into UTF8-KDDI whatever the conversion's
@@ -3822,10 +3830,7 @@ fn kddi_bad_source(
 ) -> (StreamConvertResult, usize, ErrMeta) {
     let (kind, mut meta) =
         bad_source_outcome(stateless_kddi_enc(), &src_bytes[good..], !partial_input);
-    meta.stage = Some((
-        "stateless-ISO-2022-JP-KDDI".to_string(),
-        "UTF8-KDDI".to_string(),
-    ));
+    meta.stage = Some(kddi_read_stage());
     let through = through_bad_run(good, &kind, &meta, src_bytes.len());
     (kind, through, meta)
 }
@@ -3935,6 +3940,25 @@ fn ibm037_undefined_message(c: char, src_enc: crate::value::Encoding) -> String 
         c as u32,
         chain_names(&chain)
     )
+}
+
+/// How much of `bytes` the reader of a wrapper source takes to write
+/// one more character: the escape sequences in front of it included,
+/// and everything when no character is there.
+pub(crate) fn wrapper_unit_len(
+    enc: crate::value::Encoding,
+    bytes: &[u8],
+    state: IsoState,
+) -> usize {
+    let Some(w) = jis_wrapper(enc) else {
+        return bytes.len();
+    };
+    (1..bytes.len())
+        .find(|&n| match (w.read)(&bytes[..n], state.read) {
+            Ok((text, _)) => !text.is_empty(),
+            Err(stop) => !stop.incomplete,
+        })
+        .unwrap_or(bytes.len())
 }
 
 /// A stateful encoding that is escape sequences around the cells of a
@@ -4675,6 +4699,12 @@ fn one_way_cells(table: &[Option<char>; 128], c: char) -> Option<&'static [u8]> 
 pub(crate) struct IsoState {
     pub(crate) read: Option<u8>,
     pub(crate) write: Option<u8>,
+    /// What is left of a cell of ISO-2022-JP-KDDI that stands for no
+    /// character. The escapes in front of it have been read; the
+    /// transcoder behind them met the cell and reads these bytes again,
+    /// each of them malformed on its own (#3010). They are bytes of
+    /// stateless-ISO-2022-JP-KDDI, never `0`, which fills the rest.
+    pub(crate) again: [u8; 2],
 }
 
 impl IsoState {
@@ -4682,14 +4712,34 @@ impl IsoState {
     pub(crate) const ASCII: Self = Self {
         read: None,
         write: None,
+        again: [0; 2],
     };
 
     fn read(read: Option<u8>) -> Self {
-        Self { read, write: None }
+        Self {
+            read,
+            ..Self::ASCII
+        }
     }
 
     fn write(write: Option<u8>) -> Self {
-        Self { read: None, write }
+        Self {
+            write,
+            ..Self::ASCII
+        }
+    }
+
+    /// Whether an error is owed for bytes that are in no buffer of the
+    /// source's any more.
+    pub(crate) fn owes_error(&self) -> bool {
+        self.again[0] != 0
+    }
+
+    /// The first of the bytes read again, taken off.
+    fn take_again(&mut self) -> Option<u8> {
+        let [first, second] = self.again;
+        self.again = [second, 0];
+        (first != 0).then_some(first)
     }
 }
 
@@ -4705,11 +4755,13 @@ pub(crate) struct TranscodeOpts {
     pub invalid_replace: bool,
     pub undef_replace: bool,
     pub replace: Option<String>,
-    /// The encoding the `replace:` string was given in. The scrub
-    /// path needs it: there the replacement has to be compatible
+    /// The `replace:` string as it was given, bytes and encoding. The
+    /// scrub path needs it: there the replacement has to be compatible
     /// with the *receiver*, which is `rb_enc_check`'s rule and not
-    /// the converter's (#1599).
-    pub replace_enc: Option<crate::value::Encoding>,
+    /// the converter's (#1599). With `replace` `None` next to it, it is
+    /// a String no converter reads (`"\xFF".b`), which is refused where
+    /// a converter is opened ([`validate_replacement`], #2892).
+    pub replace_given: Option<(Vec<u8>, crate::value::Encoding)>,
     /// The encoding an error message should name as the source, when
     /// the conversion running is one hop of a longer chain: the
     /// wrappers (CESU-8, `UTF8-MAC`, stateless-ISO-2022-JP,
@@ -4740,7 +4792,7 @@ impl TranscodeOpts {
         invalid_replace: false,
         undef_replace: false,
         replace: None,
-        replace_enc: None,
+        replace_given: None,
         report_src: None,
         iso_state: IsoState::ASCII,
         universal_newline: false,
@@ -5279,9 +5331,18 @@ pub(crate) enum XmlMode {
 /// from stateless-ISO-2022-JP by a step of its own, so that is where
 /// its replacement lives (#1600, which gave monoruby the converter
 /// that makes this spellable).
+///
+/// CESU-8 and the UTF-16 / UTF-32 without a byte order are written from
+/// UTF-8 as the other wide encodings are, IBM037 from ISO-8859-1.
 fn replacement_encoding(dst: crate::value::Encoding) -> crate::value::Encoding {
-    if is_utf16_or_32(dst) {
-        crate::value::Encoding::UTF8
+    use crate::value::Encoding as E;
+    if is_utf16_or_32(dst)
+        || dummy_wide_target(dst).is_some()
+        || dst == E::NamedByte(crate::value::CESU_8)
+    {
+        E::UTF8
+    } else if is_ibm037(dst) {
+        E::Iso8859(1)
     } else if let Some(w) = jis_wrapper(dst) {
         w.inner
     } else {
@@ -5289,44 +5350,36 @@ fn replacement_encoding(dst: crate::value::Encoding) -> crate::value::Encoding {
     }
 }
 
-/// The replacement as [`replacement_encoding`] spells it, which is
-/// what `Encoding::Converter#replacement` hands back (#1583).
-///
-/// `in_dst` is the replacement already converted to the destination,
-/// which is how the caller established that the destination can
-/// spell it — so those are exactly the bytes wanted, except for the
-/// encodings that keep theirs in UTF-8, where the text already is.
-/// Nothing is converted twice and nothing here can fail.
+/// A replacement as the converter from `src` to `dst` keeps it, which
+/// is what `Encoding::Converter#replacement` hands back (#1583):
+/// `rb_econv_set_replacement`. `given` is the String it was given as
+/// and `text` its characters. One in the very encoding it is kept in
+/// stays as it is, sound or not; any other is converted, and `None` is
+/// the answer when that cannot be done.
 pub(crate) fn replacement_in(
-    s: &str,
-    in_dst: &[u8],
-    dst: crate::value::Encoding,
+    given: (&[u8], crate::value::Encoding),
+    text: Option<&str>,
+    (src, dst): (crate::value::Encoding, crate::value::Encoding),
     store: &Store,
-) -> crate::value::RStringInner {
-    let enc = replacement_encoding(dst);
-    // The destination's own bytes when the last step writes straight
-    // into it; UTF-8's when it is the wide encodings' pivot, where the
-    // text already is. stateless-ISO-2022-JP is neither, so that one
-    // hop is converted here — the destination can spell the
-    // replacement, so stateless can too, ISO-2022-JP being written
-    // from it (#1600).
-    let converted;
-    let bytes = if enc == dst {
-        in_dst
-    } else if enc == crate::value::Encoding::UTF8 {
-        s.as_bytes()
-    } else {
-        converted = transcode_bytes_with_opts(
-            s.as_bytes(),
-            crate::value::Encoding::UTF8,
-            enc,
-            &TranscodeOpts::default(),
-            store,
-        )
-        .unwrap_or_else(|_| s.as_bytes().to_vec());
-        &converted
-    };
-    crate::value::RStringInner::from_encoding_scanned(bytes, enc)
+) -> Option<crate::value::RStringInner> {
+    let (bytes, given_enc) = given;
+    let enc = replacement_encoding(insert_encoding(src, dst));
+    if given_enc == enc {
+        return Some(crate::value::RStringInner::from_encoding_scanned(
+            bytes, enc,
+        ));
+    }
+    let converted = transcode_bytes_with_opts(
+        text?.as_bytes(),
+        crate::value::Encoding::UTF8,
+        enc,
+        &TranscodeOpts::default(),
+        store,
+    )
+    .ok()?;
+    Some(crate::value::RStringInner::from_encoding_scanned(
+        &converted, enc,
+    ))
 }
 
 /// The bytes at the end of `input` that begin a character the next
@@ -5505,6 +5558,9 @@ pub(crate) fn validate_replacement(
     store: &Store,
 ) -> Result<Option<Vec<u8>>> {
     let Some(repl) = opts.replace.as_deref() else {
+        if opts.replace_given.is_some() {
+            return Err(converter_not_found(store, src_enc, dst_enc, opts, xml));
+        }
         return Ok(None);
     };
     if let Ok(bytes) = transcode_bytes_with_opts(
@@ -5706,6 +5762,20 @@ pub(crate) struct ErrMeta {
     /// — `error_bytes` are raw source bytes rather than the UTF-8
     /// pivot, and the stage pair is `[source, "UTF-8"]` (#1511).
     pub(crate) decode_stage: bool,
+}
+
+impl ErrMeta {
+    /// The read-again bytes that are the source's own, for the stream to
+    /// read before anything else. The ones of a later transcoder are
+    /// reported all the same, but it is the one that reads them
+    /// ([`IsoState::owes_error`]).
+    pub(crate) fn source_readagain(&self) -> &[u8] {
+        if self.iso_state_out.owes_error() {
+            &[]
+        } else {
+            &self.readagain_bytes
+        }
+    }
 }
 
 /// How many bytes of `src_bytes` decode to the first `pivot_bytes`
@@ -6646,8 +6716,20 @@ fn kddi_source_stream(
         store,
     );
     let consumed = kddi_src_len(&units, kddi_consumed);
-    if good < src_bytes.len() && consumed == good {
-        let (kind, through, meta) = kddi_bad_source(src_bytes, good, partial_input);
+    if good < src_bytes.len()
+        && consumed == good
+        && matches!(
+            result,
+            StreamConvertResult::Finished | StreamConvertResult::SourceBufferEmpty
+        )
+    {
+        let (kind, through, bad) = kddi_bad_source(src_bytes, good, partial_input);
+        // The text in front has been written: an ISO-2022-JP writer goes
+        // on in the designation it left.
+        let meta = ErrMeta {
+            iso_state_out: meta.iso_state_out,
+            ..bad
+        };
         return (kind, through, out, meta);
     }
     if matches!(result, StreamConvertResult::UndefinedConversion)
@@ -7594,6 +7676,16 @@ pub(crate) fn stream_convert(
         // The designation is the only thing that survives a chunk, and
         // `opts` / `meta` carry it in and out (#1609).
         if let Some(w) = jis_wrapper(src_enc) {
+            let mut state = opts.iso_state;
+            if let Some(byte) = state.take_again() {
+                let meta = ErrMeta {
+                    error_bytes: vec![byte],
+                    stage: Some(kddi_read_stage()),
+                    iso_state_out: state,
+                    ..ErrMeta::default()
+                };
+                return (StreamConvertResult::InvalidByteSequence, 0, vec![], meta);
+            }
             let (stateless, left) = match (w.read)(src_bytes, opts.iso_state.read) {
                 Ok(v) => v,
                 // With `invalid: :replace` a malformed run is
@@ -7810,6 +7902,15 @@ pub(crate) fn stream_convert(
                 meta.iso_state_out.read = (w.read)(&src_bytes[..read_to], opts.iso_state.read)
                     .map(|(_, l)| l)
                     .unwrap_or(opts.iso_state.read);
+            }
+            if matches!(kind, StreamConvertResult::InvalidByteSequence)
+                && meta.stage == Some(kddi_read_stage())
+            {
+                // The cell the next transcoder refused: what it did not
+                // report of its three bytes is still to be read by it.
+                let cell = stateless_consumed - meta.error_bytes.len() - meta.readagain_bytes.len();
+                let rest = &stateless[cell + meta.error_bytes.len()..cell + 3];
+                meta.iso_state_out.again[..rest.len()].copy_from_slice(rest);
             }
             return (kind, consumed, out, meta);
         }
