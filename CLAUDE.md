@@ -630,7 +630,7 @@ External crates (fetched from git):
   it through `tests::ensure_extension` (into `target/ext/`, since the
   outer cargo holds the main target dir's lock). `Statement#step` steps
   and reads the whole row in one call. Opening and closing a connection
-  run with the GVL released (`call_blocking`, `NativeOp::Ext`); everything
+  run with the GVL released (`call_blocking`); everything
   else runs inline.
   `create_function` is a real user-defined function: SQLite calls back
   into Ruby from inside `sqlite3_step`, as nokogiri's XPath handlers do.

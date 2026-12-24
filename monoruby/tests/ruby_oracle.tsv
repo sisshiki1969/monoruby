@@ -3343,6 +3343,7 @@
 6a5417f8bee8920fbed4e9ce0d46122d	[[:answered, :zz, [1]], ["NoMethodError", "private method 'q' called for an instance of RrAnswer", :q, "RrAnswer", [], false], ["NoMethodError", "undefined method 'q' for an instance of RrAnswer", :q, "RrAnswer", [], false], ["NoMethodError", "undefined method 'q' for an instance of RrC", :q, "RrC", [5], false]]	class RrC\n    def pub = :pub\n    def call_q(o) = o.q\n    def call_r(o) = o.r\n
 6a5bf9538c6984ef1c607bee25d61d6e	true	io = IO.popen("true")\n            pid = io.pid\n            io.close
 6a60051631028617e63ef5a493474e41	NoMethodError	begin\n              nil.foo\n            rescue => e\n              e
+6a6941dbec4a53a1d615f789dff30cce	[[1, 3, 5, 7, 9], [[3, 2, 1, 0], [3, 2, 1, 1], [3, 2, 2, 1]], [ArgumentError, "in callback"], 42, [1, 2]]	require "rubygems"\n        require "ffi"\n        module FfiStubCbBlocki
 6a746985c7bc6408f83085340479fbf6	[1.0, NaN]	[1.0, 0.0 / 0.0]
 6a8c9e9a6d23a92d8a98ff382b620742	[["", 0], ["", 1], ["", 2], ["", 2], ["", 2], ["", 1], ["", 0], nil, nil, "b", true, false, true, false]	r = []\n        [0, 1, 2, 3, 9, -1, -2, -3].each do |i|\n            m = 
 6a9ee08df8bd874594344d5662a7a80d	[[2022, 10, 5, 13, 30, 0, "UTC", false], {year: 2022, month: 10}, {}, {}]	__a = [];__a << (\n            t = Time.utc(2022, 10, 5, 13, 30)\n            h = 

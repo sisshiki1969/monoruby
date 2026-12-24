@@ -1172,8 +1172,7 @@ CRuby 4.0.9 の `ext/openssl` をそのまま層でビルドし、システム�
   C から `attr_reader` を呼ぶと拡張を require した場所の可視性、トップレベルの
   private になる）、`rb_str_drop_bytes`、`ruby_verbose` / `ruby_debug`
   （`rb_ruby_verbose_ptr`: 呼ぶたびにグローバルから読み直すポインタ）、
-  `rb_thread_call_with_gvl`（GVL を外した区間の中からは呼ばない: 鍵生成の
-  割り込み確認だけが使い、区間が返ってから届く）、`RHASH_SET_IFNONE`、
+  `rb_thread_call_with_gvl`（鍵生成の割り込み確認が使う。§3.33）、`RHASH_SET_IFNONE`、
   `ruby/assert.h`（`RUBY_DEBUG` なしの CRuby と同じく検査しない）。
 - **`rb_obj_class`**: `rb_class_of` を返していたので、クラスオブジェクトには
   そのメタクラスが返り、`StringValue(klass)` の TypeError が
@@ -1749,8 +1748,19 @@ ffi gem 1.17.4 の `ffi_c`（`gem install ffi --platform ruby`）は層で
   `callback_scope` に自分の `MrContext` を登録する。クロージャの中で上がった
   例外は C のフレームを巻き戻せないので `Executor::callback_errors` に置かれ、
   拡張の関数が戻ったところで上がる（CRuby は `longjmp` でその場から抜ける
-  ので、C 関数の残りは走らない）。GVL を放した領域から呼ばれたクロージャは
-  いまも走らない（#3005）。
+  ので、C 関数の残りは走らない）。
+- **GVL を放した区間から Ruby へ戻る**（#3005）。`rb_thread_call_without_gvl`
+  の関数（や `blocking: true` の ffi 関数）が呼んだクロージャは 0 を返し、
+  `rb_thread_call_with_gvl` は関数を呼ばずに NULL を返していた。いまは
+  どちらも GVL を取り直して走る（`scheduler::with_gvl_again`、
+  `doc/threads.md` §12.7。ABI は `call_with_gvl`）。
+  `rb_thread_call_with_gvl` の関数で上がった例外は、まずその場の
+  フレームで受けて GVL を放し直し、区間が自分の `rb_nogvl` のものなら
+  そこまで `longjmp` するので、CRuby と同じく区間の残りは走らない
+  （`call_with_gvl` に自分の `nogvl_trampoline` を渡し、いまの区間が
+  それで始まったものかをインタプリタに答えさせる）。クロージャと、よその
+  区間（Fiddle や別の拡張）の場合は区間が戻ってから上がる。
+  `ruby_thread_has_gvl_p` も区間を誰が始めたかによらずインタプリタに聞く。
 - **`long` を超える `to_int` の答え**（#2596）。`NUM2ULL` / `NUM2ULONG` /
   `rb_to_int` に `to_int` を持つオブジェクトを渡すと、変換はコアの
   `int_get`（C の `long` まで）に任せていたので、`to_int` が 2**63 以上を

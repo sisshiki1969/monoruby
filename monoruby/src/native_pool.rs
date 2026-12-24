@@ -2,12 +2,13 @@
 //!
 //! Some syscalls block *in the kernel* with no fd to poll — `flock(2)`
 //! waiting for a lock, `open(2)` on a FIFO waiting for its peer,
-//! `fcntl(F_SETLKW)` — and so do foreign calls a binding declared
-//! blocking. The builtin packages the operation as a [`NativeOp`] — raw
-//! fds, paths and integers only, never heap references — and hands it to
-//! [`run_blocking`], which runs it on the calling kernel thread with the
-//! GVL released (`scheduler::native::run_blocking`), so the other Ruby
-//! threads keep running meanwhile.
+//! `fcntl(F_SETLKW)`. The builtin packages the operation as a [`NativeOp`]
+//! — raw fds, paths and integers only, never heap references — and hands
+//! it to [`run_blocking`], which runs it on the calling kernel thread with
+//! the GVL released (`scheduler::native::run_blocking`), so the other Ruby
+//! threads keep running meanwhile. (A foreign call a binding declared
+//! blocking goes through `scheduler::native::run_foreign`: it is not
+//! issued again after an `EINTR`, and it may call back into Ruby.)
 
 /// A kernel-blocking operation. Raw bytes and fds only: it runs without
 /// the GVL and must never touch the Ruby heap or the interpreter.
@@ -25,33 +26,11 @@ pub(crate) enum NativeOp {
     /// `struct flock`: the waiting commands only read it, so nothing has
     /// to travel back.
     Fcntl { fd: i32, cmd: i32, arg: Vec<u8> },
-    /// A foreign call the binding declared blocking (`attach_function ...,
-    /// blocking: true`). Unlike the two syscalls above, what runs here is
-    /// arbitrary C chosen by the Ruby program, so the raw-data discipline is
-    /// enforced on the fiddle side: `FfiWorkerCall` carries only the address
-    /// of an immortal descriptor and already-marshalled C arguments, and its
-    /// `run` never touches the Ruby heap. `ret` is the raw 64-bit result,
-    /// which the waiter boxes; `errno` is unused.
-    Ffi(crate::builtins::fiddle::FfiWorkerCall),
-    /// A dynamically loaded extension's `call_blocking` (`src/ext.rs`):
-    /// its own function and argument, raw, as `Ffi`. (The sqlite3
-    /// extension opens and closes its connections here — they touch the
-    /// filesystem — and its SQLite is `SQLITE_THREADSAFE=1`, so a
-    /// connection is usable from whichever thread holds the GVL next.)
-    Ext(crate::ext::ExtWorkerCall),
 }
 
 pub(crate) struct Completion {
     pub ret: i64,
     pub errno: i32,
-}
-
-impl NativeOp {
-    /// Whether the caller may re-issue this operation after `EINTR`: the
-    /// three syscalls are idempotent waits, a foreign call is not.
-    pub(crate) fn retries_eintr(&self) -> bool {
-        !matches!(self, NativeOp::Ffi(_) | NativeOp::Ext(_))
-    }
 }
 
 /// Perform `op` once on the calling kernel thread, as `(ret, errno)`.
@@ -88,10 +67,6 @@ pub(crate) fn run_op(op: &NativeOp) -> (i64, i32) {
             let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
             (-1, errno)
         }
-        // No EINTR loop: the foreign function owns its own restart policy,
-        // and retrying an arbitrary C call would not generally be safe.
-        NativeOp::Ffi(call) => (call.run(), 0),
-        NativeOp::Ext(call) => (call.run(), 0),
     }
 }
 

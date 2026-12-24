@@ -301,6 +301,16 @@ struct MrApi {
      * *out a context valid until that call returns and *serial a number
      * that differs between two such calls. Either pointer may be NULL. */
     int     (*foreign_ctx)(MrContext *out, uint64_t *serial);
+    /* rb_thread_call_with_gvl: from the function of a blocking call of this
+     * thread (call_blocking's, or a Fiddle function declared blocking), take
+     * the GVL back, run f(arg) and release it. f returns 0, or nonzero with
+     * an error pending, and never longjmps out. 0: in no such call, f not
+     * run; 1: f ran; -1: f failed (or an earlier callback of the same call
+     * had, and f was not run): the blocking call raises the error once its
+     * function returns, and *region (may be NULL) is the arg that function
+     * was given if it is region_f, else NULL. A NULL f only asks: 1 in a
+     * blocking call without the GVL, else 0. */
+    int     (*call_with_gvl)(int (*f)(void *), void *arg, MrBlockingFn region_f, void **region);
 };
 
 /* Onigmo's entry points as linked into monoruby, types erased: regex_t *
