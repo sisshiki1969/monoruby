@@ -83,6 +83,22 @@ pub struct ConverterInner {
     /// closed, so the call that writes the last held byte is the last
     /// one, however exactly it fills the destination (#2901).
     close_held: bool,
+    /// There is no conversion between encodings, only decorators (or
+    /// nothing at all): `Converter.new("", "")`. The bytes are read
+    /// and written as binary, and `src` / `dst` say so (#2912).
+    bare: bool,
+    /// The steps `Converter.new(convpath)` was given, with every pair
+    /// expanded to its hops. The conversion itself runs as the one from
+    /// `src` to `dst` with those decorators.
+    path: Option<Vec<ConvStep>>,
+}
+
+/// One step of a conversion path.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ConvStep {
+    Hop(Encoding, Encoding),
+    /// An `ECONV_*` decorator bit.
+    Decorator(i64),
 }
 
 /// What the decorators of a converter carry from one chunk to the
@@ -202,7 +218,35 @@ impl ConverterInner {
             decorators: DecoratorState::default(),
             deferred: None,
             close_held: false,
+            bare: false,
+            path: None,
         }
+    }
+
+    /// A converter that converts nothing between encodings.
+    pub(crate) fn new_bare() -> Self {
+        Self {
+            bare: true,
+            ..Self::new(Encoding::Ascii8, Encoding::Ascii8)
+        }
+    }
+
+    pub(crate) fn is_bare(&self) -> bool {
+        self.bare
+    }
+
+    pub(crate) fn path(&self) -> Option<&[ConvStep]> {
+        self.path.as_deref()
+    }
+
+    pub(crate) fn set_path(&mut self, path: Vec<ConvStep>) {
+        self.path = Some(path);
+    }
+
+    /// The flags `rb_econv_open` was given, which `#inspect` words and
+    /// `#==` compares. A converter made from a path was given none.
+    pub(crate) fn open_flags(&self) -> i64 {
+        if self.path.is_some() { 0 } else { self.flags.0 }
     }
 
     pub(crate) fn decorators(&self) -> DecoratorState {
@@ -266,7 +310,8 @@ impl ConverterInner {
     }
 
     pub(crate) fn set_finished(&mut self) {
-        self.finished = true;
+        // With no step at all there is nothing that can finish.
+        self.finished = !self.bare || self.flags.decorators() != 0;
     }
 
     /// The input that had ended is not used up after all: an error left

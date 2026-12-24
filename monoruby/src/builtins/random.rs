@@ -96,7 +96,7 @@ fn marshal_load(
     let self_ = lfp.self_val();
     let ary = arg
         .try_array_ty()
-        .ok_or_else(|| MonorubyErr::typeerr("marshaled random data is not an Array"))?;
+        .ok_or_else(|| MonorubyErr::wrong_argument_type(&globals.store, arg, "Array"))?;
     if ary.len() != 3 {
         return Err(MonorubyErr::argumenterr("marshaled random data is too short"));
     }

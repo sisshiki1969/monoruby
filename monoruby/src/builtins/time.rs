@@ -820,7 +820,7 @@ fn _load(
     let bytes = arg.expect_bytes(&globals.store)?;
     if bytes.len() < 8 {
         return Err(MonorubyErr::typeerr(
-            "marshaled time format error".to_string(),
+            "marshaled time format differ".to_string(),
         ));
     }
     let high = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);

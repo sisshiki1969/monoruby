@@ -6738,3 +6738,133 @@ fn primitive_convert_replaces_under_a_cap() {
             "#,
     );
 }
+
+#[test]
+fn converter_of_decorators_alone() {
+    // `Converter.new("", "", ...)`: no conversion, only what the options
+    // ask to be rewritten, over binary text (#2912).
+    run_test_once(
+        r##"
+        c = Encoding::Converter
+        h = ->(s) { [s.unpack1("H*"), s.encoding.name] }
+        res = []
+        [{}, {crlf_newline: true}, {newline: :cr}, {universal_newline: true}, {newline: :lf},
+         {xml: :text}, {xml: :attr}, {xml: :attr, newline: :crlf},
+         {invalid: :replace, undef: :replace, replace: "?"}].each do |o|
+          mk = -> { c.new("", "", **o) }
+          res << [mk[].inspect, mk[].source_encoding, mk[].destination_encoding, mk[].convpath, mk[].replacement]
+          ["", "a\nb", "a\r\nb\rc\n", "<\u3042&\">\n", "\xFF\n".b, "x\r"].each do |text|
+            e = mk[]
+            res << [h[e.convert(text)], h[e.finish]]
+            e = mk[]
+            res << [text.b.each_char.map { |b| e.convert(b) }.join.unpack1("H*"), h[e.finish]]
+            [nil, 3].each do |cap|
+              e = mk[]
+              src, dst, answers = text.dup, +"", []
+              20.times do
+                answers << e.primitive_convert(src, dst, nil, cap)
+                break if answers.last == :finished
+              end
+              res << [answers.last, h[src], h[dst], e.primitive_errinfo]
+            end
+          end
+          e = mk[]
+          e.finish
+          res << (e.convert("a") rescue $!.message)
+        end
+        res << (c.new("", "UTF-8") rescue $!.message)
+        res << (c.new("", "", universal_newline: true, crlf_newline: true) rescue $!.message)
+        res << (c.search_convpath("", "", crlf_newline: true) rescue $!.message)
+        res
+        "##,
+    );
+}
+
+#[test]
+fn converter_of_a_conversion_path() {
+    // `Converter.new(convpath)` (#2912).
+    run_test_once(
+        r##"
+        c = Encoding::Converter
+        h = ->(s) { [s.unpack1("H*"), s.encoding.name] }
+        names = ->(path) { path.map { |s| s.is_a?(Array) ? s.map(&:name) : s } }
+        path = Object.new
+        def path.to_ary = [["UTF-8", "EUC-JP"]]
+        res = []
+        [
+          [["UTF-8", "EUC-JP"]],
+          ["universal_newline", ["EUC-JP", "UTF-8"], ["UTF-8", "UTF-16BE"]],
+          [["UTF-8", "EUC-JP"], "crlf_newline"],
+          [["ISO-8859-1", "EUC-JP"]],
+          [["ISO-8859-1", "UTF-8"], "cr_newline", ["UTF-8", "EUC-JP"]],
+          ["xml_text_escape"],
+          ["xml_attr_content_escape", "xml_attr_quote", [Encoding::UTF_8, "UTF-16LE"]],
+          [["UTF-8", "ISO-2022-JP"], "crlf_newline"],
+          [["", "crlf_newline"]],
+          [],
+          path,
+          [["UTF-8"]], [["UTF-8", "EUC-JP", "x"]], ["nope"], [["UTF-8", "nope"]], [["nope", "UTF-8"]],
+          [["UTF-8", "UTF-8"]], [1], [nil], [[1, 2]], ["a\0"], [["", ""]], nil, "UTF-8",
+        ].each do |convpath|
+          e = c.new(convpath)
+          res << [e.inspect, e.source_encoding&.name, e.destination_encoding&.name, names[e.convpath],
+                  h[e.convert("a\r\nb<\n")], h[e.finish]]
+        rescue => x
+          res << [x.class.name, x.message]
+        end
+        res << (c.new rescue $!.message)
+        res << (c.new([["UTF-8", "EUC-JP"]], crlf_newline: true) rescue $!.message)
+        res
+        "##,
+    );
+    // Only a path that amounts to one conversion is supported.
+    run_test_error(r##"Encoding::Converter.new([["UTF-8", "EUC-JP"], ["EUC-JP", "UTF-8"]])"##);
+}
+
+/// Where a decorator stands in the path: in front of the hop CRuby
+/// declares as an encoder, CESU-8's included.
+#[test]
+fn convpath_decorator_before_an_encoder() {
+    run_test_once(
+        r##"
+        %w[CESU-8 UTF-16LE ISO-2022-JP Shift_JIS].map { |dst|
+          Encoding::Converter.search_convpath("EUC-JP", dst, crlf_newline: true).inspect
+        } + [Encoding::Converter.new("UTF-8", "CESU-8", xml: :attr).convpath.inspect,
+             Encoding::Converter.new("UTF-8", "CESU-8", xml: :attr).convert("a<\u{1F600}").b]
+        "##,
+    );
+}
+
+#[test]
+fn converter_equality() {
+    run_test_once(
+        r##"
+        c = Encoding::Converter
+        list = [
+          c.new("UTF-8", "EUC-JP"), c.new("utf-8", "eucJP"), c.new([["UTF-8", "EUC-JP"]]),
+          c.new("UTF-8", "EUC-JP", crlf_newline: true), c.new([["UTF-8", "EUC-JP"], "crlf_newline"]),
+          c.new("UTF-8", "EUC-JP", undef: :replace),
+          c.new("UTF-8", "Shift_JIS"), Class.new(c).new("UTF-8", "EUC-JP"),
+        ]
+        mark, mark2, ask = %w[! ! ?].map { |r| c.new("UTF-8", "EUC-JP", replace: r) }
+        bare = c.new("", "")
+        list.map { |a| list.map { |b| a == b } } +
+          [list[0] == "x", list[0] == nil, bare == bare, mark == mark2, mark == ask, mark == list[0]]
+        "##,
+    );
+    // CRuby 4.0.9 crashes on these (`strcmp` on a null name): one side has no
+    // encodings, or no replacement text where the other has one.
+    let res = run_test_no_result_check(
+        r##"
+        c = Encoding::Converter
+        named = c.new("UTF-8", "EUC-JP")
+        bare = c.new("", "")
+        crlf = c.new("", "", crlf_newline: true)
+        [bare == c.new([]), bare == crlf, crlf == c.new("", "", crlf_newline: true),
+         bare == named, named == bare, crlf == named,
+         c.new("UTF-8", "EUC-JP", undef: :replace) == c.new("UTF-8", "EUC-JP", replace: "!")] ==
+          [true, false, true, false, false, false, false]
+        "##,
+    );
+    assert!(res.as_bool());
+}

@@ -1063,6 +1063,34 @@ pub(crate) fn check_funcall_args(
     }
 }
 
+/// CRuby's `rb_obj_respond_to(recv, name, TRUE)`: whether *recv* has the
+/// method, a private one included — what its own `respond_to?` says when
+/// it has one, `respond_to_missing?` asked otherwise.
+pub(crate) fn obj_respond_to(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    recv: Value,
+    name: IdentId,
+) -> Result<bool> {
+    match globals.check_method(recv, IdentId::RESPOND_TO_) {
+        Some(fid) if Some(fid) != globals.store.respond_to_fid() => {
+            let argc = respond_to_probe_argc(vm, globals, recv, fid, name)?;
+            let args = [Value::symbol(name), Value::bool(true)];
+            Ok(vm
+                .invoke_func_inner(globals, fid, recv, &args[..argc], None, None)?
+                .as_bool())
+        }
+        _ => crate::builtins::basic_obj_respond_to(
+            vm,
+            globals,
+            recv,
+            name,
+            true,
+            RefinementSetId::EMPTY,
+        ),
+    }
+}
+
 /// How many arguments the conversion protocol hands a user-defined
 /// `respond_to?` (*fid*) when it asks about *name* — CRuby's
 /// `vm_respond_to(..., priv = TRUE)`: by the method's arity, `2`

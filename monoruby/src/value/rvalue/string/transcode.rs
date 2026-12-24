@@ -7473,6 +7473,18 @@ pub(crate) fn stream_convert(
     store: &Store,
 ) -> (StreamConvertResult, usize, Vec<u8>, ErrMeta) {
     use crate::value::Encoding as E;
+    // A converter with no hop at all writes what it reads (#2912).
+    if src_enc == E::Ascii8 && dst_enc == E::Ascii8 {
+        let n = max_dst_bytes.map_or(src_bytes.len(), |max| max.min(src_bytes.len()));
+        let result = if n < src_bytes.len() {
+            StreamConvertResult::DestinationBufferFull
+        } else if partial_input {
+            StreamConvertResult::SourceBufferEmpty
+        } else {
+            StreamConvertResult::Finished
+        };
+        return (result, n, src_bytes[..n].to_vec(), ErrMeta::default());
+    }
     // stateless-ISO-2022-JP-KDDI is read into and written from
     // UTF8-KDDI, which is itself a carrier, so it goes ahead of the
     // carrier dispatch below (#1530).

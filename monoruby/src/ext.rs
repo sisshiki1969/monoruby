@@ -3459,11 +3459,13 @@ unsafe extern "C" fn mr_call_with_gvl(
         return crate::scheduler::in_gvl_less_region() as c_int;
     };
     let res = crate::builtins::fiddle::call_with_gvl(|vm, _| {
-        // SAFETY: the extension's own function with its own argument.
+        // SAFETY: the extension's own function with its own argument. It
+        // runs Ruby on this executor through its own context, so `vm`
+        // becomes a reference only after it.
         if unsafe { f(arg) } == 0 {
             Ok(())
         } else {
-            Err(vm.take_error())
+            Err(unsafe { (*vm).take_error() })
         }
     });
     match res {

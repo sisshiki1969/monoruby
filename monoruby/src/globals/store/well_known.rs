@@ -59,6 +59,9 @@ pub(super) struct WellKnown {
     /// frame-free fast path only when a receiver resolves `respond_to?` to
     /// exactly this body.
     respond_to_fid: Option<FuncId>,
+    /// The builtin `BasicObject#method_missing`, whose frame no backtrace
+    /// shows (`builtins::is_raise_like`).
+    method_missing_fid: Option<FuncId>,
     /// The builtin `Kernel#block_given?`, which the JIT answers at compile
     /// time for a call site it is following into a builtin
     /// (`JitContext::forward_target`).
@@ -185,6 +188,7 @@ impl WellKnown {
             array_hash_fid: None,
             walkers: [None; Walker::COUNT],
             respond_to_fid: None,
+            method_missing_fid: None,
             block_given_fid: None,
             native_serves: HashMap::default(),
             no_conversion_memo: std::array::from_fn(|_| std::cell::Cell::new((0, 0, 0))),
@@ -547,6 +551,14 @@ impl Store {
 
     pub(crate) fn respond_to_fid(&self) -> Option<FuncId> {
         self.well_known.respond_to_fid
+    }
+
+    pub(crate) fn set_method_missing_fid(&mut self, fid: FuncId) {
+        self.well_known.method_missing_fid = Some(fid);
+    }
+
+    pub(crate) fn method_missing_fid(&self) -> Option<FuncId> {
+        self.well_known.method_missing_fid
     }
 
     pub(crate) fn set_walker(&mut self, walker: Walker, fid: FuncId) {

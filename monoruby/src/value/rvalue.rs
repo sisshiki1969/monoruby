@@ -18,7 +18,7 @@ pub use binding::*;
 pub use complex::ComplexInner;
 pub use converter::Converter;
 pub(crate) use converter::{
-    ConverterError, ConverterFlag, ConverterInner, ConverterOutcome, DecoratorState,
+    ConvStep, ConverterError, ConverterFlag, ConverterInner, ConverterOutcome, DecoratorState,
 };
 pub use enumerator::*;
 pub use exception::ExceptionInner;

@@ -2025,8 +2025,13 @@ pub(crate) fn is_hidden_builtin_helper(globals: &Globals, cfp: crate::executor::
 /// default `Module#const_missing` is the same: it pops its own frame
 /// before raising (`rb_vm_pop_cfunc_frame`), so an explicit
 /// `Object.const_missing(:Zork)` starts its backtrace at the caller,
-/// as a missing constant does.
+/// as a missing constant does. So does the default
+/// `BasicObject#method_missing` (`raise_method_missing`): the error of a
+/// missing method starts at the call.
 pub(crate) fn is_raise_like(globals: &Globals, func_id: FuncId) -> bool {
+    if globals.store.method_missing_fid() == Some(func_id) {
+        return true;
+    }
     let info = &globals.store[func_id];
     info.is_iseq().is_none()
         && info.name().is_some_and(|n| {
@@ -3070,6 +3075,27 @@ fn parse_hex_float(bytes: &[u8]) -> Option<f64> {
         value *= 2f64.powi(exp * esign as i32);
     }
     Some(value)
+}
+
+/// The hexadecimal number *bytes*, what follows a `0x`, starts with, as
+/// `strtod` reads it: `None` when there is none, or when a `p` has no
+/// exponent after it.
+pub(super) fn leading_hex_float(bytes: &[u8]) -> Option<f64> {
+    let run = |from: usize, digit: fn(&u8) -> bool| {
+        from + bytes[from..].iter().take_while(|b| digit(b)).count()
+    };
+    let mut end = run(0, u8::is_ascii_hexdigit);
+    if bytes.get(end) == Some(&b'.') {
+        end = run(end + 1, u8::is_ascii_hexdigit);
+    }
+    if matches!(bytes.get(end), Some(b'p' | b'P')) {
+        end += 1;
+        if matches!(bytes.get(end), Some(b'+' | b'-')) {
+            end += 1;
+        }
+        end = run(end, u8::is_ascii_digit);
+    }
+    parse_hex_float(&bytes[..end])
 }
 
 fn hex_digit_value(b: u8) -> Option<u32> {

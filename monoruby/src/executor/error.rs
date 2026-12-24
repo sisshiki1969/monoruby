@@ -277,10 +277,6 @@ impl Executor {
         }
     }
 
-    pub(crate) fn pop_error_trace(&mut self) {
-        self.exception.as_mut().unwrap().trace.pop();
-    }
-
     pub(crate) fn exception(&self) -> Option<&MonorubyErr> {
         self.exception.as_ref()
     }
