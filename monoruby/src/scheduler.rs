@@ -24,6 +24,7 @@ use crate::*;
 
 /// The scheduler, one per interpreter ([`crate::vm::Vm`]).
 pub(crate) use crate::vm::SCHEDULER;
+pub(crate) use native::{in_gvl_less_region, run_foreign, with_gvl_again};
 
 pub(crate) struct Scheduler {
     /// All live (non-terminated) thread objects, including main — a GC

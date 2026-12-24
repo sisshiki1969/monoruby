@@ -1020,6 +1020,7 @@ pub(crate) static MR_API: MrApi = MrApi {
     time_new: mr_time_new,
     obj_alloc: mr_obj_alloc,
     foreign_ctx: mr_foreign_ctx,
+    call_with_gvl: mr_call_with_gvl,
 };
 
 // ---- regexp (ruby/re.h) ----------------------------------------------
@@ -3381,21 +3382,14 @@ unsafe extern "C" fn mr_proc_call(
 
 // ---- threads ---------------------------------------------------------
 
-/// What `call_blocking` runs without the GVL: the extension's function
-/// and its argument, raw — the call touches no Ruby state.
-pub(crate) struct ExtWorkerCall {
-    f: MrBlockingFn,
-    arg: usize,
-}
+/// The function an extension runs with the GVL released
+/// ([`MrApi::call_blocking`]) and its argument, which name the call to
+/// [`MrApi::call_with_gvl`].
+pub(crate) type BlockingCall = (MrBlockingFn, *mut c_void);
 
-impl ExtWorkerCall {
-    pub(crate) fn run(&self) -> i64 {
-        // SAFETY: the extension's own function with its own argument,
-        // declared not to touch the interpreter.
-        unsafe { (self.f)(self.arg as *mut c_void) }
-    }
-}
-
+/// (The sqlite3 extension opens and closes its connections here — they
+/// touch the filesystem — and its SQLite is `SQLITE_THREADSAFE=1`, so a
+/// connection is usable from whichever thread holds the GVL next.)
 unsafe extern "C" fn mr_call_blocking(
     ctx: *mut MrContext,
     f: MrBlockingFn,
@@ -3404,14 +3398,13 @@ unsafe extern "C" fn mr_call_blocking(
 ) -> c_int {
     // SAFETY: the table's contract.
     let (vm, globals) = unsafe { parts(ctx) };
-    let call = ExtWorkerCall {
-        f,
-        arg: arg as usize,
-    };
-    match crate::native_pool::run_blocking(vm, globals, crate::native_pool::NativeOp::Ext(call)) {
-        Ok(c) => {
+    // SAFETY: the extension's own function with its own argument, declared
+    // not to touch the interpreter.
+    let call = || unsafe { f(arg) };
+    match crate::scheduler::run_foreign(vm, globals, Some((f, arg)), call) {
+        Ok(ret) => {
             // SAFETY: `out` is the caller's slot.
-            unsafe { *out = c.ret };
+            unsafe { *out = ret };
             0
         }
         Err(e) => {
@@ -3453,6 +3446,40 @@ unsafe extern "C" fn mr_call_blocking_ubf(
     let rc = unsafe { mr_call_blocking(ctx, f, arg, out) };
     thread.blocking_ubf = saved;
     rc
+}
+
+/// See [`MrApi::call_with_gvl`].
+unsafe extern "C" fn mr_call_with_gvl(
+    f: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    arg: *mut c_void,
+    region_f: Option<MrBlockingFn>,
+    region: *mut *mut c_void,
+) -> c_int {
+    let Some(f) = f else {
+        return crate::scheduler::in_gvl_less_region() as c_int;
+    };
+    let res = crate::builtins::fiddle::call_with_gvl(|vm, _| {
+        // SAFETY: the extension's own function with its own argument.
+        if unsafe { f(arg) } == 0 {
+            Ok(())
+        } else {
+            Err(vm.take_error())
+        }
+    });
+    match res {
+        None => 0,
+        Some((true, _)) => 1,
+        Some((false, blocking)) => {
+            // SAFETY: null, or the caller's slot.
+            if let Some(region) = unsafe { region.as_mut() } {
+                *region = match (blocking, region_f) {
+                    (Some((f, arg)), Some(own)) if std::ptr::fn_addr_eq(f, own) => arg,
+                    _ => std::ptr::null_mut(),
+                };
+            }
+            -1
+        }
+    }
 }
 
 // ---- misc ------------------------------------------------------------

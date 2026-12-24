@@ -500,13 +500,15 @@ GVL を持ったまま実行すると、その間ほかの全スレッドが止�
     (packed `struct flock`)を渡す形だけが対象で、待たないコマンドは
     インライン実行のまま(`F_GETLK` は文字列バッファに書き戻すため、なおさら
     インラインでなければならない)。
-  - **blocking 指定された FFI 呼び出し**(`NativeOp::Ffi`)。走るのは Ruby
+- **C の関数呼び出し**(`scheduler::run_foreign`): 同じように GVL を手放すが、
+  `EINTR` で再発行せず、C から Ruby へ戻ってこられる(§12.7)。
+  - **blocking 指定された FFI 呼び出し**。走るのは Ruby
     プログラムが選んだ任意の C なので、「生データのみ」の規律は fiddle 側で担保する:
     `FfiWorkerCall` は不死の descriptor のアドレスとマーシャル済み C 引数だけを持ち、
     `run` は Ruby ヒープに触れない。生の 64bit 結果を GVL を取り直した側が
     `bits_to_value` で box する。opt-in で、`Fiddle.___prepare` の flags
     (`2 = BLOCKING`)で宣言する。
-  - 拡張の `call_blocking`(`NativeOp::Ext`)。
+  - 拡張の `call_blocking`(C API 層の `rb_thread_call_without_gvl`)。
 - **`EINTR`**: syscall はシグナル(main の trap、または割り込みの `SIGVTALRM`)で
   `EINTR` を返し、呼び出し側が GVL の下で poll point と `deliver_pending_now` を
   済ませてから再発行する(冪等な待ちなので)。FFI / 拡張は再発行しない(§12.7)。
@@ -728,6 +730,7 @@ fd で待てないカーネル待ち — `flock` / FIFO の `open` / `fcntl(F_SE
 `call_blocking` — は、**呼び出したカーネルスレッド自身が GVL を手放して**
 実行する(`native::without_gvl`)。`native_pool::run_blocking` は
 `native::run_blocking` に委ね、`run_op` は呼び出し側で 1 回だけ発行する。
+FFI と拡張は `native::run_foreign`。
 
 - **区間の約束**: クロージャはインタプリタに触れない(`Value` / `Globals` 禁止、
   raw fd・整数・自前バッファのみ)。GVL 側の手続きは park と同じで、
@@ -759,9 +762,21 @@ fd で待てないカーネル待ち — `flock` / FIFO の `open` / `fcntl(F_SE
   呼び出し側に返す。呼び出し側は GVL を取り直してから poll point(`execute_gc`: main の
   trap ハンドラ)と `deliver_pending_now`(kill / raise の配送)を実行し、
   配送がなければ同じ syscall をもう一度発行する(いずれも冪等な待ち)。
-  FFI / 拡張の呼び出しは再発行しない(`NativeOp::retries_eintr`)。
+  FFI / 拡張の呼び出しは再発行しない(`run_foreign`)。
   戻ってきた `EINTR` は C 側の流儀に任せ、戻った後で配送する。
   `waitpid` は既存の `EINTR` ループ(poll point → 再試行)がそのまま使える。
+- **区間の中から GVL を取り直す**(`native::with_gvl_again`、CRuby の
+  `rb_thread_call_with_gvl`、#3005): 区間で走る C が `Fiddle::Closure` を
+  呼ぶか `rb_thread_call_with_gvl` を呼ぶと、GVL を取り直して Ruby を走らせ、
+  また手放して C に戻る。区間は自分の記録(`GvlLess`)をスレッドローカルの
+  `REGION` に置き、取り直している間は外す。その間スレッドは普通に Ruby を
+  走らせている状態(`Runnable`、`blocking_tid` / `blocking_ubf` なし)なので、
+  割り込みは poll point に届き、別の区間に入ることもでき、fiber を切り替えて
+  もよい。手放し直す直前に `deliver_pending_now` を行う(走っている間に
+  積まれた割り込みには ubf が使われていない)。例外は C のフレームを
+  巻き戻せないので `Executor::callback_errors` に置き、区間が終わったところで
+  `run_foreign` が上げる(`doc/c_api.md` §3.33)。Ruby が作ったのではない
+  スレッドには `REGION` が無く、そこからのコールバックは走らない。
 - **main のシグナルは送り直す**: main が「保留シグナルを見る → syscall に入る」の間に
   シグナルを受けると、その syscall には `EINTR` が来ない。保留が残っているあいだ
   main のカーネルスレッドに同じ `SIGVTALRM` を送り続けて治す
