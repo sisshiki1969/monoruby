@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-03e77a79.js";
+            window.path_to_searchindex_js = "../searchindex-2cd90c26.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -314,6 +314,17 @@ sentinel <code>rax = NIL_VALUE</code>。ガードミスは page1 の <code>fallb
 forwarding サイト（<code>g(...)</code>、zsuper）は <code>jit_forwarded_set_arguments</code>
 （rest 持ち callee には <code>ruby2_keywords</code> Hash をフラグつきのまま渡す）、素の
 <code>g(x.., *ary)</code> は <code>jit_generic_set_arguments</code>。</p>
+<p>素の <code>g(x.., *ary, **h)</code>（リテラルのキーワード引数が無く、<code>**</code> が 1 個だけ）
+も同じ lowering に載る。<code>kwrest_guard</code> は <code>h</code> のレジスタで、nil か、ペアを
+持たないインライン表現の Hash（<code>ty_flags</code> の <code>HASH_REP_MASK</code> が 0。メソッドの
+<code>**k</code> がキーワード無しで呼ばれたときに作る空の Hash がこれ）ならキーワードは
+渡されないので、上の 1〜4 のとおりに束縛する。それ以外（中身のある Hash、
+boxed 表現の空 Hash、<code>to_hash</code> を持つオブジェクト、Hash でない値）は
+<code>jit_generic_set_arguments</code> に回る。<code>*a</code> を自分でも読む委譲
+（<code>def d(*a, **k) = (log(a); g(*a, **k))</code>、§3.8 の形から外れるもの）が
+キーワード無しで呼ばれたときの経路で、1,118 → 468 Ir（残りは <code>d</code> 自身の
+rest Array と空の Hash）。キーワードつきで呼ばれた回はガードで外れて従来
+どおり（1,756 → 1,780）。</p>
 <p>forwarding サイトがキーワードを持ちうるのは <code>**kwrest</code>（<code>kwrest_guard</code> が
 nil を確認する）だけとは限らない。<code>def m(*a, k: 1) = super</code> の zsuper は
 <code>k:</code> を通常のキーワード引数として渡すので、インライン束縛には載せず段 C へ
@@ -630,8 +641,9 @@ specialization 深度上限を使い切った深い呼び出し位置では成�
 </tbody>
 </table>
 </div>
-<p>形から外れる委譲（<code>def d(*a, **k) = (x = a; mo(*a, **k))</code> など）は従来どおり
-で 1,113 のまま。</p>
+<p>形から外れる委譲（<code>def d(*a, **k) = (x = a; mo(*a, **k))</code> など）はこの
+書き換えの対象外で、呼び出し <code>mo(*a, **k)</code> は §3.1 の素の末尾 splat の
+束縛に載る（キーワード無しの呼び出しで 1,118 → 468）。</p>
 <h2 id="4-フォールバック条件汎用パス据置"><a class="header" href="#4-フォールバック条件汎用パス据置">4. フォールバック条件（汎用パス据置）</a></h2>
 <ul>
 <li><strong>named keyword パラメータを持つ callee</strong> への転送 / <code>super</code>

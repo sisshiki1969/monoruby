@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-03e77a79.js";
+            window.path_to_searchindex_js = "searchindex-2cd90c26.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -2599,6 +2599,17 @@ sentinel <code>rax = NIL_VALUE</code>。ガードミスは page1 の <code>fallb
 forwarding サイト（<code>g(...)</code>、zsuper）は <code>jit_forwarded_set_arguments</code>
 （rest 持ち callee には <code>ruby2_keywords</code> Hash をフラグつきのまま渡す）、素の
 <code>g(x.., *ary)</code> は <code>jit_generic_set_arguments</code>。</p>
+<p>素の <code>g(x.., *ary, **h)</code>（リテラルのキーワード引数が無く、<code>**</code> が 1 個だけ）
+も同じ lowering に載る。<code>kwrest_guard</code> は <code>h</code> のレジスタで、nil か、ペアを
+持たないインライン表現の Hash（<code>ty_flags</code> の <code>HASH_REP_MASK</code> が 0。メソッドの
+<code>**k</code> がキーワード無しで呼ばれたときに作る空の Hash がこれ）ならキーワードは
+渡されないので、上の 1〜4 のとおりに束縛する。それ以外（中身のある Hash、
+boxed 表現の空 Hash、<code>to_hash</code> を持つオブジェクト、Hash でない値）は
+<code>jit_generic_set_arguments</code> に回る。<code>*a</code> を自分でも読む委譲
+（<code>def d(*a, **k) = (log(a); g(*a, **k))</code>、§3.8 の形から外れるもの）が
+キーワード無しで呼ばれたときの経路で、1,118 → 468 Ir（残りは <code>d</code> 自身の
+rest Array と空の Hash）。キーワードつきで呼ばれた回はガードで外れて従来
+どおり（1,756 → 1,780）。</p>
 <p>forwarding サイトがキーワードを持ちうるのは <code>**kwrest</code>（<code>kwrest_guard</code> が
 nil を確認する）だけとは限らない。<code>def m(*a, k: 1) = super</code> の zsuper は
 <code>k:</code> を通常のキーワード引数として渡すので、インライン束縛には載せず段 C へ
@@ -2915,8 +2926,9 @@ specialization 深度上限を使い切った深い呼び出し位置では成�
 </tbody>
 </table>
 </div>
-<p>形から外れる委譲（<code>def d(*a, **k) = (x = a; mo(*a, **k))</code> など）は従来どおり
-で 1,113 のまま。</p>
+<p>形から外れる委譲（<code>def d(*a, **k) = (x = a; mo(*a, **k))</code> など）はこの
+書き換えの対象外で、呼び出し <code>mo(*a, **k)</code> は §3.1 の素の末尾 splat の
+束縛に載る（キーワード無しの呼び出しで 1,118 → 468）。</p>
 <h2 id="4-フォールバック条件汎用パス据置"><a class="header" href="#4-フォールバック条件汎用パス据置">4. フォールバック条件（汎用パス据置）</a></h2>
 <ul>
 <li><strong>named keyword パラメータを持つ callee</strong> への転送 / <code>super</code>
@@ -9694,7 +9706,7 @@ move work off the callee’s entry rather than onto it.</p>
 <p>1 回の <code>yield</code> あたりの命令数（x86-64）は、<code>yield(*a)</code> を <code>{ |x, y| }</code> へが 190 → 61、<code>yield(a)</code>（<code>a</code> は Array）を <code>{ |x, y| }</code> へが 171 → 52、<code>PAIRS.each { |a, b| }</code> が 98 → 54、<code>yield(*a)</code> を <code>{ |x| }</code> へが 187 → 53。</p>
 <p>JIT の経路は「クラスが変換されない」という前提をコードに焼き込むので、<code>no_conversion</code> が見た 4 つのメソッド解決を <code>JitContext::assume_no_conversion</code> で記録し、クラスバージョンのガードを置く。あとから <code>to_ary</code> や <code>method_missing</code> が定義されると、サルベージ（<code>doc/jit_invalidation.md</code> §3）がその解決を問い直して再コンパイルになる。オブジェクトが特異クラスを得る場合は <code>doc/singleton_class_facts.md</code> の仕組みがクラスの証明ごと取り消す。</p>
 <h3 id="末尾が-splat-のメソッド呼び出し"><a class="header" href="#末尾が-splat-のメソッド呼び出し">末尾が splat のメソッド呼び出し</a></h3>
-<p><code>g(*v)</code>、<code>g(x, *v)</code>、転送の <code>g(...)</code>、暗黙の <code>super</code> のように、最後の位置引数が splat でキーワードを渡さない呼び出しは、呼び出し先に post 仮引数が無ければ JIT が機械語で束縛する（<code>AsmInst::SetArgumentsForwarded</code>、配置は <code>FuncInfo::splat_layout</code>）。<code>v</code> が Array で、その要素数を呼び出し先が受け取れ（必須仮引数の数以上、<code>*rest</code> が無ければ必須 + 省略可能の数以下）、最後の要素が <code>ruby2_keywords</code> の Hash でないとき、要素を必須・省略可能の仮引数へコピーし、届かなかった省略可能仮引数は未設定のまま残し（デフォルト式は呼び出し先の prologue が実行する）、余りを <code>*rest</code> の Array にする。キーワード仮引数（必須のものが無いこと）は未設定、<code>**kwrest</code> は nil になる。ネイティブメソッドも同じフレームの規約なので対象になる。それ以外（Array でない対象、受け取れない要素数、フラグつきの Hash）はランタイムの束縛に進む。詳細は <code>doc/arg_forwarding_jit.md</code> §3.1。</p>
+<p><code>g(*v)</code>、<code>g(x, *v)</code>、転送の <code>g(...)</code>、暗黙の <code>super</code> のように、最後の位置引数が splat でキーワードを渡さない呼び出しは、呼び出し先に post 仮引数が無ければ JIT が機械語で束縛する（<code>AsmInst::SetArgumentsForwarded</code>、配置は <code>FuncInfo::splat_layout</code>）。<code>v</code> が Array で、その要素数を呼び出し先が受け取れ（必須仮引数の数以上、<code>*rest</code> が無ければ必須 + 省略可能の数以下）、最後の要素が <code>ruby2_keywords</code> の Hash でないとき、要素を必須・省略可能の仮引数へコピーし、届かなかった省略可能仮引数は未設定のまま残し（デフォルト式は呼び出し先の prologue が実行する）、余りを <code>*rest</code> の Array にする。キーワード仮引数（必須のものが無いこと）は未設定、<code>**kwrest</code> は nil になる。ネイティブメソッドも同じフレームの規約なので対象になる。それ以外（Array でない対象、受け取れない要素数、フラグつきの Hash）はランタイムの束縛に進む。<code>g(*v, **h)</code> のように splat のあとに <code>**h</code> が 1 個だけ続く呼び出しも、<code>h</code> が nil か空の Hash である間は同じ束縛に乗る（<code>h</code> に中身があればランタイムの束縛）。詳細は <code>doc/arg_forwarding_jit.md</code> §3.1。</p>
 <p><code>def f(*a, **k, &amp;b) = g(*a, **k, &amp;b)</code> のように <code>*rest</code> と <code>**kwrest</code>（と <code>&amp;blk</code>）を受けてそのまま渡すだけのメソッドは、構文の段階で <code>def f(...) = g(...)</code> と同じバイトコードになり（<code>parser/prism_backend/delegator.rs</code>）、上の束縛に乗る。<code>parameters</code> と <code>arity</code> は書かれたとおりのまま。詳細は <code>doc/arg_forwarding_jit.md</code> §3.8。</p>
 <p>転送側の呼び出しがキーワードを自分で渡す場合（<code>def m(*a, k: 1) = super</code> の暗黙の <code>super</code> は <code>k:</code> を渡す）だけは転送用のヘルパー（<code>jit_forwarded_set_arguments</code>）が束縛する。<code>g(...)</code> が必ず持つ <code>**kwrest</code> のレジスタはこれに当たらない（機械語側のガードが nil かどうかを見る）ので、判定は「リテラルのキーワード引数があるか」（<code>kw_args()</code>）で行う。キーワード窓の大きさ（<code>kw_len()</code>）で判定すると、インライン化されない <code>g(...)</code> がすべてヘルパーに回る（#2853）。</p>
 <h3 id="sendname-args--sendname-args-blk"><a class="header" href="#sendname-args--sendname-args-blk"><code>send(:name, *args)</code> / <code>send(name, *args, &amp;blk)</code></a></h3>
