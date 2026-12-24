@@ -134,9 +134,11 @@ impl Codegen {
         let ways = crate::codegen::runtime::GENERIC_SEND_CACHE_WAYS as u32;
         monoasm_arm64!(&mut self.jit,
             ldr x30, [sp], #16;
-            mov x10, (crate::codegen::runtime::GENERIC_SEND_WAYS as u64 - 1);
-            and x10, x0, x10;
-            mov x9, (cache + ways as u64);
+            mov x9, (cache);
+            ldr x10, [x9, #(crate::codegen::runtime::GENERIC_SEND_CACHE_MULTIPLIER as u32)];
+            mul x10, x10, x0;
+            lsr x10, x10, #(crate::codegen::runtime::GENERIC_SEND_INDEX_SHIFT);
+            add x9, x9, #(ways);
             add x9, x9, x10, lsl #(crate::codegen::runtime::GENERIC_SEND_WAY_SHIFT);
             ldr w11, [x9];                     // the entry's class
             cmp w0, w11;
