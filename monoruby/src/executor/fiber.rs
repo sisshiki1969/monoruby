@@ -117,8 +117,7 @@ impl Executor {
         let invoker = CODEGEN.with(|codegen| codegen.borrow().yield_fiber);
         let res = invoker(self as _, val);
         // Back in this fiber. The untraced path hands the result straight
-        // on: a `Result` with a `MonorubyErr` in it is some 200 bytes to
-        // move.
+        // on.
         if globals.trace.events & crate::builtins::tracepoint::event::FIBER_SWITCH == 0 {
             return self.yielded_back(res);
         }

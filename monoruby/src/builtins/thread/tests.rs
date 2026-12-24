@@ -2755,3 +2755,36 @@ fn deadlock_on_mutex_lock_raises_fatal() {
             "#,
     );
 }
+
+/// `Thread.new` when the kernel refuses a thread: ThreadError, whichever
+/// of the two it is that does not fit, the preemption timer (#2968: the
+/// process aborted) or the thread; and the next call works, timer
+/// included (the busy loop ends only with preemption).
+#[test]
+fn thread_new_at_the_thread_limit() {
+    // Outside Linux the process's first interpreter starts a thread of
+    // its own (`scheduler::kicker`), which is not the one to refuse.
+    run_test_no_result_check("nil");
+    for nth in [0, 1] {
+        crate::native_thread::refused::nth(nth);
+        let v = run_test_no_result_check(
+            r##"
+            ran = false
+            res = begin
+              Thread.new { ran = true }
+              "no error"
+            rescue ThreadError => e
+              e.message
+            end
+            list = Thread.list.size
+            done = false
+            t = Thread.new { done = true; 42 }
+            until done; end
+            [res, ran, list, t.value] ==
+              ["can't create Thread: Resource temporarily unavailable", false, 1, 42]
+            "##,
+        );
+        assert!(!crate::native_thread::refused::pending());
+        assert_eq!(v, crate::Value::bool(true), "refused thread: {nth}");
+    }
+}

@@ -23,7 +23,7 @@ mod tests {
         is(
             "SJIS-DoCoMo",
             "SJIS-KDDI",
-            "SJIS-DOCOMO to UTF8-DoCoMo to UTF8-KDDI to SJIS-KDDI",
+            "SJIS-DOCOMO to UTF8-DOCOMO to UTF8-KDDI to SJIS-KDDI",
         );
         is(
             "UTF-8",

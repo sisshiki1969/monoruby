@@ -374,6 +374,10 @@ unsafe impl Send for Start {}
 pub(super) fn spawn(vm: &mut Executor, globals: &mut Globals, mut thread: Thread) -> Result<()> {
     ensure_main(vm);
     ensure_ubf_handler();
+    // Before the thread: once that runs, there is no way back.
+    if let Err(e) = crate::preempt::ensure_timer() {
+        return Err(cannot_create_thread(globals, e));
+    }
     let (gvl_thread, probe) = with_gvl(|gvl, _| {
         let th = gvl.register();
         let probe = th.wait_probe();
@@ -399,10 +403,9 @@ pub(super) fn spawn(vm: &mut Executor, globals: &mut Globals, mut thread: Thread
             if let Some(th) = gvl_thread.lock().unwrap().take() {
                 with_gvl(|gvl, _| gvl.unregister(th));
             }
-            return Err(MonorubyErr::threaderr(
-                &globals.store,
-                format!("can't create Thread: {e}"),
-            ));
+            // The timer started for this thread is not needed.
+            notify_thread_count();
+            return Err(cannot_create_thread(globals, e));
         }
     };
     SCHEDULER.with(|s| {
@@ -419,6 +422,14 @@ pub(super) fn spawn(vm: &mut Executor, globals: &mut Globals, mut thread: Thread
     }
     notify_thread_count();
     Ok(())
+}
+
+/// The kernel refused a thread (`Thread.new` at the thread limit).
+fn cannot_create_thread(globals: &Globals, err: std::io::Error) -> MonorubyErr {
+    // Always the number a pthread function returned.
+    let errno = err.raw_os_error().unwrap_or(libc::EAGAIN);
+    let reason = crate::builtins::errno::strerror(errno);
+    MonorubyErr::threaderr(&globals.store, format!("can't create Thread: {reason}"))
 }
 
 /// Block the asynchronous signals on this kernel thread, so the kernel

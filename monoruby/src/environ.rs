@@ -20,20 +20,29 @@
 //! each under its own GVL: readers hold it shared, writers exclusively.
 //! Writers still go through `std::env`, whose own lock keeps them apart
 //! from the standard library's readers (`std::process::Command`,
-//! `std::env::var`). What native code does to the environment meanwhile
-//! is as safe as it is on CRuby.
+//! `std::env::var`). A forked child that goes on running Ruby gets a lock
+//! nobody holds ([`crate::fork`]). What native code does to the
+//! environment meanwhile is as safe as it is on CRuby.
 
 use std::ffi::{CStr, OsStr};
 use std::os::unix::ffi::OsStrExt;
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{RwLockReadGuard, RwLockWriteGuard};
 
-static LOCK: RwLock<()> = RwLock::new(());
+use crate::fork::{ForkGuard, ForkableRwLock};
+
+static LOCK: ForkableRwLock<()> = ForkableRwLock::new(|| ());
+
+/// Take the lock for a `fork(2)` whose child runs Ruby. (One that only
+/// `execve`s needs it no more, and its parent may hold an [`Inherited`].)
+pub(crate) fn prepare_fork() -> ForkGuard<()> {
+    LOCK.prepare_fork()
+}
 
 fn read_lock() -> RwLockReadGuard<'static, ()> {
     LOCK.read().unwrap_or_else(|poison| poison.into_inner())
 }
 
-fn write_lock() -> RwLockWriteGuard<'static, ()> {
+pub(crate) fn write_lock() -> RwLockWriteGuard<'static, ()> {
     LOCK.write().unwrap_or_else(|poison| poison.into_inner())
 }
 

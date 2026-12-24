@@ -32,50 +32,58 @@ fn dir_glob_encoding_and_flags_keyword() {
 
 #[test]
 fn dir_for_fd_shares_descriptor() {
-    // Dir.for_fd shares the fd (no dup): closing the original makes
-    // the wrapper's close(2) fail with CRuby's closedir EBADF; the
-    // wrapper lists the same entries and has a nil path.
-    run_test_once(
-        r##"(d="/tmp/mono_ff_#{Process.pid}"; Dir.mkdir(d); File.write("#{d}/x", ""); dir=Dir.open(d); a=dir.fileno.is_a?(Integer); dn=Dir.for_fd(dir.fileno); b=dn.to_a.sort; c=dn.path; dir.close; e2=(begin; dn.close; rescue => e; [e.class, e.message]; end); f=(begin; Dir.for_fd("x"); rescue => e; e.class; end); File.unlink("#{d}/x"); Dir.rmdir(d); [a,b,c,e2,f])"##,
-    );
+    in_own_process(|| {
+        // Dir.for_fd shares the fd (no dup): closing the original makes
+        // the wrapper's close(2) fail with CRuby's closedir EBADF; the
+        // wrapper lists the same entries and has a nil path.
+        run_test_once(
+            r##"(d="/tmp/mono_ff_#{Process.pid}"; Dir.mkdir(d); File.write("#{d}/x", ""); dir=Dir.open(d); a=dir.fileno.is_a?(Integer); dn=Dir.for_fd(dir.fileno); b=dn.to_a.sort; c=dn.path; dir.close; e2=(begin; dn.close; rescue => e; [e.class, e.message]; end); f=(begin; Dir.for_fd("x"); rescue => e; e.class; end); File.unlink("#{d}/x"); Dir.rmdir(d); [a,b,c,e2,f])"##,
+        );
+    });
 }
 
 #[test]
 fn dir_pwd_filesystem_encoding() {
-    // `rb_dir_getwd`: the cwd carries the filesystem encoding, with
-    // a US-ASCII one turned into ASCII-8BIT; the association is
-    // plain, so bytes that are invalid in a UTF-8 filesystem
-    // encoding come back UTF-8 and invalid, not BINARY. Phrased
-    // against `Encoding.find("filesystem")` so the answer is the
-    // same whatever locale the test host runs under.
-    //
-    // The second half needs a directory whose name is *not* valid
-    // UTF-8, which APFS refuses outright (`EILSEQ @ dir_s_mkdir`),
-    // so it is skipped where the mkdir fails — both runtimes take
-    // the same branch on the same host. That makes the result
-    // platform-dependent, hence a live CRuby rather than the oracle.
-    run_test_once_live(
-        r##"(d="/tmp/mono_pwde_#{Process.pid}"; Dir.mkdir(d); fs=Encoding.find("filesystem"); want=(fs == Encoding::US_ASCII ? Encoding::BINARY : fs); r=[Dir.pwd.encoding == want, Dir.getwd.encoding == want]; orig=Encoding.default_external; Encoding.default_external=Encoding::US_ASCII; r << Dir.pwd.encoding.name; Encoding.default_external=Encoding::UTF_8; r << Dir.pwd.encoding.name; Encoding.default_external=orig; sub="#{d}/" + "\xFF\xFE".dup.force_encoding("binary"); made=(begin; Dir.mkdir(sub); true; rescue SystemCallError; false; end); if made; r << Dir.chdir(sub) { [Dir.pwd.encoding == want, Dir.pwd.valid_encoding? == (want == Encoding::BINARY)] }; Dir.rmdir(sub); else; r << :no_invalid_utf8_names; end; Dir.rmdir(d); r)"##,
-    );
+    in_own_process(|| {
+        // `rb_dir_getwd`: the cwd carries the filesystem encoding, with
+        // a US-ASCII one turned into ASCII-8BIT; the association is
+        // plain, so bytes that are invalid in a UTF-8 filesystem
+        // encoding come back UTF-8 and invalid, not BINARY. Phrased
+        // against `Encoding.find("filesystem")` so the answer is the
+        // same whatever locale the test host runs under.
+        //
+        // The second half needs a directory whose name is *not* valid
+        // UTF-8, which APFS refuses outright (`EILSEQ @ dir_s_mkdir`),
+        // so it is skipped where the mkdir fails — both runtimes take
+        // the same branch on the same host. That makes the result
+        // platform-dependent, hence a live CRuby rather than the oracle.
+        run_test_once_live(
+            r##"(d="/tmp/mono_pwde_#{Process.pid}"; Dir.mkdir(d); fs=Encoding.find("filesystem"); want=(fs == Encoding::US_ASCII ? Encoding::BINARY : fs); r=[Dir.pwd.encoding == want, Dir.getwd.encoding == want]; orig=Encoding.default_external; Encoding.default_external=Encoding::US_ASCII; r << Dir.pwd.encoding.name; Encoding.default_external=Encoding::UTF_8; r << Dir.pwd.encoding.name; Encoding.default_external=orig; sub="#{d}/" + "\xFF\xFE".dup.force_encoding("binary"); made=(begin; Dir.mkdir(sub); true; rescue SystemCallError; false; end); if made; r << Dir.chdir(sub) { [Dir.pwd.encoding == want, Dir.pwd.valid_encoding? == (want == Encoding::BINARY)] }; Dir.rmdir(sub); else; r << :no_invalid_utf8_names; end; Dir.rmdir(d); r)"##,
+        );
+    });
 }
 
 #[test]
 fn dir_pwd_binary_names() {
-    // mkdir/chdir/pwd round-trip raw non-ASCII bytes; pwd tags the
-    // result UTF-8 when it decodes.
-    // /tmp resolves through /private on macOS — live CRuby.
-    run_test_once_live(
-        r##"(base="/tmp/mono_pwd_#{Process.pid}"; Dir.mkdir(base); name="#{base}/あ".dup.force_encoding(Encoding::BINARY); Dir.mkdir(name); r=Dir.chdir(name) { [Dir.pwd.encoding.name, Dir.pwd.force_encoding("binary") == name] }; Dir.rmdir(name); Dir.rmdir(base); r)"##,
-    );
+    in_own_process(|| {
+        // mkdir/chdir/pwd round-trip raw non-ASCII bytes; pwd tags the
+        // result UTF-8 when it decodes.
+        // /tmp resolves through /private on macOS — live CRuby.
+        run_test_once_live(
+            r##"(base="/tmp/mono_pwd_#{Process.pid}"; Dir.mkdir(base); name="#{base}/あ".dup.force_encoding(Encoding::BINARY); Dir.mkdir(name); r=Dir.chdir(name) { [Dir.pwd.encoding.name, Dir.pwd.force_encoding("binary") == name] }; Dir.rmdir(name); Dir.rmdir(base); r)"##,
+        );
+    });
 }
 
 #[test]
 fn dir_chdir_restore_failure() {
-    // Dir.chdir's block form surfaces the Errno when the original
-    // directory vanished inside the block.
-    run_test_once(
-        r##"(d1="/tmp/mono_cr1_#{Process.pid}"; d2="/tmp/mono_cr2_#{Process.pid}"; Dir.mkdir(d1); Dir.mkdir(d2); r=(begin; Dir.chdir(d1) { Dir.chdir(d2) { Dir.unlink(d1) } }; rescue => e; e.class; end); Dir.rmdir(d2); r)"##,
-    );
+    in_own_process(|| {
+        // Dir.chdir's block form surfaces the Errno when the original
+        // directory vanished inside the block.
+        run_test_once(
+            r##"(d1="/tmp/mono_cr1_#{Process.pid}"; d2="/tmp/mono_cr2_#{Process.pid}"; Dir.mkdir(d1); Dir.mkdir(d2); r=(begin; Dir.chdir(d1) { Dir.chdir(d2) { Dir.unlink(d1) } }; rescue => e; e.class; end); Dir.rmdir(d2); r)"##,
+        );
+    });
 }
 
 #[test]
@@ -188,12 +196,13 @@ fn home_filesystem_encoding() {
 
 #[test]
 fn pwd() {
-    // Host-dependent values (absolute cwd paths): verify against a live
-    // CRuby, not the oracle.
-    run_test_live(r#"Dir.pwd"#);
-    run_test_live(r#"Dir.getwd"#);
-    run_test_live(
-        r##"
+    in_own_process(|| {
+        // Host-dependent values (absolute cwd paths): verify against a live
+        // CRuby, not the oracle.
+        run_test_live(r#"Dir.pwd"#);
+        run_test_live(r#"Dir.getwd"#);
+        run_test_live(
+            r##"
         $x = []
         $x << Dir.getwd
         Dir.chdir("../") do |path|
@@ -203,7 +212,8 @@ fn pwd() {
         $x << Dir.getwd
         $x
         "##,
-    );
+        );
+    });
 }
 
 #[test]
@@ -383,9 +393,10 @@ fn dir_close_then_read_raises() {
 
 #[test]
 fn dir_inst_chdir_with_block() {
-    // Dir.pwd inside /tmp differs on macOS (/private/tmp) — live CRuby.
-    run_test_once_live(
-        r##"
+    in_own_process(|| {
+        // Dir.pwd inside /tmp differs on macOS (/private/tmp) — live CRuby.
+        run_test_once_live(
+            r##"
             before = Dir.pwd
             d = Dir.new("/tmp")
             inside = d.chdir { Dir.pwd }
@@ -393,7 +404,8 @@ fn dir_inst_chdir_with_block() {
             d.close
             [inside == "/tmp", before == after]
             "##,
-    );
+        );
+    });
 }
 
 #[test]
@@ -413,9 +425,10 @@ fn dir_fileno_returns_integer() {
 
 #[test]
 fn dir_fchdir() {
-    // Dir.pwd inside /tmp differs on macOS (/private/tmp) — live CRuby.
-    run_test_once_live(
-        r##"
+    in_own_process(|| {
+        // Dir.pwd inside /tmp differs on macOS (/private/tmp) — live CRuby.
+        run_test_once_live(
+            r##"
             before = Dir.pwd
             d = Dir.new("/tmp")
             fd = d.fileno
@@ -425,7 +438,8 @@ fn dir_fchdir() {
             d.close
             [inside == "/tmp", before == after]
             "##,
-    );
+        );
+    });
 }
 
 #[test]
@@ -574,8 +588,9 @@ fn dir_inst_chdir_to_missing_path_raises() {
 /// collection in the `to_proc` of a block given as `&obj`.
 #[test]
 fn dir_foreach_and_chdir_survive_gc_in_to_proc() {
-    run_test_once(
-        r##"
+    in_own_process(|| {
+        run_test_once(
+            r##"
             class GCToProc
               def to_proc
                 GC.start
@@ -597,5 +612,6 @@ fn dir_foreach_and_chdir_survive_gc_in_to_proc() {
               Dir.rmdir(d)
             end
             "##,
-    );
+        );
+    });
 }

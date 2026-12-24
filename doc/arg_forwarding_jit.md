@@ -142,6 +142,18 @@ forwarding サイト（`g(...)`、zsuper）は `jit_forwarded_set_arguments`
 （rest 持ち callee には `ruby2_keywords` Hash をフラグつきのまま渡す）、素の
 `g(x.., *ary)` は `jit_generic_set_arguments`。
 
+素の `g(x.., *ary, **h)`（リテラルのキーワード引数が無く、`**` が 1 個だけ）
+も同じ lowering に載る。`kwrest_guard` は `h` のレジスタで、nil か、ペアを
+持たないインライン表現の Hash（`ty_flags` の `HASH_REP_MASK` が 0。メソッドの
+`**k` がキーワード無しで呼ばれたときに作る空の Hash がこれ）ならキーワードは
+渡されないので、上の 1〜4 のとおりに束縛する。それ以外（中身のある Hash、
+boxed 表現の空 Hash、`to_hash` を持つオブジェクト、Hash でない値）は
+`jit_generic_set_arguments` に回る。`*a` を自分でも読む委譲
+（`def d(*a, **k) = (log(a); g(*a, **k))`、§3.8 の形から外れるもの）が
+キーワード無しで呼ばれたときの経路で、1,118 → 468 Ir（残りは `d` 自身の
+rest Array と空の Hash）。キーワードつきで呼ばれた回はガードで外れて従来
+どおり（1,756 → 1,780）。
+
 forwarding サイトがキーワードを持ちうるのは `**kwrest`（`kwrest_guard` が
 nil を確認する）だけとは限らない。`def m(*a, k: 1) = super` の zsuper は
 `k:` を通常のキーワード引数として渡すので、インライン束縛には載せず段 C へ
@@ -493,8 +505,9 @@ specialization 深度上限を使い切った深い呼び出し位置では成�
 | `method_missing(n, *a, **k, &b)` から `send` | 3,275 | 1,839 | 1,834 | 2,973 |
 | `Method#call` 経由（インラインされない） | 1,576 | 705 | 710 | 2,283 |
 
-形から外れる委譲（`def d(*a, **k) = (x = a; mo(*a, **k))` など）は従来どおり
-で 1,113 のまま。
+形から外れる委譲（`def d(*a, **k) = (x = a; mo(*a, **k))` など）はこの
+書き換えの対象外で、呼び出し `mo(*a, **k)` は §3.1 の素の末尾 splat の
+束縛に載る（キーワード無しの呼び出しで 1,118 → 468）。
 
 ## 4. フォールバック条件（汎用パス据置）
 

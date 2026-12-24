@@ -813,6 +813,9 @@ pub enum NewlineMode {
     /// No decorator: bytes go out unchanged.
     #[default]
     None,
+    /// `newline: :lf`: bytes go out unchanged, but the stream has a write
+    /// decorator, which a String in UTF-16 cannot go through.
+    Lf,
     Crlf,
     Cr,
     /// CRuby's universal newline decorator on reads (`FMODE_TEXTMODE`
@@ -829,7 +832,7 @@ impl NewlineMode {
     pub fn apply<'a>(self, data: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
         use std::borrow::Cow;
         let replacement: &[u8] = match self {
-            Self::None | Self::Universal => return Cow::Borrowed(data),
+            Self::None | Self::Lf | Self::Universal => return Cow::Borrowed(data),
             Self::Crlf => b"\r\n",
             Self::Cr => b"\r",
         };
@@ -1014,12 +1017,10 @@ impl IoInner {
 
     pub fn set_binmode(&mut self) {
         self.binmode = true;
-        // Binary mode is the end of text mode, and with it of the read
-        // side's newline conversion (`rb_io_ascii8bit_binmode` clears
-        // `FMODE_TEXTMODE`).
-        if self.newline == NewlineMode::Universal {
-            self.newline = NewlineMode::None;
-        }
+        // Binary mode is the end of text mode, and with it of the newline
+        // conversion on both sides (`rb_io_ascii8bit_binmode` clears
+        // `FMODE_TEXTMODE` and `encs.ecflags`).
+        self.newline = NewlineMode::None;
         self.clear_char_pending();
     }
 

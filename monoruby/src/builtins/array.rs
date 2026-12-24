@@ -788,7 +788,7 @@ fn empty(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 /// [https://docs.ruby-lang.org/ja/latest/method/Array/i/inspect.html]
 #[monoruby_builtin]
 fn inspect(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    inspect_array_inline(vm, globals, lfp.self_val()).map_err(|err| *err)
+    inspect_array_inline(vm, globals, lfp.self_val())
 }
 
 /// [`inspect_array_inline`] for an Array nested in another (or in a
@@ -797,7 +797,7 @@ pub(crate) fn inspect_array(
     vm: &mut Executor,
     globals: &mut Globals,
     self_val: Value,
-) -> Deep<Value> {
+) -> Result<Value> {
     inspect_array_inline(vm, globals, self_val)
 }
 
@@ -812,7 +812,7 @@ fn inspect_array_inline(
     vm: &mut Executor,
     globals: &mut Globals,
     self_val: Value,
-) -> Deep<Value> {
+) -> Result<Value> {
     use crate::builtins::encoding::{InspectBuf, inspect_resenc, rb_inspect_deep};
     if self_val.as_array().len() == 0 {
         return Ok(Value::string_from_inner(RStringInner::from_encoding(
@@ -1812,9 +1812,7 @@ fn eq(
         }
         return Ok(Value::bool(false));
     }
-    Ok(Value::bool(
-        eq_arrays_inline(vm, globals, self_val, arg).map_err(|err| *err)?,
-    ))
+    Ok(Value::bool(eq_arrays_inline(vm, globals, self_val, arg)?))
 }
 
 /// [`eq_arrays_inline`] for an Array nested in another, out of line: a
@@ -1824,7 +1822,7 @@ pub(crate) fn eq_arrays(
     globals: &mut Globals,
     lhs: Value,
     rhs: Value,
-) -> Deep<bool> {
+) -> Result<bool> {
     eq_arrays_inline(vm, globals, lhs, rhs)
 }
 
@@ -1832,15 +1830,15 @@ pub(crate) fn eq_arrays(
 ///
 /// For the receiver of `Array#==` and, through [`Executor::eq_element`]
 /// and [`eq_arrays`], for every Array nested in it whose `==` is this
-/// one ([`Walker`]). It is kept small for that (no `MonorubyErr` in
-/// it). The two Arrays are the caller's to keep alive.
+/// one ([`Walker`]). It is kept small for that. The two Arrays are the
+/// caller's to keep alive.
 #[inline(always)]
 fn eq_arrays_inline(
     vm: &mut Executor,
     globals: &mut Globals,
     lhs: Value,
     rhs: Value,
-) -> Deep<bool> {
+) -> Result<bool> {
     // An Array equals itself without any element being looked at, which is
     // where `rb_ary_equal` starts too.
     if lhs.id() == rhs.id() {
@@ -1915,12 +1913,12 @@ fn cmp(
     vm.temp_push(rhs);
     let res = cmp_arrays_inline(vm, globals, self_val, rhs);
     vm.temp_clear(held);
-    res.map_err(|err| *err)
+    res
 }
 
 /// [`cmp_arrays_inline`] for an Array nested in another, out of line: a
 /// level of nesting is one frame of this function.
-fn cmp_arrays(vm: &mut Executor, globals: &mut Globals, lhs: Value, rhs: Value) -> Deep<Value> {
+fn cmp_arrays(vm: &mut Executor, globals: &mut Globals, lhs: Value, rhs: Value) -> Result<Value> {
     cmp_arrays_inline(vm, globals, lhs, rhs)
 }
 
@@ -1935,7 +1933,7 @@ fn cmp_arrays_inline(
     globals: &mut Globals,
     lhs: Value,
     rhs: Value,
-) -> Deep<Value> {
+) -> Result<Value> {
     if lhs.id() == rhs.id() {
         return Ok(Value::integer(Ordering::Equal as i64));
     }
@@ -1976,7 +1974,7 @@ fn cmp_arrays_inline(
 /// `l <=> r` for a pair of elements: by [`cmp_arrays`] itself for two
 /// Arrays whose `<=>` is the builtin ([`Walker`]), by a call otherwise.
 #[inline(always)]
-fn cmp_element(vm: &mut Executor, globals: &mut Globals, l: Value, r: Value) -> Deep<Value> {
+fn cmp_element(vm: &mut Executor, globals: &mut Globals, l: Value, r: Value) -> Result<Value> {
     if let Some(lv) = l.try_rvalue()
         && lv.ty() == ObjTy::ARRAY
         && r.try_rvalue().is_some_and(|rv| rv.ty() == ObjTy::ARRAY)
@@ -1984,7 +1982,7 @@ fn cmp_element(vm: &mut Executor, globals: &mut Globals, l: Value, r: Value) -> 
             .store
             .is_walker(lv.class(), IdentId::_CMP, Walker::ArrayCmp)
     {
-        crate::machine_stack::check_deep()?;
+        crate::machine_stack::check()?;
         // A nested Array is reachable only through the one that holds
         // it, which an element's `<=>` may change: the two are held
         // while they are compared.
@@ -2001,11 +1999,11 @@ fn cmp_element(vm: &mut Executor, globals: &mut Globals, l: Value, r: Value) -> 
     cmp_by_call(vm, globals, l, r)
 }
 
-/// The call of [`cmp_element`], out of line: its `MonorubyErr` is in a
-/// frame that is gone before the walk goes on.
+/// The call of [`cmp_element`], out of line: its frame is gone before the
+/// walk goes on.
 #[inline(never)]
-fn cmp_by_call(vm: &mut Executor, globals: &mut Globals, l: Value, r: Value) -> Deep<Value> {
-    Ok(vm.invoke_method_inner(globals, IdentId::_CMP, l, &[r], None, None)?)
+fn cmp_by_call(vm: &mut Executor, globals: &mut Globals, l: Value, r: Value) -> Result<Value> {
+    vm.invoke_method_inner(globals, IdentId::_CMP, l, &[r], None, None)
 }
 
 ///

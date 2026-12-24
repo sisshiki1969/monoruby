@@ -1629,7 +1629,30 @@ impl Codegen {
                 mov x9, (NIL_VALUE as u64);
                 cmp x(VAL), x9;
             );
-            self.jit.bcond_label(monoasm::Cond::Ne, &fallback);
+            if forwarding {
+                self.jit.bcond_label(monoasm::Cond::Ne, &fallback);
+            } else {
+                // The `**h` of a plain `g(x.., *ary, **h)`: its method
+                // made `h` itself, so "no keywords" is an empty Hash
+                // (the in-line form with no pair) as well as nil.
+                let none = self.jit.label();
+                self.jit.bcond_label(monoasm::Cond::Eq, &none);
+                monoasm_arm64!(&mut self.jit,
+                    mov x9, #7;
+                    and x9, x(VAL), x9;
+                    cbnz x9, fallback;
+                    ldrb w9, [x(VAL), #(RVALUE_OFFSET_TY as u32)];
+                    cmp x9, #(ObjTy::HASH.get() as u32);
+                );
+                self.jit.bcond_label(monoasm::Cond::Ne, &fallback);
+                monoasm_arm64!(&mut self.jit,
+                    ldrb w9, [x(VAL), #((RVALUE_OFFSET_TY + 1) as u32)];
+                    mov x10, (HASH_REP_MASK as u64);
+                    and x9, x9, x10;
+                    cbnz x9, fallback;
+                );
+                self.jit.bind_label(none);
+            }
         }
         if splat.is_exact() {
             let expected_len = splat.min;

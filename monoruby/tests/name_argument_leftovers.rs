@@ -243,6 +243,10 @@ fn dummy_wide_source_errors() {
           t { "\xFE\xFF\xD8\x00\x00a".dup.force_encoding("UTF-16").encode("UTF-8") },
           t { "\x00\x00\xFE\xFF\x00\x00\x00a\x00".dup.force_encoding("UTF-32").encode("UTF-8") },
           t { "\x00\x00\xFE\xFF\x00\x11\x00\x00".dup.force_encoding("UTF-32").encode("UTF-8") },
+          # A cut code unit of the dummy UTF-32 is incomplete whatever its
+          # bytes are.
+          t { "\x00\x00\xFE\xFF\x00\x00\xD8".dup.force_encoding("UTF-32").encode("UTF-8") },
+          t { "\x00\x00\xFE\xFF\xFF".dup.force_encoding("UTF-32").encode("UTF-8") },
           t { "\xFE\xFF\x00a\x00".dup.force_encoding("UTF-16").encode("EUC-JP") },
           t { "\xFE\xFF\x30\x00".dup.force_encoding("UTF-16").encode("ISO-8859-1") },
           t { "\xFE\xFF\x00a".dup.force_encoding("UTF-16").encode("UTF-8") },

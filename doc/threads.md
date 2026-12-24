@@ -401,8 +401,10 @@ fd を持たない旧 `blocking_region` は全サイトが `blocking_io_region` 
 ### 8.1 タイマ
 
 - **10 ms tick**(`TICK`)の専用タイマ OS スレッド。**生存スレッドが 2 本以上ある間だけ**
-  走る(`on_thread_count(live)` が `live >= 2` で起動、`live < 2` で停止)。単独スレッドの
-  プログラムはタイマを 1 本も生やさずコストゼロ。
+  走る(`Thread.new` が `ensure_timer` で起動し、`on_thread_count(live)` が `live < 2` で
+  停止する)。単独スレッドのプログラムはタイマを 1 本も生やさずコストゼロ。
+- `Thread.new` はタイマを新しいスレッドより**先に**起動する。スレッド数の上限でどちらかが
+  作れなければ、何も動き出していないうちに `ThreadError` を上げられる(#2968)。
 - `MONORUBY_NO_PREEMPT` / `MONORUBY_PREEMPT_STRESS` が設定されているとタイマは起動しない。
 - 毎 tick、`flag_addr` の mutex を取ってから poll ワードの PREEMPT レーンを `fetch_or`。
   `Codegen::drop`(`codegen_dropped`)が同じ mutex 下で `flag_addr` を 0 に落とすので、

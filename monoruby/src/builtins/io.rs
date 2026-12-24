@@ -243,7 +243,7 @@ fn parse_fmode(s: &str) -> Result<(String, bool, bool, Option<String>)> {
 /// twice", a keyword against the *other* flag is "both textmode and
 /// binmode specified", and a `false` keyword sets nothing. Answers the
 /// `(FMODE_BINMODE, FMODE_TEXTMODE)` pair.
-fn extract_binmode(
+pub(super) fn extract_binmode(
     vm: &mut Executor,
     globals: &mut Globals,
     kw: &Option<crate::value::Hashmap>,
@@ -415,17 +415,22 @@ pub(super) fn io_init_from_fd(
     // Without a mode, `rb_io_initialize` takes the fmode from the
     // descriptor's own flags (`rb_io_oflags_fmode`), which carry neither
     // FMODE_BINMODE nor FMODE_TEXTMODE: `binmode: true` alone still picks
-    // the encodings above, but `binmode?` stays false, and no option turns
-    // the newline decorator on.
+    // the encodings above, but `binmode?` stays false, and only
+    // the write decorators that change bytes are still there.
     if binmode {
         if mode_str.is_some() {
             obj.as_io_inner_mut().set_binmode();
         }
     } else {
-        let on = readable
-            && mode_str.is_some()
-            && reads_universal_newline(vm, globals, fmode_text, kw)?;
-        obj.as_io_inner_mut().set_universal_newline(on);
+        if let Some(h) = kw
+            && let Some(nl) = newline_decorator_of(vm, globals, h)?
+            && (mode_str.is_some() || matches!(nl, NewlineMode::Crlf | NewlineMode::Cr))
+        {
+            obj.as_io_inner_mut().set_newline(nl);
+        }
+        if readable && mode_str.is_some() && reads_universal_newline(vm, globals, fmode_text, kw)? {
+            obj.as_io_inner_mut().set_universal_newline(true);
+        }
     }
     // FMODE_SETENC_BY_BOM is one more bit of the fmode a missing mode
     // replaces: `encoding: "BOM|UTF-8"` alone names the encoding and
@@ -1502,16 +1507,9 @@ pub(super) fn init_io_encodings(
     let hash = opts.and_then(|v| v.try_hash_ty());
     let ecopts = super::encoding::io_read_ecopts(globals, 0, hash)?;
     set_io_ecopts(globals, io, ecopts)?;
-    if let Some(nl) = parse_newline_option(vm, globals, opts)? {
-        io.as_io_inner_mut().set_newline(nl);
-    } else if let Some(h) = hash
-        && let Some(
-            nl @ (crate::value::rvalue::io::NewlineMode::Crlf
-            | crate::value::rvalue::io::NewlineMode::Cr),
-        ) = newline_decorator_of(vm, globals, h)?
+    if let Some(h) = hash
+        && let Some(nl) = newline_decorator_of(vm, globals, h)?
     {
-        // The boolean spellings of a write decorator (`crlf_newline:
-        // true`, `cr_newline: true`).
         io.as_io_inner_mut().set_newline(nl);
     }
     let textmode = base.contains('t');
@@ -1574,7 +1572,6 @@ fn newline_decorator_of(
     globals: &mut Globals,
     h: crate::value::Hashmap,
 ) -> Result<Option<crate::value::rvalue::io::NewlineMode>> {
-    use crate::value::rvalue::io::NewlineMode;
     let get = |vm: &mut Executor, globals: &mut Globals, key: &str| {
         h.get(Value::symbol(IdentId::get_id(key)), vm, globals)
             .map(|v| v.filter(|v| !v.is_nil()))
@@ -1585,7 +1582,7 @@ fn newline_decorator_of(
             Some("universal") => NewlineMode::Universal,
             Some("crlf") => NewlineMode::Crlf,
             Some("cr") => NewlineMode::Cr,
-            Some("lf") => NewlineMode::None,
+            Some("lf") => NewlineMode::Lf,
             Some(other) => {
                 return Err(MonorubyErr::argumenterr(format!(
                     "unexpected value for newline option: {other}"
@@ -1603,7 +1600,7 @@ fn newline_decorator_of(
         ("universal_newline", NewlineMode::Universal),
         ("crlf_newline", NewlineMode::Crlf),
         ("cr_newline", NewlineMode::Cr),
-        ("lf_newline", NewlineMode::None),
+        ("lf_newline", NewlineMode::Lf),
     ] {
         if let Some(v) = get(vm, globals, key)? {
             if v.as_bool() && given.is_none_or(|g| g == NewlineMode::None) {
@@ -1616,44 +1613,10 @@ fn newline_decorator_of(
     Ok(given)
 }
 
-/// The `newline:` open option's write decorator, if one was given.
-/// `:universal` and `:lf` both write plain LF, so they need no
-/// decorator; only `:crlf` and `:cr` change the bytes.
-fn parse_newline_option(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    opts: Option<Value>,
-) -> Result<Option<crate::value::rvalue::io::NewlineMode>> {
-    use crate::value::rvalue::io::NewlineMode;
-    let Some(h) = opts.and_then(|v| v.try_hash_ty()) else {
-        return Ok(None);
-    };
-    let Some(v) = h
-        .get(Value::symbol(IdentId::get_id("newline")), vm, globals)?
-        .filter(|v| !v.is_nil())
-    else {
-        return Ok(None);
-    };
-    let Some(sym) = v.try_symbol() else {
-        return Ok(None);
-    };
-    Ok(match sym.get_name().as_str() {
-        "crlf" => Some(NewlineMode::Crlf),
-        "cr" => Some(NewlineMode::Cr),
-        "universal" | "lf" => Some(NewlineMode::None),
-        other => {
-            return Err(MonorubyErr::argumenterr(format!(
-                "unexpected value for newline option: {other}"
-            )));
-        }
-    })
-}
-
 /// Allocator for `IO` and its subclasses.
 pub(crate) extern "C" fn io_alloc_func(class_id: ClassId, _: &mut Globals) -> Value {
     Value::new_io_with_class(IoInner::uninit(), class_id)
 }
-
 
 /// Apply the IO's external-encoding conversion to a to-be-written value
 /// (CRuby's `do_writeconv`): with a fixed, non-BINARY external encoding
@@ -1697,9 +1660,7 @@ pub(super) fn bytes_for_write(
                 && Some(sval.as_rstring_inner().encoding()) == ext_enc)
     {
         let inner = sval.as_rstring_inner();
-        if ext.is_none()
-            && matches!(newline, NewlineMode::Crlf | NewlineMode::Cr)
-            && !inner.encoding().is_ascii_compatible()
+        if ext.is_none() && newline != NewlineMode::None && !inner.encoding().is_ascii_compatible()
         {
             return Err(MonorubyErr::argumenterr(format!(
                 "ASCII incompatible string written for text mode IO without encoding conversion: {}",
@@ -1838,7 +1799,7 @@ fn writeconv_keywords(
     let newline = match newline {
         NewlineMode::Crlf => Some("crlf"),
         NewlineMode::Cr => Some("cr"),
-        NewlineMode::None | NewlineMode::Universal => None,
+        NewlineMode::None | NewlineMode::Lf | NewlineMode::Universal => None,
     };
     if ecopts.is_default() && newline.is_none() {
         return Ok(None);
@@ -2731,12 +2692,6 @@ fn short_line(
     limit.is_none_or(|l| buf.len() < l) && !ends_with_sep(buf, sep, wide)
 }
 
-/// [`ends_with_sep`] for a line taken out of characters already
-/// converted (`sep` is in the internal encoding).
-fn pending_line_counts(line: &[u8], sep: Option<&[u8]>, limit: Option<usize>) -> bool {
-    line_counts(ends_with_sep(line, sep, None), line.len(), limit)
-}
-
 /// Bump the IO's line counter and `$.` after a successful line read.
 fn bump_lineno(globals: &mut Globals, mut io: Value) -> Result<()> {
     let n = io.as_io_inner_mut().bump_lineno();
@@ -2794,14 +2749,14 @@ fn bump_lineno(globals: &mut Globals, mut io: Value) -> Result<()> {
 /// carries the errno and CRuby's message already. For any other, the
 /// errno comes out of the ` (os error N)` tail, which is dropped: the
 /// message is the description, as CRuby's for a stream with no path.
-fn errnoify(globals: &Globals, err: MonorubyErr) -> MonorubyErr {
+fn errnoify(globals: &Globals, mut err: MonorubyErr) -> MonorubyErr {
     if !matches!(err.kind(), MonorubyErrKind::Runtime) {
         return err;
     }
     if let Some((errno, crate::globals::OS_ERRNO_PAYLOAD)) = err.payload {
         let io_err = std::io::Error::from_raw_os_error(errno.try_fixnum().unwrap_or(0) as i32);
         let mut e = MonorubyErr::from_io_err(&globals.store, &io_err, err.message().to_string());
-        e.raw_message = err.raw_message;
+        e.raw_message = err.raw_message.take();
         return e;
     }
     let msg = err.message();
@@ -3026,14 +2981,16 @@ fn read_line(
         && reads_through_converter(io, ext, intl)
         && io_ecopts(globals, io).xml().is_some()
     {
-        return read_line_of_chars(vm, globals, io, sep, limit, chomp);
+        return read_line_of_chars(vm, globals, io, sep, args);
     }
     if let Some(i) = intl
         && read_converts(ext, intl)
         && io.as_io_inner().char_pending_len() > 0
-        && let Some(line) = read_pending_line(vm, globals, io, i, args)?
     {
-        return Ok(Some(line));
+        return match sep {
+            Some(sep) => read_line_of_chars(vm, globals, io, sep, args),
+            None => read_pending_rest(vm, globals, io, i, args),
+        };
     }
     let line = blocking_io_region(vm, globals, io, libc::POLLIN, |store| {
         getline_with(
@@ -3068,13 +3025,18 @@ fn read_line(
     Ok(line.map(|s| (s, line_counts(ended, s.as_rstring_inner().len(), limit))))
 }
 
-/// The bytes `xml:` escapes, and those it writes for them. A separator
-/// made of anything else is found in the text as it is read.
-const XML_ESCAPE_BYTES: &[u8] = b"&<>\"'#;0123456789ABCDEFxampltgquos";
+/// The bytes `xml:` escapes, and those it writes for them (with the zeros
+/// of a wide encoding). A separator made of anything else is found in the
+/// text as it is read.
+const XML_ESCAPE_BYTES: &[u8] = b"\0&<>\"'#;0123456789ABCDEFxampltgquos";
 
-/// [`read_line`] on a stream opened with `xml:` by a separator the
-/// escapes can hold or hide: it is looked for in what they are
-/// converted to.
+/// [`read_line`] up to the separator `sep` (`args.sep`) over the
+/// characters the stream converts to, as CRuby's line reader works on
+/// them: for a line that starts with characters `ungetc` left converted,
+/// and for a separator the escapes of `xml:` can hold or hide. The
+/// separator counts where a character starts, and may lie across the
+/// end of what was pushed back. Kept out of line, so the common read
+/// path stays small.
 #[cold]
 #[inline(never)]
 fn read_line_of_chars(
@@ -3082,130 +3044,140 @@ fn read_line_of_chars(
     globals: &mut Globals,
     io: Value,
     sep: &[u8],
-    limit: Option<usize>,
-    chomp: bool,
+    args: &LineArgs,
 ) -> Result<Option<(Value, bool)>> {
-    let mut enc = None;
-    let mut bytes = vec![];
-    while !bytes.ends_with(sep) && limit.is_none_or(|l| bytes.len() < l) {
+    let &LineArgs {
+        limit, chomp, ext, ..
+    } = args;
+    let enc = args.intl.unwrap_or(ext);
+    let tagged = |bytes: Vec<u8>| {
+        let mut s = Value::string_from_vec(bytes);
+        s.as_rstring_inner_mut().set_encoding(enc);
+        s
+    };
+    if limit == Some(0) {
+        return Ok(Some((tagged(vec![]), false)));
+    }
+    let to_read_enc = |bytes: &[u8], from: crate::value::Encoding| {
+        let opts = crate::value::transcode::TranscodeOpts::default();
+        crate::value::transcode_bytes_with_opts(bytes, from, enc, &opts, &globals.store)
+            .unwrap_or_else(|_| bytes.to_vec())
+    };
+    let newline = to_read_enc(b"\n", crate::value::Encoding::UTF8);
+    let cr = to_read_enc(b"\r", crate::value::Encoding::UTF8);
+    let paragraph = sep.is_empty();
+    // The separator as the stream's bytes are split by it, in the
+    // external encoding ([`line_split`]).
+    let sep = match args.wide.and_then(|w| w.sep.as_deref()) {
+        _ if paragraph => newline.repeat(2),
+        Some(wide) => to_read_enc(wide, ext),
+        None => to_read_enc(sep, ext),
+    };
+    if paragraph {
+        swallow_newlines(vm, globals, io, &newline)?;
+    }
+    let mut line = vec![];
+    let mut ended = false;
+    while !ended && limit.is_none_or(|l| line.len() < l) {
         let c = read_char(vm, globals, io)?;
         if c.is_nil() {
             break;
         }
-        bytes.extend_from_slice(c.as_rstring_inner().as_bytes());
-        enc = Some(c.as_rstring_inner().encoding());
+        line.extend_from_slice(c.as_rstring_inner().as_bytes());
+        ended = line.ends_with(&sep) && {
+            let at = line.len() - sep.len();
+            char_boundary_from(enc, &line, at) == at
+        };
     }
-    let Some(enc) = enc else {
+    if line.is_empty() {
         return Ok(None);
-    };
-    let counts = pending_line_counts(&bytes, Some(sep), limit);
-    if chomp {
-        chomp_line(&mut bytes, Some(sep), limit);
     }
-    let mut s = Value::string_from_vec(bytes);
-    s.as_rstring_inner_mut().set_encoding(enc);
-    Ok(Some((s, counts)))
+    let counts = line_counts(ended, line.len(), limit);
+    if ended && paragraph {
+        swallow_newlines(vm, globals, io, &newline)?;
+    }
+    if ended && chomp {
+        line.truncate(line.len() - sep.len());
+        if sep == newline && line.ends_with(&cr) {
+            line.truncate(line.len() - cr.len());
+        }
+    }
+    Ok(Some((tagged(line), counts)))
 }
 
-/// [`read_line`] over the characters `ungetc` left converted
-/// ([`gets_with_pending`]): the line chomped and tagged with the internal
-/// encoding `intl`. Kept out of line, so the common read path stays
-/// small.
-#[cold]
-#[inline(never)]
-fn read_pending_line(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    io: Value,
-    intl: crate::value::Encoding,
-    args: &LineArgs,
-) -> Result<Option<(Value, bool)>> {
-    let Some(mut line) = gets_with_pending(
-        vm,
-        globals,
-        io,
-        args.sep,
-        args.limit,
-        (args.ext, intl),
-        args.complete_utf8,
-        args.wide,
-    )?
-    else {
-        return Ok(None);
-    };
-    let counts = pending_line_counts(&line, args.sep, args.limit);
-    if args.chomp {
-        chomp_line(&mut line, args.sep, args.limit);
-    }
-    let mut s = Value::string_from_vec(line);
-    s.as_rstring_inner_mut().set_encoding(intl);
-    Ok(Some((s, counts)))
-}
-
-/// `IO#gets` on a stream converting to an internal encoding, with
-/// characters `ungetc` left in `cbuf` (already in that encoding). CRuby's
-/// line reader works on converted characters, so the line is looked for
-/// in them first — the separator, or the limit rounded up to a whole
-/// character — and otherwise goes on into what the rest of the line
-/// converts to. `None` when nothing is left pending (a paragraph read
-/// skipped it all as blank lines): the caller reads as usual.
-#[allow(clippy::too_many_arguments)]
-fn gets_with_pending(
+/// CRuby's `swallow`: skip the line feeds (`newline`) `io` is at.
+fn swallow_newlines(
     vm: &mut Executor,
     globals: &mut Globals,
     mut io: Value,
-    sep: Option<&[u8]>,
-    limit: Option<usize>,
-    (ext, intl): (crate::value::Encoding, crate::value::Encoding),
-    complete_utf8: bool,
-    wide: Option<&WideLines>,
-) -> Result<Option<Vec<u8>>> {
-    let mut pre = io.as_io_inner_mut().take_char_pending(None);
-    let paragraph = sep == Some(b"".as_slice());
-    if paragraph {
-        let blank = pre.iter().take_while(|&&b| b == b'\n').count();
-        pre.drain(..blank);
-        if pre.is_empty() {
-            return Ok(None);
+    newline: &[u8],
+) -> Result<()> {
+    loop {
+        let c = read_char(vm, globals, io)?;
+        if c.is_nil() {
+            return Ok(());
+        }
+        let c = c.as_rstring_inner();
+        if c.as_bytes() != newline {
+            io.as_io_inner_mut().restore_char_pending(c.as_bytes());
+            return Ok(());
         }
     }
-    let end: Option<&[u8]> = if paragraph { Some(b"\n\n") } else { sep };
-    let mut cut = end.and_then(|e| memchr::memmem::find(&pre, e).map(|i| i + e.len()));
-    if let Some(l) = limit
-        && l <= pre.len()
+}
+
+/// [`read_line`] without a separator on a stream converting to the
+/// internal encoding `intl`, with characters `ungetc` left converted: they
+/// are the start of what is read, up to the limit rounded up to a whole
+/// character.
+#[cold]
+#[inline(never)]
+fn read_pending_rest(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    mut io: Value,
+    intl: crate::value::Encoding,
+    args: &LineArgs,
+) -> Result<Option<(Value, bool)>> {
+    let &LineArgs {
+        limit,
+        ext,
+        complete_utf8,
+        wide,
+        ..
+    } = args;
+    let mut line = io.as_io_inner_mut().take_char_pending(None);
+    if let Some(limit) = limit
+        && limit <= line.len()
     {
-        let at = char_boundary_from(intl, &pre, l);
-        if cut.is_none_or(|c| at < c) {
-            cut = Some(at);
-        }
-    }
-    if let Some(c) = cut {
-        let rest = pre.split_off(c);
+        let rest = line.split_off(char_boundary_from(intl, &line, limit));
         io.as_io_inner_mut().restore_char_pending(&rest);
-        return Ok(Some(pre));
-    }
-    // The line goes on past what was pending.
-    let more = limit.map(|l| l - pre.len());
-    let raw = match blocking_io_region(vm, globals, io, libc::POLLIN, |store| {
-        getline_with(io, sep, more, complete_utf8, wide, Some((ext, intl)), store)
-    }) {
-        Ok(raw) => raw,
-        Err(err) => {
-            io.as_io_inner_mut().restore_char_pending(&pre);
-            return Err(err);
+    } else {
+        let more = limit.map(|l| l - line.len());
+        let conv = Some((ext, intl));
+        let raw = match blocking_io_region(vm, globals, io, libc::POLLIN, |store| {
+            getline_with(io, None, more, complete_utf8, wide, conv, store)
+        }) {
+            Ok(raw) => raw,
+            Err(err) => {
+                io.as_io_inner_mut().restore_char_pending(&line);
+                return Err(err);
+            }
+        };
+        let at_end = raw
+            .as_deref()
+            .is_none_or(|raw| short_line(raw, None, more, wide));
+        let piece = match raw {
+            Some(raw) => Some(read_conv(vm, globals, io, raw, &[], ext, Some(intl))?),
+            None => None,
+        };
+        if let Some(piece) = xml_piece(globals, io, piece, (ext, Some(intl)), at_end, more)? {
+            line.extend_from_slice(piece.as_rstring_inner().as_bytes());
         }
-    };
-    let at_end = raw
-        .as_deref()
-        .is_none_or(|raw| short_line(raw, sep, more, wide));
-    let piece = match raw {
-        Some(raw) => Some(read_conv(vm, globals, io, raw, &[], ext, Some(intl))?),
-        None => None,
-    };
-    if let Some(piece) = xml_piece(globals, io, piece, (ext, Some(intl)), at_end, more)? {
-        pre.extend_from_slice(piece.as_rstring_inner().as_bytes());
     }
-    Ok(Some(pre))
+    let counts = line_counts(false, line.len(), limit);
+    let mut s = Value::string_from_vec(line);
+    s.as_rstring_inner_mut().set_encoding(intl);
+    Ok(Some((s, counts)))
 }
 
 /// The first character boundary at or after byte `at` of `bytes` in
@@ -4451,16 +4423,16 @@ fn popen_body(
     let base = mode.split(':').next().unwrap_or("");
     let readable = base.contains('r') || base.contains('+');
     let writable = base.contains('w') || base.contains('+');
-    let binmode = base.contains('b') || io_opt("binmode").is_some_and(|v| v.as_bool());
-    let textmode = base.contains('t') || io_opt("textmode").is_some_and(|v| v.as_bool());
-    if binmode && textmode {
-        return Err(MonorubyErr::argumenterr(
-            "both textmode and binmode specified",
-        ));
-    }
-    // The decorator keys are never exec options, so the options Hash as
-    // given (rooted by the argument list) answers for them.
+    // The keys read here and below are never exec options, so the options
+    // Hash as given (rooted by the argument list) answers for them.
     let io_hashmap = opts.and_then(|h| h.try_hash_ty());
+    let (binmode, textmode) = extract_binmode(
+        vm,
+        globals,
+        &io_hashmap,
+        base.contains('b'),
+        base.contains('t'),
+    )?;
     if binmode && newline_decorator_given(vm, globals, io_hashmap)? {
         return Err(MonorubyErr::argumenterr(
             "newline decorator with binary mode",
@@ -4470,7 +4442,7 @@ fn popen_body(
         Some(h) => newline_decorator_of(vm, globals, h)?,
         None => None,
     }
-    .or(textmode.then_some(crate::value::rvalue::io::NewlineMode::Universal));
+    .or((textmode && readable).then_some(NewlineMode::Universal));
     // `invalid:` / `undef:` / `replace:` for what the stream reads, as
     // for any other stream, and refused before the child starts when
     // they make no sense (#2682).
@@ -5184,7 +5156,6 @@ fn reopen_extract(
     pos_mode: Option<Value>,
     kw: Option<crate::value::Hashmap>,
 ) -> Result<ReopenMode> {
-    use crate::value::rvalue::io::NewlineMode;
     let kw_mode = kw_opt(vm, globals, &kw, "mode")?;
     if pos_mode.is_some() && kw_mode.is_some() {
         return Err(MonorubyErr::argumenterr("mode specified twice"));

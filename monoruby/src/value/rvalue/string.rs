@@ -861,6 +861,21 @@ pub(crate) struct Iso2022JpStop {
     pub incomplete: bool,
 }
 
+impl Iso2022JpStop {
+    /// An ESC at `at` that starts no escape sequence, `next` following
+    /// it: every sequence goes on with `(` or `$`, so the ESC alone is
+    /// malformed and `next` is read again as text (or as the ESC of a
+    /// sequence that is one).
+    fn not_an_escape(at: usize, next: u8) -> Self {
+        Self {
+            at,
+            error: vec![0x1b],
+            again: vec![next],
+            incomplete: false,
+        }
+    }
+}
+
 /// The stateless-ISO-2022-JP bytes the ISO-2022-JP `bytes` stand for,
 /// starting in the designation `start` left in effect and reporting
 /// the one this chunk leaves — which is what a converter needs, the
@@ -889,6 +904,9 @@ pub(crate) fn iso2022jp_to_stateless_from(
                 (Some(b'$'), Some(b'B')) => lead = Some(0x92),
                 // An escape the encoding does not have: the prefix is
                 // the run and the byte that disproved it is read again.
+                (Some(&b1), _) if !matches!(b1, b'(' | b'$') => {
+                    return Err(Iso2022JpStop::not_an_escape(pos, b1));
+                }
                 (Some(&b1), Some(&b2)) => {
                     return Err(Iso2022JpStop {
                         at: pos,
@@ -1077,6 +1095,9 @@ pub(crate) fn cp5022x_to_eucjp_from(
                 (Some(b'$'), Some(b'@')) => state = Some(0x90),
                 (Some(b'$'), Some(b'B')) => state = Some(0x92),
                 (Some(b'('), Some(b'I')) => state = Some(0x8e),
+                (Some(&b1), _) if !matches!(b1, b'(' | b'$') => {
+                    return Err(Iso2022JpStop::not_an_escape(pos, b1));
+                }
                 (Some(&b1), Some(&b2)) => {
                     return Err(Iso2022JpStop {
                         at: pos,
@@ -7197,7 +7218,8 @@ fn transcode_bytes_one_level(
                     }
                     return Ok(out);
                 }
-                Err(_) => {
+                Err(stop) => {
+                    encode_hop_first(src_bytes, stop.at, src_enc, dst_enc, opts, store)?;
                     return Err(invalid_byte_sequence(store, src_enc, dst_enc, src_bytes));
                 }
             };
@@ -7248,7 +7270,14 @@ fn transcode_bytes_one_level(
                     };
                     if !replaced {
                         return Err(if refusal.invalid {
-                            MonorubyErr::invalid_byte_sequence_error(store, refusal.message)
+                            transcode::invalid_bytes_in_hop(
+                                store,
+                                refusal.message,
+                                (&refusal.stage.0, &refusal.stage.1),
+                                &stateless[at..=at],
+                                &[],
+                                false,
+                            )
                         } else {
                             MonorubyErr::undefined_conversion_error(store, refusal.message)
                         });
@@ -8254,28 +8283,6 @@ fn wrapper_dst_error(
         stream_convert(src_bytes, src_enc, w.inner, None, false, opts, store);
     if !matches!(kind, StreamConvertResult::UndefinedConversion) {
         return e;
-    }
-    // A byte of the source that stands for no character never reached
-    // the line: the hop that gave up is the source's own, into UTF-8,
-    // and only the chain it is named against is the whole one (#2860).
-    let utf8 = crate::value::Encoding::UTF8;
-    if !src_enc.is_utf8_compatible()
-        && let Some(chain) = transcode::jis_family_chain(src_enc, dst_enc)
-        && chain.get(1) == Some(&utf8)
-        && let Err(read) =
-            transcode_bytes_with_opts(src_bytes, src_enc, utf8, &TranscodeOpts::DEFAULT, store)
-        && transcode::is_econv_error(store, &read, "UndefinedConversionError")
-    {
-        let quoted = quote_error_bytes(&meta.error_bytes);
-        if read.message().split(' ').next() == Some(quoted.as_str()) {
-            return MonorubyErr::undefined_conversion_error(
-                store,
-                format!(
-                    "{quoted} to UTF-8 in conversion from {}",
-                    transcode::chain_names(&chain)
-                ),
-            );
-        }
     }
     wrapper_dst_undefined(&mut meta, opts.report_src.unwrap_or(src_enc), dst_enc, w);
     match meta.message {

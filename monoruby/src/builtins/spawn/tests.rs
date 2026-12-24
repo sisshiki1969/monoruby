@@ -286,12 +286,13 @@ fn spawn_redirects_checked_in_the_parent() {
 
 #[test]
 fn spawn_redirect_order() {
-    // The dup2s run before the `[:child, fd]`s whatever the option
-    // order, a swap goes through a spare fd, a chain of
-    // `[:child, fd]` resolves to its end, and a redirect path is
-    // relative to the parent's directory, not `chdir:`'s.
-    run_test_once(
-        r##"
+    in_own_process(|| {
+        // The dup2s run before the `[:child, fd]`s whatever the option
+        // order, a swap goes through a spare fd, a chain of
+        // `[:child, fd]` resolves to its end, and a redirect path is
+        // relative to the parent's directory, not `chdir:`'s.
+        run_test_once(
+            r##"
             require "tmpdir"
             Dir.mktmpdir do |d|
               res = []
@@ -309,7 +310,8 @@ fn spawn_redirect_order() {
               res << File.read("#{d}/env")
             end
             "##,
-    );
+        );
+    });
 }
 
 #[test]
