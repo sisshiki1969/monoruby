@@ -2563,6 +2563,19 @@ impl IoInner {
         Ok((!line.is_empty()).then_some(line))
     }
 
+    /// The bytes through the next `newline`, or `"\r"` on a stream whose
+    /// newlines are converted. Empty at EOF.
+    pub fn read_to_newline_byte(&mut self, newline: u8) -> Result<Vec<u8>> {
+        let cr = if self.universal_newline() {
+            b'\r'
+        } else {
+            newline
+        };
+        let mut line = Vec::new();
+        self.read_line_by(&mut line, None, |_, next| memchr::memchr2(newline, cr, next))?;
+        Ok(line)
+    }
+
     /// The bulk reader behind every line read (pushback-aware): append to
     /// `line`, which may hold the line's first bytes already, through the
     /// byte `find` locates or until `line` is `limit` bytes long. `find` is

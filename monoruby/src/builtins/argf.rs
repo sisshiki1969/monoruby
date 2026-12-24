@@ -416,7 +416,8 @@ pub(crate) fn argf_getline_raw(
         // Checked against, and put into, the encoding of each stream of
         // the walk in turn.
         let mut stream_sep = sep.map(<[u8]>::to_vec);
-        let wide = super::io::line_split(globals, &mut stream_sep, sep_src, ext, intl)?;
+        let universal = stream.as_io_inner().universal_newline();
+        let wide = super::io::line_split(globals, &mut stream_sep, sep_src, ext, intl, universal)?;
         let args = super::io::LineArgs {
             sep: stream_sep.as_deref(),
             limit,

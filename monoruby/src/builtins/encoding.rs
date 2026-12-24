@@ -1872,15 +1872,14 @@ pub(super) fn read_with_xml(
     bytes: &[u8],
     (src, dst): (crate::value::Encoding, crate::value::Encoding),
     mode: XmlMode,
-    ecopts: &IoEcopts,
+    opts: &TranscodeOpts,
 ) -> Result<Vec<u8>> {
     if src == dst {
         return Ok(xml_escape_bytes(bytes, mode));
     }
     let source = Value::bytes(bytes.to_vec());
-    let opts = io_transcode_opts(&globals.store, ecopts);
     let mut out =
-        transcode_with_fallback(vm, globals, source, bytes, src, dst, &opts, None, Some(mode))?;
+        transcode_with_fallback(vm, globals, source, bytes, src, dst, opts, None, Some(mode))?;
     if matches!(mode, XmlMode::Attr) {
         let quote = xml_quote(&globals.store, dst).len();
         out.truncate(out.len() - quote);
