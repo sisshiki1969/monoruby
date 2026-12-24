@@ -847,3 +847,328 @@ fn fiddle_number_and_bool_conversions() {
         "#,
     );
 }
+
+// #3035: the result of an attached function goes through its type like the
+// argument of a callback does (an enum, a struct by reference, a callback, a
+// pointer class were bare Integers), and the library's enums give a Symbol
+// its number. The methods an `include` of the library gives work too.
+#[test]
+#[cfg(target_os = "linux")]
+fn ffi_results_of_functions() {
+    run_test_once(
+        r#"
+        require "rubygems"
+        require "ffi"
+        module FfiStubResults
+          extend FFI::Library
+          ffi_lib FFI::Library::LIBC
+          enum :color, [:red, 1, :green, :blue]
+          enum [:one, 1, :two]
+          bitmask :flags, [:a, :b, :c]
+          callback :unary, [:int], :int
+          class Pair < FFI::Struct
+            layout :x, :int, :y, :int
+          end
+          class Mem < FFI::AutoPointer
+            def self.release(ptr) = FfiStubResults.free(ptr)
+          end
+          attach_function :free, [:pointer], :void
+          attach_function :abs, [:color], :color
+          attach_function :iabs, :abs, [:int], :int
+          attach_function :labs, [:long], :long
+          attach_function :flabs, :abs, [:flags], :flags
+          attach_function :mem, :malloc, [:size_t], Mem
+          attach_function :pair, :memcpy, [:pointer, :pointer, :size_t], Pair.by_ref
+          attach_function :func, :memcpy, [:pointer, :pointer, :size_t], :unary
+          attach_function :func2, :strchr, [:string, :int], :unary
+          attach_function :strp, :strdup, [:string], :strptr
+          attach_function :snprintf, [:pointer, :size_t, :string, :varargs], :int
+        end
+        lib = FfiStubResults
+        err = ->(&b) { begin; b.call; rescue Exception => e; [e.class, e.message]; end }
+        r = [lib.abs(:green), lib.abs(3), lib.abs(9), err.() { lib.abs(:nope) }]
+        r << lib.iabs(:two) << lib.iabs(:blue) << lib.labs(:two) << err.() { lib.iabs("a") }.first
+        r << lib.flabs([:a, :c]) << lib.flabs(:b) << lib.flabs(17)
+        m = lib.mem(16)
+        r << m.class << m.null? << m.autorelease?
+        a = lib::Pair.new
+        b = lib::Pair.new
+        b[:x] = 5
+        b[:y] = 6
+        c = lib.pair(a, b, 8)
+        r << c.class << (c.pointer.address == a.pointer.address) << c[:x] << a[:y]
+        f = FFI::Function.new(:int, [:int]) { |i| i + 1 }
+        g = lib.func(FFI::Pointer.new(f.address), nil, 0)
+        r << g.class << g.call(41) << lib.func2("abc", 120)
+        s, ptr = lib.strp("dup")
+        r << s << ptr.class << ptr.read_string
+        lib.free(ptr)
+        buf = FFI::MemoryPointer.new(32)
+        lib.snprintf(buf, 32, "%d %d", :int, :two, :color, :blue)
+        r << buf.read_string
+        user = Class.new { include FfiStubResults; def go(x) = [abs(x), pair(nil, nil, 0).null?] }
+        r << user.new.go(:red)
+        r
+        "#,
+    );
+}
+
+// #3035: `Struct.new` runs the `initialize` of the class, whether it calls
+// `super` or not, and so do a struct in a struct and one in an array.
+#[test]
+fn ffi_struct_initialize() {
+    run_test_once(
+        r#"
+        require "rubygems"
+        require "ffi"
+        err = ->(&b) { begin; b.call; rescue Exception => e; [e.class, e.message.gsub(/0x\h+/, "X")]; end }
+        plain = Class.new(FFI::Struct) { layout :x, :int, :y, :int }
+        sup = Class.new(FFI::Struct) do
+          layout :x, :int, :y, :int
+          attr_reader :log
+          def initialize(ptr = nil)
+            super
+            self[:y] = 7 if ptr.nil?
+            @log = [ptr.class]
+          end
+        end
+        nosup = Class.new(FFI::Struct) do
+          layout :x, :int
+          def initialize(a, b)
+            @sum = a + b
+          end
+          def sum = @sum
+        end
+        r = [sup.new[:y], sup.new.log, sup.new(FFI::MemoryPointer.new(8))[:y]]
+        s = nosup.new(1, 2)
+        s[:x] = 5
+        r << s.sum << s[:x] << s.pointer.size << s.null?
+        outer = Class.new(FFI::Struct) { layout :i, sup, :a, [sup, 2], :p, plain }
+        o = outer.new
+        o[:i][:x] = 1
+        o[:a][1][:x] = 2
+        o[:p][:y] = 3
+        r << o[:i].log << o[:a][1].log << o[:i][:x] << o[:a][1][:x] << o[:p][:y] << o[:i][:y]
+        r << o.pointer.get_array_of_int(0, 8)
+        released = []
+        managed = Class.new(FFI::ManagedStruct) do
+          layout :x, :int
+          define_singleton_method(:release) { |ptr| released << ptr.address }
+        end
+        mem = FFI::MemoryPointer.new(4)
+        mem.write_int(9)
+        ms = managed.new(FFI::Pointer.new(mem.address))
+        r << ms[:x] << ms.pointer.class << err.() { managed.new }
+        ms.pointer.free
+        r << (released == [mem.address])
+        r << err.() { Class.new(FFI::ManagedStruct) { layout :x, :int }.new(mem) }.first
+        # A layout given to `new`; what is no memory; no layout at all.
+        r << plain.new(mem.slice(0, 4), :z, :short)[:z] << err.() { plain.new(5) } << err.() { plain.new("a") }
+        r << err.() { FFI::Struct.new } << err.() { plain.new.address }.first
+        # Struct is an Object, so its fields may be called what memory's methods are.
+        named = Class.new(FFI::Struct) do
+          layout :size, :int, :address, :int
+          def address = self[:address]
+          def put(v) = self[:address] = v
+        end
+        n = named.new
+        n.put(4)
+        r << n.address << n[:address] << n.pointer.get_int(4) << FFI::Struct.superclass
+        # What a pointer field was set to lives as long as the struct.
+        holder = Class.new(FFI::Struct) { layout :s, :pointer }
+        h = holder.new
+        h[:s] = FFI::MemoryPointer.from_string("kept")
+        3.times { GC.start; 1000.times { FFI::MemoryPointer.from_string("xxxx") } }
+        r << h[:s].read_string
+        r
+        "#,
+    );
+}
+
+// Every access to memory is checked: against its size where that is known,
+// against NULL and against frozen memory.
+#[test]
+fn ffi_memory_checks() {
+    run_test_once(
+        r#"
+        require "rubygems"
+        require "ffi"
+        err = ->(&b) { begin; b.call; rescue Exception => e; [e.class, e.message.gsub(/0x\h*[1-9a-f]\h*/, "X")]; end }
+        m = FFI::MemoryPointer.new(20)
+        null = FFI::Pointer.new(0)
+        r = []
+        [:int8, :uint16, :int, :long, :uint64, :float, :double, :pointer].each do |t|
+          v = t == :pointer ? null : 1
+          [m, m.order(:big), FFI::Buffer.new(20), null, m.slice(4, 6), FFI::MemoryPointer.new(20).freeze].each do |x|
+            [-1, 0, 6, 13, 17, 20].each do |off|
+              r << err.() { x.send("put_#{t}", off, v); 0 } << err.() { x.send("get_#{t}", off); 0 }
+            end
+            r << err.() { x.send("put_array_of_#{t}", 2, [v] * 3); 0 }
+            r << err.() { x.send("get_array_of_#{t}", 2, 3).size }
+            r << err.() { x.send("write_array_of_#{t}", []); 0 } << err.() { x.send("read_array_of_#{t}", 0) }
+            r << err.() { x.send("write_array_of_#{t}", 5) }
+          end
+        end
+        # Nothing is written of an array that does not fit.
+        r << err.() { m.clear.put_array_of_int(12, [1, 2, 3]) } << m.get_bytes(0, 20)
+        r << err.() { m.freeze.clear } << m.frozen? << err.() { null.slice(0, 4).get_int(0) }
+        s = Class.new(FFI::Struct) { layout :a, :int, :c, [:char, 8], :i, Class.new(FFI::Struct) { layout :z, :int }, :s, :pointer }
+        [null, FFI::MemoryPointer.new(4), FFI::MemoryPointer.new(14), FFI::MemoryPointer.new(24).freeze].each do |x|
+          t = s.new(x)
+          r << err.() { t[:a] } << err.() { t[:a] = 1 } << err.() { t[:c][1] } << err.() { t[:c][1] = 1 }
+          r << err.() { t[:c].to_s } << err.() { t[:c] = "abc" } << err.() { t[:s].null? } << err.() { t[:s] = nil }
+          r << err.() { t[:i][:z] } << t.null?
+        end
+        f = s.new.freeze
+        r << err.() { f[:a] = 1 }.first << f[:a] << err.() { f.pointer.put_int(0, 3); f[:a] }
+        r << err.() { s.new.__send__(:pointer=, FFI::MemoryPointer.new(4)) }.first
+        # An array of no length is only ended by the memory, and has to be last.
+        flex = Class.new(FFI::Struct) { layout :n, :int, :data, [:int, 0] }
+        t = flex.new(FFI::MemoryPointer.new(12))
+        t[:data][1] = 5
+        r << t[:data][1] << t.pointer.get_int(8) << err.() { t[:data][2] } << err.() { t[:data][-1] }
+        r << err.() { Class.new(FFI::Struct) { layout :data, [:int, 0], :n, :int } }
+        r
+        "#,
+    );
+}
+
+#[test]
+fn ffi_pointer_arithmetic_and_copies() {
+    run_test_once(
+        r#"
+        require "rubygems"
+        require "ffi"
+        err = ->(&b) { begin; b.call; rescue Exception => e; [e.class, e.message.gsub(/0x\h+/, "X")]; end }
+        insp = ->(x) { x.inspect.gsub(/0x\h+/, "X") }
+        m = FFI::MemoryPointer.new(:int, 5)
+        m.write_array_of_int([1, 2, 3, 4, 5])
+        big = FFI::Pointer.new(4096)
+        r = [m.size, m.total, m.type_size, m[2].read_int, m[1].size, m[1].type_size, (m + 4).read_int, (m + 4).size]
+        r << m[0].class << (m + 20).size << err.() { m[6] } << err.() { m + 21 } << err.() { m + -1 }
+        r << m.slice(4, 8).size << m.slice(4, 8)[1].read_int << err.() { m.slice(4, 17) } << err.() { m.slice(4, -1) }
+        r << big.size << (big + 4).size << (big + 4).address << big.slice(4, 8).size << big[3].address
+        r << FFI::Pointer.new(:int, 4096)[3].address << FFI::Pointer.new(:int, m).size << FFI::Pointer.new(m).read_int
+        r << FFI::Pointer.new(0).size << FFI::MemoryPointer.new(0).size << FFI::MemoryPointer.new(0).null?
+        r << insp.(m) << insp.(big) << insp.(FFI::Pointer.new(0)) << insp.(m + 4) << insp.(FFI::Buffer.new(4))
+        r << m.to_s.sub(/0x\h+/, "X") << FFI::Pointer.new(255).inspect
+        r << (FFI::Pointer.new(0) == nil) << (big == nil) << (m == m.address) << (m == FFI::Pointer.new(m.address)) << (m == "a")
+        d = m.dup
+        d.write_int(9)
+        r << m.read_int << d.read_int << d.size << m.slice(4, 8).dup.read_array_of_int(2)
+        r << err.() { big.dup } << err.() { FFI::Pointer.new(0).dup }
+        r << m.autorelease? << big.autorelease? << (m + 4).autorelease?
+        m.autorelease = false
+        r << m.autorelease? << err.() { FFI::MemoryPointer.new(1).freeze.autorelease = false }.first
+        r << err.() { FFI::Pointer.new("a") } << err.() { FFI::Pointer.new(nil) } << err.() { FFI::MemoryPointer.new(:nope) }
+        r << m.free.equal?(m)
+        r << FFI::MemoryPointer.new(4) { |x| r << x.size }.class
+        auto = Class.new(FFI::AutoPointer) { def self.release(_) = nil }
+        a = auto.new(FFI::Pointer.new(:int, d))
+        r << a.type_size << a[1].read_int << err.() { a.dup }
+        t = Class.new(FFI::Struct) { layout :x, :int, :y, :int }
+        ts = FFI::MemoryPointer.new(t, 2)
+        r << ts.size << ts.type_size << t.new(ts[1]).pointer.size << t.new.pointer.size
+        r << t.new.pointer.class << t.new.pointer.autorelease?
+        x = t.new
+        x[:x] = 3
+        y = x.dup
+        y[:x] = 4
+        r << x[:x] << y[:x] << t.new(FFI::Pointer.new(0)).dup.null?
+        r
+        "#,
+    );
+}
+
+// Strings in memory end at the first NUL, or with the memory, and are
+// BINARY, as is what a C function returns.
+#[test]
+#[cfg(target_os = "linux")]
+fn ffi_strings_in_memory() {
+    run_test_once(
+        r#"
+        require "rubygems"
+        require "ffi"
+        require "fiddle"
+        module FfiStubStrings
+          extend FFI::Library
+          ffi_lib FFI::Library::LIBC
+          attach_function :getenv, [:string], :string
+          attach_function :strlen, [:string], :size_t
+          attach_function :memlen, :strlen, [:pointer], :size_t
+        end
+        lib = FfiStubStrings
+        err = ->(&b) { begin; b.call; rescue Exception => e; [e.class, e.message]; end }
+        show = ->(s) { [s, s.encoding.name] }
+        ENV["FFI_STUB_E"] = "\u00e9"
+        m = FFI::MemoryPointer.new(8)
+        r = [show.(lib.getenv("FFI_STUB_E")), lib.getenv("FFI_STUB_NONE")]
+        r << lib.strlen("abc") << err.() { lib.strlen("a\0b") } << lib.memlen("a\0b") << err.() { lib.strlen(3) }
+        r << m.put_string(0, "\u00e9t").equal?(m) << show.(m.get_string(0)) << show.(m.get_string(0, 2)) << show.(m.get_bytes(0, 5))
+        r << m.get_string(0, 8) << err.() { m.get_string(0, 9) } << m.get_string(8) << err.() { m.get_string(9) } << err.() { m.get_string(-1) }
+        r << m.put_bytes(0, "12345678").equal?(m) << m.get_string(0) << m.read_string << m.read_string(3) << m.get_string(6, 2)
+        r << err.() { m.put_string(0, "12345678") } << err.() { m.write_string("123456789") } << m.read_string
+        r << m.write_string("abcdef", 2).equal?(m) << m.read_string << m.write_bytes("wxyz", 1, 2).read_string
+        r << err.() { m.put_bytes(0, "abc", -1) } << err.() { m.put_bytes(0, "abc", 4) } << err.() { m.put_bytes(0, "abc", 1, 3) }
+        r << err.() { m.put_bytes(7, "abc", 1) } << err.() { m.put_bytes(0, 5) } << err.() { m.put_string(0, nil) }
+        strs = %w[one two three].map { |s| FFI::MemoryPointer.from_string(s) }
+        a = FFI::MemoryPointer.new(:pointer, 5)
+        a.write_array_of_pointer(strs)
+        r << a.read_array_of_string << a.read_array_of_string(5) << a.get_array_of_string(8) << a.get_array_of_string(8, 1)
+        r << a.get_array_of_string(16, 0) << err.() { a.read_array_of_string(6) } << err.() { a.get_array_of_string(40) } << err.() { a.get_array_of_string(-8) }
+        r << show.(a.read_array_of_string[0])
+        r << show.(Fiddle::Pointer["\u00e9"].to_s)
+        r
+        "#,
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn ffi_function_objects() {
+    run_test_once(
+        r#"
+        require "rubygems"
+        require "ffi"
+        module FfiStubFunctions
+          extend FFI::Library
+          ffi_lib FFI::Library::LIBC
+          callback :cmp, [:pointer, :pointer], :int
+          attach_function :qsort, [:pointer, :size_t, :size_t, :cmp], :void
+        end
+        lib = FfiStubFunctions
+        err = ->(&b) { begin; b.call; rescue Exception => e; [e.class, e.message.gsub(/0x\h+/, "X")]; end }
+        fn = FFI::Function
+        f = fn.new(:int, [:int]) { |x| x + 1 }
+        r = [f.call(1), err.() { f.dup }, err.() { f.clone }]
+        by_address = fn.new(:int, [:int], FFI::Pointer.new(f.address))
+        r << by_address.call(2) << err.() { by_address.free } << (by_address.address == f.address)
+        r << f.free.equal?(f) << err.() { f.free }
+        r << err.() { fn.new(:int, [:int], 5) } << err.() { fn.new(:int, [:int], "a") } << err.() { fn.new(:int, [:int], nil) }
+        r << err.() { fn.new(:int, :int) {} } << err.() { fn.new([], :int) {} } << err.() { fn.new(:int, [:foo]) {} } << err.() { fn.new(:foo, [:int]) {} }
+        # Anything that responds to `call` is a callback.
+        cmp = Object.new
+        def cmp.call(a, b) = b.read_int <=> a.read_int
+        m = FFI::MemoryPointer.new(:int, 4)
+        m.write_array_of_int([3, 1, 4, 2])
+        lib.qsort(m, 4, 4, cmp)
+        r << m.read_array_of_int(4) << err.() { lib.qsort(m, 4, 4, 5) } << err.() { lib.qsort(m, 4, 4, "a") }
+        # A proc used as callbacks of two types keeps a closure for each.
+        pr = proc { |x| x }
+        one = FFI::FunctionType.new(:int, [fa = FFI::FunctionType.new(:int, [:int])])
+        two = FFI::FunctionType.new(:int, [fb = FFI::FunctionType.new(:long, [:long])])
+        [one, two, one].each { |t| fn.new(t.return_type, t.param_types) { |g| g.call(3) }.call(pr) }
+        r << pr.instance_variables << pr.instance_variable_get(:@__ffi_callback__).class << pr.instance_variable_get(:@__ffi_callback_table__).size
+        # A callback that returns a callback: a proc, a Method, nil.
+        maker = fn.new(fa, [:int]) { |i| [proc { |x| x * 2 }, 5.method(:+), nil][i] }
+        r << maker.call(0).call(21) << maker.call(1).call(21) << maker.call(2)
+        ft = FFI::FunctionType.new(:int, [:long, :pointer])
+        r << ft.return_type.equal?(FFI::Type::INT) << ft.param_types.map { |t| t.equal?(FFI::Type::LONG) }
+        r << err.() { FFI::Type.new("a") } << FFI::Type.new(FFI::Type::INT64).size << FFI::Type.new(5).size
+        st = Class.new(FFI::Struct) { layout :a, :int, :b, [:char, 3], :f, fa }
+        r << [FFI::Type::INT, FFI::Type.new(5), ft, st.layout, st.layout[:a], st.layout[:f]].map(&:frozen?)
+        r << [FFI::Type::INT, FFI::Type::Mapped.new(FFI::StructByReference.new(st).freeze)].map { |x| Ractor.shareable?(x) }
+        r
+        "#,
+    );
+}
