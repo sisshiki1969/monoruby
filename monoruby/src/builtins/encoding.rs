@@ -742,7 +742,7 @@ pub(super) fn init_encoding(globals: &mut Globals) {
     // `get_options_hash_value`, like `String#encode`).
     globals.define_builtin(
         converter.id(),
-        builtin("new", converter_new, 2)
+        builtin("new", converter_new, 0)
             .max(3)
             .kw_rest()
             .class_method(),
@@ -3733,6 +3733,7 @@ fn converter_default_replacement(insert_enc: crate::value::Encoding) -> Value {
 /// ### Encoding::Converter.new
 /// - Encoding::Converter.new(src, dst) -> Encoding::Converter
 /// - Encoding::Converter.new(src, dst, opts) -> Encoding::Converter
+/// - Encoding::Converter.new(convpath) -> Encoding::Converter
 ///
 /// Validates the (src, dst) pair (raising
 /// `Encoding::ConverterNotFoundError` if unsupported) and stashes
@@ -3749,6 +3750,22 @@ fn converter_new(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
+    // `convpath`, or the count is wrong (`econv_args` wants two). The
+    // keywords are not counted.
+    let given = (0..3).take_while(|i| lfp.try_arg(*i).is_some()).count();
+    if given < 2 {
+        if given == 1
+            && lfp
+                .try_arg(3)
+                .and_then(|v| v.try_hash_ty())
+                .is_none_or(|h| h.is_empty())
+            && let Some(path) = lfp.arg(0).check_array_type(vm, globals)?
+        {
+            let conv = vm.with_temp_scope(|vm| converter_of_convpath(vm, globals, path))?;
+            return Ok(Value::new_converter(lfp.self_val().as_class_id(), conv));
+        }
+        return Err(MonorubyErr::wrong_number_of_arg_range(given, 2..=3));
+    }
     // The flags come first, as in `econv_args`: an Integer mask as it
     // is, or an option Hash read by `econv_opts` — so a bad option is
     // reported ahead of a bad name, and the decorators they ask for are
@@ -3763,16 +3780,26 @@ fn converter_new(
         )?,
     };
     let decorators = ecflags & ECONV_DECORATORS;
+    // Two empty names ask for the decorators alone (#2912).
+    let bare = (0..2).all(|i| {
+        lfp.arg(i)
+            .is_rstring_inner()
+            .is_some_and(|s| s.as_bytes().is_empty())
+    }) && !econv_conflict(decorators);
     // Resolve to canonical constant names *once* (so a `#to_str`
     // mock argument is converted exactly once, per spec).
-    let (src, dst) = resolve_converter_pair(
-        vm,
-        globals,
-        ConverterSrc::Given(lfp.arg(0)),
-        lfp.arg(1),
-        false,
-        decorators,
-    )?;
+    let (src, dst) = if bare {
+        (Encoding::Ascii8, Encoding::Ascii8)
+    } else {
+        resolve_converter_pair(
+            vm,
+            globals,
+            ConverterSrc::Given(lfp.arg(0)),
+            lfp.arg(1),
+            false,
+            decorators,
+        )?
+    };
     // CRuby raises `Encoding::ConverterNotFoundError` for identical
     // source/destination encodings — there is no "X to X" transcoder,
     // and a decorator does not make one: `(UTF-8 to UTF-8 with
@@ -3781,7 +3808,7 @@ fn converter_new(
     // `Encoding`: monoruby folds aliases like `UTF8-MAC` onto
     // `Utf8`, but CRuby treats them as distinct and DOES build a
     // converter (`Converter.new(UTF_8, UTF8_MAC)` is valid).
-    if src.name() == dst.name() {
+    if src.name() == dst.name() && !bare {
         return Err(converter_not_found_named(
             &globals.store,
             src.name(),
@@ -3880,12 +3907,127 @@ fn converter_new(
     // there is no window in which a half-filled converter is visible
     // — and nothing allocates after it.
 
-    let mut conv = ConverterInner::new(src, dst);
+    let mut conv = if bare {
+        ConverterInner::new_bare()
+    } else {
+        ConverterInner::new(src, dst)
+    };
     conv.set_flags(flags);
     if let Some(inner) = replace_inner {
         conv.set_replacement(inner.as_bytes().to_vec(), inner.encoding());
     }
     Ok(Value::new_converter(class.as_class_id(), conv))
+}
+
+/// The converter of `Encoding::Converter.new(convpath)`: `path` is an
+/// Array of `[source, destination]` pairs and decorator names (#2912).
+///
+/// A converter here is one conversion with decorators over what it
+/// writes, so the path has to amount to that: the hops CRuby itself
+/// would take from the first encoding to the last, and decorators that
+/// can stand together, in any place among them (they rewrite ASCII
+/// characters only, which every step in between leaves alone). A path
+/// that is anything else (there and back again, the same decorator
+/// twice) is refused with the error CRuby has for a step it cannot add.
+fn converter_of_convpath(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    path: Array,
+) -> Result<ConverterInner> {
+    let decoration_failed =
+        |name: &str| MonorubyErr::argumenterr(format!("decoration failed: {name}"));
+    let conversion_failed = |s: &str, d: &str| {
+        MonorubyErr::argumenterr(format!("adding conversion failed: {s} to {d}"))
+    };
+    let mut steps: Vec<ConvStep> = vec![];
+    let mut ends: Option<(Encoding, Encoding)> = None;
+    let mut decorators = 0;
+    let mut i = 0;
+    // The conversions below run Ruby, which can change the Array, and
+    // what `to_ary` answered is held by nothing else.
+    vm.temp_push(path.as_val());
+    while let Some(elt) = path.get(i).copied() {
+        i += 1;
+        vm.temp_push(elt);
+        let pair = elt.check_array_type(vm, globals)?;
+        if let Some(pair) = pair {
+            vm.temp_push(pair.as_val());
+        }
+        let (decorator, pair) = match pair {
+            Some(pair) if pair.len() != 2 => {
+                return Err(MonorubyErr::argumenterr(
+                    "not a 2-element array in convpath",
+                ));
+            }
+            Some(pair) if pair[0].is_str().is_some_and(|s| s.is_empty()) => (pair[1], None),
+            Some(pair) => (Value::nil(), Some(pair)),
+            None => (elt, None),
+        };
+        let Some(pair) = pair else {
+            let name = decorator.coerce_to_str(vm, globals)?;
+            if name.contains('\0') {
+                return Err(MonorubyErr::argumenterr("string contains null byte"));
+            }
+            let bit = DECORATOR_STEPS
+                .iter()
+                .find(|(_, n)| *n == name)
+                .map(|(bit, _)| *bit)
+                .filter(|bit| {
+                    // What the quotes of `xml_attr_quote` pass through
+                    // afterwards would escape them.
+                    decorators & bit == 0
+                        && !econv_conflict(decorators | bit)
+                        && !(decorators & ECONV_XML_ATTR_QUOTE != 0
+                            && bit & (ECONV_XML_TEXT | ECONV_XML_ATTR_CONTENT) != 0)
+                })
+                .ok_or_else(|| decoration_failed(&name))?;
+            decorators |= bit;
+            steps.push(ConvStep::Decorator(bit));
+            continue;
+        };
+        // Read before a `to_str` can shorten the pair.
+        let labels = [pair[0], pair[1]];
+        vm.temp_push(labels[1]);
+        let mut names = [String::new(), String::new()];
+        let mut encs = [None, None];
+        for (k, label) in labels.into_iter().enumerate() {
+            match resolve_enc_label(vm, globals, label)? {
+                Ok(c) => {
+                    names[k] = canonical_encoding_name(c).to_string();
+                    encs[k] = encoding_from_canonical_name(c);
+                }
+                Err(given) => names[k] = given,
+            }
+        }
+        let [Some(src), Some(dst)] = encs else {
+            return Err(conversion_failed(&names[0], &names[1]));
+        };
+        let hops = validate_converter_pair(src, dst, 0, &globals.store)
+            .ok()
+            .and_then(|_| econv_path(src, dst))
+            .ok_or_else(|| conversion_failed(&names[0], &names[1]))?;
+        let first = ends.map_or(src, |(first, _)| first);
+        ends = Some((first, dst));
+        steps.extend(hops.windows(2).map(|w| ConvStep::Hop(w[0], w[1])));
+        // The hops so far are the way from the first to here.
+        let whole = econv_path(first, dst).unwrap_or_default();
+        let walked = steps.iter().filter_map(|step| match step {
+            ConvStep::Hop(s, d) => Some((*s, *d)),
+            ConvStep::Decorator(_) => None,
+        });
+        if !walked.eq(whole.windows(2).map(|w| (w[0], w[1]))) {
+            return Err(conversion_failed(&names[0], &names[1]));
+        }
+    }
+    let mut conv = match ends {
+        Some((src, dst)) => ConverterInner::new(src, dst),
+        None => ConverterInner::new_bare(),
+    };
+    let mut flags = ConverterFlag::default();
+    flags.set_raw_flag(decorators);
+    conv.set_flags(flags);
+    conv.set_path(steps);
+    Ok(conv)
 }
 
 ///
@@ -3900,6 +4042,9 @@ fn converter_source_encoding(
     _: BytecodePtr,
 ) -> Result<Value> {
     let conv = Converter::new(lfp.self_val());
+    if conv.is_bare() {
+        return Ok(Value::nil());
+    }
     Ok(encoding_value(globals, conv.src()))
 }
 
@@ -3915,6 +4060,9 @@ fn converter_destination_encoding(
     _: BytecodePtr,
 ) -> Result<Value> {
     let conv = Converter::new(lfp.self_val());
+    if conv.is_bare() {
+        return Ok(Value::nil());
+    }
     Ok(encoding_value(globals, conv.dst()))
 }
 
@@ -4395,13 +4543,17 @@ fn converter_inspect(
     // The converter's ends are the transcoders' names, since 4.0.9
     // (`transcoder_spelling`): `WINDOWS-1252 to EUC-JP`. Its
     // decorators follow: `UTF-8 to EUC-JP with crlf_newline`.
+    let (sname, dname) = if conv.is_bare() {
+        Default::default()
+    } else {
+        (
+            transcoder_spelling(src.name()),
+            transcoder_spelling(dst.name()),
+        )
+    };
     Ok(Value::string_sprintf(format!(
         "#<Encoding::Converter: {}>",
-        econv_description(
-            &transcoder_spelling(src.name()),
-            &transcoder_spelling(dst.name()),
-            conv.flags().decorators()
-        )
+        econv_description(&sname, &dname, conv.open_flags() & ECONV_DECORATORS)
     )))
 }
 
@@ -4901,6 +5053,12 @@ fn converter_primitive_convert(
 
     let src_enc = conv.src();
     let dst_enc = conv.dst();
+    // What is written is the destination's text; with no destination
+    // encoding the String keeps its own.
+    let dst_tag = match dst_arg.is_rstring_inner() {
+        Some(s) if conv.is_bare() => s.encoding(),
+        _ => dst_enc,
+    };
     // What is left in the caller's source keeps the tag the caller
     // gave it: the converter reads the bytes as its own source
     // encoding, but never re-tags the String (#1424).
@@ -4931,7 +5089,7 @@ fn converter_primitive_convert(
         conv.set_pending_out(still_held);
         let mut new_dst_bytes = dst_initial[..dst_offset].to_vec();
         new_dst_bytes.extend_from_slice(&held_out);
-        let new_dst = crate::value::RStringInner::from_encoding_scanned(&new_dst_bytes, dst_enc);
+        let new_dst = crate::value::RStringInner::from_encoding_scanned(&new_dst_bytes, dst_tag);
         dst_arg.replace_with_inner(new_dst);
         let result = StreamConvertResult::DestinationBufferFull;
         store_conversion_outcome(
@@ -4951,7 +5109,7 @@ fn converter_primitive_convert(
     if let Some((result, meta)) = conv.take_deferred() {
         let mut new_dst_bytes = dst_initial[..dst_offset].to_vec();
         new_dst_bytes.extend_from_slice(&held_out);
-        let new_dst = crate::value::RStringInner::from_encoding_scanned(&new_dst_bytes, dst_enc);
+        let new_dst = crate::value::RStringInner::from_encoding_scanned(&new_dst_bytes, dst_tag);
         dst_arg.replace_with_inner(new_dst);
         store_conversion_outcome(&globals.store, &mut conv, result, &meta, src_enc, dst_enc);
         return Ok(Value::symbol_from_str(result.symbol_name()));
@@ -5299,7 +5457,7 @@ fn converter_primitive_convert(
     let mut new_dst_bytes = dst_initial[..dst_offset].to_vec();
     new_dst_bytes.extend_from_slice(&held_out);
     new_dst_bytes.extend_from_slice(&out_bytes);
-    let new_dst = crate::value::RStringInner::from_encoding_scanned(&new_dst_bytes, dst_enc);
+    let new_dst = crate::value::RStringInner::from_encoding_scanned(&new_dst_bytes, dst_tag);
     dst_arg.replace_with_inner(new_dst);
 
     // Record errinfo / read-again / last-error state.
@@ -5423,8 +5581,9 @@ fn converter_putback(
 /// ### Encoding::Converter#==
 /// - == other -> bool
 ///
-/// Two converters compare equal iff they share source and
-/// destination encodings.
+/// Two converters compare equal when they were opened alike: the same
+/// encodings, options, replacement and steps. `nil` for anything that
+/// is no converter.
 ///
 #[monoruby_builtin]
 fn converter_eq(
@@ -5435,11 +5594,16 @@ fn converter_eq(
     arg0: Value,
 ) -> Result<Value> {
     let lhs = Converter::new(lfp.self_val());
-    let rhs = Converter::new(arg0);
-    if rhs.as_val().class() != lhs.as_val().class() {
-        return Ok(Value::bool(false));
+    if arg0.ty() != Some(ObjTy::CONVERTER) {
+        return Ok(Value::nil());
     }
-    let same = lhs.src() == rhs.src() && lhs.dst() == rhs.dst();
+    let rhs = Converter::new(arg0);
+    let same = lhs.src() == rhs.src()
+        && lhs.dst() == rhs.dst()
+        && lhs.is_bare() == rhs.is_bare()
+        && lhs.open_flags() == rhs.open_flags()
+        && lhs.replacement() == rhs.replacement()
+        && conversion_steps(&lhs) == conversion_steps(&rhs);
     Ok(Value::bool(same))
 }
 
@@ -5553,57 +5717,89 @@ fn converter_search_convpath(
         ));
     }
     validate_converter_pair(src, dst, decorators, &globals.store)?;
-    Ok(build_convpath(globals, src, dst, decorators))
+    Ok(convpath_value(
+        globals,
+        &steps_between(src, dst, decorators),
+    ))
 }
 
-/// The conversion path CRuby reports: encodings convert directly to /
-/// from UTF-8; everything else pivots through it. Decorators append
-/// their name as a trailing String element.
-fn build_convpath(
-    globals: &mut Globals,
+/// The decorators as steps of a path, in the order `decorator_names`
+/// lists them.
+const DECORATOR_STEPS: [(i64, &str); 7] = [
+    (ECONV_XML_TEXT, "xml_text_escape"),
+    (ECONV_XML_ATTR_CONTENT, "xml_attr_content_escape"),
+    (ECONV_XML_ATTR_QUOTE, "xml_attr_quote"),
+    (ECONV_CRLF_NEWLINE, "crlf_newline"),
+    (ECONV_CR_NEWLINE, "cr_newline"),
+    (ECONV_LF_NEWLINE, "lf_newline"),
+    (ECONV_UNIVERSAL_NEWLINE, "universal_newline"),
+];
+
+/// The steps from `src` to `dst` (none between an encoding and itself)
+/// with `decorators`.
+///
+/// The hops are CRuby's own search over its transcoders: most pairs
+/// pivot through UTF-8, the JIS family and the carriers reach it
+/// through each other, and a few pairs have a transcoder that saves the
+/// pivot (#1609, #1460, #2668). A pair it has no path for has been
+/// refused before this.
+fn steps_between(
     src: crate::value::Encoding,
     dst: crate::value::Encoding,
     decorators: i64,
-) -> Value {
-    let mut elems: Vec<Value> = vec![];
-    // CRuby's own search over its transcoders: most pairs pivot
-    // through UTF-8, the JIS family and the carriers reach it through
-    // each other, and a few pairs have a transcoder that saves the
-    // pivot (#1609, #1460, #2668). A pair it has no path for has been
-    // refused before this, except `src == dst`, which is one step.
-    let chain = econv_path(src, dst).unwrap_or_else(|| vec![src, dst]);
-    for pair in chain.windows(2) {
-        elems.push(Value::array2(
-            encoding_value(globals, pair[0]),
-            encoding_value(globals, pair[1]),
-        ));
-    }
+) -> Vec<ConvStep> {
+    let chain = econv_path(src, dst).unwrap_or_default();
+    let mut steps: Vec<ConvStep> = chain
+        .windows(2)
+        .map(|pair| ConvStep::Hop(pair[0], pair[1]))
+        .collect();
     // A decorator rewrites ASCII characters, so it has to run while the
     // text is still ASCII-compatible. CRuby puts it *before* the hop
     // that writes an ASCII-incompatible destination — the escape
     // sequences of ISO-2022-JP, the code units of UTF-16 — and after
-    // everything otherwise (`rb_econv_decorate_at_last`), in the order
-    // `decorator_names` lists them.
-    let mut at = if dst.is_ascii_compatible() {
-        elems.len()
+    // everything otherwise (`rb_econv_decorate_at_last`). Its transcoder
+    // to CESU-8 is declared as one of the former.
+    let cesu_8 = Encoding::NamedByte(crate::value::CESU_8);
+    let at = if dst.is_ascii_compatible() && dst != cesu_8 {
+        steps.len()
     } else {
-        elems.len() - 1
+        steps.len().saturating_sub(1)
     };
-    for (bit, name) in [
-        (ECONV_XML_TEXT, "xml_text_escape"),
-        (ECONV_XML_ATTR_CONTENT, "xml_attr_content_escape"),
-        (ECONV_XML_ATTR_QUOTE, "xml_attr_quote"),
-        (ECONV_CRLF_NEWLINE, "crlf_newline"),
-        (ECONV_CR_NEWLINE, "cr_newline"),
-        (ECONV_LF_NEWLINE, "lf_newline"),
-        (ECONV_UNIVERSAL_NEWLINE, "universal_newline"),
-    ] {
-        if decorators & bit != 0 {
-            elems.insert(at, Value::string_from_str(name));
-            at += 1;
-        }
+    steps.splice(
+        at..at,
+        DECORATOR_STEPS
+            .iter()
+            .filter(|(bit, _)| decorators & bit != 0)
+            .map(|(bit, _)| ConvStep::Decorator(*bit)),
+    );
+    steps
+}
+
+/// The steps of a converter: the path it was given, or the one its
+/// encodings and decorators lead to.
+fn conversion_steps(conv: &ConverterInner) -> Vec<ConvStep> {
+    match conv.path() {
+        Some(path) => path.to_vec(),
+        None => steps_between(conv.src(), conv.dst(), conv.flags().decorators()),
     }
-    Value::array_from_vec(elems)
+}
+
+/// `steps` as CRuby reports a path: a pair of encodings per hop, the
+/// name of a decorator.
+fn convpath_value(globals: &Globals, steps: &[ConvStep]) -> Value {
+    Value::array_from_iter(steps.iter().map(|step| {
+        match step {
+            ConvStep::Hop(src, dst) => {
+                Value::array2(encoding_value(globals, *src), encoding_value(globals, *dst))
+            }
+            ConvStep::Decorator(bit) => Value::string_from_str(
+                DECORATOR_STEPS
+                    .iter()
+                    .find(|(b, _)| b == bit)
+                    .map_or("", |(_, name)| name),
+            ),
+        }
+    }))
 }
 
 ///
@@ -5618,9 +5814,8 @@ fn converter_convpath(
     _: BytecodePtr,
 ) -> Result<Value> {
     let recv = lfp.self_val();
-    let conv = recv.as_converter_inner();
-    let (src, dst) = (conv.src(), conv.dst());
-    Ok(build_convpath(globals, src, dst, conv.flags().decorators()))
+    let steps = conversion_steps(recv.as_converter_inner());
+    Ok(convpath_value(globals, &steps))
 }
 
 ///
