@@ -29,7 +29,7 @@ static STDIN_BUF: LazyLock<Mutex<IoReader<StdFd>>> =
     LazyLock::new(|| Mutex::new(IoReader::new(StdFd::new(0))));
 /// The standard input's `cbuf` (see `FileDescriptor::cbuf`), process-wide
 /// like its read buffer.
-static STDIN_CBUF: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static STDIN_CBUF: Mutex<ReadChars> = Mutex::new(ReadChars::new());
 static STDOUT_BUF: LazyLock<Mutex<IoWriter<StdFd>>> = LazyLock::new(|| {
     let fd = StdFd::new(1);
     // CRuby: `$stdout.sync` is false, on a TTY as well — a TTY instead
@@ -303,6 +303,16 @@ fn map_read_err(e: std::io::Error, f: impl FnOnce(String) -> MonorubyErr) -> Mon
     } else {
         f(e.to_string())
     }
+}
+
+/// [`map_read_err`] for the standard input: an interrupted read is run
+/// again, so what it had read (`partial`) goes back in front of the
+/// stream.
+fn stdin_read_err(e: std::io::Error, partial: &[u8]) -> MonorubyErr {
+    if is_interrupt_kind(e.kind()) && !partial.is_empty() {
+        stdin_buf().unread(partial);
+    }
+    map_read_err(e, MonorubyErr::runtimeerr)
 }
 
 /// RAII guard for the blocking-IO emulation of `blocking_io_region`: put
@@ -597,8 +607,9 @@ pub struct FileDescriptor {
     /// decorator, or a conversion to an internal encoding). They are
     /// already converted (in the internal encoding, when there is one),
     /// so they come out of the next character read as they were given,
-    /// ahead of `pushback`.
-    cbuf: RefCell<Vec<u8>>,
+    /// ahead of `pushback`. What a stateful source converts to waits
+    /// here too ([`ReadChars`]).
+    cbuf: RefCell<ReadChars>,
     /// monoruby's own write buffer over the *same* descriptor the reader
     /// owns (a `"r+"` file is read and written through one fd). Held
     /// behind a `RefCell` because writes reach here through `&self` —
@@ -687,6 +698,29 @@ impl Drop for FileDescriptor {
     }
 }
 
+/// The reading side's `cbuf` and `readconv`.
+#[derive(Debug)]
+struct ReadChars {
+    /// Characters that are converted already.
+    text: Vec<u8>,
+    /// The converter of a stream whose external encoding has a state to
+    /// remember from one read to the next (a designation of ISO-2022-JP,
+    /// the byte order of UTF-16, a cluster of UTF8-MAC): what it writes
+    /// goes to `text`. `None` until the first read of characters, and
+    /// for every other encoding, whose reads convert what they took on
+    /// their own.
+    conv: Option<Box<ConverterInner>>,
+}
+
+impl ReadChars {
+    const fn new() -> Self {
+        Self {
+            text: Vec::new(),
+            conv: None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct PopenDescriptor {
     /// The child's pid. `None` only between
@@ -699,7 +733,7 @@ pub struct PopenDescriptor {
     /// See `FileDescriptor::pushback`.
     pushback: RefCell<Vec<u8>>,
     /// See `FileDescriptor::cbuf`.
-    cbuf: RefCell<Vec<u8>>,
+    cbuf: RefCell<ReadChars>,
 }
 
 impl PopenDescriptor {
@@ -1459,7 +1493,7 @@ impl IoInner {
             writable,
             autoclose: Cell::new(true),
             pushback: RefCell::new(Vec::new()),
-            cbuf: RefCell::new(Vec::new()),
+            cbuf: RefCell::new(ReadChars::new()),
             wbuf: RefCell::new(WriteBuf::new(false, is_tty)),
         })))
     }
@@ -1514,7 +1548,7 @@ impl IoInner {
             writable,
             autoclose: Cell::new(true),
             pushback: RefCell::new(Vec::new()),
-            cbuf: RefCell::new(Vec::new()),
+            cbuf: RefCell::new(ReadChars::new()),
             wbuf: RefCell::new(WriteBuf::new(sync, is_tty)),
         }));
     }
@@ -1536,7 +1570,7 @@ impl IoInner {
             reader,
             writer,
             pushback: RefCell::new(Vec::new()),
-            cbuf: RefCell::new(Vec::new()),
+            cbuf: RefCell::new(ReadChars::new()),
         })))
     }
 
@@ -1576,7 +1610,7 @@ impl IoInner {
             writable,
             autoclose: Cell::new(autoclose),
             pushback: RefCell::new(Vec::new()),
-            cbuf: RefCell::new(Vec::new()),
+            cbuf: RefCell::new(ReadChars::new()),
             wbuf: RefCell::new(WriteBuf::new(false, is_tty)),
         })))
     }
@@ -1782,6 +1816,10 @@ impl IoInner {
     /// Run `f` on the stream's `cbuf` (see `FileDescriptor::cbuf`);
     /// `None` for a stream that has none (a closed or write-only one).
     fn with_cbuf<R>(&self, f: impl FnOnce(&mut Vec<u8>) -> R) -> Option<R> {
+        self.with_read_chars(|c| f(&mut c.text))
+    }
+
+    fn with_read_chars<R>(&self, f: impl FnOnce(&mut ReadChars) -> R) -> Option<R> {
         match &self.kind {
             IoKind::File(fd) => Some(f(&mut fd.cbuf.borrow_mut())),
             IoKind::Popen(p) => Some(f(&mut p.cbuf.borrow_mut())),
@@ -1896,7 +1934,51 @@ impl IoInner {
     /// `IO#seek` / `#pos=` / `#pos` discard them only when the stream had
     /// bytes read ahead to give back (see [`Self::seek`]).
     pub fn clear_char_pending(&mut self) {
-        self.with_cbuf(|c| c.clear());
+        self.with_read_chars(|c| {
+            c.text.clear();
+            c.conv = None;
+        });
+    }
+
+    /// Take the first character off the front of `cbuf`, `width` being
+    /// what tells its length.
+    pub fn take_pending_char(&mut self, width: impl FnOnce(&[u8]) -> usize) -> Vec<u8> {
+        self.with_cbuf(|c| {
+            if c.is_empty() {
+                return vec![];
+            }
+            let n = width(c);
+            c.drain(..n).collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// Put what the read converter wrote behind what `cbuf` holds.
+    pub fn append_char_pending(&mut self, bytes: &[u8]) {
+        self.with_cbuf(|c| c.extend_from_slice(bytes));
+    }
+
+    /// Whether the read converter is in use ([`ReadChars::conv`]).
+    pub fn has_read_converter(&self) -> bool {
+        self.with_read_chars(|c| c.conv.is_some()).unwrap_or(false)
+    }
+
+    /// Whether the read converter has an error to report before it reads
+    /// on: one it met behind characters it did convert.
+    pub fn read_converter_owes_error(&self) -> bool {
+        self.with_read_chars(|c| c.conv.as_ref().is_some_and(|c| c.has_deferred()))
+            .unwrap_or(false)
+    }
+
+    /// Take the read converter out of the stream for one step of it.
+    pub fn take_read_converter(&mut self) -> Option<ConverterInner> {
+        self.with_read_chars(|c| c.conv.take())
+            .flatten()
+            .map(|c| *c)
+    }
+
+    pub fn set_read_converter(&mut self, conv: ConverterInner) {
+        self.with_read_chars(|c| c.conv = Some(Box::new(conv)));
     }
 
     /// Drop everything `ungetc` / `ungetbyte` pushed back. `rb_io_seek`
@@ -1913,7 +1995,12 @@ impl IoInner {
         });
         // Bytes given back ahead of a seek drop the read converter too
         // (see [`Self::seek`]).
-        if had && self.char_pending_len() > 0 {
+        //
+        // So does the read converter of a stateful source: the text it
+        // converted ahead is that of the old position, and so is its
+        // state. (CRuby keeps both when the buffer happens to have been
+        // used up, and reads the old text after the move.)
+        if (had && self.char_pending_len() > 0) || self.has_read_converter() {
             self.clear_char_pending();
         }
     }
@@ -2040,10 +2127,8 @@ impl IoInner {
         // read helpers), bytes already consumed from the fd are pushed back
         // so that the retried read (after a `Signal.trap` handler ran, or
         // after the thread was parked until the fd became ready)
-        // returns them first and no data is lost. `pushback` is `None` for
-        // Stdin, which has no pushback cell — an interrupted stdin read may
-        // drop the partial data, like the pre-existing ungetc limitation
-        // there.
+        // returns them first and no data is lost ([`stdin_read_err`] does
+        // it for Stdin).
         let interrupted = |kind: std::io::ErrorKind,
                            partial: Vec<u8>,
                            pushback: Option<&RefCell<Vec<u8>>>|
@@ -2066,7 +2151,7 @@ impl IoInner {
                 };
                 match res {
                     Ok(()) => Ok(buf),
-                    Err(e) => Err(map_read_err(e, MonorubyErr::runtimeerr)),
+                    Err(e) => Err(stdin_read_err(e, &buf)),
                 }
             }
             IoKind::Stdout => Err(MonorubyErr::argumenterr("can't read from $stdin")),
@@ -2449,8 +2534,15 @@ impl IoInner {
                 }
                 None => {
                     let mut line = self.take_pushback(None);
-                    if let Some(rest) = self.read_line_bytes_underlying(find)? {
-                        line.extend_from_slice(&rest);
+                    match self.read_line_bytes_underlying(find) {
+                        Ok(rest) => line.extend_from_slice(&rest.unwrap_or_default()),
+                        Err(err) => {
+                            // See `read_more_preserving`.
+                            if err.is_signal_interrupt() || err.is_would_block_interrupt() {
+                                let _ = self.unget(&line);
+                            }
+                            return Err(err);
+                        }
                     }
                     // `line` is non-empty: the pushback supplied at least
                     // one byte.
@@ -2481,8 +2573,10 @@ impl IoInner {
         };
         let size = match &mut self.kind {
             IoKind::Closed(..) | IoKind::Uninit => return Err(self.closed_error()),
-            IoKind::Stdin => read_until_step(&mut *stdin_buf(), find, &mut buf)
-                .map_err(|e| map_read_err(e, MonorubyErr::runtimeerr))?,
+            IoKind::Stdin => {
+                let res = read_until_step(&mut *stdin_buf(), find, &mut buf);
+                res.map_err(|e| stdin_read_err(e, &buf))?
+            }
             IoKind::Stdout => return Err(MonorubyErr::argumenterr("can't read from $stdin")),
             IoKind::Stderr => return Err(MonorubyErr::argumenterr("can't read from $stderr")),
             IoKind::File(file) => {
@@ -2551,10 +2645,9 @@ impl IoInner {
     /// - otherwise — read up to and including `sep` (multi-byte separators
     ///   are matched even across buffer refills).
     ///
-    /// `limit` caps the number of bytes read; when the cap cuts a UTF-8
-    /// character in half and `complete_utf8` is set, up to 16 extra bytes
-    /// are read to finish that character (CRuby reads on to the character
-    /// boundary of the external encoding).
+    /// `limit` caps the number of bytes read; when the cap cuts a
+    /// character of `enc`, the external encoding, up to 16 extra bytes
+    /// are read to finish it.
     ///
     /// Returns `None` at EOF (except `limit == Some(0)`, which returns an
     /// empty line without consuming anything, like CRuby).
@@ -2562,13 +2655,13 @@ impl IoInner {
         &mut self,
         sep: Option<&[u8]>,
         limit: Option<usize>,
-        complete_utf8: bool,
+        enc: Encoding,
     ) -> Result<Option<Vec<u8>>> {
         if limit == Some(0) {
             return Ok(Some(Vec::new()));
         }
         if self.universal_newline() {
-            return self.getline_universal(sep, limit, complete_utf8);
+            return self.getline_universal(sep, limit, enc);
         }
         match sep {
             None => {
@@ -2576,8 +2669,8 @@ impl IoInner {
                 if buf.is_empty() {
                     return Ok(None);
                 }
-                if complete_utf8 && limit == Some(buf.len()) {
-                    self.complete_partial_char(&mut buf)?;
+                if limit == Some(buf.len()) {
+                    self.complete_partial_char(&mut buf, enc)?;
                 }
                 Ok(Some(buf))
             }
@@ -2599,9 +2692,7 @@ impl IoInner {
                     if let Some(l) = limit
                         && buf.len() >= l
                     {
-                        if complete_utf8 {
-                            self.complete_partial_char(&mut buf)?;
-                        }
+                        self.complete_partial_char(&mut buf, enc)?;
                         break;
                     }
                     match self.read1_preserving(&buf)? {
@@ -2645,9 +2736,7 @@ impl IoInner {
                     if let Some(l) = limit
                         && buf.len() >= l
                     {
-                        if complete_utf8 {
-                            self.complete_partial_char(&mut buf)?;
-                        }
+                        self.complete_partial_char(&mut buf, enc)?;
                         break;
                     }
                     match self.read1_preserving(&buf)? {
@@ -2718,7 +2807,7 @@ impl IoInner {
         &mut self,
         sep: Option<&[u8]>,
         limit: Option<usize>,
-        complete_utf8: bool,
+        enc: Encoding,
     ) -> Result<Option<Vec<u8>>> {
         if sep.is_none() && limit.is_none() {
             let rest = universal_newline_bytes(self.read(None)?);
@@ -2764,9 +2853,7 @@ impl IoInner {
             if let Some(l) = limit
                 && buf.len() >= l
             {
-                if complete_utf8 {
-                    self.complete_partial_char(&mut buf)?;
-                }
+                self.complete_partial_char(&mut buf, enc)?;
                 break;
             }
             match self.read1_universal(&buf)? {
@@ -2805,7 +2892,7 @@ impl IoInner {
     /// and it ends a line only on a code-unit boundary, so the line comes
     /// out whole for the conversion. (CRuby converts first and looks for
     /// the separator in what it converted, which splits at the same
-    /// places.) A limit is rounded up to a whole code unit.
+    /// places.) A limit is rounded up to a whole character.
     ///
     /// `paragraph` is paragraph mode: `sep` is two line feeds, and line
     /// feeds ahead of the line and after its separator are skipped
@@ -2818,6 +2905,7 @@ impl IoInner {
         limit: Option<usize>,
         unit: usize,
         paragraph: bool,
+        enc: Encoding,
     ) -> Result<Option<Vec<u8>>> {
         if limit == Some(0) {
             return Ok(Some(Vec::new()));
@@ -2876,6 +2964,10 @@ impl IoInner {
                 None => break,
                 Some(b) => buf.push(b),
             }
+        }
+        if limit.is_some_and(|l| buf.len() >= l) {
+            // The limit fell inside a surrogate pair.
+            self.complete_partial_char(&mut buf, enc)?;
         }
         if let Some(lf) = lf
             && !eof
@@ -3032,15 +3124,28 @@ impl IoInner {
         Ok(buf)
     }
 
-    /// After a limit cut, read up to 16 extra bytes to complete a UTF-8
-    /// character the cut may have split. Like CRuby, the scan keeps
-    /// consuming while the tail still looks like an unfinished character
-    /// — re-anchoring on each new lead byte — so a run of invalid
-    /// "lead, continuation, lead, …" bytes is consumed up to the 16-byte
-    /// cap rather than stopping at the first invalid boundary.
-    fn complete_partial_char(&mut self, buf: &mut Vec<u8>) -> Result<()> {
+    /// After a limit cut, read up to 16 extra bytes to complete the
+    /// character of `enc` the cut may have split. Like CRuby, the scan
+    /// keeps consuming while the tail still looks like an unfinished
+    /// character — re-anchoring on each new lead byte — so a run of
+    /// invalid "lead, continuation, lead, …" bytes is consumed up to the
+    /// 16-byte cap rather than stopping at the first invalid boundary.
+    fn complete_partial_char(&mut self, buf: &mut Vec<u8>, enc: Encoding) -> Result<()> {
+        // Where the last character starts. UTF-8 tells from the tail.
+        let mut at = 0;
         for _ in 0..16 {
-            if utf8_missing_bytes(buf) == 0 {
+            let whole = match enc {
+                Encoding::Utf8(_) => utf8_missing_bytes(buf) == 0,
+                _ => loop {
+                    match precise_mbclen(enc, buf, at) {
+                        _ if at >= buf.len() => break true,
+                        PreciseLen::Char(n) => at += n,
+                        PreciseLen::Invalid => at += enc.unit_width(),
+                        PreciseLen::NeedMore => break false,
+                    }
+                },
+            };
+            if whole {
                 return Ok(());
             }
             match self.read1_preserving(buf)? {

@@ -50,7 +50,18 @@ pub(super) fn init(globals: &mut Globals) -> Module {
         builtin_sig("__p_write", P_WRITE_SIG).private(),
     );
     globals.define_builtin(kernel_class, builtin("__p_flush", p_flush, 0).private());
-    globals.define_builtin_module_func(kernel_class, "gets", gets, 0);
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("gets", GETS_SIG).module_function(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("readline", READLINE_SIG).module_function(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("readlines", READLINES_SIG).module_function(),
+    );
     globals.define_builtin(
         kernel_class,
         builtin_sig("print", PRINT_SIG).module_function(),
@@ -793,7 +804,9 @@ fn kernel_block_given(
 ///
 /// ### Kernel.#gets
 ///
-/// - gets([NOT SUPPORTED]rs = $/) -> String | nil
+/// - gets(rs = $/, chomp: false) -> String | nil
+/// - gets(limit, chomp: false) -> String | nil
+/// - gets(rs, limit, chomp: false) -> String | nil
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Kernel/m/gets.html]
 /// `Kernel#gets` is CRuby's `ARGF.gets`: file names in `ARGV` are
@@ -838,7 +851,16 @@ fn argf_gets_override(globals: &mut Globals, argf: Value) -> Option<FuncId> {
 }
 
 #[monoruby_builtin]
-fn gets(vm: &mut Executor, globals: &mut Globals, _lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn gets(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+    #[kw] chomp: Option<Value>,
+    #[kw_rest] _kw_rest: Option<Value>,
+) -> Result<Value> {
     // CRuby's `Kernel#gets` is `ARGF.gets` — dispatched, so a singleton
     // stub on the ARGF object intercepts it (`$_` is still set here: the
     // stub runs in its own frame and could not reach the caller's
@@ -848,9 +870,14 @@ fn gets(vm: &mut Executor, globals: &mut Globals, _lfp: Lfp, _: BytecodePtr) -> 
         return Ok(Value::nil());
     };
     if let Some(fid) = argf_gets_override(globals, argf) {
-        let res = vm.invoke_func_inner(globals, fid, argf, &[], None, None)?;
+        let (args, kw) = crate::builtins::argf::forwarded_args(arg0, arg1, chomp);
+        let kw = crate::builtins::argf::keyword_args(vm, globals, kw)?;
+        let res = vm.invoke_func_inner(globals, fid, argf, &args, None, kw)?;
         vm.set_last_read_line(res);
         return Ok(res);
+    }
+    if arg0.is_some() || chomp.is_some() {
+        return crate::builtins::argf::gets_with(vm, globals, argf, arg0, arg1, chomp);
     }
     let sep = globals.rs_bytes();
     let src = crate::builtins::io::SepSrc::of_rs(globals);
@@ -864,6 +891,65 @@ fn gets(vm: &mut Executor, globals: &mut Globals, _lfp: Lfp, _: BytecodePtr) -> 
         false,
     )?
     .unwrap_or_default())
+}
+
+///
+/// ### Kernel.#readline
+///
+/// - readline(rs = $/, chomp: false) -> String
+/// - readline(limit, chomp: false) -> String
+/// - readline(rs, limit, chomp: false) -> String
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/Kernel/m/readline.html]
+#[monoruby_builtin]
+fn readline(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+    #[kw] chomp: Option<Value>,
+    #[kw_rest] _kw_rest: Option<Value>,
+) -> Result<Value> {
+    forward_to_argf(vm, globals, "readline", (arg0, arg1, chomp))
+}
+
+///
+/// ### Kernel.#readlines
+///
+/// - readlines(rs = $/, chomp: false) -> [String]
+/// - readlines(limit, chomp: false) -> [String]
+/// - readlines(rs, limit, chomp: false) -> [String]
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/Kernel/m/readlines.html]
+#[monoruby_builtin]
+fn readlines(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+    #[kw] chomp: Option<Value>,
+    #[kw_rest] _kw_rest: Option<Value>,
+) -> Result<Value> {
+    forward_to_argf(vm, globals, "readlines", (arg0, arg1, chomp))
+}
+
+/// `ARGF.<method>` with the arguments of the call (CRuby's `forward`).
+fn forward_to_argf(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    method: &str,
+    (arg0, arg1, chomp): (Option<Value>, Option<Value>, Option<Value>),
+) -> Result<Value> {
+    let Some(argf) = argf_object(globals) else {
+        return Ok(Value::nil());
+    };
+    let (args, kw) = crate::builtins::argf::forwarded_args(arg0, arg1, chomp);
+    let kw = crate::builtins::argf::keyword_args(vm, globals, kw)?;
+    vm.invoke_method_inner(globals, IdentId::get_id(method), argf, &args, None, kw)
 }
 
 ///

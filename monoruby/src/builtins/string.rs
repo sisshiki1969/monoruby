@@ -14058,7 +14058,8 @@ fn scrub_replacement(
         // An all-ASCII replacement is compatible with any
         // ASCII-compatible target encoding (CRuby allows
         // `s.scrub("?")` regardless of `s`'s encoding).
-        let repl_ascii_only = r_inner.as_bytes().is_ascii();
+        // (UTF-16's `"!"` is not one, though both of its bytes are 7-bit.)
+        let repl_ascii_only = r_enc.is_ascii_compatible() && r_inner.as_bytes().is_ascii();
         // `rb_enc_check`'s rule, and only that: the same encoding, or
         // a replacement with nothing above 0x7F. A US-ASCII receiver
         // does *not* take a non-ASCII UTF-8 replacement, though both
@@ -14097,7 +14098,11 @@ fn scrub_block_result(globals: &Globals, result: Value, enc: Encoding) -> Result
     let inner = result
         .is_rstring_inner()
         .ok_or_else(|| MonorubyErr::typeerr("scrub block must return a String"))?;
-    if inner.encoding() != enc && !(enc.is_ascii_compatible() && inner.as_bytes().is_ascii()) {
+    if inner.encoding() != enc
+        && !(enc.is_ascii_compatible()
+            && inner.encoding().is_ascii_compatible()
+            && inner.as_bytes().is_ascii())
+    {
         return Err(MonorubyErr::incompatible_encoding(
             &globals.store,
             enc,

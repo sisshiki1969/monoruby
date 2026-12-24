@@ -460,6 +460,7 @@ pub(super) fn decorated_stream(
             consumed - held.len()
         };
         let unread = held.len() + input.len() - pos;
+        let owed_error = strict.iso_state.owes_error();
         strict.iso_state = meta.iso_state_out;
         deco.feed(&mut st, &converted, &mut out, false);
         if !last
@@ -561,7 +562,7 @@ pub(super) fn decorated_stream(
             input.len()
         } else {
             // The read-again bytes are read again.
-            (pos + consumed).saturating_sub(meta.readagain_bytes.len())
+            (pos + consumed).saturating_sub(meta.source_readagain().len())
         };
         if max_dst_bytes.is_some_and(|max| out.len() > max) {
             // The replacement is what the destination has no room for.
@@ -575,7 +576,7 @@ pub(super) fn decorated_stream(
             };
             return (StreamConvertResult::DestinationBufferFull, next, out, meta);
         }
-        if held.len() + input.len() - next >= unread && unread > 0 {
+        if held.len() + input.len() - next >= unread && unread > 0 && !owed_error {
             // An error that took nothing cannot be stepped over; it
             // is the answer.
             conv.set_decorators(st);

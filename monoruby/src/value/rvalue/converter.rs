@@ -269,6 +269,10 @@ impl ConverterInner {
         self.deferred.take()
     }
 
+    pub(crate) fn has_deferred(&self) -> bool {
+        self.deferred.is_some()
+    }
+
     pub(crate) fn set_deferred(&mut self, result: StreamConvertResult, meta: ErrMeta) {
         self.deferred = Some((result, meta));
     }

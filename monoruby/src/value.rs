@@ -2602,7 +2602,13 @@ pub(crate) fn inspect_symbol(id: IdentId, escape: bool) -> String {
     let ascii_incompat_enc = id
         .symbol_encoding()
         .is_some_and(|e| !e.is_ascii_compatible());
-    let escaped_nonascii = escape && !ident_name.is_ascii();
+    // Nor is one of UTF8-MAC or its like, which is not the result
+    // encoding.
+    let other_utf8 = matches!(
+        id.symbol_encoding(),
+        Some(e @ Encoding::Utf8(_)) if e != Encoding::UTF8
+    );
+    let escaped_nonascii = (escape || other_utf8) && !ident_name.is_ascii();
     if !ascii_incompat_enc
         && !escaped_nonascii
         && is_simple_symbol(&ident_name)
@@ -2726,7 +2732,14 @@ pub(crate) fn symbol_hash_label(id: IdentId, escape: bool) -> String {
         // Under `escape` mode (non-UTF-8 `default_external`) a name
         // with non-ASCII can't be a bare label — it must be quoted so
         // the caller's `\u` pass can escape it.
-        if is_label_symbol(s) && !(escape && !s.is_ascii()) && symbol_prints(id, &name) {
+        let other_utf8 = matches!(
+            id.symbol_encoding(),
+            Some(e @ Encoding::Utf8(_)) if e != Encoding::UTF8
+        );
+        if is_label_symbol(s)
+            && !((escape || other_utf8) && !s.is_ascii())
+            && symbol_prints(id, &name)
+        {
             return s.to_string();
         }
     }

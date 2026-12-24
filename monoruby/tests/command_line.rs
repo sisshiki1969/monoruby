@@ -704,3 +704,30 @@ fn uncaught_exception_names_the_class_in_full() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("boom (M::E)"), "stderr: {err}");
 }
+
+#[test]
+fn stdin_line_in_pieces() {
+    // A line of the standard input that arrives in pieces while another
+    // thread is alive is not lost (#3042).
+    let mut child = monoruby()
+        .args([
+            "-e",
+            "Thread.new { loop { sleep 0.001 } }; p gets, $stdin.gets, $stdin.getc, $stdin.read",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for piece in ["ab", "cd", "e\nx", "y", "z\n\u{e9}", "q", "r"] {
+        stdin.write_all(piece.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "\"abcde\\n\"\n\"xyz\\n\"\n\"\u{e9}\"\n\"qr\"\n"
+    );
+}

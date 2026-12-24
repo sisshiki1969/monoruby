@@ -5967,3 +5967,213 @@ fn line_reads_after_ungetc_on_a_wide_stream() {
         "##,
     );
 }
+
+/// `replace:` on a stream is a String by `to_str`, and one that cannot
+/// be converted is refused where the converter is opened: by the first
+/// read or write that needs it (#2892).
+#[test]
+fn stream_replacement_conversion() {
+    run_test_once(
+        r##"
+        path = "/tmp/monoruby_test_stream_replacement_#{Process.pid}"
+        out = path + ".out"
+        File.binwrite(path, "a\xFFb")
+        $calls = 0
+        o = Object.new
+        def o.to_str = ($calls += 1; GC.start; "<" + "\u3042".encode("EUC-JP").b.bytesize.to_s + ">")
+        bad = Object.new
+        def bad.to_str = 1
+        rd = {external_encoding: "UTF-8", internal_encoding: "EUC-JP", invalid: :replace}
+        wr = {external_encoding: "EUC-JP", undef: :replace}
+        reps = [o, bad, 1, :a, nil, "\xFF".b, "\u3042", "\xE3", "a".dup.force_encoding("EMACS-MULE")]
+        res = reps.flat_map do |r|
+          [-> { File.open(path, "rb", **rd, replace: r) { |io| GC.start; io.read } },
+           -> { File.new(path, "rb", **rd, replace: r).gets },
+           -> { File.read(path, mode: "rb", **rd, replace: r) },
+           -> { File.readlines(path, mode: "rb", **rd, replace: r)[0] },
+           -> { l = nil; File.foreach(path, mode: "rb", **rd, replace: r) { |x| l = x }; l },
+           -> { IO.popen(["cat", path], "rb", **rd, replace: r) { |io| io.read } },
+           -> { a, b = IO.pipe("UTF-8", "EUC-JP", invalid: :replace, replace: r); b << "\xFF"; b.close; a.read },
+           -> { File.open(path, "rb") { |io| io.set_encoding("UTF-8", "EUC-JP", invalid: :replace, replace: r); io.read } },
+           -> { File.open(path) { |io| io.reopen(path, "rb", **rd, replace: r); io.read } },
+           -> { File.open(path) { |io| IO.new(io.fileno, "rb", autoclose: false, **rd, replace: r).read } },
+           -> { File.open(out, "wb", **wr, replace: r) { |io| io << "x\u{1F600}" }; File.binread(out) },
+           -> { File.write(out, "x\u{1F600}", mode: "wb", **wr, replace: r); File.binread(out) },
+          ].map do |f|
+            f.().b
+          rescue => e
+            [e.class, e.message]
+          end
+        end
+        # What the stream keeps is a copy, taken when it is opened.
+        rep = +"!"
+        res << File.open(path, "rb", **rd, replace: rep) { |io| rep << "?"; io.read }
+        File.delete(path, out)
+        res << $calls
+        "##,
+    );
+}
+
+/// Characters are read whole in every encoding, malformed bytes one by
+/// one, and with an internal encoding as the read converter reads them:
+/// an error leaves the bytes that broke the sequence to be read again
+/// (#3033).
+#[test]
+fn getc_of_multibyte_encodings() {
+    run_test_once(
+        r##"
+        path = "/tmp/monoruby_test_getc_encodings_#{Process.pid}"
+        texts = {
+          "GBK" => "a\u4e2d\u6587\nb", "GB18030" => "a\u4e2d\u3402\u{20000}\nb", "Big5" => "a\u4e2d\u6587\nb",
+          "EUC-KR" => "a\ud55c\uae00\nb", "EUC-JP" => "a\u3042\u00e9\uff71\nb", "Shift_JIS" => "a\u3042\uff71\nb",
+          "UTF-16LE" => "a\u3042\u{1F600}\nb", "UTF-16BE" => "a\u3042\u{1F600}\nb", "UTF-32BE" => "a\u3042\nb",
+          "UTF-8" => "a\u3042\u{1F600}\nb",
+        }
+        res = []
+        texts.each do |enc, s|
+          b = s.encode(enc).b
+          [b, b[0..-2], b.dup.insert(b.size / 2, "\xFE\x20".b), "\x81\xA1\xE3\xF0a".b, b[1..]].each do |bytes|
+            File.binwrite(path, bytes)
+            [enc, "#{enc}:UTF-16BE", "#{enc}:UTF-8"].uniq.each do |mode|
+              [{}, {invalid: :replace, undef: :replace, replace: "?"}].each do |opts|
+                next if !opts.empty? && !mode.include?(":")
+                next if mode == "UTF-8:UTF-8"
+                open = ->(&f) { File.open(path, "rb:#{mode}", **opts, &f) }
+                r = []
+                open.() do |io|
+                  20.times do
+                    c = begin; io.getc; rescue => e; e.message; end
+                    break if c.nil?
+                    r << c.b
+                  end
+                end
+                r << begin
+                  open.() { |io| c = io.getc; d = io.readchar; io.ungetc(d); io.ungetc(c); [io.getc.b, io.gets&.b, io.eof?, io.each_char.map(&:b)] }
+                rescue => e
+                  e.message
+                end
+                res << [enc, mode, r]
+              end
+            end
+          end
+        end
+        File.delete(path)
+        res
+        "##,
+    );
+}
+
+/// A stream in an encoding with a state (escape sequences, the byte order
+/// of a BOM, a character that may still be composed) is read through one
+/// converter from start to end, whatever reads it (#3033).
+#[test]
+fn reads_through_one_converter() {
+    run_test_once(
+        r##"
+        path = "/tmp/monoruby_test_read_steps_#{Process.pid}"
+        text = "\u3042\u3044\n\u3046\u3048\r\n\n\u304a"
+        res = []
+        {
+          "UTF-16" => [text.encode("UTF-16"), "\xFF\xFE".b + text.encode("UTF-16LE").b, "\xFE\xFF\x00a\xDE\x00\x00\x0A\x00b\x00".b],
+          "UTF-32" => [text.encode("UTF-32")],
+          "ISO-2022-JP" => [text.encode("ISO-2022-JP"), "\e$B$\"$$\n$&\e(Bab\n$&".b, "\e$B$\"\xFF$$$&\e(Bab".b],
+          "CP50221" => ["\e(I1\n2\e$B$\"\n\"$\n".b],
+          "UTF8-MAC" => ["\u304b\u3099\u304b\ne\u0301e\n", "\u1112\u1161\u11ab\u304b\u3099\u0302x"],
+        }.each do |enc, inputs|
+          inputs.each do |bytes|
+            File.binwrite(path, bytes)
+            {
+              lines: ->(io) { io.each_line.map(&:b) },
+              chomp: ->(io) { io.each_line(chomp: true).map(&:b) },
+              limit: ->(io) { r = []; while x = io.gets(3); r << x.b; end; r },
+              rest: ->(io) { r = []; while x = io.gets(nil, 4); r << x.b; end; r },
+              paragraph: ->(io) { [io.gets("")&.b, io.gets("")&.b] },
+              mixed: ->(io) { [io.getc&.b, io.gets&.b, io.getc&.b, io.read.b, io.read, io.eof?] },
+              bytes: ->(io) { [io.getc&.b, io.getbyte, io.getbyte, io.eof?] },
+              chars: ->(io) { io.each_char.map(&:b) },
+              eof: ->(io) { n = 0; until io.eof?; io.getc; n += 1; end; n },
+              rewind: ->(io) { io.getc; io.getc; io.rewind; io.gets.b },
+              unget: ->(io) { c = io.getc; io.ungetc(c); io.ungetc("\u3042".encode(c.encoding)); [io.gets.b, io.lineno] },
+              errors: ->(io) { r = []; 20.times { x = begin; io.gets; rescue => e; e.message; end; break if !x; r << x.b }; r },
+            }.each do |name, f|
+              [":UTF-8", ":EUC-JP"].each do |int|
+                [{}, {invalid: :replace, undef: :replace, replace: "?"}, {universal_newline: true}, {xml: :text}].each do |opts|
+                  mode = "#{opts[:universal_newline] ? "r" : "rb"}:#{enc}#{int}"
+                  r = begin; File.open(path, mode, **opts, &f); rescue => e; e.message; end
+                  res << [name, mode, r]
+                end
+              end
+            end
+            res << File.foreach(path, encoding: "#{enc}:UTF-8", invalid: :replace).map(&:b)
+            res << File.readlines(path, 5, encoding: "#{enc}:UTF-8", invalid: :replace).map(&:b)
+            res << IO.popen(["cat", path], "r:#{enc}:UTF-8", invalid: :replace) { |io| [io.getc.b, io.gets&.b, io.read.b] }
+          end
+        end
+        File.delete(path)
+        res
+        "##,
+    );
+}
+
+/// A limit in bytes is rounded up to a whole character of any encoding
+/// (#3041).
+#[test]
+fn gets_limit_keeps_characters_whole() {
+    run_test_once(
+        r##"
+        path = "/tmp/monoruby_test_gets_limit_#{Process.pid}"
+        res = {
+          "EUC-JP" => "a\u3042\u3044\uff71\n\u3046", "Shift_JIS" => "a\u3042\u3044\uff71\n\u3046",
+          "GB18030" => "a\u3402\u{20000}\n\u4e2d", "Big5" => "a\u4e2d\u6587\n\u4e2d", "EUC-KR" => "a\ud55c\uae00\n",
+          "UTF-8" => "a\u3042\u{1F600}\n", "UTF-16LE" => "a\u3042\u{1F600}\n", "UTF-32BE" => "a\u3042\n",
+          "ISO-8859-1" => "ab\u00e9\n",
+        }.map do |enc, s|
+          b = s.encode(enc).b
+          [b, b[0..-3], b[2..], "\x81\xFE\x82\x30\xA4".b + b].map do |bytes|
+            File.binwrite(path, bytes)
+            (1..5).map do |n|
+              File.open(path, "rb:#{enc}") do |io|
+                a = []
+                while l = io.gets(n); a << l.b; end
+                io.rewind
+                while l = io.gets(nil, n); a << l.b; end
+                a.concat File.foreach(path, n, mode: "rb:#{enc}").map(&:b)
+              end
+            end
+          end
+        end
+        File.delete(path)
+        res
+        "##,
+    );
+}
+
+/// A line that arrives in several pieces while another thread is alive:
+/// each time the read has to wait, what it has read so far is kept
+/// (#3042).
+#[test]
+fn gets_from_a_slow_pipe() {
+    run_test_once(
+        r##"
+        text = "\u3042<b>&\r\n\u3046\"\u3048\n\u304a"
+        res = []
+        [["UTF-8", nil], ["EUC-JP", nil], ["EUC-JP", "UTF-8"], ["UTF-16LE", "UTF-8"], ["UTF-16", "UTF-8"], ["ISO-2022-JP", "UTF-8"]].each do |ext, int|
+          {
+            gets: ->(r) { a = []; while x = r.gets; a << x.b; end; a },
+            limit: ->(r) { a = []; while x = r.gets(4); a << x.b; end; a },
+            mixed: ->(r) { a = [r.getc.b]; while x = r.gets; a << x.b; end; a },
+            getc: ->(r) { a = []; while x = r.getc; a << x.b; end; a },
+          }.each do |name, f|
+            r, w = IO.pipe
+            w.binmode
+            r.set_encoding(*[ext, int].compact)
+            th = Thread.new { text.encode(ext).b.each_char { |c| w.write c; w.flush; sleep 0.0005 }; w.close }
+            res << [name, ext, int, f.(r)]
+            th.join
+            r.close
+          end
+        end
+        res
+        "##,
+    );
+}
