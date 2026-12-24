@@ -171,6 +171,24 @@ p [st, e.equal?(x), e.code]
 x = CodedError.new(2)
 e = G.rescue_yield(0) { raise x }
 p [e.equal?(x), e.code]
+# `$!` once the C function has dealt with an exception that passed
+# through a Ruby `rescue` on its way up (#2607): what it was before for
+# rb_rescue2, nil after rb_set_errinfo(Qnil).
+e = G.rescue_yield(0) { begin; raise "x"; rescue; raise; end }
+p [e, $!]
+st, e = G.protect_errinfo(0) { begin; raise "z"; rescue; raise; end }
+p [st, e, $!]
+G.rescue_yield(0) { require "no_such_capi_feature" }
+p $!
+begin
+  raise "outer"
+rescue
+  e = G.rescue_yield(0) { begin; raise "y"; rescue; raise; end }
+  p [e, $!]
+  G.protect_errinfo(0) { begin; raise "w"; rescue; raise; end }
+  p $!
+end
+p $!
 caught = ->(m, &b) { begin; G.send(m, 0, &b); rescue Exception => e; e; end }
 %i[protect_yield rescue_yield].each do |m|
   e = caught.(m) { undefined_capi_name }
