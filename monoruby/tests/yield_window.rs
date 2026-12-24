@@ -7,7 +7,7 @@
 //! (`AsmInst::YieldExpandWindow`, `frameless_call::yield_expand_eligible`):
 //! the elements of an Array, or the value itself when its class never
 //! converts with `to_ary`. So does `yield(*xs)` into `{ |a| .. }`, which
-//! takes the elements one for one. Everything else — a value that has to be asked,
+//! takes the elements one for one, and `yield(x, *xs)` (`yield_splat`). Everything else — a value that has to be asked,
 //! a splat operand that is not an Array, a splatted Array ending in a
 //! `ruby2_keywords` Hash — leaves for the interpreter, which performs the
 //! yield, and a site that keeps leaving is recompiled with a framed block.

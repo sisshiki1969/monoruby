@@ -414,6 +414,7 @@ mod yaml_scalars;
 mod yield_block_kinds;
 mod yield_one_value;
 mod yield_rest_handover;
+mod yield_splat;
 mod yield_window;
 mod yielder_new;
 mod zlib_deflate;

@@ -2802,39 +2802,44 @@ impl MinMaxOp {
     }
 }
 
-/// What `AsmInst::YieldExpandWindow` makes of the value in `Rdi`.
+/// How the arguments of a `yield` become the parameters of its block
+/// when that is known at run time only
+/// (`compile::method_call::yield_fill`).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum WindowFill {
-    /// `yield x` into a block that takes a lone argument apart
-    /// (`{ |a, b| .. }`): an Array is spread, any other value is the
-    /// first parameter. With `imm_scalar` the compiler has proved that
-    /// none of the six immediate classes converts with `to_ary`.
-    Lone { imm_scalar: bool },
-    /// `yield(*xs)` into such a block: an Array of one element stands for
-    /// the element (as `Lone`), one of any other length is spread.
-    Splat { imm_scalar: bool },
-    /// `yield(*xs)` into a block that takes its arguments as they are
-    /// (`{ |a| .. }`): the elements, one for one.
-    Spread,
+pub(crate) struct YieldFill {
+    /// `yield(x.., *xs)`: the number of arguments before the `*splat`,
+    /// the site's last one. `None`: `yield x`.
+    pub splat: Option<usize>,
+    /// The block takes a lone argument apart (`{ |a, b| .. }`), and what
+    /// the site passes can be one: an Array is spread, any other value
+    /// is the first parameter. The flag inside: the compiler has proved
+    /// that none of the six immediate classes converts with `to_ary`, so
+    /// an immediate is bound without the question.
+    pub lone: Option<bool>,
 }
 
-/// How `AsmInst::YieldArrayExpand` binds the one value of a `yield` to
-/// a block that auto-splats a lone argument. Parameters are named by
-/// their index (`LFP_ARG0 + 8 * index`).
+impl YieldFill {
+    /// The number of arguments before a `*splat`.
+    pub(crate) fn lead(&self) -> usize {
+        self.splat.unwrap_or(0)
+    }
+
+    /// Whether the one argument before the `*splat` has to be looked at
+    /// when the splat is empty: it is then a lone argument.
+    pub(crate) fn lone_lead(&self) -> bool {
+        self.splat == Some(1) && self.lone.is_some()
+    }
+}
+
+/// What `AsmInst::YieldArrayExpand` puts into the frame of a block.
+/// Parameters are named by their index (`LFP_ARG0 + 8 * index`).
 #[derive(Debug, Clone)]
-pub(crate) struct LoneArgFill {
-    /// The value in `Rdi` is the operand of the site's one `*splat`: an
-    /// Array of one element stands for that element, one of any other
-    /// length is spread (in line when `array_req`), and a last element
-    /// that is a `ruby2_keywords` Hash goes to the runtime.
-    pub splat: bool,
-    /// The parameter count of a block with required parameters only,
-    /// whose Array argument is spread in line. `None`: an Array goes to
-    /// the runtime.
-    pub array_req: Option<usize>,
-    /// The six immediate classes are proven not to convert with
-    /// `to_ary`: an immediate is bound without the question.
-    pub imm_scalar: bool,
+pub(crate) struct YieldFrameFill {
+    pub fill: YieldFill,
+    /// The site's first argument.
+    pub args: SlotId,
+    /// Where the elements of an Array go. `None`: to the runtime.
+    pub spread: Option<SpreadFill>,
     /// The parameter a value that is not spread binds to.
     pub value: usize,
     /// The parameters that are then nil (required and post ones).
@@ -2843,6 +2848,18 @@ pub(crate) struct LoneArgFill {
     pub unset: Vec<usize>,
     /// The rest parameter, which is then an empty Array.
     pub rest: Option<usize>,
+}
+
+/// The parameters of a block without post parameters, for values that
+/// bind to them one for one: nil (required) or unset (optional) past the
+/// last value, and the surplus into the rest.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SpreadFill {
+    pub req: usize,
+    pub reqopt: usize,
+    /// The rest parameter; not an explicit one (`|a,|`), it is there to
+    /// drop the surplus and nothing reads it.
+    pub rest: Option<(usize, bool)>,
 }
 
 #[derive(Debug)]
@@ -3748,39 +3765,47 @@ pub(super) enum AsmInst {
         /// the raw `__entry_count`.
         sub_dead: bool,
     },
-    /// Block-style single-Array auto-splat for a specialized `yield` of one
-    /// value into a plain multi-parameter block: with the value in `Rdi`,
-    /// fill the callee frame's `req_num` parameter slots from the Array's
-    /// elements (nil past the end, extras dropped). A value that is not an
-    /// Array and whose class never converts with `to_ary`
-    /// (`runtime::yield_arg_is_scalar`) is the first parameter, the others
-    /// nil; with `imm_scalar` the compiler has proved that of the six
-    /// immediate classes, and an immediate is stored without the question.
-    /// Any other value takes the generic `SetArguments` runtime call
+    /// The parameters of the block of a specialized `yield`, where the
+    /// value that is passed decides which of them gets what
+    /// ([`YieldFrameFill`]): `yield x` into a block that takes a lone
+    /// argument apart, `yield(x.., *xs)` into any block that takes
+    /// positional parameters only. In `Rdi`: `x`, or the operand of the
+    /// `*splat`; the arguments before a splat are read from this frame.
+    ///
+    /// The values of a splat, and the elements of a lone Array, bind the
+    /// way a block takes them ([`SpreadFill`]): nil past the end, extras
+    /// dropped or in the rest. A lone value that is not an Array and
+    /// whose class never converts with `to_ary`
+    /// (`runtime::yield_arg_is_scalar`) is the first parameter.
+    /// Anything else takes the generic `SetArguments` runtime call
     /// instead, inside the same lowering, so `Rax` carries the helper's
     /// error signal either way (the fast paths report a constant
     /// non-error).
     YieldArrayExpand {
         callid: CallSiteId,
         callee_fid: FuncId,
-        fill: Box<LoneArgFill>,
+        fill: Box<YieldFrameFill>,
     },
     /// The window counterpart of `YieldArrayExpand`: bind the one value of
     /// a `yield` (in `Rdi`) to the `len` required parameters of a block
     /// that runs frameless (`AbstractState::fill_yield_window`), whose
-    /// slots in this frame's window start at *dst* and descend.
+    /// slots in this frame's window start at *dst* and descend. Arguments
+    /// before a `*splat` are stored by `fill_yield_window` afterwards —
+    /// but for the only one of a block that takes a lone argument apart
+    /// (`YieldFill::lone_lead`): that one is in `Rsi`, and stored here.
     ///
-    /// What becomes of the value is *fill* ([`WindowFill`]). An Array (by
+    /// What becomes of the value is *fill* ([`YieldFill`]). An Array (by
     /// ty) is spread: its elements, `nil` past the end, extras dropped.
     /// Where the block takes a lone value apart, a value of a class that
     /// never converts with `to_ary` is the first parameter, the others
-    /// `nil`: an immediate without asking when `imm_scalar`, anything
+    /// `nil`: an immediate without asking when that is proved, anything
     /// else by `runtime::yield_arg_is_scalar`, called with *using_fpr*
     /// saved around it.
     ///
     /// What is left has to run Ruby or is the runtime's to decide — a
     /// value that must be asked for `to_ary`, a splat operand that is not
-    /// an Array, a splatted Array ending in a `ruby2_keywords` Hash — and
+    /// an Array, a splatted Array ending in a `ruby2_keywords` Hash, a
+    /// lone Array before an empty splat — and
     /// a window has no frame for that: it leaves through *deopt*, with
     /// nothing of the yield done, and the interpreter yields.
     ///
@@ -3789,7 +3814,7 @@ pub(super) enum AsmInst {
     YieldExpandWindow {
         dst: SlotId,
         len: usize,
-        fill: WindowFill,
+        fill: YieldFill,
         using_fpr: UsingFpr,
         deopt: AsmDeopt,
     },

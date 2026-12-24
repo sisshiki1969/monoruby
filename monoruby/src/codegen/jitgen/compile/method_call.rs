@@ -78,45 +78,88 @@ pub(super) struct GenericSendAdmitted {
     cache: u64,
 }
 
-/// Whether a specialized `yield` binds its argument through
-/// `AsmInst::YieldArrayExpand`: one value, or one `*splat` and nothing
-/// else, to a block that auto-splats a lone argument and takes
-/// positional parameters only (the callee side of the runtime binder's
-/// own fast path, `set_callee_frame_arguments`).
-pub(super) fn yield_expand_site(callsite: &CallSiteInfo, callee: &FuncInfo) -> bool {
-    callsite.pos_num == 1
-        && callee.single_arg_expand()
-        && callee.req_num() + callee.opt_num() + callee.post_num() != 0
-        && callee.no_keyword()
-        && !callee.forbid_keyword()
-        && !callee.ruby2_keywords()
-        && (!callsite.has_splat() || callsite.splat_pos() == [0])
-        && !callsite.kw_may_exists()
-        && !callsite.forwarding
-        && callsite.block_arg.is_none()
-}
-
-///
-/// Whether a `yield(*xs)` hands the elements of `xs` to the block's
-/// parameters one for one: nothing but the splat, into a block that does
-/// not take a lone argument apart (`{ |a| .. }`, `{ .. }`) and has no
-/// use for keywords. What `xs` holds then decides nothing but how many
-/// parameters stay `nil` — except a last element that is a
-/// `ruby2_keywords` Hash, which the runtime has to look at.
+/// How a specialized `yield` binds its arguments when that is decided at
+/// run time (`AsmInst::YieldArrayExpand`, `AsmInst::YieldExpandWindow`):
+/// `yield x` into a block that takes a lone argument apart, and
+/// `yield(x.., *xs)`, whose splat is the last argument and the only one.
+/// `None` for any other site, and for a block that takes keywords.
 ///
 /// A block, not a lambda literal given with `&` (`f(&->(a) { .. })`,
 /// compiled as a method-style block): that one counts its arguments.
-pub(super) fn yield_spread_site(callsite: &CallSiteInfo, callee: &FuncInfo) -> bool {
-    callsite.pos_num == 1
-        && callsite.splat_pos() == [0]
-        && callee.is_block_style()
-        && !callee.single_arg_expand()
-        && callee.no_keyword()
-        && !callee.forbid_keyword()
-        && !callee.ruby2_keywords()
-        && !callsite.kw_may_exists()
-        && !callsite.forwarding
-        && callsite.block_arg.is_none()
+/// What a splat holds decides nothing for a block but which parameters
+/// stay nil and what is dropped or left for the rest — except an Array
+/// ending in a `ruby2_keywords` Hash, which the runtime has to look at,
+/// and a lone argument of a block that takes one apart: one value in
+/// `yield(*xs)`, or `x` before an empty splat.
+///
+/// *imm_scalar* is `yield_lone_arg`'s second answer.
+pub(super) fn yield_fill(
+    callsite: &CallSiteInfo,
+    callee: &FuncInfo,
+    imm_scalar: bool,
+) -> Option<YieldFill> {
+    if !callee.is_block_style()
+        || !callee.no_keyword()
+        || callee.forbid_keyword()
+        || callee.ruby2_keywords()
+        || callsite.kw_may_exists()
+        || callsite.forwarding
+        || callsite.block_arg.is_some()
+        || callsite.pos_num == 0
+    {
+        return None;
+    }
+    let lead = callsite.pos_num - 1;
+    let lone = (lead <= 1 && callee.single_arg_expand()).then_some(imm_scalar);
+    if callsite.splat_pos() == [lead] {
+        Some(YieldFill {
+            splat: Some(lead),
+            lone,
+        })
+    } else {
+        (lead == 0 && lone.is_some()).then_some(YieldFill { splat: None, lone })
+    }
+}
+
+///
+/// Where `AsmInst::YieldArrayExpand` puts the values of *fill* in the
+/// frame of *callee*. `None` when it can bind none of them in line: more
+/// arguments before the splat than the parameters ahead of a rest, or
+/// post parameters and no lone argument.
+///
+fn yield_frame_fill(callee: &FuncInfo, args: SlotId, fill: YieldFill) -> Option<YieldFrameFill> {
+    let lead = fill.lead();
+    let spread = (callee.post_num() == 0
+        && (!callee.is_explicit_rest() || lead <= callee.reqopt_num()))
+    .then(|| SpreadFill {
+        req: callee.req_num(),
+        reqopt: callee.reqopt_num(),
+        rest: callee
+            .rest_pos()
+            .map(|p| (p as usize, callee.is_explicit_rest())),
+    });
+    if spread.is_none() && (lead != 0 || fill.lone.is_none()) {
+        return None;
+    }
+    let (req, opt, post, _) = callee.apply_args(1);
+    let value = req.chain(opt).chain(post).next();
+    let post_start = callee.reqopt_num() + callee.is_rest() as usize;
+    Some(YieldFrameFill {
+        fill,
+        args,
+        spread,
+        // A block that takes a lone argument apart has a positional
+        // parameter; for any other, this is not read.
+        value: value.unwrap_or(0),
+        nil: (0..callee.req_num())
+            .chain(post_start..post_start + callee.post_num())
+            .filter(|i| Some(*i) != value)
+            .collect(),
+        unset: (callee.req_num()..callee.reqopt_num())
+            .filter(|i| Some(*i) != value)
+            .collect(),
+        rest: callee.rest_pos().map(|p| p as usize),
+    })
 }
 
 impl<'a> JitContext<'a> {
@@ -2625,7 +2668,7 @@ impl<'a> JitContext<'a> {
             return (callid, false);
         }
         // The shape `set_arguments` lowers as `YieldArrayExpand`.
-        let imm_scalar = yield_expand_site(cs, callee)
+        let imm_scalar = yield_fill(cs, callee, false).is_some_and(|fill| fill.lone.is_some())
             && self.assume_no_conversion(
                 &[
                     INTEGER_CLASS,
@@ -2699,14 +2742,15 @@ impl<'a> JitContext<'a> {
         //
         // So does a block that takes its one argument apart (`yield x`
         // into `{ |a, b| .. }`) or is given the elements of a splat
-        // (`yield(*xs)` into `{ |a| .. }`): the expansion fills the
+        // (`yield(x, *xs)`): the expansion fills the
         // window instead of a frame, and leaves for the interpreter when
         // the value is one it cannot bind in line. A site that has left that way is
         // stamped (`RecompileReason::ImpureHelper`) and keeps the frame.
         let simple = frameless_call::yield_eligible(&self.store, block.block_fid, iseq, callid);
-        let expand = (!simple
-            && !state.pc().impure_helper()
-            && state.virtual_at(self.store[callid].args).is_none())
+        let expand = (!simple && !state.pc().impure_helper() && {
+            let cs = &self.store[callid];
+            (cs.args..cs.args + cs.pos_num).all(|s| state.virtual_at(s).is_none())
+        })
         .then(|| {
             let fid = block.block_fid;
             frameless_call::yield_expand_eligible(&self.store, fid, iseq, callid, imm_scalar)
@@ -5408,26 +5452,29 @@ impl AbstractState {
             }
 
             ir.reg_add(GP::Rsp, stack_offset);
-        } else if let Some(imm_scalar) = yield_site
-            && yield_expand_site(callsite, callee)
+        } else if let Some(fill) = yield_site
+            .and_then(|imm_scalar| yield_fill(callsite, callee, imm_scalar))
+            .and_then(|fill| yield_frame_fill(callee, callsite.args, fill))
         {
             // `yield v` into a plain multi-parameter block (`h.each { |k, v| .. }`
             // receiving one `[k, v]` pair): block-style single-Array auto-splat.
             // `single_arg_expand` makes `is_simple_call` false, so without this
             // arm every such yield pays the generic runtime-call binding — and
             // this is the argument shape every `each`-style Ruby builtin yields
-            // on every element.
+            // on every element. And `yield(x.., *vs)`, whose values bind to a
+            // block the same way: loosely, whatever their number.
             //
             // The lowering peels the common cases in line: when the value
             // is an Array (by ty, as the runtime's `check_single_arg_expand`
             // decides it), its elements fill the parameters directly —
-            // nil-filled past the end, extras dropped, block-style loose
-            // binding. A value of a class that never converts with `to_ary`
+            // nil-filled past the end, extras dropped or made the rest.
+            // A lone value of a class that never converts with `to_ary`
             // (`runtime::yield_arg_is_scalar`; an immediate without asking
             // when `imm_scalar`) is the first parameter, the others nil.
             // Anything else — an object whose `#to_ary` may run arbitrary
-            // code — branches to the same generic runtime helper the arm
-            // below uses, so semantics never depend on the fast path.
+            // code, a splat of something that is not an Array — branches to
+            // the same generic runtime helper the arm below uses, so
+            // semantics never depend on the fast path.
             //
             // A `yield` only: the in-line fill stores the parameters and
             // nothing else, which is a whole frame for a block (its `self`
@@ -5435,37 +5482,14 @@ impl AbstractState {
             // the binder stores. A method call that binds through a
             // block-style `FuncInfo` takes the generic arm, which does.
             //
-            // Two more shapes ride on it. The site's argument may be one
-            // `*splat` (`yield(*vs)`): an Array of one element stands for
-            // the element, any other length is spread. And the block may
-            // have optional, rest or post parameters: a value that is not
-            // spread still binds in line (`LoneArgFill`: where it goes
-            // and what the other parameters get), while an Array is left
-            // to the runtime, which knows every distribution.
-            let splat = callsite.has_splat();
-            let (req, opt, post, _) = callee.apply_args(1);
-            let value = req.clone().chain(opt.clone()).chain(post.clone()).next();
-            let post_start = callee.reqopt_num() + callee.is_rest() as usize;
-            let fill = LoneArgFill {
-                splat,
-                array_req: (callee.meta().is_simple() && callee.post_num() == 0)
-                    .then(|| callee.req_num()),
-                imm_scalar,
-                value: value.expect("a block that auto-splats has a positional parameter"),
-                nil: (0..callee.req_num())
-                    .chain(post_start..post_start + callee.post_num())
-                    .filter(|i| Some(*i) != value)
-                    .collect(),
-                unset: (callee.req_num()..callee.reqopt_num())
-                    .filter(|i| Some(*i) != value)
-                    .collect(),
-                rest: callee.rest_pos().map(|p| p as usize),
-            };
-            if splat {
+            // An Array into post parameters is left to the runtime, which
+            // knows every distribution (`YieldFrameFill::spread`).
+            let operand = callsite.args + fill.fill.lead();
+            if fill.fill.splat.is_some() {
                 self.materialize_virtual_args(ir, callsite);
             }
             self.write_back_recv_and_callargs(ir, callsite);
-            self.load(ir, callsite.args, GP::Rdi);
+            self.load(ir, operand, GP::Rdi);
             let error = ir.new_error(self);
             ir.push(AsmInst::YieldArrayExpand {
                 callid,
