@@ -775,8 +775,19 @@ FFI と拡張は `native::run_foreign`。
   もよい。手放し直す直前に `deliver_pending_now` を行う(走っている間に
   積まれた割り込みには ubf が使われていない)。例外は C のフレームを
   巻き戻せないので `Executor::callback_errors` に置き、区間が終わったところで
-  `run_foreign` が上げる(`doc/c_api.md` §3.33)。Ruby が作ったのではない
-  スレッドには `REGION` が無く、そこからのコールバックは走らない。
+  `run_foreign` が上げる(`doc/c_api.md` §3.33)。
+- **Ruby が作ったのではないスレッドからのコールバック**(#2599): `REGION` が
+  無く、Ruby を走らせる実行環境も無い。FFI のコールバックなら、本物の
+  ffi_c.so と同じく「FFI Callback Dispatcher」スレッドに渡す。C の
+  スレッドは自分のスタック上の `ForeignCall` のアドレスをパイプに書いて
+  眠り、Dispatcher が読んで「FFI Callback Runner」スレッドを立て、それが
+  `Fiddle.___foreign_run` でブロックを走らせてから C のスレッドを起こす
+  (`gem/ffi_c.rb` の `AsyncDispatcher`)。例外は捨てられ、C には 0 が返る。
+  Dispatcher は普通の fd 待ちなので割り込みも終了もそのまま効く。fork の
+  子では同じ fd 番号の新しいパイプで始め直す。GVL を持ったままの(blocking
+  でない)呼び出しの中で C がそのスレッドの終わりを待つと、CRuby と同じく
+  止まる。FFI 以外の `Fiddle::Closure` は走らず、警告を 1 度出して 0 を返す
+  (CRuby はそこで落ちる)。
 - **main のシグナルは送り直す**: main が「保留シグナルを見る → syscall に入る」の間に
   シグナルを受けると、その syscall には `EINTR` が来ない。保留が残っているあいだ
   main のカーネルスレッドに同じ `SIGVTALRM` を送り続けて治す

@@ -116,9 +116,66 @@ module FFI
   class NullPointerError < RuntimeError; end
 
   # =========================================================================
-  # Stubs expected by the gem's Ruby files
+  # Callbacks from threads that Ruby did not create
+  #
+  # Ruby cannot run on such a thread. Its call is sent to a Ruby thread, the
+  # dispatcher, which starts a new thread for it, and the C thread waits
+  # until that is through (`ForeignCall` in `src/builtins/fiddle.rs`). There
+  # is one dispatcher per Ractor, started with the first callback; all this,
+  # the names of the threads included, is what ffi_c.so does.
   # =========================================================================
-  def self._async_cb_dispatcher_atfork_child; end
+  class AsyncDispatcher
+    def self.current
+      Ractor.store_if_absent(:__ffi_async_cb_dispatcher__) { new }
+    end
+
+    # The descriptor the calls are written to.
+    attr_reader :fd
+
+    def initialize
+      @calls, @writer = ::IO.pipe
+      @fd = @writer.fileno
+      start
+    end
+
+    # In a forked child, whose only thread is the one that forked: start
+    # again, on a pipe that is not the parent's. The closures that exist know
+    # the number of its write end, so that stays.
+    def restart
+      @calls.close
+      @calls, writer = ::IO.pipe
+      @writer.reopen(writer)
+      writer.close
+      start
+    end
+
+    private
+
+    def start
+      calls = @calls
+      thread = Thread.new do
+        while call = calls.read(8)
+          run(call.unpack1("J"))
+        end
+      end
+      thread.name = "FFI Callback Dispatcher"
+      thread.thread_variable_set(:fork_safe, true)
+    end
+
+    def run(call)
+      thread = Thread.new do
+        Fiddle.___foreign_run(call)
+      rescue Exception
+        # Nobody to raise it to: the C function gets 0.
+      end
+      thread.name = "FFI Callback Runner"
+    end
+  end
+  private_constant :AsyncDispatcher
+
+  def self._async_cb_dispatcher_atfork_child
+    Ractor.current[:__ffi_async_cb_dispatcher__]&.restart
+  end
 
   # =========================================================================
   # FFI::Type – type descriptor objects. They never change once made: frozen,
@@ -1540,20 +1597,20 @@ module FFI
   # pointer result is the address of an FFI::Pointer (or anything with
   # `to_ptr`) and NULL for anything else.
   #
-  # The callback runs only while this thread is inside a foreign call that
-  # holds the GVL (`src/builtins/fiddle.rs`): C that calls back from
-  # another thread, or from an `attach_function ..., blocking: true` call,
-  # gets 0 and a warning instead.
+  # C can call it from any thread; one that is no Ruby thread has it run by
+  # `AsyncDispatcher`, above.
   # =========================================================================
 
   def self.__closure_new(ret_type, param_types, callable)
     codes = param_types.map { |t| __callback_code(t) }
     rcode = __callback_code(ret_type)
+    # The lambda holds on to the dispatcher, and so to its descriptor.
+    dispatcher = AsyncDispatcher.current
     dispatch = lambda do |*raw|
       argv = raw.each_with_index.map { |v, i| __from_native(param_types[i], v) }
       __callback_ret(ret_type, callable.call(*argv))
     end
-    Fiddle.___closure_new(codes, rcode, dispatch)
+    Fiddle.___closure_new(codes, rcode, dispatch, dispatcher.fd)
   end
 
   # The Function standing for `callable` as a C function of `type`, made

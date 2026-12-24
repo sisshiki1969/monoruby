@@ -846,3 +846,60 @@ fn fiddle_long_double() {
         "##
     ));
 }
+
+// #2599: a closure called on a thread Ruby did not create. One made with a
+// dispatcher's descriptor sends the address of the call there and waits for
+// `___foreign_run`, whatever the callable does; one whose descriptor
+// is no longer good, or that has none, returns 0.
+#[test]
+fn fiddle_closure_on_a_foreign_thread() {
+    run_test_no_result_check(&format!(
+        r#"{TYPE_PRELUDE}
+            create = Fiddle.___dlsym(LIBC, "pthread_create")
+            join = Fiddle.___prepare(Fiddle.___dlsym(LIBC, "pthread_join"), [TY_VOIDP, TY_VOIDP], TY_INT, 2)
+            on_thread = lambda do |closure, arg|
+              buf = Fiddle.___malloc(16)
+              err = Fiddle.___call(create, [buf, 0, Fiddle.___closure_addr(closure), arg],
+                                   [TY_VOIDP] * 4, TY_INT)
+              raise "pthread_create: #{{err}}" unless err == 0
+              id = Fiddle.___read(buf, TY_VOIDP)
+              raise "pthread_join" unless Fiddle.___invoke(join, id, buf + 8) == 0
+              res = Fiddle.___read(buf + 8, TY_VOIDP)
+              Fiddle.___free(buf)
+              res
+            end
+
+            r, w = IO.pipe
+            errors = []
+            server = Thread.new do
+              while addr = r.read(8)
+                begin
+                  Fiddle.___foreign_run(addr.unpack1("J"))
+                rescue => e
+                  errors << e.message
+                end
+              end
+            end
+            ran = nil
+            body = lambda do |x|
+              ran = Thread.current
+              raise "in callback" if x == 13
+              x + 1
+            end
+            c = Fiddle.___closure_new([TY_VOIDP], TY_VOIDP, body, w.fileno)
+            raise "result" unless on_thread.(c, 41) == 42
+            raise "thread" unless ran == server
+            raise "raising" unless on_thread.(c, 13) == 0 && errors == ["in callback"]
+            raise "after an error" unless on_thread.(c, 1) == 2
+
+            ran = nil
+            [Fiddle.___closure_new([TY_VOIDP], TY_VOIDP, body),
+             Fiddle.___closure_new([TY_VOIDP], TY_VOIDP, body, -1)].each do |c|
+              raise "no dispatcher" unless on_thread.(c, 41) == 0 && ran.nil?
+            end
+            w.close
+            server.join
+            :ok
+            "#
+    ));
+}

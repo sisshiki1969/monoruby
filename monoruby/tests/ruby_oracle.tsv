@@ -1613,6 +1613,7 @@
 324adafa8bc4ae48fbcab1031618c551	["\\"&lt;a&amp;b&gt;&quot;c\\"", "&lt;a&amp;b&gt;\\"c", "ArgumentError"]	__a = [];__a << ("<a&b>\\"c".encode("UTF-8", xml: :attr));__a << ("<a&b>\\"c".enco
 324b58e71cb0b10b610948293e478892	[["l", "hello", "l"], ["o", "ok"], nil, ["l", 3], ["lo", "l", "o"]]	__a = [];__a << (old = nil; "hello".gsub(/l/) { old = $~; "ok".match(/./); "x" }
 324e7c1a6046930c290d896575d86495	[true, false, false, 1, true, false, 1, 0]	so = ->(f) { f.match?(%r{/etc\\.(rb|so|bundle|dylib)\\z}) }\n        first
+324f2525a9a1897e51ff7b10a2c17b4c	[[2, 4, 6, 8], [10], 5, ["FFI Callback Runner"], false, [0, 2], 1, true, 42, [18], [[6], true]]	require "rubygems"\n        require "ffi"\n        module FfiStubCbForeig
 325825a5fd97fed8b1ae5e0634515c97	[[[[1, 2, 3]], []], [[[1], [2], [3]], []], [[[1, 2], [3]], [[1, 2], [2, 3]]], [[[1, 2], [3]], [[1, 2], [2, 3]]], [[[1, 2], [3]], [[1, 2], [2, 3]]], [[[1, 2], [3]], [[1, 2], [2, 3]]], [[[1, 2], [3]], [[1, 2], [2, 3]]], [[[1, 2], [3]], [[1, 2], [2, 3]]], [[[1, 2], [3]], [[1, 2], [2, 3]], [[1], [2], [3]], [], [[[:a, 1]], [[:b, 2]], [[:c, 3]]], [], 2, [[1, 2], [3]], [[1, 2], [2, 3]], [[1, 2], [3, 4], [5]], [[1, 2, 3, 4], [2, 3, 4, 5]]]]	class E2227\n          include Enumerable\n          def initialize(s) = 
 325d6af981ae818023ea01c0c4183602	[[1, true], [1, 2], [1, [1, 2]], [1, true], [4, 5]]	__a = [];__a << (bo = BasicObject.new; [bo].flatten.equal?(nil); [[bo].flatten.s
 3264d96fa4dfb35b3aea4883fe7dbebb	[0, 30, 60, 90, 120]	Object.const_set(:LCS_K3, 0)\n        def lcs_hot3\n          s = 0\n     
