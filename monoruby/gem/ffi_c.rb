@@ -59,6 +59,9 @@ module FFI
   TYPE_SIZE_T     = TYPE_ULONG
   TYPE_SSIZE_T    = TYPE_LONG
 
+  # A `char *` argument: a String that has a NUL in it is refused.
+  TYPE_CONST_STRING = 10
+
   # C's bool, one byte. A call takes and answers true / false for it;
   # `___read` / `___write` deal in the byte.
   TYPE_BOOL       = 11
@@ -98,22 +101,43 @@ module FFI
     GNU_LIBC = "libc.so.6" if RUBY_PLATFORM.include?("linux") && !RUBY_PLATFORM.include?("musl")
   end
 
+  class NotFoundError < LoadError; end
+
+  # Memory at address 0 was to be read or written.
+  class NullPointerError < RuntimeError; end
+
   # =========================================================================
   # Stubs expected by the gem's Ruby files
   # =========================================================================
   def self._async_cb_dispatcher_atfork_child; end
 
   # =========================================================================
-  # FFI::Type – type descriptor objects
+  # FFI::Type – type descriptor objects. They never change once made: frozen,
+  # so that they can be shared between Ractors.
   # =========================================================================
   class Type
     attr_reader :name, :size, :alignment, :native_type
 
-    def initialize(name, size, alignment, native_type = nil)
-      @name        = name.freeze
+    # `Type.new(type)` copies a type; `Type.new(number)`, ffi_c.so's own
+    # number of a native type, has the size of `void` there too.
+    def initialize(value, size = nil, alignment = nil)
+      if size.nil?
+        if value.is_a?(Type)
+          size      = value.size
+          alignment = value.alignment
+          value     = value.name
+        elsif value.is_a?(Integer)
+          size = alignment = 1
+          value = value.to_s
+        else
+          raise ArgumentError, "wrong type"
+        end
+      end
+      @name        = value.frozen? ? value : value.dup.freeze
       @size        = size
       @alignment   = alignment
-      @native_type = native_type || name
+      @native_type = @name
+      freeze
     end
 
     def to_s;   @name; end
@@ -128,9 +152,9 @@ module FFI
       attr_reader :__number
 
       def initialize(name, size, alignment, type_code)
-        super(name, size, alignment)
         @type_code = type_code
         @__number = type_code != TYPE_VOIDP && type_code != TYPE_VOID && type_code != TYPE_BOOL
+        super(name, size, alignment)
       end
     end
 
@@ -266,7 +290,8 @@ module FFI
         mapped = type_map[type]
         return find(mapped, nil) if mapped
       end
-      NAMES.fetch(type.to_sym) { raise TypeError, "unknown type '#{type}'" }
+      name = type.is_a?(::String) ? type.to_sym : type
+      NAMES.fetch(name) { raise TypeError, "unknown type '#{type}'" }
     end
   end
 
@@ -294,23 +319,76 @@ module FFI
 
   # =========================================================================
   # FFI::AbstractMemory – base class for memory-backed objects
+  #
+  # Every access goes through a check, as in ffi_c.so's AbstractMemory.h:
+  # inside the memory when its size is known, not through NULL, not into a
+  # frozen object. The three are one comparison each way here: `@__rlimit`
+  # is the first offset that may not be read and `@__wlimit` the first that
+  # may not be written, UNBOUNDED for a pointer of unknown size and -1 when
+  # nothing may be accessed at all.
   # =========================================================================
   class AbstractMemory
-    attr_reader :size, :type_size
+    # Above every address and size there is, and still a Fixnum: the limits
+    # are compared on every access.
+    UNBOUNDED = (1 << 62) - 1
+    private_constant :UNBOUNDED
 
-    def initialize(address, size = 0)
-      @address   = address.respond_to?(:to_i) ? address.to_i : 0
-      @size      = size
-      @type_size = 1
-    end
+    attr_reader :address, :type_size
+    attr_reader :__rlimit
 
-    def address
-      @address
-    end
     alias to_i address
+    def __pointer; self; end
+
+    # What of the memory is both readable and writable.
+    def __limit
+      @__wlimit
+    end
+
+    # What `FieldAccess` asks a Struct as well as a memory object for.
+    alias __address address
+
+    # Makes this object the memory at `address`, `limit` bytes of it.
+    def __at!(address, limit = UNBOUNDED)
+      @address   = address
+      @type_size = 1
+      @__rlimit  = @__wlimit = address == 0 ? -1 : limit
+      self
+    end
+
+    # The size of the memory in bytes: LONG_MAX for a pointer that does not
+    # know it.
+    def size
+      limit = @__rlimit
+      limit = @__size || UNBOUNDED if limit < 0
+      limit == UNBOUNDED ? 0x7fff_ffff_ffff_ffff : limit
+    end
+    alias total size
 
     def null?
       @address == 0
+    end
+
+    # Makes this object `limit` bytes at `address` inside the memory
+    # `owner` holds, which stays alive as long as this object does.
+    def __view!(owner, address, limit, writable = true, readable = true)
+      @address   = address
+      @type_size = owner.type_size
+      @__rlimit  = readable ? limit : -1
+      @__wlimit  = writable ? limit : -1
+      @__parent  = owner
+      # Part of NULL: there is nothing in it, but it has a size.
+      @__size    = limit unless readable
+      self
+    end
+
+    def __writable?
+      @__wlimit >= 0
+    end
+
+    # Frozen memory cannot be written.
+    def freeze
+      @__wlimit = -1 unless frozen?
+      super
     end
 
     # Whether integers are in the byte order that is not the machine's
@@ -319,247 +397,227 @@ module FFI
       false
     end
 
-    # ---- typed readers ----
+    # ---- checks ----
 
-    def get_int8(offset);    Fiddle.___read(@address + offset, TYPE_CHAR);       end
-    def get_uint8(offset);   Fiddle.___read(@address + offset, TYPE_UCHAR);      end
-    def get_int16(offset);   Fiddle.___read(@address + offset, TYPE_SHORT);      end
-    def get_uint16(offset);  Fiddle.___read(@address + offset, TYPE_USHORT);     end
-    def get_int32(offset);   Fiddle.___read(@address + offset, TYPE_INT);        end
-    def get_uint32(offset);  Fiddle.___read(@address + offset, TYPE_UINT);       end
-    def get_int64(offset);   Fiddle.___read(@address + offset, TYPE_LONG_LONG);  end
-    def get_uint64(offset);  Fiddle.___read(@address + offset, TYPE_ULONG_LONG); end
-    def get_float32(offset); Fiddle.___read(@address + offset, TYPE_FLOAT);      end
-    def get_float64(offset); Fiddle.___read(@address + offset, TYPE_DOUBLE);     end
-    def get_long(offset);    Fiddle.___read(@address + offset, TYPE_LONG);       end
-    def get_ulong(offset);   Fiddle.___read(@address + offset, TYPE_ULONG);      end
-
-    alias get_int    get_int32
-    alias get_uint   get_uint32
-    alias get_short  get_int16
-    alias get_ushort get_uint16
-    alias get_char   get_int8
-    alias get_uchar  get_uint8
-
-    def get_pointer(offset)
-      addr = Fiddle.___read(@address + offset, TYPE_VOIDP)
-      FFI::Pointer.new(addr)
+    # The error for a read / write of `len` bytes that the limit refused.
+    def __read_error(offset, len)
+      __access_error("read") if @__rlimit < 0
+      __bounds_error(offset, len)
     end
 
-    def get_string(offset, length = nil)
-      if length
-        Fiddle.___read_bytes(@address + offset, length)
-      else
-        Fiddle.___read_string(@address + offset)
+    def __write_error(offset, len)
+      __access_error("write") if @__wlimit < 0
+      __bounds_error(offset, len)
+    end
+
+    def __access_error(what)
+      raise (null? ? NullPointerError : RuntimeError),
+            "invalid memory #{what} at address=#{FFI.__address(@address)}"
+    end
+    private :__access_error
+
+    def __bounds_error(offset, len)
+      raise IndexError, "Memory access offset=#{offset} size=#{len} is out of bounds"
+    end
+
+    def __check_read(offset, len)
+      __read_error(offset, len) if offset < 0 || len < 0 || offset + len > @__rlimit
+    end
+
+    def __check_write(offset, len)
+      __write_error(offset, len) if offset < 0 || len < 0 || offset + len > @__wlimit
+    end
+
+    # ---- numbers ----
+
+    # The comment the source given to `class_eval` needs for the instance
+    # variables in it to be the hidden ones this file has.
+    HIDDEN = "# monoruby-hidden-ivars: true\n"
+    private_constant :HIDDEN
+
+    # name => [type code, size, other names]
+    NUMBERS = {
+      int8:    [TYPE_CHAR,       1, %w[char]],
+      uint8:   [TYPE_UCHAR,      1, %w[uchar]],
+      int16:   [TYPE_SHORT,      2, %w[short]],
+      uint16:  [TYPE_USHORT,     2, %w[ushort]],
+      int32:   [TYPE_INT,        4, %w[int]],
+      uint32:  [TYPE_UINT,       4, %w[uint]],
+      int64:   [TYPE_LONG_LONG,  8, %w[long_long]],
+      uint64:  [TYPE_ULONG_LONG, 8, %w[ulong_long]],
+      long:    [TYPE_LONG,       8, []],
+      ulong:   [TYPE_ULONG,      8, []],
+      float32: [TYPE_FLOAT,      4, %w[float]],
+      float64: [TYPE_DOUBLE,     8, %w[double]],
+    }.freeze
+    private_constant :NUMBERS
+
+    # The source of `get_int32(offset)` and `put_int32(offset, value)`.
+    # The address comes first: it is what refuses an offset that is no
+    # number.
+    def self.__scalar_source(type, code, size)
+      <<-RUBY
+        def get_#{type}(offset)
+          address = @address + offset
+          __read_error(offset, #{size}) if offset < 0 || offset + #{size} > @__rlimit
+          Fiddle.___read(address, #{code})
+        end
+
+        def put_#{type}(offset, value)
+          address = @address + offset
+          __write_error(offset, #{size}) if offset < 0 || offset + #{size} > @__wlimit
+          Fiddle.___write(address, #{code}, value)
+          self
+        end
+      RUBY
+    end
+
+    # The accessors without an offset, and those for a whole Array. The
+    # Array is checked against the bounds first, so that nothing is written
+    # when it does not fit.
+    def self.__derived_source(type, size)
+      <<-RUBY
+        def read_#{type}
+          get_#{type}(0)
+        end
+
+        def write_#{type}(value)
+          put_#{type}(0, value)
+        end
+
+        def get_array_of_#{type}(offset, count)
+          __check_read(offset, count * #{size}) if count > 0
+          ::Array.new(count) { |i| get_#{type}(offset + i * #{size}) }
+        end
+
+        def put_array_of_#{type}(offset, ary)
+          FFI.__check_type(ary, ::Array)
+          __check_write(offset, ary.size * #{size}) unless ary.empty?
+          ary.each_with_index { |value, i| put_#{type}(offset + i * #{size}, value) }
+          self
+        end
+
+        def read_array_of_#{type}(count)
+          get_array_of_#{type}(0, count)
+        end
+
+        def write_array_of_#{type}(ary)
+          put_array_of_#{type}(0, ary)
+        end
+      RUBY
+    end
+
+    ACCESSORS = %w[get_ put_ read_ write_
+                   get_array_of_ put_array_of_ read_array_of_ write_array_of_].freeze
+    private_constant :ACCESSORS
+
+    NUMBERS.each do |type, (code, size, aliases)|
+      class_eval(HIDDEN + __scalar_source(type, code, size) + __derived_source(type, size), __FILE__, __LINE__)
+      aliases.each do |name|
+        ACCESSORS.each { |prefix| alias_method :"#{prefix}#{name}", :"#{prefix}#{type}" }
       end
     end
 
-    def get_bytes(offset, length)
-      Fiddle.___read_bytes(@address + offset, length)
+    # ---- pointers ----
+
+    def get_pointer(offset)
+      address = @address + offset
+      __read_error(offset, 8) if offset < 0 || offset + 8 > @__rlimit
+      FFI::Pointer.new(Fiddle.___read(address, TYPE_VOIDP))
     end
 
-    # ---- typed writers ----
-
-    def put_int8(offset, v);    Fiddle.___write(@address + offset, TYPE_CHAR,       v); self; end
-    def put_uint8(offset, v);   Fiddle.___write(@address + offset, TYPE_UCHAR,      v); self; end
-    def put_int16(offset, v);   Fiddle.___write(@address + offset, TYPE_SHORT,      v); self; end
-    def put_uint16(offset, v);  Fiddle.___write(@address + offset, TYPE_USHORT,     v); self; end
-    def put_int32(offset, v);   Fiddle.___write(@address + offset, TYPE_INT,        v); self; end
-    def put_uint32(offset, v);  Fiddle.___write(@address + offset, TYPE_UINT,       v); self; end
-    def put_int64(offset, v);   Fiddle.___write(@address + offset, TYPE_LONG_LONG,  v); self; end
-    def put_uint64(offset, v);  Fiddle.___write(@address + offset, TYPE_ULONG_LONG, v); self; end
-    def put_float32(offset, v); Fiddle.___write(@address + offset, TYPE_FLOAT,      v); self; end
-    def put_float64(offset, v); Fiddle.___write(@address + offset, TYPE_DOUBLE,     v); self; end
-    def put_long(offset, v);    Fiddle.___write(@address + offset, TYPE_LONG,       v); self; end
-    def put_ulong(offset, v);   Fiddle.___write(@address + offset, TYPE_ULONG,      v); self; end
-
-    alias put_int    put_int32
-    alias put_uint   put_uint32
-    alias put_short  put_int16
-    alias put_ushort put_uint16
-    alias put_char   put_int8
-    alias put_uchar  put_uint8
-
-    def put_pointer(offset, ptr)
-      Fiddle.___write(@address + offset, TYPE_VOIDP, FFI.__pointer_value(ptr))
+    def put_pointer(offset, value)
+      address = @address + offset
+      __write_error(offset, 8) if offset < 0 || offset + 8 > @__wlimit
+      Fiddle.___write(address, TYPE_VOIDP, FFI.__pointer_value(value))
       self
     end
 
-    def put_bytes(offset, str, start = 0, length = str.bytesize - start)
+    class_eval(__derived_source(:pointer, 8), __FILE__, __LINE__)
+
+    # ---- bytes and strings ----
+
+    def get_bytes(offset, length)
+      __check_read(offset, length)
+      length == 0 ? "".b : Fiddle.___read_bytes(@address + offset, length)
+    end
+
+    def put_bytes(offset, str, index = 0, length = nil)
+      FFI.__check_type(str, ::String)
+      raise RangeError, "index cannot be less than zero" if index < 0
+      length ||= str.bytesize - index
+      if index + length > str.bytesize
+        raise RangeError, "index+length is greater than size of string"
+      end
+      __check_write(offset, length)
       # Slice by bytes, not characters: callers (e.g. SDL_LockSurface +
       # blob upload) pass binary data that may not be valid UTF-8.
-      Fiddle.___write_bytes(@address + offset, str.byteslice(start, length))
+      str = str.byteslice(index, length) unless length == str.bytesize
+      Fiddle.___write_bytes(@address + offset, str) if length > 0
+      self
+    end
+
+    # The bytes up to the first NUL, or up to `length` / the end of the
+    # memory when there is none before.
+    def get_string(offset, length = nil)
+      length ||= @__rlimit - offset if @__rlimit >= 0
+      __check_read(offset, length || 0)
+      Fiddle.___read_string(@address + offset, length)
     end
 
     def put_string(offset, str)
-      Fiddle.___write_bytes(@address + offset, str + "\x00")
-    end
-
-    # ---- plural reads (arrays) ----
-
-    def get_array_of_int32(offset, count)
-      Array.new(count) { |i| get_int32(offset + i * 4) }
-    end
-
-    def get_array_of_uint32(offset, count)
-      Array.new(count) { |i| get_uint32(offset + i * 4) }
-    end
-
-    def get_array_of_int64(offset, count)
-      Array.new(count) { |i| get_int64(offset + i * 8) }
-    end
-
-    def get_array_of_uint64(offset, count)
-      Array.new(count) { |i| get_uint64(offset + i * 8) }
-    end
-
-    def get_array_of_float32(offset, count)
-      Array.new(count) { |i| get_float32(offset + i * 4) }
-    end
-
-    def get_array_of_float64(offset, count)
-      Array.new(count) { |i| get_float64(offset + i * 8) }
-    end
-
-    def get_array_of_pointer(offset, count)
-      Array.new(count) { |i| get_pointer(offset + i * 8) }
-    end
-
-    def get_array_of_string(offset, count)
-      Array.new(count) { |i| get_string(offset + i * 8) }
-    end
-
-    # ---- plural writes ----
-
-    def put_array_of_int32(offset, ary)
-      ary.each_with_index { |v, i| put_int32(offset + i * 4, v) }
+      FFI.__check_type(str, ::String)
+      length = str.bytesize
+      __check_write(offset, length + 1)
+      Fiddle.___write_bytes(@address + offset, str)
+      Fiddle.___write(@address + offset + length, TYPE_CHAR, 0)
       self
     end
 
-    def put_array_of_uint32(offset, ary)
-      ary.each_with_index { |v, i| put_uint32(offset + i * 4, v) }
-      self
+    def read_bytes(length)
+      get_bytes(0, length)
     end
 
-    def put_array_of_int64(offset, ary)
-      ary.each_with_index { |v, i| put_int64(offset + i * 8, v) }
-      self
+    def write_bytes(str, index = 0, length = nil)
+      put_bytes(0, str, index, length)
     end
 
-    def put_array_of_uint64(offset, ary)
-      ary.each_with_index { |v, i| put_uint64(offset + i * 8, v) }
-      self
-    end
-
-    def put_array_of_float64(offset, ary)
-      ary.each_with_index { |v, i| put_float64(offset + i * 8, v) }
-      self
-    end
-
-    def put_array_of_pointer(offset, ary)
-      ary.each_with_index { |v, i| put_pointer(offset + i * 8, v) }
-      self
-    end
-
-    # read_array_of_* (no-offset convenience wrappers)
-    def read_array_of_int32(count);   get_array_of_int32(0, count);   end
-    def read_array_of_uint32(count);  get_array_of_uint32(0, count);  end
-    def read_array_of_int64(count);   get_array_of_int64(0, count);   end
-    def read_array_of_uint64(count);  get_array_of_uint64(0, count);  end
-    def read_array_of_float32(count); get_array_of_float32(0, count); end
-    def read_array_of_float64(count); get_array_of_float64(0, count); end
-    def read_array_of_pointer(count); get_array_of_pointer(0, count); end
-    def read_array_of_string(count);  get_array_of_string(0, count);  end
-
-    # no-offset read/write shortcuts
-    def read_int8;    get_int8(0);    end
-    def read_uint8;   get_uint8(0);   end
-    def read_int16;   get_int16(0);   end
-    def read_uint16;  get_uint16(0);  end
-    def read_int32;   get_int32(0);   end
-    def read_uint32;  get_uint32(0);  end
-    def read_int64;   get_int64(0);   end
-    def read_uint64;  get_uint64(0);  end
-    def read_float;   get_float32(0); end
-    def read_double;  get_float64(0); end
-    def read_long;    get_long(0);    end
-    def read_ulong;   get_ulong(0);   end
-    def read_pointer; get_pointer(0); end
-    def read_int;     get_int32(0);   end
-    def read_uint;    get_uint32(0);  end
-    def read_short;   get_int16(0);   end
-    def read_ushort;  get_uint16(0);  end
-    def read_char;    get_int8(0);    end
-    def read_uchar;   get_uint8(0);   end
-    def read_bytes(length); get_bytes(0, length); end
     def read_string(length = nil)
       length ? get_bytes(0, length) : get_string(0)
     end
 
-    def write_int8(v);   put_int8(0, v);   end
-    def write_uint8(v);  put_uint8(0, v);  end
-    def write_int16(v);  put_int16(0, v);  end
-    def write_uint16(v); put_uint16(0, v); end
-    def write_int32(v);  put_int32(0, v);  end
-    def write_uint32(v); put_uint32(0, v); end
-    def write_int64(v);  put_int64(0, v);  end
-    def write_uint64(v); put_uint64(0, v); end
-    def write_float(v);  put_float32(0, v); end
-    def write_double(v); put_float64(0, v); end
-    def write_long(v);   put_long(0, v);   end
-    def write_ulong(v);  put_ulong(0, v);  end
-    def write_pointer(v); put_pointer(0, v); end
-    def write_int(v);     put_int32(0, v);  end
-    def write_uint(v);    put_uint32(0, v); end
-    def write_short(v);   put_int16(0, v);  end
-    def write_ushort(v);  put_uint16(0, v); end
-    def write_char(v);    put_int8(0, v);   end
-    def write_uchar(v);   put_uint8(0, v);  end
-    def write_bytes(str, start = 0, length = str.bytesize - start)
-      put_bytes(0, str, start, length)
-    end
-    def write_string(str, length = str.bytesize)
+    def write_string(str, length = nil)
       put_bytes(0, str, 0, length)
     end
 
-    def write_array_of_int32(ary);   put_array_of_int32(0, ary);   end
-    def write_array_of_uint32(ary);  put_array_of_uint32(0, ary);  end
-    def write_array_of_int64(ary);   put_array_of_int64(0, ary);   end
-    def write_array_of_uint64(ary);  put_array_of_uint64(0, ary);  end
-    def write_array_of_float64(ary); put_array_of_float64(0, ary); end
-    def write_array_of_pointer(ary); put_array_of_pointer(0, ary); end
+    # `count` C strings from the array of `char *` at `offset`, nil for a
+    # NULL; without a count the ones before the first NULL.
+    def get_array_of_string(offset, count = nil)
+      if count
+        __check_read(offset, count * 8) if count > 0
+        ::Array.new(count) { |i| __string_at(offset + i * 8) }
+      else
+        __check_read(offset, 8)
+        strings = []
+        # ffi_c.so leaves the last pointer of the memory out.
+        while offset < @__rlimit - 8 && (str = __string_at(offset))
+          strings << str
+          offset += 8
+        end
+        strings
+      end
+    end
 
-    # The rest of the ffi gem's accessor set (AbstractMemory.c): the
-    # array forms for every fixed-size type, then its C-name aliases
-    # (`double` for `float64`, `int` for `int32`, …) of each accessor —
-    # ruby-vips writes its matrices with `write_array_of_double`.
-    { int8: 1, uint8: 1, int16: 2, uint16: 2, int32: 4, uint32: 4,
-      int64: 8, uint64: 8, long: 8, ulong: 8, float32: 4, float64: 8 }.each do |t, size|
-      unless method_defined?(:"get_array_of_#{t}")
-        define_method(:"get_array_of_#{t}") do |offset, count|
-          Array.new(count) { |i| __send__(:"get_#{t}", offset + i * size) }
-        end
-      end
-      unless method_defined?(:"put_array_of_#{t}")
-        define_method(:"put_array_of_#{t}") do |offset, ary|
-          ary.each_with_index { |v, i| __send__(:"put_#{t}", offset + i * size, v) }
-          self
-        end
-      end
-      unless method_defined?(:"read_array_of_#{t}")
-        define_method(:"read_array_of_#{t}") { |count| __send__(:"get_array_of_#{t}", 0, count) }
-      end
-      unless method_defined?(:"write_array_of_#{t}")
-        define_method(:"write_array_of_#{t}") { |ary| __send__(:"put_array_of_#{t}", 0, ary) }
-      end
+    def read_array_of_string(count = nil)
+      get_array_of_string(0, count)
     end
-    { char: :int8, uchar: :uint8, short: :int16, ushort: :uint16, int: :int32,
-      uint: :uint32, long_long: :int64, ulong_long: :uint64, float: :float32,
-      double: :float64 }.each do |name, t|
-      %w[get_ put_ read_ write_ get_array_of_ put_array_of_ read_array_of_ write_array_of_].each do |pre|
-        alias_method(:"#{pre}#{name}", :"#{pre}#{t}") unless method_defined?(:"#{pre}#{name}")
-      end
+
+    def __string_at(offset)
+      Fiddle.___read_string(Fiddle.___read(@address + offset, TYPE_VOIDP))
     end
+    private :__string_at
+
+    # ---- by type ----
 
     # The generic accessors: `get(:int, 0)` is `get_int(0)`, for a type
     # (a name or an FFI::Type) that has accessors of its own.
@@ -581,18 +639,17 @@ module FFI
     end
 
     def __accessor_name(type)
-      found = type.is_a?(FFI::Type) ? type : FFI.find_type(type)
+      found = type.is_a?(FFI::Type) ? type : FFI.__lookup_type(type)
       found = found.native_type if found.is_a?(FFI::Type::Mapped)
       unless found.is_a?(FFI::Type::Builtin) &&
              (found.name == 'bool' || respond_to?(:"get_#{found.name}"))
-        raise ArgumentError, "unsupported type '#{type.inspect}'"
+        raise ArgumentError, "unsupported type '#{type}'"
       end
       found.name
     end
     private :__accessor_name
 
-    # The size of the memory in bytes.
-    alias total size
+    # ---- the memory as a whole ----
 
     # Copy `size` bytes from the memory `src` points to (the gem's
     # `StructLayout::InnerStruct#put` assigns a struct with it).
@@ -603,96 +660,107 @@ module FFI
 
     # Fill the memory with zeros.
     def clear
-      put_bytes(0, "\0".b * @size) if @size > 0 && @address != 0
-      self
+      __check_write(0, size = self.size)
+      put_bytes(0, "\0".b * size)
     end
 
+    # The memory from element `index` on, by the size of the type the
+    # memory was made for.
     def [](index)
-      if index.is_a?(Range)
-        get_bytes(index.begin, index.size)
-      else
-        get_uint8(index)
-      end
+      self + index * @type_size
     end
-
-    def []=(index, value)
-      put_uint8(index, value)
-    end
-
-    def +(offset)
-      self.class.new(@address + offset, @size)
-    end
-
-    def ==(other)
-      return false unless other.respond_to?(:address)
-      @address == other.address
-    end
-
-    def inspect
-      "#<#{self.class} address=0x#{@address.to_s(16)} size=#{@size}>"
-    end
-    alias to_s inspect
   end
 
   # =========================================================================
   # FFI::Pointer < AbstractMemory
   # =========================================================================
   class Pointer < AbstractMemory
-
-    def initialize(type_or_address = 0, address = nil)
+    # Pointer.new(address) or Pointer.new(type, address); `address` is an
+    # Integer or another Pointer, which stays alive as long as this one.
+    def initialize(type, address = nil)
+      type_size = 1
       if address.nil?
-        address = type_or_address
-        size = 0
+        address = type
       else
-        # FFI::Pointer.new(type, address)  – type gives element size
-        size = if type_or_address.is_a?(FFI::Type) || type_or_address.is_a?(Class)
-                 type_or_address.size
-               else
-                 0
-               end
+        type_size = FFI.__type_size(type)
       end
-      if address.is_a?(FFI::Pointer)
-        # Keeps the memory alive, as ffi's Pointer keeps its rbParent.
-        @__parent = address
-        addr = address.address
+      if address.is_a?(Integer)
+        __at!(address)
+      elsif address.is_a?(FFI::Pointer)
+        __view!(address, address.address, address.__rlimit, address.__writable?)
       else
-        addr = address.respond_to?(:to_i) ? address.to_i : 0
+        raise TypeError, "wrong argument type, expected Integer or FFI::Pointer"
       end
-      super(addr, size)
+      @type_size = type_size
+    end
+
+    # A copy has memory of its own, with the same bytes.
+    def initialize_copy(other)
+      limit = other.__rlimit
+      if limit == UNBOUNDED || limit < 0
+        raise RuntimeError, "cannot duplicate unbounded memory area"
+      end
+      __allocate!(limit)
+      Fiddle.___write_bytes(@address, Fiddle.___read_bytes(other.address, limit)) if limit > 0
+      @__parent = @__autorelease = nil
+    end
+
+    # Gives this object `size` zeroed bytes of its own.
+    #
+    # GC-owned backing store rather than a raw ___malloc: the real ffi
+    # gem's MemoryPointer is autoreleased by the GC, and callers (every
+    # FFI::Struct.new, for one) rely on that and never call #free. An
+    # IO::Buffer's bytes are freed when the buffer is swept, count as
+    # allocation pressure toward the GC trigger, and have a stable address
+    # (`__address`) for the lifetime of the buffer.
+    # Via the $__ffi_gc_buffer global — see FFI::Struct#__allocate! for why
+    # a method shared by several receiver classes (FFI::Buffer subclasses
+    # MemoryPointer) must not load a constant on its hot path.
+    def __allocate!(size)
+      @__backing = $__ffi_gc_buffer.__alloc(size == 0 ? 1 : size)
+      @address   = @__backing.__address
+      @__rlimit  = @__wlimit = size
+    end
+    private :__allocate!
+
+    # Makes this object the memory a Struct allocated for itself.
+    def __own!(struct, backing, size)
+      __at!(struct.__address, size)
+      @type_size = size
+      @__backing = backing
+      @__parent  = struct
+      self
     end
 
     def to_ptr; self; end
 
-    # Makes this Pointer a view of `size` bytes inside the memory `owner`
-    # holds, which stays alive as long as the Pointer does.
-    def __view!(owner, size)
-      @__parent = owner
-      @size = size
-      self
-    end
-
     def +(offset)
-      FFI::Pointer.new(@address + offset)
+      limit = @__rlimit
+      # Of unknown size (UNBOUNDED), or NULL: so is what it points into.
+      slice(offset, limit < 0 || limit == UNBOUNDED ? nil : limit - offset)
     end
 
-    def -(other)
-      if other.is_a?(FFI::Pointer)
-        @address - other.address
-      else
-        FFI::Pointer.new(@address - other)
-      end
-    end
-
+    # `length` bytes from `offset` on, as a Pointer into this memory; nil
+    # for as many as there may be.
     def slice(offset, length)
-      FFI::Pointer.new(@address + offset).__view!(self, length)
+      address = @address + offset
+      limit = @__rlimit
+      if offset < 0 || (length && length < 0) || (limit >= 0 && offset + (length || 1) > limit)
+        __bounds_error(offset, length)
+      end
+      Pointer.allocate.__view!(self, address, length || UNBOUNDED, @__wlimit >= 0, limit >= 0)
     end
-
-    def autorelease=(flag); end  # stub – managed externally
 
     # Whether the memory is released when the Pointer is collected: only
-    # what a MemoryPointer allocated is.
+    # what this library allocated is.
     def autorelease?
-      false
+      flag = @__autorelease
+      flag.nil? ? !@__backing.nil? : flag
+    end
+
+    def autorelease=(flag)
+      raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
+      @__autorelease = flag ? true : false
     end
 
     # The byte order the accessors have integers in, or with an argument
@@ -717,13 +785,38 @@ module FFI
     # The same memory, kept alive by the new Pointer, in the native byte
     # order or the other one.
     def __with_order(swapped)
-      (swapped ? SwappedPointer : Pointer).new(@address).__view!(self, @size)
+      (swapped ? SwappedPointer : Pointer).allocate
+        .__view!(self, @address, @__rlimit, @__wlimit >= 0)
     end
 
+    # Release memory this library allocated, now. The memory a C function
+    # returned is not this library's to release.
     def free
-      Fiddle.___free(@address)
-      @address = 0
+      raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
+      if @__backing
+        @__backing.free
+        @__backing = nil
+        @address = 0
+        @__rlimit = @__wlimit = -1
+        @__parent.__released! if @__parent.is_a?(FFI::Struct)
+      elsif !null?
+        warn "calling free on non allocated pointer #{inspect}", uplevel: 1
+      end
+      self
     end
+
+    # NULL is nil's equal, and otherwise only another Pointer is one's.
+    def ==(other)
+      return null? if other.nil?
+      other.is_a?(FFI::Pointer) && @address == other.address
+    end
+
+    def inspect
+      limit = @__rlimit < 0 ? @__size || UNBOUNDED : @__rlimit
+      size  = " size=#{limit}" unless limit == UNBOUNDED
+      "#<#{self.class} address=#{FFI.__address(@address)}#{size}>"
+    end
+    alias to_s inspect
 
     def self.size
       8  # pointer size on x86-64
@@ -740,18 +833,14 @@ module FFI
   # machine's. As in ffi_c.so only the integers are swapped, not the
   # floating-point numbers and the pointers.
   module SwappedAccess
-    { int16: TYPE_SHORT, uint16: TYPE_USHORT, int32: TYPE_INT, uint32: TYPE_UINT,
-      int64: TYPE_LONG_LONG, uint64: TYPE_ULONG_LONG,
-      long: TYPE_LONG, ulong: TYPE_ULONG }.each do |t, code|
-      class_eval <<-code, __FILE__, __LINE__ + 1
-        def get_#{t}(offset);    Fiddle.___read(@address + offset, #{code + TYPE_SWAPPED});     end
-        def put_#{t}(offset, v); Fiddle.___write(@address + offset, #{code + TYPE_SWAPPED}, v); self; end
-      code
-    end
-    { short: :int16, ushort: :uint16, int: :int32, uint: :uint32,
-      long_long: :int64, ulong_long: :uint64 }.each do |name, t|
-      alias_method :"get_#{name}", :"get_#{t}"
-      alias_method :"put_#{name}", :"put_#{t}"
+    AbstractMemory.const_get(:NUMBERS).each do |type, (code, size, aliases)|
+      next if size == 1 || code == TYPE_FLOAT || code == TYPE_DOUBLE
+      class_eval(AbstractMemory.const_get(:HIDDEN) +
+                 AbstractMemory.__scalar_source(type, code + TYPE_SWAPPED, size), __FILE__, __LINE__)
+      aliases.each do |name|
+        alias_method :"get_#{name}", :"get_#{type}"
+        alias_method :"put_#{name}", :"put_#{type}"
+      end
     end
 
     def __swapped?
@@ -759,10 +848,6 @@ module FFI
     end
 
     # Memory reached from this one keeps its byte order.
-    def +(offset)
-      super.__with_order(true)
-    end
-
     def slice(offset, length)
       super.__with_order(true)
     end
@@ -780,6 +865,38 @@ module FFI
     end
   end
   private_constant :SwappedPointer
+
+  # An address as ffi_c.so prints it ("%p" of CRuby's own printf).
+  def self.__address(address)
+    "0x%016x" % address
+  end
+
+  # rb_check_type, for a class C code takes nothing else than.
+  def self.__check_type(obj, klass)
+    return if obj.is_a?(klass)
+    name = obj.nil? || true.equal?(obj) || false.equal?(obj) ? obj.inspect : obj.class
+    raise TypeError, "wrong argument type #{name} (expected #{klass})"
+  end
+
+  # The FFI::Type that `type`, one or the name of one, stands for; nil for
+  # anything else (ffi_c.so's rbffi_Type_Lookup).
+  def self.__lookup_type(type)
+    case type
+    when Type then type
+    when Symbol then TypeDefs[type]
+    when String then TypeDefs[type.to_sym]
+    end
+  end
+
+  # The size of what a memory object is made for: a number of bytes, the
+  # name of a type, or something that knows its size (a Struct class).
+  def self.__type_size(type)
+    case type
+    when Integer then type
+    when Symbol then (Type::NAMES[type] || find_type(type)).size
+    else type.size
+    end
+  end
 
   # The address `value` stands for where a pointer is stored: ffi_c.so's
   # `get_pointer_value`.
@@ -801,57 +918,18 @@ module FFI
   # FFI::MemoryPointer < Pointer  – auto-allocated heap memory
   # =========================================================================
   class MemoryPointer < Pointer
+    # With a block, the memory is released when the block is done.
+    # The memory is always zeroed, whatever `clear` says.
     def initialize(type, count = 1, clear = true)
-      type_obj = case type
-                 when FFI::Type then type
-                 when Symbol, String then FFI::Type::NAMES.fetch(type.to_sym, FFI::Type::VOID)
-                 when Integer then nil
-                 end
-      elem_size = if type_obj
-                   type_obj.size
-                 elsif type.is_a?(Integer)
-                   type  # treat integer as byte count per element
-                 elsif type.respond_to?(:size)
-                   type.size  # an FFI::Struct class, as rbffi_type_size
-                 else
-                   1
-                 end
-      total = elem_size * count
-      if total > 0
-        # GC-owned backing store rather than a raw ___malloc: the real ffi
-        # gem's MemoryPointer is autoreleased by the GC, and callers (every
-        # FFI::Struct.new, for one) rely on that and never call #free.
-        # monoruby runs finalizers only at exit, so raw malloc here would
-        # leak one allocation per struct; an IO::Buffer's bytes are freed
-        # when the buffer is swept, count as allocation pressure toward
-        # the GC trigger, and have a stable address (`__address`) for the
-        # lifetime of the buffer.
-        # Via the $__ffi_gc_buffer global — see FFI::Struct.new for why a
-        # method shared by several receiver classes (FFI::Buffer
-        # subclasses this) must not load a constant on its hot path.
-        @_backing = $__ffi_gc_buffer.__alloc(total)
-        addr = @_backing.__address || 0
-        raise NoMemoryError, "FFI::MemoryPointer malloc(#{total}) failed" if addr == 0
-      else
-        @_backing = nil
-        addr = 0
-      end
-      super(addr)
-      @size = total
-      @total = total
-    end
-
-    def self.new(type, count = 1, clear = true)
-      ptr = super
+      size = FFI.__type_size(type)
+      __allocate!(size * count)
+      @type_size = size
       if block_given?
         begin
-          yield ptr
+          yield self
         ensure
-          ptr.free
+          free
         end
-        nil
-      else
-        ptr
       end
     end
 
@@ -860,24 +938,6 @@ module FFI
       ptr = new(s.bytesize + 1, 1, false)
       ptr.put_string(0, s)
       ptr
-    end
-
-    def free
-      if @_backing
-        @_backing.free
-        @_backing = nil
-      end
-      @address = 0
-    end
-
-    def autorelease=(flag); end  # GC-owned either way, so the flag is moot
-
-    def autorelease?
-      true
-    end
-
-    def inspect
-      "#<#{self.class} address=0x#{@address.to_s(16)} size=#{@size}>"
     end
   end
 
@@ -900,8 +960,18 @@ module FFI
 
     def __with_order(swapped)
       return super unless swapped
-      SwappedBuffer.allocate.__over!(@address).__view!(self, @size)
+      SwappedBuffer.allocate.__view!(self, @address, @__rlimit, @__wlimit >= 0)
     end
+
+    # In ffi_c.so a Buffer is no Pointer: it has Object's `==`.
+    def ==(other)
+      equal?(other)
+    end
+
+    def inspect
+      "#<FFI:Buffer:#{FFI.__address(__id__)} address=#{FFI.__address(@address)} size=#{@__rlimit}>"
+    end
+    alias to_s inspect
   end
 
   class SwappedBuffer < Buffer
@@ -909,11 +979,6 @@ module FFI
 
     def class
       FFI::Buffer
-    end
-
-    def __over!(address)
-      @address = address
-      self
     end
   end
   private_constant :SwappedBuffer
@@ -989,33 +1054,54 @@ module FFI
   # =========================================================================
   class Function < Pointer
     attr_reader :return_type, :param_types
-    attr_accessor :__function_type # FFI.__callback_for
 
-    def initialize(return_type, param_types, address_or_proc = nil, options = {}, &block)
+    # `Function.new(:int, [:int], pointer)` calls the C function at
+    # `pointer`; with a block, or something that responds to `call` in place
+    # of the pointer, it is a C function that calls that.
+    def initialize(return_type, param_types, address_or_proc = nil, options = nil, &block)
       if block
-        options = address_or_proc if address_or_proc.is_a?(Hash)
+        if options
+          raise ArgumentError, "cannot create function with both proc/address and block"
+        end
+        options = address_or_proc
         address_or_proc = block
       end
-      @return_type = FFI::Type.find(return_type)
-      @param_types = param_types.map { |t| FFI::Type.find(t) }
+      __setup!(FFI::FunctionType.new(return_type, param_types, options), address_or_proc)
+    end
+
+    # The Function of the type `type` for an address or a callable.
+    def self.__for(type, address_or_proc)
+      allocate.__setup!(type, address_or_proc)
+    end
+
+    def __setup!(type, address_or_proc)
+      @__function_type = type
+      @return_type = type.return_type
+      @param_types = type.param_types
+      @__enums     = type.__enums
 
       # The signature is fixed for the life of the Function, so the type
       # codes and the libffi CIF are computed once here rather than on every
       # call. `___prepare` validates the codes, so an unsupported one still
       # raises — just at definition time instead of first call.
-      @type_codes = @param_types.map(&:type_code)
+      @type_codes = @param_types.map { |t| FFI.__param_code(t) }
       @ret_code   = @return_type.type_code
 
-      if address_or_proc.is_a?(Proc) || address_or_proc.is_a?(Method)
+      if address_or_proc.is_a?(FFI::Pointer)
+        __view!(address_or_proc, address_or_proc.address, address_or_proc.__rlimit,
+                address_or_proc.__writable?)
+      elsif address_or_proc.respond_to?(:call)
         # A C function pointer that calls the proc (a libffi closure,
         # `FFI.__closure_new`); calling the Function goes through C like any
         # other, as it does with ffi_c.so.
         @callable = address_or_proc
         @__closure = FFI.__closure_new(@return_type, @param_types, @callable)
-        address_or_proc = Fiddle.___closure_addr(@__closure)
+        __at!(Fiddle.___closure_addr(@__closure), 0)
+      else
+        raise TypeError,
+              "wrong argument type #{address_or_proc.class}, expected pointer or proc"
       end
-      addr = address_or_proc.respond_to?(:to_i) ? address_or_proc.to_i : 0
-      super(addr)
+      addr = @address
       # `___prepare` rejects signatures it cannot serve (too many
       # arguments, a type code that is only meaningful per call). Those
       # stay on the general `___call` path rather than becoming an error
@@ -1031,7 +1117,7 @@ module FFI
           # the kernel does not freeze every other thread. Costs tens of
           # microseconds per call, so it is the binding's decision, never a
           # default.
-          flags |= PREPARE_BLOCKING if options[:blocking]
+          flags |= PREPARE_BLOCKING if type.__blocking
           @prepared = Fiddle.___prepare(addr, @type_codes, @ret_code, flags)
         rescue ArgumentError, RuntimeError
           # The `___call` fallback hands back the raw pointer, so the
@@ -1040,6 +1126,11 @@ module FFI
           @returns_string = false
         end
       end
+      self
+    end
+
+    def initialize_copy(_other)
+      raise RuntimeError, "cannot duplicate function instances"
     end
 
     def call(*args, &blk)
@@ -1062,7 +1153,7 @@ module FFI
       end
       # A prepared `:string` call has already produced the String (or nil).
       return result if @returns_string
-      convert_result(@return_type, result)
+      __convert_result(result)
     end
 
     # A Function made from a proc frees its closure with the proc; one made
@@ -1072,15 +1163,16 @@ module FFI
     end
     alias autorelease autorelease?
 
-    def autorelease=(flag)
-      @__autorelease = flag ? true : false
-    end
-
     # The FFI::FunctionType of this Function.
     def type
-      @__function_type ||= FFI::FunctionType.new(@return_type, @param_types)
+      @__function_type
     end
     private :type
+
+    # Whether this is a function of exactly that FFI::FunctionType.
+    def __type?(type)
+      @__function_type.equal?(type)
+    end
 
     def arity
       @param_types.length
@@ -1093,6 +1185,16 @@ module FFI
       convert_arg(@param_types[i], arg)
     end
 
+    # The Ruby object for the raw result of a call.
+    def __convert_result(raw)
+      FFI.__from_native(@return_type, raw)
+    end
+
+    # The Functions the attached stubs convert arguments and results with:
+    # by position, which is what their source names them by. Attached for
+    # the life of the process, as their `___prepare` descriptors are.
+    ATTACHED = []
+
     def attach(mod, mname)
       mname = mname.to_sym
       mod.module_eval(stub_source(mname), __FILE__, __LINE__)
@@ -1100,9 +1202,13 @@ module FFI
     end
 
     # Release the closure of a Function made from a proc now rather than
-    # when it is collected (ffi_c.so's Function#free); a no-op otherwise.
+    # when it is collected. There is nothing else to free.
     def free
-      Fiddle.___closure_free(@__closure) if @__closure
+      unless @__closure
+        raise RuntimeError, "cannot free function which was not allocated"
+      end
+      Fiddle.___closure_free(@__closure)
+      @__closure = nil
       self
     end
 
@@ -1125,35 +1231,29 @@ module FFI
     #
     # Signatures `___prepare` could not serve keep the old generic stub.
     def stub_source(mname)
+      # The stubs are methods of the library's module, so every constant in
+      # them starts at the top level.
+      ATTACHED << self
+      fn = "::FFI::Function::ATTACHED[#{ATTACHED.size - 1}]"
       # A function with one callback parameter may take the callback as a
       # block, in place of that argument (ffi_c.so's Call.c), which the
       # fixed-arity stub cannot express.
-      return generic_stub_source(mname) unless @prepared && __block_param_index.nil?
-
-      params = (0...@param_types.length).map { |i| "a#{i}" }
-      sig    = params.join(", ")
-      lookup = "@ffi_functions[#{mname.inspect}]"
-      inst   = "self.class.instance_variable_get(:@ffi_functions)[#{mname.inspect}]"
+      if @prepared && __block_param_index.nil?
+        params = (0...@param_types.length).map { |i| "a#{i}" }
+        sig  = params.join(", ")
+        body = body_source(params, fn)
+      else
+        sig  = "*args, &blk"
+        body = "#{fn}.call(*args, &blk)"
+      end
 
       <<-code
         def self.#{mname}(#{sig})
-          #{body_source(params, lookup)}
+          #{body}
         end
 
         def #{mname}(#{sig})
-          #{body_source(params, inst)}
-        end
-      code
-    end
-
-    def generic_stub_source(mname)
-      <<-code
-        def self.#{mname}(*args, &blk)
-          @ffi_functions[#{mname.inspect}].call(*args, &blk)
-        end
-
-        def #{mname}(*args, &blk)
-          self.class.instance_variable_get(:@ffi_functions)[#{mname.inspect}].call(*args, &blk)
+          #{body}
         end
       code
     end
@@ -1171,7 +1271,7 @@ module FFI
     # the one conversion it actually needs.
     def body_source(params, fn_expr)
       args = params.each_with_index.map { |p, i| arg_source(@param_types[i], p, fn_expr, i) }
-      call = "Fiddle.___invoke(#{@prepared}#{args.empty? ? "" : ", #{args.join(", ")}"})"
+      call = "::Fiddle.___invoke(#{@prepared}#{args.empty? ? "" : ", #{args.join(", ")}"})"
 
       if @return_type.equal?(FFI::Type::VOID)
         "#{call}\n          nil"
@@ -1179,9 +1279,12 @@ module FFI
         # The descriptor was prepared to return the String itself.
         call
       elsif @return_type.equal?(FFI::Type::POINTER)
-        "FFI::Pointer.new(#{call})"
-      else
+        "::FFI::Pointer.new(#{call})"
+      elsif @return_type.is_a?(FFI::Type::Builtin)
         call
+      else
+        # An enum, a struct by reference, a callback, …
+        "#{fn_expr}.__convert_result(#{call})"
       end
     end
 
@@ -1196,18 +1299,18 @@ module FFI
       if type.is_a?(FFI::Type::Mapped)
         slow
       elsif type.equal?(FFI::Type::STRING)
-        "(#{p}.is_a?(String) ? #{p} : #{p}.nil? ? 0 : #{slow})"
+        "(#{p}.is_a?(::String) ? #{p} : #{p}.nil? ? 0 : #{slow})"
       elsif type.equal?(FFI::Type::POINTER)
         # No Numeric shortcut: an Integer is no pointer (`convert_arg`).
-        "(#{p}.is_a?(FFI::Pointer) ? #{p}.address : #{p}.nil? ? 0 : #{slow})"
+        "(#{p}.is_a?(::FFI::Pointer) ? #{p}.address : #{p}.nil? ? 0 : #{slow})"
       elsif type.equal?(FFI::Type::BOOL)
         "(true.equal?(#{p}) || false.equal?(#{p}) ? #{p} : #{slow})"
       elsif FFI.__number_type?(type)
-        # Converted, or refused, by the call itself.
-        p
+        # Converted, or refused, by the call itself; the library's enums
+        # know the numbers of their Symbols.
+        @__enums ? "(#{p}.is_a?(::Symbol) ? #{slow} : #{p})" : p
       else
-        "(#{p}.is_a?(Numeric) ? #{p} : #{p}.nil? ? 0 : " \
-          "#{p}.is_a?(FFI::Pointer) ? #{p}.address : #{slow})"
+        slow
       end
     end
 
@@ -1215,12 +1318,14 @@ module FFI
       if type.is_a?(FFI::Type::Mapped)
         return convert_arg(type.native_type, type.to_native(arg, nil))
       end
-      return arg if FFI.__number_type?(type)
+      if FFI.__number_type?(type)
+        return @__enums && arg.is_a?(::Symbol) ? @__enums.__map_symbol(arg) : arg
+      end
       # A callback parameter takes a C function pointer: an FFI::Pointer, an
-      # FFI::Function, nil, or a proc, which becomes a closure cached on the
-      # proc for as long as the proc lives (ffi_c.so's callback_param).
-      if type.is_a?(FFI::FunctionType) && (arg.is_a?(Proc) || arg.is_a?(Method))
-        return FFI.__callback_for(type, arg).address
+      # FFI::Function, nil, or a callable, which becomes a closure cached on
+      # the callable for as long as it lives (ffi_c.so's callback_param).
+      if type.is_a?(FFI::FunctionType)
+        return arg.nil? ? 0 : FFI.__callback_address(type, arg)
       end
       if type.equal?(FFI::Type::BOOL)
         unless true.equal?(arg) || false.equal?(arg)
@@ -1237,8 +1342,14 @@ module FFI
         arg.is_a?(String) ? arg : arg.to_str
       elsif arg.is_a?(FFI::Pointer)
         arg.address
-      elsif arg.respond_to?(:to_ptr)
-        arg.to_ptr.address
+      elsif arg.is_a?(FFI::Struct)
+        arg.__address
+      elsif arg.respond_to?(:to_ptr) && !arg.is_a?(String)
+        ptr = arg.to_ptr
+        unless ptr.is_a?(FFI::AbstractMemory)
+          raise ArgumentError, "to_ptr returned an invalid pointer"
+        end
+        ptr.address
       elsif type.equal?(FFI::Type::POINTER) && !arg.is_a?(String)
         # ffi_c.so's getPointer: memory, a String, nil or something with
         # `to_ptr`. An Integer taken as an address would be dereferenced
@@ -1246,19 +1357,6 @@ module FFI
         raise ArgumentError, ":pointer argument is not a valid pointer"
       else
         arg
-      end
-    end
-
-    def convert_result(type, result)
-      if type.equal?(FFI::Type::VOID)
-        nil
-      elsif type.equal?(FFI::Type::STRING)
-        return nil if result.nil? || result == 0
-        Fiddle.___read_string(result)
-      elsif type.equal?(FFI::Type::POINTER)
-        FFI::Pointer.new(result.to_i)
-      else
-        result
       end
     end
   end
@@ -1322,7 +1420,7 @@ module FFI
   # FFI::Closure < Pointer – callback stub
   # =========================================================================
   class Closure < Pointer
-    def initialize(return_type, param_types, abi = :default, &block)
+    def initialize(return_type, param_types, _abi = :default, &block)
       @return_type  = FFI::Type.find(return_type)
       @param_types  = param_types.map { |t| FFI::Type.find(t) }
       @block        = block
@@ -1365,24 +1463,36 @@ module FFI
   end
 
   # The Function standing for `callable` as a C function of `type`, made
-  # once per proc and type and kept on the proc (as ffi_c.so keeps it in
-  # `@__ffi_callback__`), so the closure lives as long as the proc does.
+  # once per callable and type and kept on the callable in the instance
+  # variables ffi_c.so uses, so the closure lives as long as it does: the
+  # first in one, those of other types in a Hash.
   def self.__callback_for(type, callable)
-    cache = callable.instance_variable_get(:@__ffi_callback__)
-    return cache if cache.is_a?(Function) && cache.__function_type.equal?(type)
-    if cache.is_a?(Hash) && (fn = cache[type])
+    first = callable.instance_variable_get(:@__ffi_callback__)
+    if first.nil?
+      fn = Function.__for(type, callable)
+      callable.instance_variable_set(:@__ffi_callback__, fn)
       return fn
     end
-    fn = Function.new(type.return_type, type.param_types, callable)
-    fn.__function_type = type
-    if cache.nil?
-      callable.instance_variable_set(:@__ffi_callback__, fn)
-    else
-      cache = { cache.__function_type => cache } if cache.is_a?(Function)
-      cache[type] = fn
-      callable.instance_variable_set(:@__ffi_callback__, cache)
+    return first if first.__type?(type)
+    table = callable.instance_variable_get(:@__ffi_callback_table__)
+    unless table
+      table = {}.compare_by_identity
+      callable.instance_variable_set(:@__ffi_callback_table__, table)
     end
-    fn
+    table[type] ||= Function.__for(type, callable)
+  end
+
+  # The C function pointer of `type` that `value`, a Pointer or something
+  # that responds to `call`, is passed as.
+  def self.__callback_address(type, value)
+    return value.address if value.is_a?(Pointer)
+    __callback_for(type, value).address
+  end
+
+  # The type code a parameter is passed with.
+  def self.__param_code(type)
+    type = type.native_type if type.is_a?(Type::Mapped)
+    type.equal?(Type::STRING) ? TYPE_CONST_STRING : type.type_code
   end
 
   def self.__callback_code(type)
@@ -1408,7 +1518,7 @@ module FFI
       # The byte out of memory, true / false for an argument.
       raw && raw != 0
     elsif type.is_a?(FunctionType)
-      Function.new(type.return_type, type.param_types, Pointer.new(raw))
+      raw == 0 ? nil : Function.__for(type, Pointer.new(raw))
     else
       raw
     end
@@ -1431,7 +1541,9 @@ module FFI
     elsif type.equal?(Type::BOOL)
       # ffi_c.so's invoke_callback compares with Qtrue.
       true.equal?(val)
-    elsif type.equal?(Type::POINTER) || type.equal?(Type::STRING) || type.is_a?(FunctionType)
+    elsif type.is_a?(FunctionType)
+      val.is_a?(Pointer) || val.respond_to?(:call) ? __callback_address(type, val) : 0
+    elsif type.equal?(Type::POINTER) || type.equal?(Type::STRING)
       if val.is_a?(Pointer)
         val.address
       elsif val.respond_to?(:to_ptr)
@@ -1471,39 +1583,33 @@ module FFI
   module FieldAccess
     private
 
-    # The value of type `type` at `addr`, a struct field or an element of an
-    # inline array, as ffi_c.so reads it. `memory` is what owns the bytes: a
-    # nested struct is a view into them and keeps it alive, and integers are
-    # in its byte order.
-    def __field_get(type, addr, memory)
-      if type.is_a?(FFI::Type::Struct)
-        # Borrowed, not owned: the parent owns the lifetime.
-        sub = type.struct_class.allocate
-        sub.address  = addr
-        sub.size     = type.size
-        sub.owned    = false
-        sub._backing = memory
-        sub.__swapped = true if memory.__swapped?
-        sub
-      else
-        # A `:string` field reads as a String (nil for NULL), a pointer as
-        # an FFI::Pointer, a bool as true / false, a mapped type through its
-        # `from_native`.
-        native = type.is_a?(FFI::Type::Mapped) ? type.native_type : type
-        code = native.type_code
-        code = FFI.__swapped_code(code) if memory.__swapped?
-        FFI.__from_native(type, Fiddle.___read(addr, code))
-      end
+    # The value of type `type` at `offset` of `memory` (a Struct or a
+    # Pointer), a struct field or an element of an inline array, as ffi_c.so
+    # reads it. A nested struct is a view into the memory and keeps it
+    # alive, and integers are in its byte order.
+    def __field_get(type, memory, offset)
+      return type.struct_class.__nested(memory, offset, type.size) if type.is_a?(FFI::Type::Struct)
+      # A `:string` field reads as a String (nil for NULL), a pointer as
+      # an FFI::Pointer, a bool as true / false, a mapped type through its
+      # `from_native`.
+      native = type.is_a?(FFI::Type::Mapped) ? type.native_type : type
+      code = native.type_code
+      code = FFI.__swapped_code(code) if memory.__swapped?
+      memory.__check_read(offset, type.size)
+      raw = Fiddle.___read(memory.__address + offset, code)
+      # A field that holds NULL is a Function too, unlike a NULL result.
+      return FFI::Function.__for(type, FFI::Pointer.new(raw)) if type.is_a?(FFI::FunctionType)
+      FFI.__from_native(type, raw)
     end
 
-    def __field_put(type, addr, value, memory)
+    def __field_put(type, memory, offset, value)
       if type.is_a?(FFI::Type::Struct)
         # Copy the source struct's bytes into the slot. The source must be
         # of the same struct class (or a subclass).
         unless value.is_a?(type.struct_class)
           raise TypeError, "wrong value type (expected #{type.struct_class})"
         end
-        Fiddle.___write_bytes(addr, Fiddle.___read_bytes(value.address, type.size))
+        __struct_put(memory, offset, value, type.size)
       else
         if type.is_a?(FFI::Type::Mapped)
           value = type.to_native(value, nil)
@@ -1513,18 +1619,25 @@ module FFI
           value = value ? 1 : 0
         elsif type.equal?(FFI::Type::STRING)
           raise ArgumentError, "Cannot set :string fields"
-        elsif type.type_code == TYPE_VOIDP
+        elsif type.is_a?(FFI::FunctionType)
           # A callable in a callback field: a closure kept on the callable,
           # as for a callback argument.
-          if type.is_a?(FFI::FunctionType) && (value.is_a?(Proc) || value.is_a?(Method))
-            value = FFI.__callback_for(type, value)
-          end
+          value = value.nil? ? 0 : FFI.__callback_address(type, value)
+        elsif type.type_code == TYPE_VOIDP
           value = FFI.__pointer_value(value)
         end
         code = type.type_code
         code = FFI.__swapped_code(code) if memory.__swapped?
-        Fiddle.___write(addr, code, value)
+        memory.__check_write(offset, type.size)
+        Fiddle.___write(memory.__address + offset, code, value)
       end
+    end
+
+    # Copy `size` bytes of the struct `value` to `offset` of `memory`.
+    def __struct_put(memory, offset, value, size)
+      memory.__check_write(offset, size)
+      value.__check_read(0, size)
+      Fiddle.___write_bytes(memory.__address + offset, Fiddle.___read_bytes(value.__address, size))
     end
   end
 
@@ -1539,9 +1652,13 @@ module FFI
       attr_reader :name, :offset, :type
 
       def initialize(name, offset, type)
-        @name   = name
+        unless type.is_a?(FFI::Type)
+          raise TypeError, "wrong argument type #{type.class} (expected FFI::Type)"
+        end
+        @name   = name.is_a?(::String) ? name.to_sym : name
         @offset = offset
         @type   = type
+        freeze
       end
 
       def size
@@ -1557,11 +1674,11 @@ module FFI
       # gem's Ruby half defines these two for Enum, InnerStruct and Mapped
       # fields, on top of the ones here.
       def get(ptr)
-        __field_get(@type, ptr.address + @offset, ptr)
+        __field_get(@type, ptr, @offset)
       end
 
       def put(ptr, value)
-        __field_put(@type, ptr.address + @offset, value, ptr)
+        __field_put(@type, ptr, @offset, value)
         self
       end
     end
@@ -1577,11 +1694,11 @@ module FFI
     # NULL), written from nil, an FFI::Function / Pointer or a callable.
     class Function < Field
       def get(ptr)
-        __field_get(@type, ptr.address + @offset, ptr)
+        __field_get(@type, ptr, @offset)
       end
 
       def put(ptr, value)
-        __field_put(@type, ptr.address + @offset, value, ptr)
+        __field_put(@type, ptr, @offset, value)
         self
       end
     end
@@ -1595,7 +1712,7 @@ module FFI
       end
 
       def put(ptr, value)
-        FFI.__array_field_put(@type, ptr.address + @offset, value)
+        FFI.__array_field_put(@type, ptr, @offset, value)
         self
       end
     end
@@ -1613,10 +1730,19 @@ module FFI
     end
 
     def initialize(fields, size, alignment)
-      @fields    = fields
-      @size      = size
+      fields.each_with_index do |field, i|
+        raise TypeError, "wrong type for field #{i}." unless field.is_a?(Field)
+        # The last field may be an array of no length: a flexible one.
+        if field.type.size == 0 && i < fields.size - 1
+          raise TypeError, "type of field #{i} has zero size"
+        end
+      end
+      @fields    = fields.dup.freeze
+      @size      = (size + alignment - 1) / alignment * alignment
       @alignment = alignment
-      @by_name   = fields.each_with_object({}) { |f, h| h[f.name] = f }
+      raise RuntimeError, "Struct size is zero" if @size == 0
+      @by_name   = fields.each_with_object({}) { |f, h| h[f.name] = f }.freeze
+      freeze
     end
 
     def [](name)
@@ -1660,7 +1786,7 @@ module FFI
 
   # `StructLayout::Array#put`: a String into a char array, with its NUL
   # when there is room for it, and nothing else.
-  def self.__array_field_put(type, addr, value)
+  def self.__array_field_put(type, memory, offset, value)
     unless __char_array?(type.elem_type) && value.is_a?(::String)
       raise NotImplementedError, "cannot set array field"
     end
@@ -1668,31 +1794,135 @@ module FFI
     if count > type.length
       raise IndexError, "String is longer (#{count} bytes) than the char array (#{type.length} bytes)"
     end
-    Fiddle.___write_bytes(addr, count < type.length ? value.b << 0 : value)
+    value = value.b << 0 if count < type.length
+    memory.__check_write(offset, value.bytesize)
+    Fiddle.___write_bytes(memory.__address + offset, value)
   end
 
-  class Struct < AbstractMemory
+  # A struct is a layout over some memory: a Pointer it is given, or bytes
+  # it allocates for itself. It keeps the address and the size of the
+  # memory rather than a Pointer to it, which is made when `#pointer` asks
+  # for one.
+  class Struct
     include FFI::FieldAccess
 
-    # Writers used by `Struct.new` and `FieldAccess#__field_get` to populate a
-    # fresh allocate'd instance in pieces. AbstractMemory already exposes
-    # `address` / `size` readers. `_backing` keeps the IO::Buffer that owns
-    # an owned struct's memory alive (and lets #free release it early).
-    attr_writer :address, :size
-    attr_accessor :owned, :_backing
-    # The Pointer `#pointer` answers: the one the struct was made over, or
-    # one made on first use.
-    attr_writer :__pointer
-    # Whether the integers are in the other byte order (`#order`).
-    attr_writer :__swapped
+    def initialize(pointer = nil, *spec)
+      # With more arguments, a layout for this struct (its class makes it).
+      @__layout = spec.empty? ? self.class.layout : self.class.layout(*spec)
+      if pointer.nil?
+        __allocate!
+      else
+        unless pointer.is_a?(FFI::AbstractMemory)
+          raise TypeError,
+                "wrong argument type #{pointer.class} (expected FFI::AbstractMemory)"
+        end
+        __over!(pointer)
+      end
+    end
+
+    # Fresh zeroed memory for this struct, and its address; called for the
+    # first access when `initialize` of a subclass did not call `super`.
+    #
+    # GC-owned (IO::Buffer) rather than a raw ___malloc: struct instances
+    # are created freely (a rect per draw call, say) and almost never
+    # explicitly freed — the real ffi gem lets the GC reclaim them.
+    #
+    # The buffer class is read from a global variable, not a
+    # constant: this method runs with every struct subclass as
+    # `self`, and monoruby's JIT keys a method's inline caches —
+    # constant loads included — on the receiver class, so two
+    # struct classes alternating through a constant load here would
+    # recompile this method on every call (burning time and
+    # accreting JIT code for as long as the program draws). A
+    # global-variable read has no such cache to miss.
+    def __allocate!
+      size = (@__layout || __layout!).size
+      @__backing = $__ffi_gc_buffer.__alloc(size)
+      @__limit   = size
+      @__address   = @__backing.__address
+    end
+
+    # Makes this struct a view of the memory of `pointer`, which stays alive
+    # as long as the struct, and which `#pointer` answers.
+    def __over!(pointer)
+      @__address   = pointer.address
+      @__limit   = pointer.__writable? ? pointer.__rlimit : -1
+      @__pointer = pointer
+      @__backing = nil
+      @__swapped = pointer.__swapped?
+      self
+    end
+
+    # The struct of this class at `offset` of `memory` (a Struct or a
+    # Pointer): `new` over a slice of it, short of that when nothing but the
+    # `initialize` above would run.
+    def self.__nested(memory, offset, size)
+      if @__plain_new.nil?
+        @__plain_new = method(:new).owner.equal?(::Class) &&
+                       instance_method(:initialize).owner.equal?(FFI::Struct)
+      end
+      if @__plain_new && offset + size <= memory.__limit
+        allocate.__inside!(memory, offset, size)
+      else
+        new(memory.__pointer.slice(offset, size))
+      end
+    end
+
+    def __inside!(memory, offset, size)
+      @__layout  = self.class.layout
+      @__address   = memory.__address + offset
+      @__limit   = size
+      @__parent  = memory
+      @__swapped = memory.__swapped?
+      self
+    end
+
+    # What of the memory, from its start, is known to be readable and
+    # writable: all an access has to look at when it is within. -1 says to
+    # ask `#pointer`, which knows better.
+    def __limit
+      @__address || __allocate!
+      @__limit
+    end
+
+    def __address
+      @__address || __allocate!
+    end
 
     def __swapped?
       @__swapped ? true : false
     end
 
-    class << self
-      attr_reader :layout
+    def __check_read(offset, len)
+      pointer.__check_read(offset, len) if offset + len > __limit
+    end
 
+    def __check_write(offset, len)
+      pointer.__check_write(offset, len) if offset + len > __limit
+    end
+
+    # The Pointer to the memory of this struct has freed it.
+    def __released!
+      @__address = 0
+      @__limit = -1
+    end
+
+    def __layout!
+      @__layout = self.class.layout ||
+                  raise(RuntimeError, "no Struct layout configured for #{self.class}")
+    end
+    private :__layout!
+
+    def freeze
+      unless frozen?
+        # From here on every write goes through `__check_write`.
+        pointer
+        @__limit = -1
+      end
+      super
+    end
+
+    class << self
       # Define layout via DSL: layout :x, :int32, :y, :int32
       def layout(*spec)
         # No-arg call is the accessor form. The gem's Struct.layout (loaded
@@ -1738,45 +1968,6 @@ module FFI
         @layout ? @layout.field_names : []
       end
 
-      def new(*args)
-        obj = allocate
-        if args.empty?
-          # Fresh backing memory. GC-owned (IO::Buffer) rather than a raw
-          # ___malloc: struct instances are created freely (a rect per
-          # draw call, say) and almost never explicitly freed — the real
-          # ffi gem lets the GC reclaim them, and monoruby runs finalizers
-          # only at exit, so raw malloc here leaked one block per struct.
-          #
-          # The buffer class is read from a global variable, not a
-          # constant: this method runs with every struct subclass as
-          # `self`, and monoruby's JIT keys a method's inline caches —
-          # constant loads included — on the receiver class, so two
-          # struct classes alternating through a constant load here would
-          # recompile this method on every call (burning time and
-          # accreting JIT code for as long as the program draws). A
-          # global-variable read has no such cache to miss.
-          backing = $__ffi_gc_buffer.__alloc(size)
-          addr = backing.__address || 0
-          raise NoMemoryError, "FFI::Struct malloc(#{size}) failed" if addr == 0
-          obj._backing = backing
-          obj.address = addr
-          obj.size    = size
-          obj.owned   = true
-        else
-          ptr = args.first
-          obj.address = ptr.respond_to?(:to_i) ? ptr.to_i : 0
-          obj.size    = size
-          obj.owned   = false
-          # The struct is a view of that memory: keep it alive, and
-          # answer it from #pointer as ffi_c.so does.
-          if ptr.is_a?(FFI::Pointer)
-            obj.__pointer = ptr
-            obj.__swapped = true if ptr.__swapped?
-          end
-        end
-        obj
-      end
-
       # ffi_c.so backs these with an FFI::Buffer marked for the direction
       # the data goes; the memory is the same either way.
       alias alloc_in new
@@ -1788,52 +1979,75 @@ module FFI
     end
 
     def [](name)
-      field = (@__layout || self.class.layout)[name]
+      field = (@__layout || __layout!)[name]
       raise ArgumentError, "No such field '#{name}'" unless field
       type = field.type
       if type.is_a?(FFI::Type::Builtin)
         # The common case, a C scalar, without the detour.
+        address = @__address || __allocate!
+        offset  = field.offset
+        pointer.__check_read(offset, type.size) if offset + type.size > @__limit
         code = type.type_code
         code = FFI.__swapped_code(code) if @__swapped
-        FFI.__from_native(type, Fiddle.___read(@address + field.offset, code))
+        FFI.__from_native(type, Fiddle.___read(address + offset, code))
       elsif type.is_a?(FFI::Type::Array)
         FFI.__array_field_get(field, self)
       else
-        __field_get(type, @address + field.offset, self)
+        __field_get(type, self, field.offset)
       end
     end
 
     def []=(name, value)
-      field = (@__layout || self.class.layout)[name]
+      field = (@__layout || __layout!)[name]
       raise ArgumentError, "No such field '#{name}'" unless field
       type = field.type
+      address = @__address || __allocate!
+      offset  = field.offset
+      if offset + type.size > @__limit
+        raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
+        # A String may leave the end of a char array alone.
+        pointer.__check_write(offset, type.size) unless type.is_a?(FFI::Type::Array)
+      end
       if type.is_a?(FFI::Type::Builtin) && type.__number
         code = type.type_code
         code = FFI.__swapped_code(code) if @__swapped
-        Fiddle.___write(@address + field.offset, code, value)
+        Fiddle.___write(address + offset, code, value)
       elsif type.is_a?(FFI::Type::Array)
-        FFI.__array_field_put(type, @address + field.offset, value)
+        FFI.__array_field_put(type, self, offset, value)
       else
-        __field_put(type, @address + field.offset, value, self)
+        __field_put(type, self, offset, value)
+        # What a pointer in the struct points to lives as long as the struct.
+        (@__references ||= {})[name] = value unless type.is_a?(FFI::Type::Struct)
       end
     end
 
-    # The memory of the struct: the Pointer it was made over, or a view of
+    # The memory of the struct: the Pointer it was made over, or one to
     # the memory it allocated, the same object on every call.
     def pointer
       @__pointer ||= begin
-        ptr = FFI::Pointer.new(@address).__view!(self, @size)
-        @__swapped ? ptr.__with_order(true) : ptr
+        address = @__address || __allocate!
+        if @__backing
+          FFI::MemoryPointer.allocate.__own!(self, @__backing, @__layout.size)
+        else
+          ptr = FFI::Pointer.allocate.__view!(@__parent.__pointer, address, @__layout.size)
+          @__swapped ? ptr.__with_order(true) : ptr
+        end
       end
     end
+    alias __pointer pointer
 
     def to_ptr
       pointer
     end
 
+    # Whether the struct is at address 0.
+    def null?
+      __address == 0
+    end
+
     # The layout of this struct: its class's, unless #layout= gave it one.
     def layout
-      @__layout || self.class.layout
+      @__layout || __layout!
     end
 
     def members
@@ -1852,48 +2066,48 @@ module FFI
     # memory in the byte order asked for, as FFI::Pointer#order.
     def order(*args)
       return pointer.order if args.empty?
-      self.class.new(pointer.order(*args))
-    end
-
-    def free
-      if @owned && @address != 0
-        if @_backing
-          @_backing.free
-          @_backing = nil
-        end
-        @address = 0
-        @__pointer = nil
-      end
+      other = pointer.order(*args)
+      copy = dup
+      copy.__send__(:pointer=, other)
+      copy
     end
 
     private
 
-    # A copy has memory of its own, with the same bytes.
+    # A copy has memory of its own, with the same bytes; a struct at NULL
+    # stays there.
     def initialize_copy(other)
-      bytes = Fiddle.___read_bytes(other.address, @size)
-      @_backing = $__ffi_gc_buffer.__alloc(@size)
-      @address = @_backing.__address
-      @owned = true
+      @__references = @__references.dup if @__references
+      return if other.null?
+      size = layout.size
+      other.__check_read(0, size)
+      bytes = Fiddle.___read_bytes(other.__address, size)
+      __allocate!
       @__pointer = nil
       # New memory is in the native order, whatever this was read in.
       @__swapped = false
-      Fiddle.___write_bytes(@address, bytes) if @size > 0
+      Fiddle.___write_bytes(@__address, bytes)
     end
 
     def layout=(layout)
-      @size = layout.size
+      raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
+      unless layout.is_a?(FFI::StructLayout)
+        raise TypeError, "wrong argument type #{layout.class} (expected FFI::StructLayout)"
+      end
       @__layout = layout
     end
 
     def pointer=(pointer)
-      unless pointer.is_a?(FFI::AbstractMemory) && !pointer.is_a?(FFI::Struct)
+      raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
+      unless pointer.is_a?(FFI::AbstractMemory)
         raise TypeError, "wrong argument type #{pointer.class} (expected Pointer or Buffer)"
       end
-      @address = pointer.address
-      @owned = false
-      @_backing = nil
-      @__pointer = pointer
-      @__swapped = pointer.__swapped?
+      if layout.size > pointer.size
+        raise ArgumentError,
+              "memory of #{pointer.size} bytes too small for struct #{self.class} " \
+              "(expected at least #{layout.size})"
+      end
+      __over!(pointer)
     end
   end
 
@@ -1911,7 +2125,7 @@ module FFI
         end
         # The struct or the Pointer the bytes belong to, kept alive.
         @__memory = memory
-        @__base   = memory.address + field.offset
+        @__offset = field.offset
         @__elem   = type.elem_type
         @__esize  = @__elem.size
         @__length = type.length
@@ -1923,18 +2137,19 @@ module FFI
       end
 
       def [](index)
-        __field_get(@__elem, __element(index), @__memory)
+        __field_get(@__elem, @__memory, __element(index))
       end
 
       def []=(index, value)
-        addr = __element(index)
+        raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
+        offset = __element(index)
         if @__elem.is_a?(FFI::Type::Struct)
           unless value.is_a?(FFI::Struct)
             raise TypeError, "argument not an instance of struct"
           end
-          Fiddle.___write_bytes(addr, Fiddle.___read_bytes(value.address, @__esize))
+          __struct_put(@__memory, offset, value, @__esize)
         else
-          __field_put(@__elem, addr, value, @__memory)
+          __field_put(@__elem, @__memory, offset, value)
         end
         value
       end
@@ -1955,13 +2170,13 @@ module FFI
 
       # The memory of the array, as a Pointer into the struct's.
       def to_ptr
-        ptr = FFI::Pointer.new(@__base).__view!(@__memory, @__bytes)
-        @__memory.__swapped? ? ptr.__with_order(true) : ptr
+        @__memory.__pointer.slice(@__offset, @__bytes)
       end
 
       private
 
-      # The address of element `index`, which ffi_c.so reads with NUM2INT.
+      # The offset of element `index`, which ffi_c.so reads with NUM2INT.
+      # An array of no length is a flexible one: only the memory ends it.
       def __element(index)
         unless index.is_a?(::Integer)
           unless index.respond_to?(:to_int)
@@ -1969,10 +2184,10 @@ module FFI
           end
           index = index.to_int
         end
-        if index < 0 || index >= @__length
+        if index < 0 || (index >= @__length && @__length > 0)
           raise IndexError, "index #{index} out of bounds"
         end
-        @__base + index * @__esize
+        @__offset + index * @__esize
       end
     end
   end
@@ -1982,9 +2197,8 @@ module FFI
     # as the C string in it.
     class CharArray < FFI::Struct::InlineArray
       def to_s
-        bytes = Fiddle.___read_bytes(@__base, @__length)
-        nul = bytes.index("\0")
-        nul ? bytes[0, nul] : bytes
+        @__memory.__check_read(@__offset, @__length)
+        Fiddle.___read_string(@__memory.__address + @__offset, @__length)
       end
       alias to_str to_s
     end
@@ -2114,9 +2328,21 @@ module FFI
     # A callback is passed to C as a function pointer.
     attr_reader :type_code
 
-    def initialize(return_type, param_types, options = {})
-      @return_type = return_type
-      @param_types = param_types
+    # The library's enums, for Symbols given as numbers, and whether the
+    # function is called without the GVL.
+    attr_reader :__enums, :__blocking
+
+    def initialize(return_type, param_types, options = nil)
+      FFI.__check_type(param_types, ::Array)
+      @param_types = param_types.map do |t|
+        FFI.__lookup_type(t) or raise TypeError, "Invalid parameter type (#{t.inspect})"
+      end.freeze
+      @return_type = FFI.__lookup_type(return_type) or
+        raise TypeError, "Invalid return type (#{return_type.inspect})"
+      if options
+        @__enums    = options[:enums]
+        @__blocking = options[:blocking]
+      end
       @type_code = TYPE_VOIDP
       super('callback', 8, 8)
     end
@@ -2130,8 +2356,6 @@ module FFI
   class Type
     Function = ::FFI::FunctionType
   end
-
-  class NotFoundError < LoadError; end
 
   # =========================================================================
   # Patch the gem's Struct.find_field_type so it can convert a

@@ -34,6 +34,9 @@ const TYPE_LONG_LONG:  i64 =  6;
 const TYPE_ULONG_LONG: i64 = -6;
 const TYPE_FLOAT:      i64 =  7;
 const TYPE_DOUBLE:     i64 =  8;
+// An argument only: a pointer to a C string, as TYPE_VOIDP, for which a
+// String with a NUL in it is refused.
+const TYPE_CONST_STRING: i64 = 10;
 // C's `bool`: one byte holding 0 or 1. As an argument or a result of a call
 // it is true / false (any object is taken by its truth, as CRuby's Fiddle
 // does); `___read` / `___write` deal in the byte.
@@ -177,7 +180,16 @@ fn value_to_carg(
         TYPE_ULONG_LONG => Ok(CArg::U64(
             val.num2cint(vm, globals, CInt::ULongLong)? as u64
         )),
-        TYPE_VOIDP => {
+        TYPE_CONST_STRING
+            if val
+                .is_rstring_inner()
+                .is_some_and(|s| s.as_bytes().contains(&0)) =>
+        {
+            // C would see a shorter string than the caller passed
+            // (CRuby's `StringValueCStr`).
+            Err(MonorubyErr::argumenterr("string contains null byte"))
+        }
+        TYPE_VOIDP | TYPE_CONST_STRING => {
             // Accept: nil → NULL, Integer → address, String → raw bytes ptr
             match val.unpack() {
                 RV::Fixnum(i) => Ok(CArg::U64(i as u64)),
@@ -458,8 +470,9 @@ unsafe fn cstr_to_value(ptr: u64) -> Value {
     if ptr == 0 {
         return Value::nil();
     }
+    // Of unknown encoding: BINARY, as CRuby's Fiddle and the ffi gem have it.
     let s = unsafe { std::ffi::CStr::from_ptr(ptr as *const libc::c_char) };
-    Value::string_from_vec(s.to_bytes().to_vec())
+    Value::bytes_from_slice(s.to_bytes())
 }
 
 /// Largest argument count marshalled without spilling to the heap.
@@ -479,7 +492,7 @@ fn type_code_to_arg_ffi_type(ty: i64) -> Result<Type> {
         TYPE_INT => Type::i32(),
         TYPE_UINT => Type::u32(),
         TYPE_LONG | TYPE_LONG_LONG => Type::i64(),
-        TYPE_VOIDP | TYPE_ULONG | TYPE_ULONG_LONG => Type::u64(),
+        TYPE_VOIDP | TYPE_CONST_STRING | TYPE_ULONG | TYPE_ULONG_LONG => Type::u64(),
         TYPE_FLOAT => Type::f32(),
         TYPE_DOUBLE => Type::f64(),
         _ => {
@@ -997,9 +1010,10 @@ fn fiddle_write_inline(
     true
 }
 
-/// ### Fiddle.___read_string(ptr) -> String | nil
+/// ### Fiddle.___read_string(ptr, len = nil) -> String | nil
 ///
-/// Read a null-terminated C string from `ptr`.
+/// Read a null-terminated C string from `ptr`, looking at no more than `len`
+/// bytes when given: the string ends there if there is no NUL before.
 /// Returns nil if `ptr` is 0 (NULL).
 #[monoruby_builtin]
 fn fiddle_read_string(
@@ -1008,8 +1022,22 @@ fn fiddle_read_string(
     _: Lfp,
     _: BytecodePtr,
     arg0: Value,
+    len: Option<Value>,
 ) -> Result<Value> {
     let ptr = arg0.expect_integer(globals)? as u64;
+    if ptr != 0
+        && let Some(len) = len
+        && !len.is_nil()
+    {
+        let len = len.expect_integer(globals)? as usize;
+        // SAFETY: the caller vouches for `len` readable bytes at `ptr`, up to
+        // a NUL: `strnlen` reads nothing behind one.
+        let bytes = unsafe {
+            let len = libc::strnlen(ptr as *const libc::c_char, len);
+            std::slice::from_raw_parts(ptr as *const u8, len)
+        };
+        return Ok(Value::bytes_from_slice(bytes));
+    }
     // SAFETY: the caller passes an address it obtained from C and vouches
     // that it points at a live NUL-terminated string.
     Ok(unsafe { cstr_to_value(ptr) })
