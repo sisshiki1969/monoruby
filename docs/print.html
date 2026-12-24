@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-7c034fdc.js";
+            window.path_to_searchindex_js = "searchindex-84c18730.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -16306,7 +16306,12 @@ Ruby 側の下で Fiddle の上に載る）にも、ffi_c.so が C で定義し�
 ArgumentError。同じスペックで 1,388 例通過・82 例でプロセスが落ちる状態
 から 4,787 例通過・13 例になった（残りは構造体の配列フィールド、
 <code>StructLayout#members</code>、long double、<code>:buffer_out</code> の戻り値など、#2587
-と #2599）。<code>Fiddle::Function</code> には <code>to_i</code> / <code>name</code> / <code>abi</code> /
+と #2599）。その後、残りの大半も埋めた（#2952、#3046、#3036 で 5,013 例）。
+構造体・共用体の値渡し（<code>Struct.by_value</code>）は Fiddle の型の並びに
+<code>[サイズ, アラインメント, 要素の型...]</code> の配列を書けるようにして libffi の
+構造体型を作り、<code>:long_double</code> は 10 進の数字列で Rust 側とやりとりして
+Ruby 側で BigDecimal にする。通らないのは Ruby が作っていないスレッドからの
+コールバック（7 例）と <code>ObjectSpace.memsize_of</code>（10 例、#1951）。<code>Fiddle::Function</code> には <code>to_i</code> / <code>name</code> / <code>abi</code> /
 <code>need_gvl?</code> / <code>to_proc</code> と <code>name:</code> / <code>need_gvl:</code> キーワードを足した
 （#2598）。<code>gem_tests/tests/gems/ffi.rs</code> が CRuby の本物の ffi と比べる。</p>
 <h3 id="334-スレッドごとの状態は-tls-のポインタ-1-個の先に2623"><a class="header" href="#334-スレッドごとの状態は-tls-のポインタ-1-個の先に2623">3.34 スレッドごとの状態は TLS のポインタ 1 個の先に（#2623）</a></h3>
