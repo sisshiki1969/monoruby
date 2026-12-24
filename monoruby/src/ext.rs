@@ -100,7 +100,12 @@ pub(crate) struct ExtState {
     /// an `Init_` defines is located at `[<its path>, 0]`, as CRuby's
     /// `load_ext` frame locates it (`Module#const_source_location`).
     loading: Vec<std::path::PathBuf>,
+    /// The size functions of the payload kinds that have one, keyed by the
+    /// address of the kind's [`MrNativeOps`] ([`MrApi::native_set_size`]).
+    native_sizes: fxhash::FxHashMap<usize, NativeSizeFn>,
 }
+
+type NativeSizeFn = unsafe extern "C" fn(*mut c_void) -> usize;
 
 /// Identifies one interpreter's C-API extension instances.
 struct CapiOwner(u64);
@@ -278,6 +283,22 @@ impl ExtNative {
 impl Drop for ExtNative {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+impl ExtState {
+    /// The bytes of the payload an extension keeps for the object *v*, as
+    /// the extension tells them.
+    pub(crate) fn native_size(&self, v: Value) -> usize {
+        let Some(native) = v.try_native::<ExtNative>() else {
+            return 0;
+        };
+        match self.native_sizes.get(&(native.ops as usize)) {
+            // SAFETY: the extension registered the function for payloads of
+            // this kind, and `data` is one until the object is freed.
+            Some(size) if !native.data.is_null() => unsafe { size(native.data) },
+            _ => 0,
+        }
     }
 }
 
@@ -1021,6 +1042,7 @@ pub(crate) static MR_API: MrApi = MrApi {
     obj_alloc: mr_obj_alloc,
     foreign_ctx: mr_foreign_ctx,
     call_with_gvl: mr_call_with_gvl,
+    native_set_size: mr_native_set_size,
 };
 
 // ---- regexp (ruby/re.h) ----------------------------------------------
@@ -2682,6 +2704,17 @@ unsafe extern "C" fn mr_native_new(
         return MR_UNDEF;
     };
     Value::new_native(class_id, Box::new(ExtNative { data, ops })).id()
+}
+
+/// [`MrApi::native_set_size`].
+unsafe extern "C" fn mr_native_set_size(
+    ctx: *mut MrContext,
+    ops: *const MrNativeOps,
+    size: NativeSizeFn,
+) {
+    // SAFETY: the table's contract.
+    let (_, globals) = unsafe { parts(ctx) };
+    globals.ext.native_sizes.insert(ops as usize, size);
 }
 
 unsafe extern "C" fn mr_native_data(

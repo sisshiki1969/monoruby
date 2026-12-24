@@ -90,3 +90,19 @@ impl PartialEq for BignumInner {
         }
     }
 }
+
+/// The bytes of a `BigInt`'s digits. Its capacity is not to be had, so this
+/// is what they take at least.
+pub(super) fn bigint_memsize(b: &BigInt) -> usize {
+    b.magnitude().iter_u64_digits().len() * std::mem::size_of::<u64>()
+}
+
+impl BignumInner {
+    /// The bytes of the digits that are not in the cell.
+    pub(super) fn memsize(&self) -> usize {
+        match self {
+            Self::Inline { .. } => 0,
+            Self::Big(b) => bigint_memsize(b),
+        }
+    }
+}

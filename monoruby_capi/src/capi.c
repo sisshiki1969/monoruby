@@ -641,6 +641,7 @@ init_globals(void)
  * --------------------------------------------------------------------- */
 
 static void func_names_reset(void);
+static void data_size_register(MrContext *c);
 
 struct capi_method {
     VALUE (*func)(ANYARGS);
@@ -737,6 +738,7 @@ monoruby_capi_init(MrContext *c, void (*init)(void))
     init_frame = &fr;
     if (_setjmp(fr.jb) == 0) {
         init_globals();
+        data_size_register(c);
         init();
         rc = 0;
     }
@@ -6281,12 +6283,31 @@ data_free(void *p)
     free(d);
 }
 
+/* For ObjectSpace.memsize_of. As in CRuby, what the C data takes is for
+ * the type's `dsize` to say, and an untyped object has nobody to say it. */
+static size_t
+data_size(void *p)
+{
+    const struct capi_data *d = p;
+    size_t size = sizeof(*d);
+    if (d->data && d->type && d->type->function.dsize)
+        size += d->type->function.dsize(d->data);
+    return size;
+}
+
 /* Every extension links its own copy of this layer, so this table is a
  * different pointer in each; the interpreter matches it by this name
  * (`ext::same_payload_kind`), as CRuby has one T_DATA for every
  * extension (digest/md5.so wraps the metadata digest.so reads). The
  * number is `struct capi_data`'s layout: change it with the struct. */
 static const MrNativeOps data_ops = { "monoruby_capi Data 1", data_mark, data_free, NULL };
+
+static void
+data_size_register(MrContext *c)
+{
+    if (HAVE_API(native_set_size))
+        api->native_set_size(c, &data_ops, data_size);
+}
 
 /*
  * The classes that allocate through this layer: those given an alloc

@@ -4648,6 +4648,16 @@ fn test_regexp() {
     assert!(!re.find("a").unwrap().is_some());
 }
 
+impl RegexpInner {
+    /// The bytes of the source and the compiled pattern. Regexps of one
+    /// source share both; each is charged with them.
+    pub(super) fn memsize(&self) -> usize {
+        self.source.len()
+            + std::mem::size_of::<CachedRegex>()
+            + self.regex.engine.memsize()
+    }
+}
+
 #[cfg(test)]
 mod expand_unicode_braces_tests {
     use super::expand_unicode_braces;

@@ -4,6 +4,8 @@
 #include <stddef.h>
 /* The bytes naraku holds on the C heap, process-wide. */
 size_t naraku_regex_heap_bytes(void);
+/* What the calling thread has allocated of them, less what it has freed. */
+ptrdiff_t naraku_regex_thread_heap_bytes(void);
 /*
  * Report every change of that count to `hook` from now on: the bytes
  * allocated, or freed as a negative number. It is called on the thread

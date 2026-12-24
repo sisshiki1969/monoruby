@@ -96,3 +96,11 @@ impl ArgfInner {
         }
     }
 }
+
+impl ArgfInner {
+    pub(super) fn memsize(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.enc_args.capacity() * std::mem::size_of::<Value>()
+            + self.inplace.as_ref().map_or(0, |s| s.capacity())
+    }
+}

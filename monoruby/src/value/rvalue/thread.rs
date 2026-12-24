@@ -453,3 +453,20 @@ impl ThreadInner {
         self.handle.as_mut().unwrap().take_error()
     }
 }
+
+impl ThreadInner {
+    /// The bytes of the control block and what it owns, but for the Ruby
+    /// stack and the kernel's.
+    pub(super) fn memsize(&self) -> usize {
+        use std::mem::size_of;
+        size_of::<Self>()
+            + self.handle.as_ref().map_or(0, |_| size_of::<Executor>())
+            + self.args.capacity() * size_of::<Value>()
+            + self.exception.as_ref().map_or(0, |e| e.memsize())
+            + self.joiners.capacity() * size_of::<Thread>()
+            + self.fiber_joiners.capacity() * size_of::<(Thread, Fiber)>()
+            + self.pending.capacity() * size_of::<PendingInterrupt>()
+            + self.masks.capacity() * size_of::<Vec<(Value, InterruptTiming)>>()
+            + self.park_fds.capacity() * size_of::<i32>()
+    }
+}

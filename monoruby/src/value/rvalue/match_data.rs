@@ -505,3 +505,14 @@ impl MatchDataInner {
         s
     }
 }
+
+impl MatchDataInner {
+    /// The bytes of the spans that are not in the cell.
+    pub(super) fn memsize(&self) -> usize {
+        if self.matches.spilled() {
+            self.matches.capacity() * std::mem::size_of::<Span>()
+        } else {
+            0
+        }
+    }
+}

@@ -723,6 +723,40 @@ fn mark_and_test_old(alloc: &mut alloc::Allocator<RValue>, v: Value, all_old: &m
 }
 
 impl ClassInfo {
+    /// The bytes of the class's entry in the class table, and of the tables
+    /// it owns: names, methods, constants, class and instance variables.
+    pub(crate) fn memsize(&self) -> usize {
+        use std::mem::size_of;
+        /// A hash table keeps at most 7/8 of its slots filled, and a control
+        /// byte for each.
+        fn table(capacity: usize, slot: usize) -> usize {
+            if capacity == 0 {
+                0
+            } else {
+                (capacity * 8 / 7).next_power_of_two() * (slot + 1)
+            }
+        }
+        size_of::<Self>()
+            + self.refinements.capacity() * size_of::<ClassId>()
+            + table(
+                self.methods.capacity(),
+                size_of::<(IdentId, MethodTableEntry)>(),
+            )
+            + table(self.constants.capacity(), size_of::<(IdentId, ConstState)>())
+            + table(
+                self.constant_locations.capacity(),
+                size_of::<(IdentId, (String, u32))>(),
+            )
+            + self.class_variables.as_ref().map_or(0, |vars| {
+                table(vars.capacity(), size_of::<usize>())
+                    + vars.capacity() * size_of::<(usize, IdentId, Value)>()
+            })
+            + table(self.ivar_names.capacity(), size_of::<usize>())
+            + self.ivar_names.capacity() * size_of::<(usize, IdentId, IvarId)>()
+    }
+}
+
+impl ClassInfo {
     pub(super) fn new() -> Self {
         Self {
             name: None,

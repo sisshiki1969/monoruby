@@ -273,6 +273,12 @@ impl<K, V, E, G, R> IndexMapCore<K, V, E, G, R> {
         }
     }
 
+    /// The bytes of the entries and the indices.
+    pub(crate) fn memsize(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<Bucket<K, V>>()
+            + self.indices.allocation_size()
+    }
+
     /// Build the indices table from `entries` and leave linear mode.
     /// Idempotent; the entry hashes were computed at insertion time, so
     /// no key is re-hashed.

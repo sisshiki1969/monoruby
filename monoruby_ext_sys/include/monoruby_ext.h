@@ -311,6 +311,11 @@ struct MrApi {
      * was given if it is region_f, else NULL. A NULL f only asks: 1 in a
      * blocking call without the GVL, else 0. */
     int     (*call_with_gvl)(int (*f)(void *), void *arg, MrBlockingFn region_f, void **region);
+    /* Say how large the payloads of the kind ops are (ObjectSpace.memsize_of):
+     * size is given one and answers its bytes. It must neither call into the
+     * interpreter nor longjmp. Objects of a kind without one are counted by
+     * their cell alone. */
+    void    (*native_set_size)(MrContext *ctx, const MrNativeOps *ops, size_t (*size)(void *data));
 };
 
 /* Onigmo's entry points as linked into monoruby, types erased: regex_t *

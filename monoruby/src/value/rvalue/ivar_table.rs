@@ -73,6 +73,11 @@ impl<T> MonoVec<T> {
         self.buf.ptr.as_ptr()
     }
 
+    /// The bytes of the buffer.
+    pub(super) fn memsize(&self) -> usize {
+        self.buf.capacity() * std::mem::size_of::<T>()
+    }
+
     pub fn push(&mut self, value: T) {
         // This will panic or abort if we would allocate > isize::MAX bytes
         // or if the length increment would overflow for zero-sized types.

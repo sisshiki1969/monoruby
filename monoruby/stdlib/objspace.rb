@@ -9,19 +9,18 @@
 # cannot be built on the C API layer, and the host CRuby's objspace.so
 # found on `$LOAD_PATH` is rightly refused.
 #
-# `count_symbols` and `count_tdata_objects` count. Every other function is
-# still a stub (#1951): it takes the arguments CRuby's takes and answers
-# with a value of the same kind, but measures, counts and records nothing.
+# The sizes (`memsize_of`, `memsize_of_all`, `count_objects_size`),
+# `count_symbols` and `count_tdata_objects` are real. Every other function
+# is still a stub (#1951): it takes the arguments CRuby's takes and answers
+# with a value of the same kind, but counts and records nothing.
 # That is enough for a program that calls them on the way to something else
 # (the debug gem requires this file unconditionally).
 #
 # - The allocation-site queries answer nil, as CRuby's do for an object
 #   allocated while `trace_object_allocations` is off, and the tracer
 #   itself only runs its block.
-# - `memsize_of` is the size of the object's heap cell, without what the
-#   object owns outside it.
-# - `count_objects_size`, `count_nodes` and `count_imemo_objects` count
-#   nothing, and the references of an object are an empty Array.
+# - `count_nodes` and `count_imemo_objects` count nothing, and the
+#   references of an object are an empty Array.
 # - `dump`, `dump_all` and `dump_shapes` raise NotImplementedError: a heap
 #   dump with nothing in it would only mislead whoever reads the file.
 
@@ -51,22 +50,18 @@ module ObjectSpace
   def trace_object_allocations_clear = nil
   def trace_object_allocations_debug_start = nil
 
-  # The size of *obj*'s heap cell in bytes, 0 for an immediate (and for
-  # any Float, whether or not it fits in one).
-  def memsize_of(obj)
-    case obj
-    when nil, true, false, Symbol, Float then 0
-    when Integer then obj.bit_length < 63 ? 0 : 64
-    else 64
-    end
-  end
+  # The bytes *obj* takes: its heap cell (64 bytes, whatever the class) and
+  # the memory it owns outside of it. 0 for an immediate. A buffer Strings
+  # or Arrays share is not in the size of any of them, as in CRuby.
+  def memsize_of(obj) = __memsize_of(obj)
 
-  def memsize_of_all(klass = nil)
-    raise TypeError, "class or module required" unless klass.nil? || Module === klass
-    0
-  end
+  # The bytes of all the objects, or of those that are a *klass*.
+  def memsize_of_all(...) = __memsize_of_all(...)
 
-  def count_objects_size(result = {}) = __store_counts(result, [])
+  # The bytes of the objects of each type.
+  def count_objects_size(result = {})
+    __store_counts(result, __count_objects_size)
+  end
 
   # Every Symbol is an entry of one table that never shrinks, so all of
   # them are CRuby's static ones.

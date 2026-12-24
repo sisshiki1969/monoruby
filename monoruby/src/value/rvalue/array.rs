@@ -372,6 +372,17 @@ impl ArrayInner {
         !self.0.is_shared() && unsafe { self.0.owned.spilled() }
     }
 
+    /// The bytes of the buffer the Array owns: none for an inline one, nor
+    /// for a view, whose buffer is its root's.
+    pub(super) fn memsize(&self) -> usize {
+        if self.owned_spilled() {
+            // SAFETY: tag-discriminated; `owned` is the live variant.
+            unsafe { self.0.owned.capacity() * std::mem::size_of::<Value>() }
+        } else {
+            0
+        }
+    }
+
     /// Whether dropping this array frees anything: the sweep's test
     /// (`RValue::owns_memory`), the same one `Drop` makes.
     #[inline(always)]

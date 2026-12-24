@@ -3370,5 +3370,38 @@ impl IoInner {
     }
 }
 
-
-
+impl IoInner {
+    /// The bytes of the stream's descriptor and its buffers. The standard
+    /// streams' are the process's. A buffer that another thread is using
+    /// (a write that blocks holds it) is left out.
+    pub(super) fn memsize(&self) -> usize {
+        fn size<T>(buf: &RefCell<T>, size: impl Fn(&T) -> usize) -> usize {
+            buf.try_borrow().map_or(0, |buf| size(&buf))
+        }
+        fn unread(pushback: &RefCell<Vec<u8>>, cbuf: &RefCell<ReadChars>) -> usize {
+            size(pushback, |bytes| bytes.capacity())
+                + size(cbuf, |chars| {
+                    chars.text.capacity() + chars.conv.as_ref().map_or(0, |conv| conv.memsize())
+                })
+        }
+        match &self.kind {
+            IoKind::File(file) => {
+                std::mem::size_of::<FileDescriptor>()
+                    + file.reader.memsize()
+                    + size(&file.wbuf, |buf| buf.memsize())
+                    + file.name.capacity()
+                    + file.path_raw.as_ref().map_or(0, |(path, _)| path.capacity())
+                    + unread(&file.pushback, &file.cbuf)
+            }
+            IoKind::Popen(popen) => {
+                std::mem::size_of::<PopenDescriptor>()
+                    + popen.reader.as_ref().map_or(0, |r| r.memsize())
+                    + popen.writer.as_ref().map_or(0, |w| w.memsize())
+                    + unread(&popen.pushback, &popen.cbuf)
+            }
+            IoKind::Closed(Some(name)) => std::mem::size_of::<String>() + name.capacity(),
+            IoKind::Stdin | IoKind::Stdout | IoKind::Stderr => 0,
+            IoKind::Closed(None) | IoKind::Uninit => 0,
+        }
+    }
+}

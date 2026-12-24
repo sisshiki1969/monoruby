@@ -122,3 +122,9 @@ impl ArithmeticSequenceInner {
         self.exclude_end != 0
     }
 }
+
+impl ArithmeticSequenceInner {
+    pub(super) fn memsize(&self) -> usize {
+        self.aux.as_ref().map_or(0, |_| std::mem::size_of::<ArithSeqAux>())
+    }
+}

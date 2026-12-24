@@ -458,3 +458,9 @@ impl GeneratorInner {
         self.internal = self.create_internal();
     }
 }
+
+impl EnumeratorInner {
+    pub(super) fn memsize(&self) -> usize {
+        std::mem::size_of::<Self>() + self.args.capacity() * std::mem::size_of::<Value>()
+    }
+}

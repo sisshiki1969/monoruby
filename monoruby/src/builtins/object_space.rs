@@ -96,7 +96,20 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         object_space,
+        builtin("__count_objects_size", count_objects_size, 0).module_function(),
+    );
+    globals.define_builtin(
+        object_space,
         builtin_sig("__store_counts", STORE_COUNTS_SIG).module_function(),
+    );
+    // objspace's sizes.
+    globals.define_builtin(
+        object_space,
+        builtin_sig("__memsize_of", MEMSIZE_OF_SIG).module_function(),
+    );
+    globals.define_builtin(
+        object_space,
+        builtin_sig("__memsize_of_all", MEMSIZE_OF_ALL_SIG).module_function(),
     );
 }
 
@@ -532,6 +545,140 @@ fn count_tdata_objects(
     Ok(Value::array_from_iter(by_class.into_iter().flat_map(
         |(class, n)| [store[class].get_module().as_val(), Value::integer(n as i64)],
     )))
+}
+
+impl Globals {
+    ///
+    /// The bytes an object takes, CRuby's `rb_obj_memsize_of`: its cell and
+    /// what it owns outside of it (`RValue::memsize`), with the tables of a
+    /// class and the C data of an extension's object. 0 for an immediate.
+    ///
+    /// It may call into an extension, so not while the heap is walked.
+    ///
+    fn memsize_of(&self, v: Value) -> usize {
+        match v.try_rvalue() {
+            Some(rv) => self.memsize_in_walk(rv) + self.ext.native_size(v),
+            None => 0,
+        }
+    }
+
+    /// `memsize_of` without the C data of an extension's object, so that
+    /// the walk itself runs nothing but this.
+    fn memsize_in_walk(&self, rv: &RValue) -> usize {
+        let tables = match Value::from_rvalue_ref(rv).is_class_or_module() {
+            // An iclass has the id of the module it stands for, whose
+            // tables they are.
+            Some(module) if !module.is_iclass() => self.store[module.id()].memsize(),
+            _ => 0,
+        };
+        rv.memsize() + tables
+    }
+}
+
+///
+/// Internal: the bytes *obj* takes.
+///
+#[monoruby_builtin]
+fn memsize_of(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    obj: Value,
+) -> Result<Value> {
+    Ok(Value::integer(globals.memsize_of(obj) as i64))
+}
+
+///
+/// Internal: the bytes of all the objects, or of those that are `kind_of?`
+/// *klass*. As in CRuby, the VM's own are not among them (iclasses, and the
+/// captured frames that CRuby keeps in a T_IMEMO), but without a *klass*
+/// the hidden root of a shared buffer is, or the buffer would be missing.
+///
+#[monoruby_builtin]
+fn memsize_of_all(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    klass: Option<Value>,
+) -> Result<Value> {
+    let class = match klass {
+        Some(v) => match v.is_class_or_module() {
+            Some(module) => Some(module.id()),
+            None => return Err(MonorubyErr::typeerr("class or module required")),
+        },
+        None => None,
+    };
+    let mut total = 0;
+    let mut natives = vec![];
+    let globals = &*globals;
+    let mut types = HeapTypes::new(&globals.store);
+    crate::alloc::ALLOC.with(|alloc| {
+        alloc.borrow_mut().for_each_live(|rv| {
+            if matches!(
+                types.of(&globals.store, rv),
+                HeapType::Imemo | HeapType::IClass
+            ) {
+                return;
+            }
+            let v = Value::from_rvalue_ref(rv);
+            if let Some(class) = class
+                && (rv.is_hidden_root() || !v.is_kind_of(&globals.store, class))
+            {
+                return;
+            }
+            total += globals.memsize_in_walk(rv);
+            if rv.ty() == ObjTy::NATIVE {
+                natives.push(v);
+            }
+        });
+    });
+    // Nothing is allocated on the way, so no collection can take one of
+    // these before it is asked.
+    total += natives
+        .into_iter()
+        .map(|v| globals.ext.native_size(v))
+        .sum::<usize>();
+    Ok(Value::integer(total as i64))
+}
+
+///
+/// Internal: the bytes of the objects of each type, `[:T_OBJECT, n, …,
+/// :TOTAL, n]`, those no program can reach included.
+///
+#[monoruby_builtin]
+fn count_objects_size(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    let globals = &*globals;
+    let mut types = HeapTypes::new(&globals.store);
+    let mut sizes = [0usize; HEAP_TYPE_NAMES.len()];
+    let mut natives = vec![];
+    crate::alloc::ALLOC.with(|alloc| {
+        alloc.borrow_mut().for_each_live(|rv| {
+            sizes[types.of(&globals.store, rv) as usize] += globals.memsize_in_walk(rv);
+            if rv.ty() == ObjTy::NATIVE {
+                natives.push(Value::from_rvalue_ref(rv));
+            }
+        });
+    });
+    sizes[HeapType::Data as usize] += natives
+        .into_iter()
+        .map(|v| globals.ext.native_size(v))
+        .sum::<usize>();
+    let total = sizes.iter().sum::<usize>();
+    let pairs = HEAP_TYPE_NAMES
+        .into_iter()
+        .zip(sizes)
+        .filter(|(_, n)| *n != 0)
+        .chain([("TOTAL", total)]);
+    Ok(Value::array_from_iter(pairs.flat_map(|(name, n)| {
+        [Value::symbol_from_str(name), Value::integer(n as i64)]
+    })))
 }
 
 ///
