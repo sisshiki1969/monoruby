@@ -284,15 +284,17 @@ impl Executor {
     /// Read-and-clear the call-style marker for the method_missing
     /// dispatch currently being executed (see the field docs).
     pub(crate) fn take_method_missing_style(&mut self) -> MethodMissingStyle {
-        std::mem::take(&mut self.method_missing_style)
+        std::mem::take(&mut self.method_missing_call.style)
     }
 
     /// Read-and-clear the refinements the failed call of *name*, whose
     /// method_missing dispatch is being executed, was looked up under.
     pub(crate) fn take_method_missing_refinements(&mut self, name: IdentId) -> RefinementSetId {
-        match self.method_missing_refinements.take() {
-            Some((called, set)) if called == name => set,
-            _ => RefinementSetId::EMPTY,
+        let (called, set) = self.method_missing_refinements;
+        if std::mem::take(&mut self.method_missing_call.refined) && called == name {
+            set
+        } else {
+            RefinementSetId::EMPTY
         }
     }
 
@@ -306,9 +308,11 @@ impl Executor {
         name: IdentId,
         refinements: RefinementSetId,
     ) {
-        self.method_missing_style = style;
-        self.method_missing_refinements =
-            (refinements != RefinementSetId::EMPTY).then_some((name, refinements));
+        let refined = refinements != RefinementSetId::EMPTY;
+        self.method_missing_call = MethodMissingCall { style, refined };
+        if refined {
+            self.method_missing_refinements = (name, refinements);
+        }
     }
 
     /// Mark the method_missing dispatch being set up as a plain one, of a
@@ -324,8 +328,7 @@ impl Executor {
     /// Mark the method_missing dispatch being set up as a plain one, of a
     /// call no refinement was consulted for.
     pub(crate) fn reset_method_missing_vcall(&mut self) {
-        self.method_missing_style = MethodMissingStyle::Plain;
-        self.method_missing_refinements = None;
+        self.method_missing_call = MethodMissingCall::default();
     }
 
     pub(crate) fn take_ex_obj(&mut self, globals: &mut Globals) -> Value {

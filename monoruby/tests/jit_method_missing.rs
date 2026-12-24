@@ -385,3 +385,211 @@ fn method_missing_undefined() {
         "##,
     );
 }
+
+/// The compiled call of `method_missing(:name, ...)`: every parameter
+/// list it can have, under every way to write the call. The register the
+/// name would be in belongs to the caller, so each call sits next to
+/// something else that is live there: a local, an unboxed Float, an Array
+/// that is not built yet.
+#[test]
+fn direct_call_of_method_missing() {
+    let classes = [
+        "def method_missing(n, *a) = [n, a]",
+        "def method_missing(n, a) = [n, a]",
+        "def method_missing(n) = n",
+        "def method_missing(n, *a) = a[0]",
+        "def method_missing(n, *a) = 1",
+        "def method_missing(n, a = 5, *r, z) = [n, a, r, z]",
+        "private def method_missing(n, a = 1, b = 2) = [a, b, n]",
+        "def method_missing(n, *a, **k) = [n, a, k]",
+        "def method_missing(n, *a, k: 1) = [n, a, k]",
+        "def method_missing(n, k:) = [n, k]",
+        "def method_missing(*a) = a",
+        "def method_missing(n, *a) = [n, a.size, block_given? ? yield(a.first) : 0]",
+        "def method_missing(n, *a, &b) = b ? a.each { |x| b.call(x) } : a",
+        "def method_missing(n, *a, &b) = TGT.send(n, *a, &b)",
+        "def method_missing(n, ...) = TGT.send(n, ...)",
+        "def method_missing(n, *a) = n.end_with?('=') ? [:set, a] : [n, a.first]",
+        "def method_missing(n, *a) = binding.local_variables.map { |v| binding.local_variable_get(v) }",
+        "def method_missing(n, x = nil) = x.is_a?(Float) ? x * 2.0 : [n, x]",
+        "def method_missing(n, *a) = [__method__, __callee__, caller_locations(1, 1)[0].label, a]",
+        "define_method(:method_missing) { |n, *a| [n, a, :dm] }",
+        "def orig(n, *a) = [:orig, __method__, n, a]; alias method_missing orig",
+    ];
+    let calls = [
+        "o.foo",
+        "o.foo(1)",
+        "o.foo(i, x, 3)",
+        "y = 7; [o.foo(8), y]",
+        "f = i * 0.5; g = f + 1.0; [o.foo(f), o.foo(1), f, g]",
+        "[[1, i], o.foo(3), [i]]",
+        "a, b = [i, 2], o.foo([i], 5); [a, b]",
+        "[(1..i), o.foo((i..3))]",
+        "o.foo(o.bar(1), o.baz(2, x))",
+        "o.foo(1) { |v| x += 1; [v, x] }",
+        "o.foo(1, 2) { |v| break [v, :brk] }",
+        "[1].each { |z| o.foo(z) { |v| return [:ret, v, i] } }; :no",
+        "pr = proc { |v| [v, i] }; o.foo(1, &pr)",
+        "o.foo(1, &:to_s)",
+        "[(o.foo = 5), x]",
+        "o[i, 2]",
+        "o&.foo(1)",
+        "o.foo(1, k: 2)",
+        "j = 0; r = []; while j < 3; r << o.foo(j); j += 1; end; r",
+    ];
+    let mut prelude = String::from(
+        "class Tgt; def foo(*a) = [:t, a]; def method_missing(n, *a) = [:tm, n, a]; end\nTGT = Tgt.new\n",
+    );
+    for (i, class) in classes.iter().enumerate() {
+        prelude += &format!("class M{i}\n{class}\nend\n");
+    }
+    let mut body = String::from("[\n");
+    for (c, call) in calls.iter().enumerate() {
+        for i in 0..classes.len() {
+            prelude += &format!("def c_{c}_{i}(o, i)\nx = 3\n{call}\nend\n");
+            body += &format!("sig {{ |i| c_{c}_{i}(M{i}::I, i) }},\n");
+        }
+    }
+    body += "]";
+    for i in 0..classes.len() {
+        prelude += &format!("M{i}::I = M{i}.new\n");
+    }
+    prelude += r##"
+        def sig
+          h = 0
+          n = 0
+          while n < 6
+            s = begin
+              yield(n & 3).inspect
+            rescue ArgumentError, NoMethodError => e
+              [e.class, e.message].inspect
+            end
+            h = (h * 31 + s.sum) % 1_000_003
+            n += 1
+          end
+          h
+        end
+    "##;
+    run_test_with_prelude(&body, &prelude);
+}
+
+/// What the compiled call assumed can change: `method_missing` itself is
+/// redefined, removed or shadowed, the missing method arrives, the
+/// receiver becomes another class.
+#[test]
+fn direct_call_follows_definitions() {
+    run_test_once(
+        r##"
+        class Base
+          def method_missing(n, *a) = [:base, n, a]
+        end
+        class Sub < Base
+          def method_missing(n, *a) = [:sub, n, a]
+        end
+        class Other
+          def method_missing(n, *a) = [:other, n, a]
+        end
+        def call(o, x) = o.foo(x)
+        def many(o) = (1..150).map { |i| call(o, i % 2) }.uniq
+        o = Sub.new
+        seen = [many(o)]
+        class Sub
+          def method_missing(n, *a) = [:again, n, a]
+        end
+        seen << many(o)
+        Sub.send(:remove_method, :method_missing)
+        seen << many(o)
+        def o.method_missing(n, *a) = [:single, n, a]
+        seen << many(o) << many(Sub.new) << many(Other.new)
+        class Base
+          def foo(x) = [:defined, x]
+        end
+        seen << many(o) << many(Sub.new) << many(Other.new)
+        class Base
+          private :foo
+        end
+        seen << many(o) << many(Sub.new)
+        seen
+        "##,
+    );
+}
+
+/// The default `method_missing`, reached from the program's own, words its
+/// error by how the call was written: that has to be told to it by the
+/// compiled call too, and not be what an earlier call left.
+#[test]
+fn direct_call_keeps_the_call_style() {
+    run_test_with_prelude(
+        r##"
+        o = Style.new
+        [o.bare, o.fcall, o.on_self, o.from_outside, o.answered, outside(o), o.by_name]
+        "##,
+        r##"
+        class Style
+          def method_missing(n, *a)
+            return a.size if n.end_with?("!")
+            return super if n.start_with?("s_")
+            BasicObject.instance_method(:method_missing).bind_call(self, n, *a)
+          end
+          def report
+            yield
+          rescue NameError => e
+            [e.class, e.message, e.name, (e.args if e.is_a?(NoMethodError)),
+             (e.private_call? if e.is_a?(NoMethodError))]
+          end
+          def bare = [report { s_bare }, report { d_bare }]
+          def fcall = [report { s_call(1) }, report { d_call(1) }]
+          def on_self = [report { self.s_self }, report { self.d_self }]
+          def from_outside = [report { Style.new.s_out }, report { Style.new.d_out(1, 2) }]
+          # Each leaves its own style behind, unread.
+          def answered = [ok!, report { Style.new.d_after }, ok!(1), report { Style.new.d_after }]
+          def by_name = [report { d_name }, report { Style.new.s_name }]
+        end
+        def outside(o)
+          [o.report { o.s_x }, o.report { o.d_x }, o.report { o&.s_y(1) }]
+        end
+        "##,
+    );
+}
+
+/// `method_missing` goes on in the interpreter from the middle of its
+/// inlined body (an unseen class, an exception, a captured frame), or
+/// unwinds through it.
+#[test]
+fn direct_call_leaves_the_compiled_body() {
+    run_test_with_prelude(
+        r##"
+        o = Leaves.new
+        (0..11).map { |i| o.run(i) } + [o.nest(3), o.thrown]
+        "##,
+        r##"
+        class Leaves
+          def method_missing(n, *a)
+            v = a[0]
+            raise ArgumentError, "odd #{n}" if v == 7
+            w = v + v
+            v == 5 ? (@b = binding; w) : [n, w, a]
+          end
+          def run(i)
+            x = i * 0.5
+            v = case i % 4
+                when 0 then i
+                when 1 then x
+                when 2 then "s"
+                else i
+                end
+            r = begin
+              foo(v)
+            rescue ArgumentError => e
+              e.message
+            end
+            i == 5 ? foo(5) : nil
+            [r, x, @b && @b.local_variable_get(:a)]
+          end
+          def nest(i) = i == 0 ? [] : [bar(i), nest(i - 1), baz(i)]
+          def thrown = [catch(:t) { each_foo(1, 2) { |v| throw :t, v } }, x_(1, 2)]
+          def each_foo(*a) = a.each { |v| yield v }
+        end
+        "##,
+    );
+}

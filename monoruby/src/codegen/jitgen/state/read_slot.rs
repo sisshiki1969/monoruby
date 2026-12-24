@@ -707,13 +707,32 @@ impl AbstractFrame {
     pub(in crate::codegen::jitgen) fn fetch_arg_for_callee(
         &mut self,
         ir: &mut AsmIr,
+        callsite: &CallSiteInfo,
         slot: SlotId,
         ofs: i32,
     ) {
-        if self.virtual_at(slot).is_some() {
+        if let Some(v) = callsite.lead_at(slot) {
+            ir.lit2reg(v, GP::Rax);
+            ir.reg2rsp_offset(GP::Rax, ofs);
+        } else if self.virtual_at(slot).is_some() {
             ir.u64torsp_offset(NIL_VALUE, ofs);
         } else {
             self.fetch_for_callee(ir, slot, ofs);
+        }
+    }
+
+    ///
+    /// How the positional argument in *slot* of *callsite* is linked: the
+    /// mode of the slot, or the constant the site passes in its place.
+    ///
+    pub(in crate::codegen::jitgen) fn arg_mode(
+        &self,
+        callsite: &CallSiteInfo,
+        slot: SlotId,
+    ) -> LinkMode {
+        match callsite.lead_at(slot) {
+            Some(v) => LinkMode::C(v),
+            None => self.mode(slot),
         }
     }
 

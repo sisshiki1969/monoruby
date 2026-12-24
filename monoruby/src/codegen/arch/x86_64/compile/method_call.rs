@@ -1315,9 +1315,8 @@ impl Codegen {
 
     ///
     /// Call `method_missing` for a call site whose method does not exist,
-    /// through the same runtime helper the VM uses — see
-    /// `JitContext::compile_method_missing` for why the dispatch is not
-    /// compiled further than this.
+    /// through the same runtime helper the VM uses: what
+    /// `JitContext::compile_method_missing` leaves to the runtime.
     ///
     /// ### out
     /// - rax: the call's result
@@ -1346,6 +1345,17 @@ impl Codegen {
         self.restore_lfp();
         self.fpr_restore(using_fpr);
         self.handle_error(error);
+    }
+
+    ///
+    /// Say how a call that `method_missing` answers is written
+    /// (`Executor::method_missing_call`), before the call.
+    ///
+    pub(crate) fn set_method_missing_call(&mut self, style: MethodMissingStyle) {
+        let word = MethodMissingCall::plain_word(style);
+        monoasm! { &mut self.jit,
+            movl [rbx + (EXECUTOR_METHOD_MISSING_CALL)], (word as i32);
+        }
     }
 
     ///
