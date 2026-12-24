@@ -5058,6 +5058,62 @@ fn kernel_inspect_ivars_and_hook() {
     );
 }
 
+/// The hook is a private method of `Kernel` that `inspect` asks through
+/// `rb_check_funcall`: the object's own `respond_to?` can refuse it, and
+/// `method_missing` is asked only where the method is undefined (#3016).
+#[test]
+fn kernel_inspect_hook_protocol() {
+    run_test_with_prelude(
+        r##"
+        HOOKS.product(ASKED).map do |hook, asked|
+          $log = []
+          o = Class.new(Base) { class_eval(&hook); class_eval(&asked) }.new
+          shown = begin
+            o.inspect[/ .*/]
+          rescue ArgumentError, NameError => e
+            e.class
+          end
+          [shown, $log]
+        end + [
+          Object.new.send(:instance_variables_to_inspect),
+          Kernel.private_method_defined?(:instance_variables_to_inspect),
+          (Base.new.instance_variables_to_inspect rescue $!.class),
+        ]
+        "##,
+        r##"
+        class Base
+          def initialize; @a = 1; @b = 2; end
+        end
+        HOOKS = [
+          proc { },
+          proc { private def instance_variables_to_inspect = [:@a] },
+          proc { protected def instance_variables_to_inspect = [:@a] },
+          proc { def instance_variables_to_inspect = [:@a] },
+          proc { private def instance_variables_to_inspect = super },
+          proc { private def instance_variables_to_inspect(x) = [:@a] },
+          proc { private def instance_variables_to_inspect = no_such_name },
+          proc { undef_method :instance_variables_to_inspect },
+        ]
+        ASKED = [
+          proc { },
+          proc { def respond_to?(name, all = false) = ($log << [name, all]; false) },
+          proc { def respond_to?(name, all = false) = ($log << [name, all]; true) },
+          proc { def respond_to?(a, b, c) = true },
+          proc { def respond_to_missing?(name, all) = ($log << [name, all]; true) },
+          proc do
+            def respond_to_missing?(name, all) = ($log << [name, all]; true)
+            def method_missing(name, *) = ($log << name; [:@b])
+          end,
+          proc do
+            def respond_to_missing?(name, all) = ($log << [name, all]; false)
+            def method_missing(name, *) = ($log << name; [:@b])
+          end,
+          proc { def method_missing(name, *) = ($log << name; super) },
+        ]
+        "##,
+    );
+}
+
 #[test]
 fn kernel_inspect_hook_type_error() {
     run_test_error(
