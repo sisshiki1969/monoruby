@@ -3072,6 +3072,27 @@ fn parse_hex_float(bytes: &[u8]) -> Option<f64> {
     Some(value)
 }
 
+/// The hexadecimal number *bytes*, what follows a `0x`, starts with, as
+/// `strtod` reads it: `None` when there is none, or when a `p` has no
+/// exponent after it.
+pub(super) fn leading_hex_float(bytes: &[u8]) -> Option<f64> {
+    let run = |from: usize, digit: fn(&u8) -> bool| {
+        from + bytes[from..].iter().take_while(|b| digit(b)).count()
+    };
+    let mut end = run(0, u8::is_ascii_hexdigit);
+    if bytes.get(end) == Some(&b'.') {
+        end = run(end + 1, u8::is_ascii_hexdigit);
+    }
+    if matches!(bytes.get(end), Some(b'p' | b'P')) {
+        end += 1;
+        if matches!(bytes.get(end), Some(b'+' | b'-')) {
+            end += 1;
+        }
+        end = run(end, u8::is_ascii_digit);
+    }
+    parse_hex_float(&bytes[..end])
+}
+
 fn hex_digit_value(b: u8) -> Option<u32> {
     match b {
         b'0'..=b'9' => Some((b - b'0') as u32),

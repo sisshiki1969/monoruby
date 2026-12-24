@@ -2252,3 +2252,119 @@ fn marshal_load_holds_proc_answers_out_of_ruby_reach() {
             "##,
     );
 }
+
+/// What the malformed-data tests run each case through: the value and
+/// the message of the exception as `inspect` shows them.
+const MALFORMED_PRELUDE: &str = r##"
+    class MfObj; end
+    class MfSub < String; end
+    MfStruct = Struct.new(:a)
+    class MfPrivLoad; class << self; private def _load(s) = [s]; end; end
+    class MfNoLoad; def self._load(s) = [s]; def self.respond_to?(n, all) = false; end
+    class MfOneArg; def marshal_load(v) = @v = v; def respond_to?(n) = true; end
+    class MfMissing; def method_missing(n, *a) = @v = [n, a]; def respond_to_missing?(n, all) = true; end
+    def mf(s)
+      r = Marshal.load("\x04\x08".b + s.b)
+      r.inspect.gsub(/0x\h+/, "")
+    rescue Exception => e
+      "#{e.class}: #{e.message}"
+    end
+    def mf_name(tag, name) = tag.b + (name.bytesize + 5).chr + name.b
+"##;
+
+/// A Float's text is read as `strtod` reads it: the number it starts
+/// with, whatever follows (#3006).
+#[test]
+fn marshal_load_float_text() {
+    run_test_with_prelude(
+        r##"
+        ["abc", "1.5x", "0x3", "", "\xff", "1.5\xff", "0x", "0x1p3", "0x1.8p1", "-0x3", "-0x", "0X10",
+         "0x1P-2", "0x1p+2", "0x1.", "0x.8", "0x1p", "0x1_0", "+1.5", "+", "-", ".", " 1.5", "\v3",
+         "1e", "1e+", "1e5x", "1e400", "1_000", "_1", ".5", "5.", "-.5", "1.e", "inf", "-inf", "nan",
+         "+inf", "Inf", "infinity", "NaN", "-nan", "-0", "0", "1.5 2", "1.2.3", "--1", "1-2", "\0"]
+          .map { |t| mf(mf_name("f", t)) }
+        "##,
+        MALFORMED_PRELUDE,
+    );
+}
+
+/// Lengths and counts below zero, and past what the data holds: the
+/// first aborted the process.
+#[test]
+fn marshal_load_bad_lengths() {
+    run_test_with_prelude(
+        r##"
+        ["l+\xfa", "\"\xfa", "[\xfa", ":\xfa", "{\xfa", "}\xfa", "f\xfa", "/\xfa\x00", "c\xfa",
+         "u:\x0fMfPrivLoad\xfa", "o:\x0aMfObj\xfa", "S:\x0dMfStruct\xfa", "I\"\x06a\xfa",
+         "\"\x04\xff\xff\xff\xff", "[\x04\x00\x00\x00\x01i\x06", "i\x04\xff\xff\xff\xff",
+         "i\xfc\x00\x00\x00\x00", "l*\x06\x01\x00"].map { |s| mf(s) }
+        "##,
+        MALFORMED_PRELUDE,
+    );
+}
+
+/// Where a symbol is expected, and links that lead nowhere (#3006).
+#[test]
+fn marshal_load_bad_symbols_and_links() {
+    run_test_with_prelude(
+        r##"
+        ["o;\x06\x00", "o;\xfa\x00", ";\x00", "[\x07:\x06a;\x06", "@\x0a", "@\xfa", "S;\x06\x00",
+         "oI\"\x06a\x00\x00", "oIi\x06\x00\x00", "oI@\x00\x00", "oI0\x00\x00", "oI",
+         "oII\"", "oI;\x00\x00", "oII:\x0aMfObj\x06:\x06ET\x00", "o\"\x06a\x00",
+         "o:\x0aMfObj\x06\"\x07@xi\x06", "o:\x0aMfObj\x06;\x0ei\x06"].map { |s| mf(s) }
+        "##,
+        MALFORMED_PRELUDE,
+    );
+}
+
+/// The class a record names: one that does not resolve, and one the
+/// record cannot be of (#3006). An `o` of a class with storage of its
+/// own made a broken object, whose methods aborted the process.
+#[test]
+fn marshal_load_bad_classes() {
+    run_test_with_prelude(
+        r##"
+        names = ["\xff", "a\xff", "MfObj\xff", "\u{e4}", "", "#<C", "MfObj::", "::MfObj", "MfObj::X", "Nope::X",
+                 "MfObj:X", "MfObj:::X", "MfObj\0", "MfObj\t\x01\x7f", "Kernel::", "MfObj::\xff"]
+        res = names.map { |n| [mf(mf_name("c", n)), mf(mf_name("m", n)), mf(mf_name("o:", n) + "\x00".b)] }
+        res << ["\u{c4}", "X\u{1f600}", "X\u{2028}", "X\u{e4}\u{7}\u{1}\u{1f600}\n", "MfObj::\u{c4}"].map { |n|
+          [mf(mf_name("oI:", n) + "\x06:\x06ET\x00".b), mf(mf_name("Ic", n) + "\x06:\x06ET".b)]
+        }
+        classes = %w[Array String Hash Regexp Time IO Class Module MfStruct Integer Float Symbol NilClass
+                     TrueClass Proc Method UnboundMethod Struct MatchData]
+        res << classes.map { |c| [mf(mf_name("o:", c) + "\x00".b), mf(mf_name("C:", c) + "/\x06a\x00".b)] }
+        res << [mf("o:\x0aArray"), mf("C:\x09Nope"), mf("C:\x0cIntegeri\x06")]
+        res
+        "##,
+        MALFORMED_PRELUDE,
+    );
+}
+
+/// `_load` and `marshal_load` are asked for with `respond_to?` before
+/// they are called.
+#[test]
+fn marshal_load_user_protocol_missing() {
+    run_test_with_prelude(
+        r##"
+        res = %w[MfObj MfSub Array Integer MfPrivLoad MfNoLoad Time].map { |c| mf(mf_name("u:", c) + "\x06a".b) }
+        res += %w[MfObj Array MfSub MfOneArg MfMissing Random].map { |c| mf(mf_name("U:", c) + "i\x06".b) }
+        res << mf("U:\x0aMfObj")
+        %w[Complex Rational].each do |c|
+          ["i\x06", "0", "\"\x06a", "[\x00", "[\x06i\x06", "[\x08i\x06i\x07i\x08", "[\x07i\x06i\x07"].each do |v|
+            res << mf(mf_name("U:", c) + v.b)
+          end
+        end
+        res << mf("U:\x0dRational[\x07f\x081.5i\x06") << mf("U:\x0dRational[\x07i\x06i\x00")
+        res << mf("U:\x0cComplex[\x07f\x081.5U:\x0dRational[\x07i\x06i\x07")
+        res
+        "##,
+        MALFORMED_PRELUDE,
+    );
+}
+
+/// The parts of a Complex are not converted. CRuby makes the number and
+/// fails when it is used.
+#[test]
+fn marshal_load_complex_of_non_reals() {
+    run_test_error(r##"Marshal.load("\x04\x08U:\x0cComplex[\x07\"\x061\"\x062".b)"##);
+}
