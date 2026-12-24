@@ -171,6 +171,27 @@ fn live_objects(
         Some(v) => Some(v.expect_class_or_module(&globals.store)?.id()),
         None => None,
     };
+    // The Arrays that are the state of a built-in class written in Ruby
+    // (`Thread::Queue`, `ConditionVariable`, …; `doc/hidden_ivars.md`), C
+    // structs in CRuby. Named one by one: what other hidden variables hold
+    // is as often the program's, like the receiver of a KeyError. The
+    // tables of fiber-local variables join them in the walk.
+    let state = ["/__items", "/__waiters"].map(IdentId::get_id);
+    let mut internal: HashSet<u64> = HashSet::default();
+    // The template an Array or a Hash literal is copied from at every
+    // evaluation: a change to it would change the literal.
+    let mut templates: Vec<Value> = globals.store.literals().to_vec();
+    while let Some(v) = templates.pop() {
+        if v.is_frozen() {
+            continue;
+        }
+        if let Some(ary) = v.try_array_ty() {
+            templates.extend(ary.iter().copied());
+        } else if v.try_hash_ty().is_none() {
+            continue;
+        }
+        internal.insert(v.id());
+    }
     let gc_was_on = Globals::gc_enable(false);
     let mut found: Vec<Value> = vec![];
     crate::alloc::ALLOC.with(|alloc| {
@@ -192,10 +213,23 @@ fn live_objects(
             // at all, so its locals stay unreachable from here; both
             // halves are pinned by `each_object_cannot_reach_an_
             // uncaptured_frame`.
-            if rv.ty() == ObjTy::FRAME {
+            //
+            // Nor is the hidden root of a shared buffer an object that a
+            // program made.
+            if rv.ty() == ObjTy::FRAME || rv.is_hidden_root() {
                 return;
             }
             let mut v = Value::from_rvalue_ref(rv);
+            match rv.ty() {
+                ObjTy::OBJECT => {
+                    for &name in &state {
+                        internal.extend(rv.get_ivar(&globals.store, name).map(|v| v.id()));
+                    }
+                }
+                ObjTy::THREAD => internal.extend(v.as_thread_inner().root_locals.map(|v| v.id())),
+                ObjTy::FIBER => internal.extend(v.as_fiber_inner().locals().map(|v| v.id())),
+                _ => {}
+            }
             // A MatchData that a `gsub` walk would write its next match
             // into is handed out here like any other object: it stops
             // being the walk's.
@@ -231,6 +265,7 @@ fn live_objects(
             found.push(v);
         });
     });
+    found.retain(|v| !internal.contains(&v.id()));
     // The Array allocates, so it is built only once the walk is over —
     // and before GC comes back on, since until the Array exists nothing
     // is holding what the walk found.
@@ -367,6 +402,83 @@ fn weakmap_entries(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: Bytecod
 #[cfg(test)]
 mod tests {
     use crate::tests::*;
+
+    /// The Arrays and Hashes that hold the state of a built-in object
+    /// are not the program's: a block that empties "every" Array must
+    /// leave a Queue as it is.
+    #[test]
+    fn each_object_skips_the_state_of_builtin_objects() {
+        run_test_once(
+            r##"
+            q = Queue.new
+            q << 7_654_321 << 22
+            sq = SizedQueue.new(3)
+            sq << 7_654_321
+            Thread.current[:each_object_local] = 7_654_321
+            f = Fiber.new { Thread.current[:in_fiber] = 7_654_321; Fiber.yield; Thread.current[:in_fiber] }
+            f.resume
+            t = Thread.new { Thread.current[:in_thread] = 7_654_321; Thread.stop; Thread.current[:in_thread] }
+            Thread.pass until t.stop?
+            GC.start
+            seen = 0
+            [Array, Hash].each do |c|
+              ObjectSpace.each_object(c) do |a|
+                next if a.frozen? || !(c == Array ? a.first == 7_654_321 : a.value?(7_654_321))
+                a.clear
+                seen += 1
+              end
+            end
+            mine = [7_654_321]
+            seen += 100 * ObjectSpace.each_object(Array).count { |a| a.equal?(mine) }
+            t.run
+            [seen, mine, q.size, q.pop, sq.size, Thread.current[:each_object_local], f.resume, t.value]
+            "##,
+        );
+    }
+
+    /// Nor is the template a literal is copied from: a change to it
+    /// changed what the literal evaluates to.
+    #[test]
+    fn each_object_skips_the_templates_of_literals() {
+        run_test_once(
+            r##"
+            literals = -> { [[7_654_321, 1], [[7_654_321, 2], [3]], { k: 7_654_321 }, { k: [7_654_321, 4] }] }
+            before = literals.call.inspect
+            GC.start
+            [Array, Hash].each do |c|
+              ObjectSpace.each_object(c) do |a|
+                a.clear if !a.frozen? && (c == Array ? a.first : a[:k]) == 7_654_321
+              end
+            end
+            [before == literals.call.inspect, literals.call]
+            "##,
+        );
+    }
+
+    /// The hidden root of a shared buffer is not an object of the
+    /// program, but its views are, and so is a root a method answers.
+    #[test]
+    fn each_object_skips_the_roots_of_shared_buffers() {
+        run_test_once(
+            r##"
+            s = "each_obj" * 50
+            v = s[8, 300]
+            a = Array.new(100) { _1 + 7_654_321 }
+            b = a[1, 90]
+            GC.start
+            strings = 0
+            ObjectSpace.each_object(String) { |x| strings += 1 if x.size >= 300 && x.start_with?("each_obj" * 30) }
+            arrays = 0
+            ObjectSpace.each_object(Array) { |x| arrays += 1 if x.size >= 90 && x[5].is_a?(Integer) && x[5] - x[0] == 5 && x[0] >= 7_654_321 }
+            m = /_o/.match(s)
+            str = m.string
+            answered = ObjectSpace.each_object(String).any? { |x| x.equal?(str) }
+            copy = str.dup
+            copied = ObjectSpace.each_object(String).any? { |x| x.equal?(copy) }
+            [strings, arrays, answered, copied, v.size, b.size]
+            "##,
+        );
+    }
 
     /// `each_object` hands out every object on the heap, including the
     /// `Binding`s and `Proc`s that can write another frame's locals.

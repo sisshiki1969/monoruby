@@ -139,6 +139,10 @@ const FINALIZER_BIT: u16 = 0x8000;
 /// is never chilled while locked: who locks it has made sure it can be
 /// modified (`rb_str_modify`), and that ends a chilled String's chill.
 const STR_TMPLOCK: u8 = 0b01;
+/// `ty_flags` bit of a String or an Array: the hidden root of a shared
+/// buffer (`ensure_shared_root`), which no program made. A copy is an
+/// object like any other.
+const SHARED_ROOT: u8 = 0b10;
 /// The age counter's share of the flag word: bits 8..14.
 const AGE_MAX: u8 = 0x7f;
 const _: () = {
@@ -1540,6 +1544,20 @@ impl RValue {
     #[inline(always)]
     pub(crate) fn is_plainly_mutable(&self) -> bool {
         self.header.is_plainly_mutable()
+    }
+
+    /// Whether this is the hidden root of a shared buffer (`SHARED_ROOT`).
+    pub(crate) fn is_hidden_root(&self) -> bool {
+        matches!(self.ty(), ObjTy::STRING | ObjTy::ARRAY)
+            && self.header.ty_flags() & SHARED_ROOT != 0
+    }
+
+    /// Set or clear `SHARED_ROOT`. `self` must be a String or an Array.
+    pub(crate) fn set_hidden_root(&mut self, on: bool) {
+        debug_assert!(matches!(self.ty(), ObjTy::STRING | ObjTy::ARRAY));
+        let flags = self.header.ty_flags() & !SHARED_ROOT;
+        self.header
+            .set_ty_flags(flags | if on { SHARED_ROOT } else { 0 });
     }
 
     /// Whether this is a String under `rb_str_locktmp` (`STR_TMPLOCK`).
@@ -3450,6 +3468,9 @@ impl Header {
     /// live iteration count; a copy of a temporarily locked String is not
     /// locked, and does not have the lock's chilled bit (see `STR_TMPLOCK`).
     fn sanitize_copied_ty_flags(&mut self, ty: Option<ObjTy>) {
+        if matches!(ty, Some(ObjTy::STRING | ObjTy::ARRAY)) {
+            self.set_ty_flags(self.ty_flags() & !SHARED_ROOT);
+        }
         match ty {
             Some(ObjTy::HASH) => self.set_ty_flags(hash::sanitize_dup_flags(self.ty_flags())),
             Some(ObjTy::STRING) if self.ty_flags() & STR_TMPLOCK != 0 => {
