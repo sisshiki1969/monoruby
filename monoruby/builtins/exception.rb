@@ -116,6 +116,8 @@ class Exception
     s = to_s
     if s.nil? || s.empty?
       self.class.name || self.class.to_s
+    elsif s.include?("\n".b)
+      __sprintf_repr("#<#{self.class}:#{s.inspect}>")
     else
       __sprintf_repr("#<#{self.class}: #{s}>")
     end

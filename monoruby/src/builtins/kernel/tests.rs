@@ -4467,7 +4467,9 @@ fn argf_basic_shape() {
               # mspec's `argf` helper constructs via ARGF.class.new(*argv)
               dup = ARGF.class.new('a.txt', 'b.txt')
               raise "new(*argv) argv wrong"          unless dup.argv == ['a.txt', 'b.txt']
-              raise "new(a).filename wrong"          unless ARGF.class.new('a.txt').filename == 'a.txt'
+              # `filename` opens the file it names (`argf_next_argv`).
+              raise "new(f).filename wrong"          unless ARGF.class.new('Cargo.toml').filename == 'Cargo.toml'
+              begin; ARGF.class.new('no_such.txt').filename; raise "opened"; rescue Errno::ENOENT; end
               :ok
             "#,
     );

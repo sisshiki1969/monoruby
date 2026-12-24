@@ -5,6 +5,10 @@ use super::*;
 pub enum ArgfState {
     /// Before the first read decides between `$stdin` and the ARGV files.
     Init,
+    /// Reading whatever `$stdin` is at each read: `ARGV` was empty when the
+    /// first read looked. An end of file does not end this state, a name
+    /// put into `ARGV` does (CRuby's `next_p == -1`).
+    Stdin,
     /// Walking the file queue (a stream may or may not be open right now).
     Reading,
     /// Every input stream has been consumed.
@@ -24,7 +28,7 @@ pub struct ArgfInner {
     /// The file-name queue (an Array value); names are shifted off the
     /// front as streams are consumed.
     pub argv: Value,
-    /// The open stream: a `File` object, or the `$stdin` IO object.
+    /// The open stream: a `File` object, or what `$stdin` was.
     pub current: Option<Value>,
     /// Name of the stream `current` was opened from (a String;
     /// `"-"` for stdin). Survives the stream being closed so
