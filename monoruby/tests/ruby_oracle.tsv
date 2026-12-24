@@ -3610,6 +3610,7 @@
 71bd21edc1b466bd601fd51c33403618	["e", "o", nil, nil, "el", "", nil, "ell", "el", "llo", "hello", "hello", ["Hello\\n", "こんにちは\\n", "World\\n", "世界\\n"], ["Hello", "\\nこんにちは\\nWo", "rld\\n世界\\n"]]	__a = [];__a << ("hello".byteslice(1));__a << ("hello".byteslice(-1));__a << ("h
 71c2170b9b8b541ab948928cccc1c3e9	[nil, nil, nil, nil, nil]	require "objspace"\n        o = Object.new\n        [ObjectSpace.allocati
 71c24f8639e7747006e674bc0fbf4547	256	def f(x)\n          x * 2\n        end\n        def g(x)\n          x + 2\n 
+71c45a71528b6420792e7c607010a5bd	[true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true]	require "objspace"\n        size = ObjectSpace.method(:memsize_of)\n     
 71d85b9646b325d57ec9e46b0c5bd105	"hello"	class Foo; def to_str; "hello"; end; end\n            String.new(Foo
 71d9d5d120c6270df83db9936b8d83bd	:normal	catch do\n              GC.start\n              1.times {}\n          
 71de0f61b162477d624eb570bb84a2fa	[[IndexError, "offset 1 does not land on character boundary"], [IndexError, "offset 1 does not land on character boundary"], [IndexError, "offset 2 does not land on character boundary"], [IndexError, "offset 1 does not land on character boundary"], [IndexError, "index -16 out of string"], [[227, 129, 147, 227, 129, 171], "ade"], ["ayzde", "ayde"]]	__a = [];__a << (("\\u3053\\u3093\\u306B".dup.bytesplice(3, 3, "\\u3053\\u3093\\u306B"

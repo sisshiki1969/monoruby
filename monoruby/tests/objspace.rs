@@ -245,3 +245,50 @@ fn count_objects_size_by_type() {
         "##,
     );
 }
+
+/// Objects in the states the test above leaves out: a pipe to a process, a
+/// stream with characters pushed back or closed, a class with class
+/// variables and one with refinements, a Hash with a default, a Rational
+/// of big parts.
+#[test]
+fn memsize_of_less_common_states() {
+    run_test_once(
+        r##"
+        require "objspace"
+        size = ObjectSpace.method(:memsize_of)
+        pipe = IO.popen(["cat"], "r+")
+        pipe.write("ms\n")
+        pipe.close_write
+        pipe.getc
+        reader = File.open("/etc/passwd", "rt")
+        reader.ungetc("x" * 300)
+        utf16, feed = IO.pipe
+        utf16.binmode
+        utf16.set_encoding("UTF-16:UTF-8")
+        feed.binmode
+        feed.write("\xFE\xFF\0m\0s".b)
+        feed.close
+        utf16.getc
+        writer = File.open(File::NULL, "w:UTF-16")
+        writer.write("abc")
+        closed = File.open("/etc/passwd").tap(&:close)
+        cvars = Class.new { 50.times { class_variable_set("@@ms#{_1}", 1) } }
+        refined = Module.new { refine(String) { def ms = 1 } }
+        ran = Fiber.new { Fiber.yield }
+        ran.resume
+        conv = Encoding::Converter.new("UTF-8", "US-ASCII", undef: :replace)
+        conv.replacement = "!" * 100
+        raised = (raise "m" * 1000 rescue $!)
+        slice = IO::Buffer.new(1000).slice(0, 10)
+        waiting = Thread.new { Thread.stop }
+        Thread.pass until waiting.stop?
+        res = [pipe, reader, utf16, writer, closed, cvars, refined, ran, Fiber.current, conv, raised, slice, waiting,
+               Rational(10**100, 3), $stdin, 1.step(by: 2, to: 9), ObjectSpace::WeakKeyMap.new,
+               Hash.new(5), /a/.match("a")].map { size.(_1) > 0 }
+        res << (ObjectSpace.memsize_of_all(IO) > 0)
+        waiting.kill.join
+        [pipe, reader, utf16, writer].each(&:close)
+        res
+        "##,
+    );
+}
