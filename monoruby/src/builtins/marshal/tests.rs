@@ -1659,7 +1659,7 @@ fn load_freezing_and_data_values() {
     // are the same object. Interning must skip a String that is
     // about to become a built-in subclass instance (`'C'`) or to
     // take instance variables — it would otherwise re-class or
-    // decorate an object shared out of the frozen string pool.
+    // decorate an object shared out of the fstring table.
     run_test_once(
         r##"
             D = Data.define(:a)

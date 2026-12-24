@@ -3072,7 +3072,7 @@ fn extend_object(
     require_module_receiver(globals, lfp.self_val(), "extend_object")?;
     // CRuby's `rb_extend_object` is `rb_include_module(rb_singleton_class(obj), mod)`,
     // and the frozen check is the include's, on that class. So an
-    // Integer, a Float, a Symbol or a pooled String fails first, with the
+    // Integer, a Float, a Symbol or an fstring fails first, with the
     // TypeError of having no singleton class; `nil`, `true` and `false`,
     // frozen as they are, take the module into NilClass / TrueClass /
     // FalseClass (#1943); and any other frozen object is refused before

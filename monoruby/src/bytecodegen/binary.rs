@@ -87,7 +87,7 @@ impl<'a> BytecodeGen<'a> {
             let enc = self.source_encoding();
             let v = self.static_hash_key(&lhs, enc);
             let dst: BcReg = self.push().into();
-            self.emit(BytecodeInst::FrozenLiteral(dst, v), loc);
+            self.emit_fstring(dst, v, loc);
             dst
         } else {
             self.push_expr(lhs)?.into()

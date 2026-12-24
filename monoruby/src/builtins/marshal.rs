@@ -665,7 +665,7 @@ impl<'a> MarshalReader<'a> {
             b'f' => self.read_float(),
             b':' => self.read_new_symbol().map(Value::symbol),
             b';' => self.read_symbol_link(),
-            b'"' => self.read_raw_string(globals, Encoding::Ascii8),
+            b'"' => self.read_raw_string(Encoding::Ascii8),
             b'I' => self.read_ivar_wrapped(vm, globals),
             b'[' => self.read_array(vm, globals),
             b'{' => self.read_hash(vm, globals),
@@ -792,7 +792,7 @@ impl<'a> MarshalReader<'a> {
     /// Read a raw string (after the '"' tag has already been consumed).
     /// Format: marshal_int(length) + bytes
     #[inline(never)]
-    fn read_raw_string(&mut self, globals: &mut Globals, encoding: Encoding) -> Result<Value> {
+    fn read_raw_string(&mut self, encoding: Encoding) -> Result<Value> {
         let bytes = self.read_byte_string()?;
         if self.freeze && !self.no_intern {
             // `freeze: true` hands back *interned* Strings, so two equal
@@ -804,7 +804,7 @@ impl<'a> MarshalReader<'a> {
                 encoding
             };
             let bytes = bytes.to_vec();
-            let val = globals.store.intern_frozen_str(&bytes, enc);
+            let val = fstring::fstr(&bytes, enc);
             self.objects.push(val);
             return Ok(val);
         }
@@ -845,7 +845,7 @@ impl<'a> MarshalReader<'a> {
                 // Interning is for plain Strings only: one carrying
                 // instance variables must stay its own object.
                 let val = if self.freeze && !self.no_intern && user_ivars.is_empty() {
-                    globals.store.intern_frozen_str(&bytes, encoding)
+                    fstring::fstr(&bytes, encoding)
                 } else {
                     Value::string_from_inner(RStringInner::from_encoding(&bytes, encoding))
                 };

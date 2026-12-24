@@ -137,6 +137,7 @@ monoruby-attr = { path = "../monoruby_attr" }
 # The C ABI handed to dynamically loaded extensions (src/ext.rs).
 monoruby-ext-sys = { path = "../monoruby_ext_sys" }
 rubymap = { path = "../rubymap" }
+hashbrown = { path = "../hashbrown", default-features = false }
 indexmap = "2.14.0"
 num = "0.4.3"
 console = "0.15.11"

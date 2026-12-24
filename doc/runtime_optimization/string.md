@@ -211,46 +211,46 @@ C API の `rb_str_locktmp` / `rb_str_unlocktmp` は今のところロックを�
 
 ## 3. リテラル
 
-### 3.1 fstring プール
+### 3.1 fstring テーブル
 
-`Store::frozen_str_pool: HashMap<(Vec<u8>, Encoding), Value>` は `(bytes,
-encoding)` をキーにしたプログラム全体のプールで（`require` をまたいで
-生き、`Store::mark` で GC root）、`Store::intern_frozen_str` が
-`Value::string_from_source_bytes`（`cr` 走査済み）+ `set_frozen()` で作って
-記憶する。目的は CRuby と同じく pragma 下で `"abc".equal?("abc")` を true に
-すること。
+CRuby の `rb_fstring` と同じく、frozen リテラル、`-str`、Hash の String キーの
+コピー、`JSON.parse` のキー、`Marshal.load(freeze: true)` の String は、**内容
+（バイト列とエンコーディング）ごとに 1 個**の String（fstring）になる。pragma 下で
+`"abc".equal?("abc")` が true になるのもこれによる。「内容 → fstring」の対応は
+`value/rvalue/fstring.rs` の `FstringTable`（`vm::FSTRINGS`）が持つ。入口は 3 つ:
+内容から作る `fstring::fstr`、frozen なレシーバをそのまま登録する
+`fstring::register`、作り方を渡す `fstring::intern`。
 
-プールされた String はヘッダフラグのビット 5 `FSTR_BIT`（`Header::is_fstr`）を
+テーブルは**弱い**。mark されず、エントリはセルが解放されるとき
+（`RValue::release_owned` の STRING 腕が `FSTR_BIT` を見て `fstring::forget`）に
+外す。全ての死んだセルは `free` を通るので、テーブルが解放済みのセルを指すことは
+無い。残したい側が普通のオブジェクトと同じように握る。リテラルは、それを名指す
+バイトコードが `Store::push_literal` で握る（`emit_fstring`。定数の Array / Hash
+リテラルの要素はテンプレートが握る）。実行時に作られたものは、プログラムが手放せば
+回収される。以前はリテラルと `-str`、JSON のキーを GC root のプール
+（`Store::frozen_str_pool`）でも握っていて、ID をキーにした JSON を読み続ける
+プロセスは際限なく太った（#3063）。
+
+fstring はヘッダフラグのビット 5 `FSTR_BIT`（`Header::is_fstr`）を
 持つ。これが CRuby の `RSTRING_FSTR` にあたり、「frozen かつ特異クラスを
 作れない」（`singleton_class` / `extend` / `def s.x` は `TypeError: can't
-define singleton`）を意味する。プールを通らずに同じ扱いになる String もこの
-ビットだけを立てる: `Symbol#name`、`Module#name`、そして Hash が unfrozen な
-素の String キー（特異クラスもインスタンス変数も無いもの）から作る frozen
-コピー（`Value::frozen_hash_key`、CRuby の `rb_hash_key_str`）。ビットは
+define singleton`）を意味する。テーブルを通らずに同じ扱いになる `Symbol#name`、
+`Module#name` の String も、このビットだけを立てる。ビットは
 `NEWBORN_FLAG_MASK` の外にあるので、`dup` / `clone` したものは普通の String に
-なる。`Store::is_fstring` はこのビットを読むだけで、プールは引かない。
+なる。`Store::is_fstring` はこのビットを読むだけで、テーブルは引かない。
 
-Hash キーのコピーは CRuby の `rb_fstring` と同じく**内容ごとに 1 個**で、
-`-str` や frozen リテラルとも同一オブジェクトになる。プール
-（`frozen_str_pool`）は GC root なので、実行時に作られるキーをそこへ入れると
-解放されなくなる。そこで「内容 → fstring」の対応は別の**弱いテーブル**
-`value/rvalue/fstring.rs` の `FstringTable`（`vm::FSTRINGS`）が持つ。
-プールに入る String もキーのコピーもここに登録され、プールはそのうち
-リテラルと `-str` の分を root として握るだけになる。テーブルは mark されず、
-エントリはセルが解放されるとき（`RValue::release_owned` の STRING 腕が `FSTR_BIT` を
-見て `fstring::forget`）に外す。全ての死んだセルは `free` を通るので、
-テーブルが解放済みのセルを指すことは無い。
+エントリは内容の 64 ビット Fx ハッシュを一緒に持ち、ハッシュは 1 回の操作で 1 度
+だけ計算する。ハッシュが同じ 2 つの内容は、内容の比較で見分ける別々のエントリに
+なる。
 
-キーは内容（バイト列 + エンコーディング）の 64 ビット Fx ハッシュそのもので、
-1 回の操作で 1 度だけ計算し、テーブル側では再ハッシュしない（`PassThrough`
-hasher）。`Value::frozen_hash_key` は `fstring::intern` でテーブルを引き、
+Hash のキー（特異クラスもインスタンス変数も無い素の unfrozen String）のコピーを
+作る `Value::frozen_hash_key`（CRuby の `rb_hash_key_str`）は `fstring::intern` でテーブルを引き、
 当たればそのまま返し（**格納ごとの複製が無くなる**）、外れたときだけ複製して
 登録する。そもそもこの検索が走るのは **Hash にとって新しいキーのときだけ**
 である: `rb_hash_aset` に当たる `HashRefMut::aset` は CRuby の `hash_aset_str`
 と同じ順序で、先に Hash 自身を（キーのバイト列で）探し、既にあるキーなら値だけ
 を書き換えて格納済みのキーを残す。既存キーへの格納（集計の `h[word] += 1`
-など）は fstring テーブルに触れない。ハッシュが衝突した 2 つ目の内容は登録されず、fstring ではあるが
-同一性は保証されない（2⁻⁶⁴ の事象）。
+など）は fstring テーブルに触れない。
 
 計測（cachegrind Ir）: 既存キーへの `h["k#{i % 64}"] = v` は複製が消えて
 −9.9%、`freq[seq.byteslice(i, n)] += 1`（k-nucleotide の形）は −3.5%。新しい
@@ -310,8 +310,8 @@ BOP 表に `(STRING_CLASS, "freeze")` があり、JIT は `basic_op_assumable` �
 **73 → 15.9 ns**（YJIT 21）。
 
 **`-"lit"`（`opt_str_uminus`）の畳み込みは無い。** `String#-@` は Rust の
-`string_uminus` で、素の String は fstring プール（§3.1、Hash キーの弱い
-テーブルを含む）を通して重複排除される。
+`string_uminus` で、素の String は fstring テーブル（§3.1）を通して重複排除
+される。
 
 ---
 
@@ -627,7 +627,7 @@ inline（≤ 3 ペア）Hash のキーとして許され、リテラルキーも
 - `upto` は CRuby の 2 つの特例（全桁数字の端点は整数として、1 文字 ASCII の
   端点はバイトで反復）を再現する。
 
-`-@` / `dedup` は Rust の `string_uminus` で、素の String は fstring プールを
+`-@` / `dedup` は Rust の `string_uminus` で、素の String は fstring テーブルを
 通して重複排除する（§3.1、§3.5）。サブクラスのインスタンスとインスタンス変数を
 持つものは対象外で、frozen ならそれ自身、そうでなければ frozen な複製を返す。
 
@@ -642,7 +642,7 @@ inline（≤ 3 ペア）Hash のキーとして許され、リテラルキーも
 | 共有の方針 | 積極的（`rb_str_new_shared`、`RSTRING_EMBED_LEN_MAX` 超の `rb_str_substr`） | 部分文字列は `len > 32` **かつ**親が既に共有かヒープあふれのときだけ。全体の複製は、可変な元なら 1,024 バイト以上（§1.2） |
 | root | 共有の親自身が共有でありうる（連鎖、`rb_str_shared_root` で解決） | 隠れた **frozen** root。sharer は連鎖しない。frozen な親は自分自身が root |
 | CoW | `rb_str_modify` → `str_make_independent` | `owned_mut()` / `uniquify()` の単一入口 |
-| `rb_fstring` の重複排除 | pragma のリテラル**と**実行時の `-"str"` / `String#-@` / Hash キーに適用 | 同じ範囲。リテラルと `-str` は GC root のプール `Store::frozen_str_pool`（`(bytes, encoding)` キー）、Hash の String キーのコピーは弱いテーブル `rvalue::fstring`（§3.1）で、互いに同一オブジェクトになる |
+| `rb_fstring` の重複排除 | pragma のリテラル**と**実行時の `-"str"` / `String#-@` / Hash キーに適用 | 同じ範囲。1 つの弱いテーブル `rvalue::fstring`（§3.1）で、互いに同一オブジェクトになる |
 | 一時ロック | `STR_TMPLOCK`（RBasic のフラグ）。`str_modifiable` が検査 | `ty_flags` の `STR_TMPLOCK` + ロック中は chilled ビットも立てる（§1.4）。高速経路の検査は増えない。C API の `rb_str_locktmp` は未対応 |
 | chilled リテラル | CRuby 3.4 の `STR_CHILLED` | ヘッダフラグのビット 7 `CHILLED_LITERAL_BIT`、`Symbol#to_s` 用の別の `is_chilled` ビット、`--debug-frozen-string-literal` の出自テーブル |
 | coderange | `ENC_CODERANGE_*` を RBasic のフラグにキャッシュ | JIT 既知オフセットの `Cell<CodeRange>`（`repr(u8)`）。**遅延**計算で、追記・部分文字列・repeat では再計算でなく O(1) で畳む |

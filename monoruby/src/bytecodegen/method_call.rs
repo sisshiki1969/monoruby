@@ -123,7 +123,8 @@ impl<'a> BytecodeGen<'a> {
             && let Some(NodeKind::String(s)) = receiver.as_ref().map(|r| &r.kind)
         {
             let enc = self.source_encoding();
-            let v = self.store.intern_frozen_str(s.as_bytes(), enc);
+            let v = fstring::fstr(s.as_bytes(), enc);
+            self.store.push_literal(v);
             let r: BcReg = dst.unwrap_or_else(|| self.sp().into());
             // Push before emitting (as `emit_call` does): the instruction's
             // recorded stack pointer has to cover its own result slot, or the

@@ -3521,7 +3521,7 @@ impl Header {
     }
 
     /// A String the interpreter shares by content or by owner — CRuby's
-    /// `RSTRING_FSTR`: a pooled literal (`"lit".freeze`, `-str`, a
+    /// `RSTRING_FSTR`: a frozen literal (`"lit".freeze`, `-str`, a
     /// `# frozen_string_literal: true` literal), a `Symbol#name`, a
     /// `Module#name`, and the frozen copy a Hash makes of an unfrozen
     /// String key. It is frozen, and — unlike any other frozen String,

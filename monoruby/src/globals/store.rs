@@ -258,18 +258,6 @@ pub struct Store {
     /// Which `def`s are compiled on their method's first call
     /// ([`LazyBody`], [`LazyScope`]).
     pub(crate) lazy_scope: LazyScope,
-    /// Intern pool for frozen string literals emitted under a
-    /// `# frozen_string_literal: true` file. Keyed by `(bytes, encoding)`
-    /// so literals with identical content share one shared, frozen object
-    /// across the whole program — including across `require`d files, since
-    /// `Store` outlives any single compilation. Matches CRuby's behaviour
-    /// where `"abc".equal?("abc")` is true under the magic comment. Rooted
-    /// for GC in [`Store::mark`].
-    ///
-    /// Split by encoding first so the inner map is keyed by the bytes alone
-    /// and can be probed with a borrowed `&[u8]`: a hit (every `String#-@`
-    /// on an already pooled string) allocates nothing.
-    frozen_str_pool: HashMap<crate::value::Encoding, HashMap<Box<[u8]>, Value>>,
     /// Interned refinement sets, the union of refined method names, and
     /// the "any refinement exists" gate. See `globals/store/refinement.rs`
     /// and `doc/refinements.md` §6.
@@ -451,10 +439,6 @@ impl alloc::GC<RValue> for Store {
             }
         }
         self.classes.table.iter().for_each(|info| info.mark(alloc));
-        self.frozen_str_pool
-            .values()
-            .flat_map(|pool| pool.values())
-            .for_each(|v| v.mark(alloc));
     }
 }
 
@@ -613,7 +597,6 @@ impl Store {
             megamorphic_sites: RefCell::new(HashMap::default()),
             compile_warnings: vec![],
             lazy_scope: LazyScope::from_env(),
-            frozen_str_pool: HashMap::default(),
             refinements: RefinementTable::new(),
             main_script_fid: None,
             empty_toplevel_fid: None,
@@ -660,36 +643,11 @@ impl Store {
     }
 
     ///
-    /// Intern a frozen string literal for a `# frozen_string_literal: true`
-    /// file. Returns the shared, frozen `Value` for `(bytes, enc)`, creating
-    /// and caching it on first use so identical literals (in the same or a
-    /// different file) resolve to the same object.
-    ///
-    pub(crate) fn intern_frozen_str(&mut self, bytes: &[u8], enc: crate::value::Encoding) -> Value {
-        let pool = self.frozen_str_pool.entry(enc).or_default();
-        if let Some(v) = pool.get(bytes) {
-            return *v;
-        }
-        // The fstring of this content, if one is alive already (a Hash
-        // made it as the copy of a key), is the one to answer — and is
-        // held from now on.
-        let v = crate::value::rvalue::fstring::intern(bytes, enc, || {
-            // With a spare byte, so that its substrings can share its
-            // buffer (`RStringInner::fstring_copy`).
-            let inner = RStringInner::from_encoding_scanned(bytes, enc).fstring_copy();
-            let mut v = Value::string_from_inner(inner);
-            v.set_fstring();
-            v
-        });
-        pool.insert(bytes.into(), v);
-        v
-    }
-
-    ///
-    /// *obj* is an fstring (CRuby's `RSTRING_FSTR`): the pooled String of
-    /// its content — a frozen string literal, `-str`, a `"lit".freeze` —
-    /// or one of the Strings made as such without going through the pool
-    /// (`Symbol#name`, `Module#name`, a Hash's copy of a String key). Such
+    /// *obj* is an fstring (CRuby's `RSTRING_FSTR`): the one String of
+    /// its content (`rvalue::fstring`) — a frozen string literal, `-str`,
+    /// a `"lit".freeze`, a Hash's copy of a String key — or one of the
+    /// Strings made as such without going through the table
+    /// (`Symbol#name`, `Module#name`). Such
     /// a String is shared by everything that names the same content, so
     /// it cannot be given a singleton class: `rb_singleton_class` raises
     /// TypeError for it, where any other frozen String gets a (frozen)
@@ -697,38 +655,6 @@ impl Store {
     ///
     pub(crate) fn is_fstring(&self, obj: Value) -> bool {
         obj.try_rvalue().is_some_and(|rv| rv.is_fstr())
-    }
-
-    ///
-    /// [`Store::intern_frozen_str`] for *s*, a frozen, bare `String` whose
-    /// content is `(bytes, enc)`: when no equal string is pooled yet, *s*
-    /// itself becomes the pooled one instead of a copy of it, as CRuby's
-    /// `rb_fstring` registers an already frozen receiver.
-    ///
-    pub(crate) fn intern_frozen_string(
-        &mut self,
-        mut s: Value,
-        bytes: &[u8],
-        enc: crate::value::Encoding,
-    ) -> Value {
-        debug_assert!(s.is_frozen());
-        let pool = self.frozen_str_pool.entry(enc).or_default();
-        if let Some(v) = pool.get(bytes) {
-            return *v;
-        }
-        let key: Box<[u8]> = bytes.into();
-        let v = crate::value::rvalue::fstring::lookup(bytes, enc).unwrap_or_else(|| {
-            // An fstring owns its bytes (#2559): a view is made
-            // independent first, as CRuby's `str_make_independent`. Its
-            // old root is not freed by this (only a collection frees
-            // it), so `bytes` stays readable.
-            s.as_rstring_inner_mut().detach();
-            s.set_fstring();
-            crate::value::rvalue::fstring::insert(s);
-            s
-        });
-        pool.insert(key, v);
-        v
     }
 
     pub fn iseq(&self, func_id: FuncId) -> &ISeqInfo {
