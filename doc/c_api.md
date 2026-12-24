@@ -989,7 +989,9 @@ bigdecimal gem 4.0.1 の `ext/bigdecimal` をそのまま層でビルドして�
 - **層に足したもの**: `PUREFUNC` / `CONSTFUNC`、`rb_special_const_p`、
   `rb_thread_local_aref` / `aset`、`ruby/subst.h` の
   `snprintf` → `ruby_snprintf` 置き換え（C のみ。`%d` `%u` `%s` `%c` と
-  l / ll / z だけの書式は stdio を通さずに整形し、それ以外は libc へ）。
+  l / ll / z だけの書式は stdio を通さずに整形し、それ以外は `rb_sprintf` と
+  同じ `capi_vformat` へ。`%p` は NULL でも 16 桁、無限大と NaN は `Inf` / `NaN`、
+  `%05s` は 0 埋めと、libc と違うところは CRuby の BSD vfprintf に合わせる（#3037））。
 - **速度**: bigdecimal は演算のたびにスレッドローカルの例外モード / 精度上限 /
   丸めモードを `rb_thread_local_aref(rb_thread_current(), ...)` で読み、結果を
   `rb_obj_freeze` する。どれも `funcall` だった（`aref` 1 回 ≈ 1,900 Ir、

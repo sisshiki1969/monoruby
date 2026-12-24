@@ -127,6 +127,33 @@ sprintf_value(VALUE self, VALUE width, VALUE prec, VALUE v)
                       FIX2INT(prec), v, v, v);
 }
 
+/* One conversion of `fmt` (from Ruby, so that no compiler judges it) through
+ * snprintf, which ruby.h makes ruby_snprintf, rb_sprintf and rb_raise. */
+#define FORMAT_ONE(x)                                                     \
+    do {                                                                  \
+        n = snprintf(small, sizeof(small), f, x);                         \
+        n0 = snprintf(NULL, 0, f, x);                                     \
+        s = rb_sprintf(f, x);                                             \
+        if (RTEST(raise))                                                 \
+            rb_raise(rb_eArgError, f, x);                                 \
+    } while (0)
+
+static VALUE
+format_one(VALUE self, VALUE fmt, VALUE v, VALUE raise)
+{
+    const char *f = StringValueCStr(fmt);
+    char small[24];
+    int n = 0, n0 = 0;
+    VALUE s = Qnil;
+    switch (f[strlen(f) - 1]) {
+    case 'p': FORMAT_ONE((void *)(uintptr_t)NUM2ULL(v)); break;
+    case 's': FORMAT_ONE(NIL_P(v) ? NULL : StringValueCStr(v)); break;
+    case 'c': case 'd': case 'x': FORMAT_ONE(NUM2INT(v)); break;
+    default: FORMAT_ONE(NUM2DBL(v)); break;
+    }
+    return rb_ary_new_from_args(4, INT2FIX(n), INT2FIX(n0), rb_str_new_cstr(small), s);
+}
+
 static VALUE
 value_cstr(VALUE self, VALUE s)
 {
@@ -472,6 +499,7 @@ Init_capi_datatypes(void)
     rb_define_module_function(m, "external_str", external_str, 2);
     rb_define_module_function(m, "export_to_enc", export_to_enc, 2);
     rb_define_module_function(m, "sprintf_value", sprintf_value, 3);
+    rb_define_module_function(m, "format_one", format_one, 3);
     rb_define_module_function(m, "value_cstr", value_cstr, 1);
     rb_define_module_function(m, "buf_cat_ascii", buf_cat_ascii, 2);
     rb_define_module_function(m, "ary_misc", ary_misc, 2);

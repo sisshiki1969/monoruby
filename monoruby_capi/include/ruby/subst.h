@@ -1,8 +1,8 @@
 /*
  * ruby/subst.h — as CRuby's: snprintf / vsnprintf become ruby_snprintf /
  * ruby_vsnprintf (capi.c), which format the plain integer and string
- * conversions without libc's stdio machinery and hand everything else to
- * libc. bigdecimal formats its digits one snprintf("%lu") at a time.
+ * conversions without libc's stdio machinery and everything else as
+ * rb_sprintf does. bigdecimal formats its digits one snprintf("%lu") at a time.
  * C++ is left alone (`std::snprintf` would not survive the rename).
  */
 #ifndef MONORUBY_CAPI_RUBY_SUBST_H
