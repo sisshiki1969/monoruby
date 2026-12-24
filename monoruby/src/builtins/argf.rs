@@ -212,6 +212,19 @@ fn invoke0(vm: &mut Executor, globals: &mut Globals, recv: Value, name: &str) ->
 /// empty (so `ARGF.eof?` can still see the just-drained file).
 fn force_stream(vm: &mut Executor, globals: &mut Globals, argf: Value) -> Result<Option<Value>> {
     let inner = expect_inner(argf)?;
+    if inner.state == ArgfState::Stdin {
+        if inner.argv.try_array_ty().is_none_or(|ary| ary.is_empty()) {
+            let stdin = stdin_value(globals);
+            if inner.current.is_none_or(|c| c.id() != stdin.id()) {
+                inner.current = Some(stdin);
+                inner.cur_encs = None;
+            }
+            return Ok(Some(stdin));
+        }
+        // `ARGV` has names now: on to them, `$stdin` left open.
+        inner.last_current = inner.current.take();
+        inner.state = ArgfState::Reading;
+    }
     if let Some(cur) = inner.current {
         return Ok(Some(cur));
     }
@@ -226,11 +239,12 @@ fn force_stream(vm: &mut Executor, globals: &mut Globals, argf: Value) -> Result
             None => {
                 let inner = expect_inner(argf)?;
                 if inner.state == ArgfState::Init {
-                    // ARGV was empty from the start: bind stdin.
-                    inner.state = ArgfState::Reading;
+                    // ARGV was empty from the start: read `$stdin`.
                     inner.filename = Some(Value::string_from_str("-"));
                     let stdin = stdin_value(globals);
+                    inner.state = ArgfState::Stdin;
                     inner.current = Some(stdin);
+                    inner.cur_encs = None;
                     return Ok(Some(stdin));
                 }
                 // Named files were consumed earlier; no more input.
@@ -293,6 +307,42 @@ fn force_stream(vm: &mut Executor, globals: &mut Globals, argf: Value) -> Result
     }
 }
 
+/// The current stream hit EOF: whether the walk goes on to what comes
+/// after it. Nothing does after a `$stdin` read for want of names, which
+/// stays the input (it may have more by the next read, or be another
+/// object).
+fn next_after_eof(vm: &mut Executor, globals: &mut Globals, argf: Value) -> Result<bool> {
+    if expect_inner(argf)?.state == ArgfState::Stdin {
+        return Ok(false);
+    }
+    finish_stream(vm, globals, argf)?;
+    Ok(true)
+}
+
+/// Run `f`, which reads everything there is (`each_line`, `readlines`,
+/// …). It ends the walk at the end of a `$stdin` read for want of names as
+/// well, and what it reads stays the object that is `$stdin` now; when it is
+/// left early (`break`), `$stdin` is looked at again.
+fn read_through<T>(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    argf: Value,
+    f: impl FnOnce(&mut Executor, &mut Globals) -> Result<T>,
+) -> Result<T> {
+    force_stream(vm, globals, argf)?;
+    let inner = expect_inner(argf)?;
+    if inner.state != ArgfState::Stdin {
+        return f(vm, globals);
+    }
+    inner.state = ArgfState::Reading;
+    let res = f(vm, globals);
+    let inner = expect_inner(argf)?;
+    if res.is_err() && inner.state == ArgfState::Reading {
+        inner.state = ArgfState::Stdin;
+    }
+    res
+}
+
 /// Retire the current stream (it hit EOF, or `skip`/`close` was called):
 /// close it unless it is stdin, and remember it so `ARGF.file` keeps
 /// answering after the walk moved on.
@@ -303,7 +353,7 @@ fn finish_stream(vm: &mut Executor, globals: &mut Globals, argf: Value) -> Resul
     };
     inner.cur_encs = None;
     inner.last_current = Some(cur);
-    if !is_stdin(cur) {
+    if !is_stdin(cur) && cur.id() != stdin_value(globals).id() {
         // A double close is harmless; other errors propagate.
         let _ = invoke0(vm, globals, cur, "close");
     }
@@ -400,8 +450,10 @@ pub(crate) fn argf_getline_raw(
             // takes none, and CRuby forwards its (empty) argument list.
             let line = forward_to_stdin(vm, globals, argf, stream, "gets", &[], None)?;
             if line.is_nil() {
-                finish_stream(vm, globals, argf)?;
-                continue;
+                if next_after_eof(vm, globals, argf)? {
+                    continue;
+                }
+                return Ok(None);
             }
             return Ok(Some(line));
         }
@@ -457,7 +509,10 @@ pub(crate) fn argf_getline_raw(
                 return Ok(Some(s));
             }
             None => {
-                finish_stream(vm, globals, argf)?;
+                if !next_after_eof(vm, globals, argf)? {
+                    vm.set_last_read_line(Value::nil());
+                    return Ok(None);
+                }
             }
         }
     }
@@ -611,7 +666,11 @@ fn readlines(
     let argf = lfp.self_val();
     if let Some(stdin) = foreign_stdin(vm, globals, argf)? {
         let (args, kw) = forwarded_args(arg0, arg1, chomp_);
-        return forward_call_to_stdin(vm, globals, stdin, "readlines", &args, kw, None);
+        let lines = forward_call_to_stdin(vm, globals, stdin, "readlines", &args, kw, None)?;
+        let inner = expect_inner(argf)?;
+        inner.last_current = inner.current.take();
+        inner.state = ArgfState::Init;
+        return Ok(lines);
     }
     let (sep, limit, chomp, src) = super::io::getline_args(vm, globals, arg0, arg1, chomp_)?;
     // The lines go into an Array on the temp stack as they are read: the
@@ -620,11 +679,14 @@ fn readlines(
     // Rust `Vec` held.
     vm.with_temp_scope(|vm| {
         vm.temp_array_new(None);
-        while let Some(line) =
-            argf_getline_raw(vm, globals, argf, sep.as_deref(), src, limit, chomp)?
-        {
-            vm.temp_array_push(line);
-        }
+        read_through(vm, globals, argf, |vm, globals| {
+            while let Some(line) =
+                argf_getline_raw(vm, globals, argf, sep.as_deref(), src, limit, chomp)?
+            {
+                vm.temp_array_push(line);
+            }
+            Ok(())
+        })?;
         // Unlike the other reads that end the walk, this one lets the
         // next start over, from `$stdin` when `ARGV` is empty (CRuby's
         // `ARGF.init = 0`).
@@ -660,15 +722,22 @@ fn each_line(
     };
     if let Some(stdin) = foreign_stdin(vm, globals, argf)? {
         let (args, kw) = forwarded_args(arg0, arg1, chomp_);
-        forward_call_to_stdin(vm, globals, stdin, "each_line", &args, kw, Some(bh))?;
-        return Ok(argf);
+        return read_through(vm, globals, argf, |vm, globals| {
+            forward_call_to_stdin(vm, globals, stdin, "each_line", &args, kw, Some(bh))?;
+            finish_stream(vm, globals, argf)?;
+            Ok(argf)
+        });
     }
     let (sep, limit, chomp, src) = super::io::getline_args(vm, globals, arg0, arg1, chomp_)?;
     let data = vm.get_block_data(globals, bh)?;
-    while let Some(line) = argf_getline_raw(vm, globals, argf, sep.as_deref(), src, limit, chomp)? {
-        vm.invoke_block(globals, &data, &[line])?;
-    }
-    Ok(argf)
+    read_through(vm, globals, argf, |vm, globals| {
+        while let Some(line) =
+            argf_getline_raw(vm, globals, argf, sep.as_deref(), src, limit, chomp)?
+        {
+            vm.invoke_block(globals, &data, &[line])?;
+        }
+        Ok(argf)
+    })
 }
 
 //
@@ -679,7 +748,8 @@ fn each_line(
 /// - `read`           → concatenation of every remaining stream; `""`
 ///                      for empty input; `nil` once exhausted.
 /// - `read(len)`      → up to `len` bytes, continuing across file
-///                      boundaries; `nil` at EOF; `""` for `len == 0`.
+///                      boundaries; `nil` at EOF; `""` for `len == 0`
+///                      while there is a stream.
 /// - `read(len, buf)` → fills and returns `buf`.
 #[monoruby_builtin]
 fn read(
@@ -710,7 +780,9 @@ fn read(
     let mut enc = None;
     let mut had_stream = false;
     let mut read_any = false;
-    if length != Some(0) {
+    if length == Some(0) {
+        had_stream = force_stream(vm, globals, argf)?.is_some();
+    } else {
         loop {
             if let Some(l) = length
                 && collected.len() >= l
@@ -721,7 +793,7 @@ fn read(
                 break;
             };
             had_stream = true;
-            if enc.is_none() {
+            if enc.is_none() && stream.ty() == Some(ObjTy::IO) {
                 let (ext, intl) = super::io::io_encodings(globals, stream);
                 enc = Some(intl.unwrap_or(ext));
             }
@@ -739,6 +811,8 @@ fn read(
             };
             let mut chunk_len = 0;
             if let Some(s) = chunk.is_rstring_inner() {
+                // `$stdin` that is no IO answers in an encoding of its own.
+                enc.get_or_insert(s.encoding());
                 let bytes = s.as_bytes();
                 chunk_len = bytes.len();
                 if chunk_len > 0 {
@@ -748,19 +822,16 @@ fn read(
             }
             // A short (or nil) chunk means this stream hit EOF; an
             // unbounded read always consumes the stream.
-            match need {
-                None => finish_stream(vm, globals, argf)?,
-                Some(n) if chunk.is_nil() || chunk_len < n => {
-                    finish_stream(vm, globals, argf)?
-                }
-                Some(_) => {}
+            let at_eof = need.is_none_or(|n| chunk.is_nil() || chunk_len < n);
+            if at_eof && !next_after_eof(vm, globals, argf)? {
+                break;
             }
         }
     }
     let result = if length.is_none() {
         had_stream.then_some(collected)
     } else if length == Some(0) {
-        Some(vec![])
+        had_stream.then(Vec::new)
     } else {
         read_any.then_some(collected)
     };
@@ -862,34 +933,42 @@ fn partial_read(
         kw_args,
     );
     match res {
-        Ok(v) => {
-            // Zero bytes at EOF (some IO impls return "" rather than
-            // raising): treat like EOFError below.
-            finish_read(vm, globals, Some(v), outbuf)
-        }
+        // `exception: false` answers nil at the end.
+        Ok(v) if v.is_nil() => Ok(match partial_eof(vm, globals, argf, outbuf)? {
+            Some(v) => v,
+            None => Value::nil(),
+        }),
+        Ok(v) => finish_read(vm, globals, Some(v), outbuf),
         // The Values `e` carries (the exception object a Ruby `readpartial`
         // raised) live only in it while the stream is closed and the buffer
         // converted, both of which can run Ruby, and it is raised again
         // after that: root them.
         Err(e) if is_eof_error(globals, &e) => vm.with_temp_scope(|vm| {
             e.for_each_value(|v| vm.temp_push(v));
-            finish_stream(vm, globals, argf)?;
-            let inner = expect_inner(argf)?;
-            let more = inner
-                .argv
-                .try_array_ty()
-                .is_some_and(|a| !a.is_empty())
-                || inner.state == ArgfState::Init;
-            if more {
-                finish_read(vm, globals, Some(Value::string_from_str("")), outbuf)
-            } else {
-                expect_inner(argf)?.state = ArgfState::Done;
-                finish_read(vm, globals, None, outbuf)?;
-                Err(e)
-            }
+            partial_eof(vm, globals, argf, outbuf)?.ok_or(e)
         }),
         Err(e) => Err(e),
     }
+}
+
+/// A partial read met the end of its stream: the empty String that stands
+/// for the boundary between two files, or `None` at the end of the last.
+fn partial_eof(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    argf: Value,
+    outbuf: Option<Value>,
+) -> Result<Option<Value>> {
+    let ended = next_after_eof(vm, globals, argf)?;
+    let inner = expect_inner(argf)?;
+    if ended && inner.argv.try_array_ty().is_some_and(|a| !a.is_empty()) {
+        return finish_read(vm, globals, Some(Value::bytes(vec![])), outbuf).map(Some);
+    }
+    if ended {
+        inner.state = ArgfState::Done;
+    }
+    finish_read(vm, globals, None, outbuf)?;
+    Ok(None)
 }
 
 #[monoruby_builtin]
@@ -932,8 +1011,10 @@ fn next_unit(
         };
         let v = invoke0(vm, globals, stream, method)?;
         if v.is_nil() {
-            finish_stream(vm, globals, argf)?;
-            continue;
+            if next_after_eof(vm, globals, argf)? {
+                continue;
+            }
+            return Ok(None);
         }
         return Ok(Some(v));
     }
@@ -975,15 +1056,17 @@ fn each_unit(
         return vm.generate_enumerator(IdentId::get_id(method_name), argf, vec![], pc);
     };
     let data = vm.get_block_data(globals, bh)?;
-    while let Some(v) = next_unit(vm, globals, argf, unit)? {
-        let v = if codepoint {
-            invoke0(vm, globals, v, "ord")?
-        } else {
-            v
-        };
-        vm.invoke_block(globals, &data, &[v])?;
-    }
-    Ok(argf)
+    read_through(vm, globals, argf, |vm, globals| {
+        while let Some(v) = next_unit(vm, globals, argf, unit)? {
+            let v = if codepoint {
+                invoke0(vm, globals, v, "ord")?
+            } else {
+                v
+            };
+            vm.invoke_block(globals, &data, &[v])?;
+        }
+        Ok(argf)
+    })
 }
 
 #[monoruby_builtin]
@@ -1052,10 +1135,17 @@ fn stream_or_argument_error(
     }
 }
 
+/// The current stream, or the last one once the walk is over (`$stdin`
+/// is still open then).
+fn stream_or_last(vm: &mut Executor, globals: &mut Globals, argf: Value) -> Result<Option<Value>> {
+    let stream = force_stream(vm, globals, argf)?;
+    Ok(stream.or(expect_inner(argf)?.last_current))
+}
+
 #[monoruby_builtin]
 fn eof_p(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let argf = lfp.self_val();
-    let Some(stream) = force_stream(vm, globals, argf)? else {
+    let Some(stream) = stream_or_last(vm, globals, argf)? else {
         return Err(MonorubyErr::ioerr("closed stream"));
     };
     invoke0(vm, globals, stream, "eof?")
@@ -1123,14 +1213,13 @@ fn rewind(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 #[monoruby_builtin]
 fn close(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let argf = lfp.self_val();
-    let inner = expect_inner(argf)?;
-    // Closing never touches stdin (CRuby-verified) and never raises on
-    // an already-finished walk.
-    if let Some(cur) = inner.current
-        && !is_stdin(cur)
-    {
+    // The stream closed is the one a read would take now: before the first
+    // read that skips the first file (`argf_close_m`). Never `$stdin`.
+    force_stream(vm, globals, argf)?;
+    if expect_inner(argf)?.state != ArgfState::Stdin {
         finish_stream(vm, globals, argf)?;
     }
+    expect_inner(argf)?.lineno = 0;
     Ok(argf)
 }
 
@@ -1140,7 +1229,7 @@ fn closed_p(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
     // `closed?` answers for the stream about to be read (so
     // `ARGV = ['-']; ARGF.close; ARGF.closed?` is false — stdin stays
     // open); only a finished walk reads as closed.
-    match force_stream(vm, globals, lfp.self_val())? {
+    match stream_or_last(vm, globals, lfp.self_val())? {
         Some(cur) => invoke0(vm, globals, cur, "closed?"),
         None => Ok(Value::bool(true)),
     }
@@ -1149,7 +1238,9 @@ fn closed_p(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
 #[monoruby_builtin]
 fn skip(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let argf = lfp.self_val();
-    finish_stream(vm, globals, argf)?;
+    if expect_inner(argf)?.state != ArgfState::Stdin {
+        finish_stream(vm, globals, argf)?;
+    }
     Ok(argf)
 }
 
@@ -1181,7 +1272,8 @@ pub(crate) fn filename_of(argf: Value) -> Value {
 }
 
 #[monoruby_builtin]
-fn filename(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn filename(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    force_stream(vm, globals, lfp.self_val())?;
     Ok(filename_of(lfp.self_val()))
 }
 

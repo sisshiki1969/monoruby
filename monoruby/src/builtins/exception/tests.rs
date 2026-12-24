@@ -1125,3 +1125,19 @@ fn nested_regexp_is_compiled_or_refused_within_a_fiber_s_stack() {
         v.as_str()
     );
 }
+
+/// #3034: a message with a newline is shown by its `inspect`.
+#[test]
+fn inspect_of_a_message_with_a_newline() {
+    run_test_once(
+        r##"
+        with_to_s = Class.new(StandardError) { def self.name = "WithToS"; def to_s = "x\ny" }
+        errs = ["a\nb", "ab", "\n", "", "a\rb", "\u3044\n\"q\"", "\xff\n", :sym, "\u3044\n".encode("EUC-JP")].map { |m| RuntimeError.new(m) }
+        errs << KeyError.new("k\n") << with_to_s.new
+        r = errs.map { |e| s = e.inspect; [s.sub(/0x\h+/, "X"), s.encoding.to_s] }
+        r << [RuntimeError.new("a\nb")].inspect << "#{{ e: RuntimeError.new("a\nb") }}"
+        r << begin; RuntimeError.new("\n".encode("UTF-16LE")).inspect; rescue => e; [e.class.to_s, e.message]; end
+        r
+        "##,
+    );
+}

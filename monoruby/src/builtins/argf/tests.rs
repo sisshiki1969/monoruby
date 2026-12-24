@@ -643,3 +643,104 @@ fn kernel_gets_arguments() {
         "##,
     ));
 }
+
+/// #3044: without names, `$stdin` is looked at again by each read, and an
+/// end of file does not end the walk. A name put into `ARGV` does.
+#[test]
+fn argf_follows_a_reassigned_stdin() {
+    run_test_once(&with_two_files(
+        r#"
+            require "stringio"
+            err = ->(&b) { begin; b.call; rescue StandardError => e; [e.class, e.message]; end }
+            old = $stdin
+            r = []
+            begin
+              $stdin = File.open(f1)
+              a = ARGF.class.new
+              r << a.gets << a.filename
+              $stdin = StringIO.new("s1\ns2\n")
+              r << a.gets << a.read(2) << a.getc << a.getbyte << a.eof?
+              r << a.gets << a.gets << err.() { a.readline } << a.read << a.read(1) << a.eof? << a.closed?
+              $stdin = File.open(f2)
+              r << a.file.equal?($stdin) << a.gets << a.readpartial(9) << err.() { a.readpartial(9) }
+              r << a.read_nonblock(1, exception: false) << a.gets << a.getc
+              $stdin = StringIO.new("t1\n")
+              r << a.read
+              # On to the names of ARGV, and over after them.
+              a.argv << f1
+              r << a.filename.equal?(a.filename) << a.gets << a.readlines
+              a.argv << f2
+              r << a.read << a.read << a.read(0) << a.gets
+              # What reads all there is ends the walk, unless it is left early.
+              b = ARGF.class.new
+              $stdin = StringIO.new("u1\nu2\nu3\n")
+              b.each_line { |l| r << l; break }
+              r << b.gets
+              b.each_line { |l| r << l; $stdin = File.open(f1) }
+              r << b.gets
+              c = ARGF.class.new
+              c.each_char { |x| r << x }
+              r << c.gets << c.eof?
+              $stdin = File.open(f2)
+              r << c.gets << c.read
+              d = ARGF.class.new
+              r << d.readlines
+              $stdin = StringIO.new("v\n")
+              r << d.readlines << d.readlines
+              $stdin = File.open(f1)
+              r << d.gets
+            ensure
+              $stdin = old
+            end
+            r
+            "#,
+    ));
+}
+
+/// `ARGF.read` of a `$stdin` that is no IO, in the encoding it answers in.
+#[test]
+fn argf_read_of_a_non_io_stdin() {
+    run_test_once(
+        r#"
+            require "stringio"
+            old = $stdin
+            r = []
+            begin
+              [nil, 3, 99, 0].each do |len|
+                ["ab\ncd\n", "", "\u3044\n".encode("EUC-JP")].each do |text|
+                  $stdin = StringIO.new(text)
+                  a = ARGF.class.new
+                  2.times { s = a.read(len); r << s&.bytes << s&.encoding.to_s }
+                end
+              end
+              $stdin = StringIO.new("xyz")
+              buf = +"old"
+              r << ARGF.class.new.read(2, buf) << buf
+            ensure
+              $stdin = old
+            end
+            r
+            "#,
+    );
+}
+
+/// `close` closes the stream the next read would take, starts the line
+/// count over and leaves `$stdin` alone; `read(0)` and `filename` look for
+/// a stream too.
+#[test]
+fn argf_close_read0_and_filename_take_the_next_stream() {
+    run_test_once(&with_two_files(
+        r#"
+            r = [a.close.equal?(a), a.gets, a.lineno, a.close.lineno, a.gets, a.read(0)]
+            b = ARGF.class.new(f1, f2)
+            r << (b.filename == f1) << b.argv.size << b.read(0) << b.read.size << b.read(0)
+            c = ARGF.class.new(f1, f2)
+            c.read(6)
+            r << c.read_nonblock(9, exception: false).encoding.to_s << c.gets
+            d = ARGF.class.new(f1)
+            d.read(6)
+            r << d.read_nonblock(9, exception: false) << d.gets
+            r
+            "#,
+    ));
+}
