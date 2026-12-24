@@ -182,9 +182,25 @@ fn c_arg_types(globals: &Globals, types: Array) -> Result<(Vec<i64>, Vec<Type>)>
     Ok((codes, ffi_types))
 }
 
-fn new_cif(args: Vec<Type>, ret: Type) -> Result<Cif> {
-    Cif::try_new(args, ret)
-        .map_err(|_| MonorubyErr::runtimeerr("Fiddle: libffi cannot make this call"))
+/// `fixed` is for a call of a variadic function: how many of the arguments
+/// are its fixed ones. Some ABIs (arm64 macOS) pass the others differently.
+fn new_cif(args: Vec<Type>, ret: Type, fixed: Option<usize>) -> Result<Cif> {
+    match fixed {
+        None => Cif::try_new(args, ret)
+            .map_err(|_| MonorubyErr::runtimeerr("Fiddle: libffi cannot make this call")),
+        // All that libffi refuses here is a type C promotes in this place
+        // (`char`, `float`): FFI_BAD_ARGTYPE, 3.
+        Some(n) => Cif::try_new_variadic(args, n, ret)
+            .map_err(|_| MonorubyErr::runtimeerr("error creating CIF 3")),
+    }
+}
+
+/// The optional `fixed` argument of `___prepare` and `___call`.
+fn fixed_args(globals: &Globals, fixed: Option<Value>) -> Result<Option<usize>> {
+    match fixed {
+        Some(n) if !n.is_nil() => Ok(Some(n.expect_integer(globals)? as usize)),
+        _ => Ok(None),
+    }
 }
 
 /// The size of what a call through `cif` returns.
@@ -472,7 +488,7 @@ fn fiddle_call_inner(
     args: &[Value],
     arg_types: Array,
     ret_type: Value,
-    fixed_args: Option<usize>,
+    fixed: Option<usize>,
 ) -> Result<Value> {
     let (arg_type_codes, ffi_arg_types) = c_arg_types(globals, arg_types)?;
     let (ret_type_code, ffi_ret_type) = c_type(globals, ret_type, true)?;
@@ -491,19 +507,7 @@ fn fiddle_call_inner(
         .map(|(&val, &ty)| value_to_carg(vm, globals, val, ty))
         .collect::<Result<_>>()?;
 
-    let cif = match fixed_args {
-        None => new_cif(ffi_arg_types, ffi_ret_type)?,
-        // libffi refuses the types C promotes in this place (`char`, `float`).
-        Some(n) => Cif::try_new_variadic(ffi_arg_types, n, ffi_ret_type).map_err(|e| {
-            // The number is libffi's `ffi_status`.
-            let status = match e {
-                libffi::low::Error::ArgType => 3,
-                libffi::low::Error::Abi => 2,
-                _ => 1,
-            };
-            MonorubyErr::runtimeerr(format!("error creating CIF {status}"))
-        })?,
-    };
+    let cif = new_cif(ffi_arg_types, ffi_ret_type, fixed)?;
 
     // Create Arg raw pointers into c_args.
     // SAFETY: c_args is not moved or dropped until after cif.call() returns.
@@ -759,11 +763,12 @@ fn type_code_to_arg_ffi_type(ty: i64) -> Result<Type> {
     })
 }
 
-/// ### Fiddle.___prepare(ptr, arg_types, ret_type) -> Integer
+/// ### Fiddle.___prepare(ptr, arg_types, ret_type, flags = 0, fixed = nil) -> Integer
 ///
 /// Build a reusable call descriptor for the function at `ptr` and return an
 /// opaque id to pass to `___invoke`. Validates both the argument and the
-/// return type codes up front, so `___invoke` never has to.
+/// return type codes up front, so `___invoke` never has to. `fixed` is
+/// `___call`'s.
 #[monoruby_builtin]
 fn fiddle_prepare(
     _vm: &mut Executor,
@@ -774,6 +779,7 @@ fn fiddle_prepare(
     arg1: Value,
     arg2: Value,
     arg3: Option<Value>,
+    fixed: Option<Value>,
 ) -> Result<Value> {
     let ptr = arg0.expect_integer(globals)? as usize;
     // There is no legitimate call to address 0, and `___dlsym` hands back 0
@@ -825,7 +831,7 @@ fn fiddle_prepare(
 
     let prepared = Box::new(PreparedFn {
         ptr: CodePtr(ptr as *mut c_void),
-        cif: new_cif(arg_types, ret_type)?,
+        cif: new_cif(arg_types, ret_type, fixed_args(globals, fixed)?)?,
         arg_codes,
         ret_code,
         ret_as_string,
@@ -923,7 +929,7 @@ fn invoke_prepared(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result
 /// - arg_types : Array    – the type of each argument, as `c_type` reads it
 /// - ret_type  : the type of the return value, likewise
 /// - fixed     : Integer  – for a variadic function, how many of the arguments
-///   are its fixed ones: some ABIs (arm64 macOS) pass the others differently
+///   are its fixed ones (`new_cif`), else nil
 ///
 /// Builds the CIF on every call. Prefer `___prepare` + `___invoke` on a hot
 /// path; this entry point remains for call sites whose signature is not known
@@ -943,10 +949,7 @@ fn fiddle_call(
     let ptr = arg0.expect_integer(globals)? as usize;
     let args_ary = arg1.expect_array_ty(globals)?;
     let types_ary = arg2.expect_array_ty(globals)?;
-    let fixed = match fixed {
-        Some(n) => Some(n.expect_integer(globals)? as usize),
-        None => None,
-    };
+    let fixed = fixed_args(globals, fixed)?;
     let args: Vec<Value> = args_ary.iter().copied().collect();
 
     vm.with_temp_scope(|vm| {
@@ -1989,7 +1992,7 @@ fn fiddle_closure_new(
     let codes_ary = arg0.expect_array_ty(globals)?;
     let (arg_codes, arg_types) = c_arg_types(globals, codes_ary)?;
     let (ret_code, ret_type) = c_type(globals, arg1, true)?;
-    let cif = new_cif(arg_types, ret_type)?;
+    let cif = new_cif(arg_types, ret_type, None)?;
     let data = Box::new(ClosureData {
         callable,
         arg_codes,

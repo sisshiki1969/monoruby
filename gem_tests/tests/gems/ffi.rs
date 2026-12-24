@@ -234,7 +234,6 @@ fn fiddle_closures() {
 // module (ffi 1.16+: `FFI::Library#freeze` makes what it holds shareable)
 // must leave the invoker callable.
 #[test]
-#[cfg(target_os = "linux")]
 fn ffi_variadic_functions() {
     run_test(
         r#"
@@ -259,6 +258,8 @@ fn ffi_variadic_functions() {
         r << FfiStubVar.snprintf(b, 64, "plain") << b.read_string
         r << FfiStubVar.sprintf(b, "%ld|%lu|%p", :long, -(1 << 40), :ulong, 1 << 63, :pointer, nil) << b.read_string
         r << FfiStubVar.snprintf(b, 4, "%s", :string, "truncated") << b.read_string
+        r << FfiStubVar.snprintf(b, 64, "%d %d %d %d %d %d %.1f", *[:int, 1, :char, 2, :short, 3].*(2), :float, 0.5) << b.read_string
+        r << begin; FfiStubVar.snprintf(b, 64, "%d", :bool, true); rescue => e; [e.class, e.message]; end
         r << frozen.snprintf(b, 64, "%d %s", :int, 9, :string, "frozen") << b.read_string
         r << frozen.frozen? << FfiStubVar.attached_functions.keys.sort
         begin
