@@ -9,18 +9,19 @@
 # cannot be built on the C API layer, and the host CRuby's objspace.so
 # found on `$LOAD_PATH` is rightly refused.
 #
-# Every function of it is a stub (#1951): it takes the arguments CRuby's
-# takes and answers with a value of the same kind, but measures, counts and
-# records nothing. That is enough for a program that calls them on the way
-# to something else (the debug gem requires this file unconditionally).
+# `count_symbols` and `count_tdata_objects` count. Every other function is
+# still a stub (#1951): it takes the arguments CRuby's takes and answers
+# with a value of the same kind, but measures, counts and records nothing.
+# That is enough for a program that calls them on the way to something else
+# (the debug gem requires this file unconditionally).
 #
 # - The allocation-site queries answer nil, as CRuby's do for an object
 #   allocated while `trace_object_allocations` is off, and the tracer
 #   itself only runs its block.
 # - `memsize_of` is the size of the object's heap cell, without what the
 #   object owns outside it.
-# - The counts are the Hash that was passed, or an empty one, and the
-#   references of an object are an empty Array.
+# - `count_objects_size`, `count_nodes` and `count_imemo_objects` count
+#   nothing, and the references of an object are an empty Array.
 # - `dump`, `dump_all` and `dump_shapes` raise NotImplementedError: a heap
 #   dump with nothing in it would only mislead whoever reads the file.
 
@@ -65,18 +66,26 @@ module ObjectSpace
     0
   end
 
-  def count_objects_size(result = nil) = __count_result(result)
-  def count_symbols(result = nil) = __count_result(result)
-  def count_nodes(result = nil) = __count_result(result)
-  def count_tdata_objects(result = nil) = __count_result(result)
-  def count_imemo_objects(result = nil) = __count_result(result)
+  def count_objects_size(result = {}) = __store_counts(result, [])
 
-  # The Hash a count is stored in.
-  def __count_result(result)
-    raise TypeError, "non-hash given" unless result.nil? || Hash === result
-    result || {}
+  # Every Symbol is an entry of one table that never shrinks, so all of
+  # them are CRuby's static ones.
+  def count_symbols(result = {})
+    count = Symbol.all_symbols.size
+    __store_counts(result, [:mortal_dynamic_symbol, 0, :immortal_dynamic_symbol, 0,
+                            :immortal_static_symbol, count, :immortal_symbol, count])
   end
-  private_class_method :__count_result
+
+  # The `T_DATA` objects by class. A class whose instances CRuby keeps in
+  # C structs counts here also where monoruby writes it in Ruby.
+  def count_tdata_objects(result = {})
+    __store_counts(result, __count_tdata_objects)
+  end
+
+  # Nothing of what these count exists here: AST nodes on the heap, and
+  # the objects of CRuby's VM.
+  def count_nodes(result = {}) = __store_counts(result, [])
+  def count_imemo_objects(result = {}) = __store_counts(result, [])
 
   # nil for an immediate, as in CRuby.
   def reachable_objects_from(obj) = memsize_of(obj) == 0 ? nil : []
