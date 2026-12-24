@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-b702165b.js";
+            window.path_to_searchindex_js = "../searchindex-c1e186a2.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -1301,8 +1301,7 @@ Homebrew の keg-only な <code>openssl@3</code>（pkg-config の既定の探索
 C から <code>attr_reader</code> を呼ぶと拡張を require した場所の可視性、トップレベルの
 private になる）、<code>rb_str_drop_bytes</code>、<code>ruby_verbose</code> / <code>ruby_debug</code>
 （<code>rb_ruby_verbose_ptr</code>: 呼ぶたびにグローバルから読み直すポインタ）、
-<code>rb_thread_call_with_gvl</code>（GVL を外した区間の中からは呼ばない: 鍵生成の
-割り込み確認だけが使い、区間が返ってから届く）、<code>RHASH_SET_IFNONE</code>、
+<code>rb_thread_call_with_gvl</code>（鍵生成の割り込み確認が使う。§3.33）、<code>RHASH_SET_IFNONE</code>、
 <code>ruby/assert.h</code>（<code>RUBY_DEBUG</code> なしの CRuby と同じく検査しない）。</li>
 <li><strong><code>rb_obj_class</code></strong>: <code>rb_class_of</code> を返していたので、クラスオブジェクトには
 そのメタクラスが返り、<code>StringValue(klass)</code> の TypeError が
@@ -1871,8 +1870,19 @@ monoruby の Fiddle は GVL を持ったまま呼ぶので、
 <code>callback_scope</code> に自分の <code>MrContext</code> を登録する。クロージャの中で上がった
 例外は C のフレームを巻き戻せないので <code>Executor::callback_errors</code> に置かれ、
 拡張の関数が戻ったところで上がる（CRuby は <code>longjmp</code> でその場から抜ける
-ので、C 関数の残りは走らない）。GVL を放した領域から呼ばれたクロージャは
-いまも走らない（#3005）。</li>
+ので、C 関数の残りは走らない）。</li>
+<li><strong>GVL を放した区間から Ruby へ戻る</strong>（#3005）。<code>rb_thread_call_without_gvl</code>
+の関数（や <code>blocking: true</code> の ffi 関数）が呼んだクロージャは 0 を返し、
+<code>rb_thread_call_with_gvl</code> は関数を呼ばずに NULL を返していた。いまは
+どちらも GVL を取り直して走る（<code>scheduler::with_gvl_again</code>、
+<code>doc/threads.md</code> §12.7。ABI は <code>call_with_gvl</code>）。
+<code>rb_thread_call_with_gvl</code> の関数で上がった例外は、まずその場の
+フレームで受けて GVL を放し直し、区間が自分の <code>rb_nogvl</code> のものなら
+そこまで <code>longjmp</code> するので、CRuby と同じく区間の残りは走らない
+（<code>call_with_gvl</code> に自分の <code>nogvl_trampoline</code> を渡し、いまの区間が
+それで始まったものかをインタプリタに答えさせる）。クロージャと、よその
+区間（Fiddle や別の拡張）の場合は区間が戻ってから上がる。
+<code>ruby_thread_has_gvl_p</code> も区間を誰が始めたかによらずインタプリタに聞く。</li>
 <li><strong><code>long</code> を超える <code>to_int</code> の答え</strong>（#2596）。<code>NUM2ULL</code> / <code>NUM2ULONG</code> /
 <code>rb_to_int</code> に <code>to_int</code> を持つオブジェクトを渡すと、変換はコアの
 <code>int_get</code>（C の <code>long</code> まで）に任せていたので、<code>to_int</code> が 2**63 以上を

@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-b702165b.js";
+            window.path_to_searchindex_js = "../searchindex-c1e186a2.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -673,13 +673,18 @@ GVL を持ったまま実行すると、その間ほかの全スレッドが止�
 (packed <code>struct flock</code>)を渡す形だけが対象で、待たないコマンドは
 インライン実行のまま(<code>F_GETLK</code> は文字列バッファに書き戻すため、なおさら
 インラインでなければならない)。</li>
-<li><strong>blocking 指定された FFI 呼び出し</strong>(<code>NativeOp::Ffi</code>)。走るのは Ruby
+</ul>
+</li>
+<li><strong>C の関数呼び出し</strong>(<code>scheduler::run_foreign</code>): 同じように GVL を手放すが、
+<code>EINTR</code> で再発行せず、C から Ruby へ戻ってこられる(§12.7)。
+<ul>
+<li><strong>blocking 指定された FFI 呼び出し</strong>。走るのは Ruby
 プログラムが選んだ任意の C なので、「生データのみ」の規律は fiddle 側で担保する:
 <code>FfiWorkerCall</code> は不死の descriptor のアドレスとマーシャル済み C 引数だけを持ち、
 <code>run</code> は Ruby ヒープに触れない。生の 64bit 結果を GVL を取り直した側が
 <code>bits_to_value</code> で box する。opt-in で、<code>Fiddle.___prepare</code> の flags
 (<code>2 = BLOCKING</code>)で宣言する。</li>
-<li>拡張の <code>call_blocking</code>(<code>NativeOp::Ext</code>)。</li>
+<li>拡張の <code>call_blocking</code>(C API 層の <code>rb_thread_call_without_gvl</code>)。</li>
 </ul>
 </li>
 <li><strong><code>EINTR</code></strong>: syscall はシグナル(main の trap、または割り込みの <code>SIGVTALRM</code>)で
@@ -885,7 +890,8 @@ park が GVL を手放すので、fd 待ちの間は他のスレッドが走る�
 <code>waitpid</code> / <code>getaddrinfo</code> / <code>blocking: true</code> の FFI 呼び出し / 拡張の
 <code>call_blocking</code> — は、<strong>呼び出したカーネルスレッド自身が GVL を手放して</strong>
 実行する(<code>native::without_gvl</code>)。<code>native_pool::run_blocking</code> は
-<code>native::run_blocking</code> に委ね、<code>run_op</code> は呼び出し側で 1 回だけ発行する。</p>
+<code>native::run_blocking</code> に委ね、<code>run_op</code> は呼び出し側で 1 回だけ発行する。
+FFI と拡張は <code>native::run_foreign</code>。</p>
 <ul>
 <li><strong>区間の約束</strong>: クロージャはインタプリタに触れない(<code>Value</code> / <code>Globals</code> 禁止、
 raw fd・整数・自前バッファのみ)。GVL 側の手続きは park と同じで、
@@ -917,9 +923,21 @@ trap 不可の予約シグナルになっている。非 main のカーネルス
 呼び出し側に返す。呼び出し側は GVL を取り直してから poll point(<code>execute_gc</code>: main の
 trap ハンドラ)と <code>deliver_pending_now</code>(kill / raise の配送)を実行し、
 配送がなければ同じ syscall をもう一度発行する(いずれも冪等な待ち)。
-FFI / 拡張の呼び出しは再発行しない(<code>NativeOp::retries_eintr</code>)。
+FFI / 拡張の呼び出しは再発行しない(<code>run_foreign</code>)。
 戻ってきた <code>EINTR</code> は C 側の流儀に任せ、戻った後で配送する。
 <code>waitpid</code> は既存の <code>EINTR</code> ループ(poll point → 再試行)がそのまま使える。</li>
+<li><strong>区間の中から GVL を取り直す</strong>(<code>native::with_gvl_again</code>、CRuby の
+<code>rb_thread_call_with_gvl</code>、#3005): 区間で走る C が <code>Fiddle::Closure</code> を
+呼ぶか <code>rb_thread_call_with_gvl</code> を呼ぶと、GVL を取り直して Ruby を走らせ、
+また手放して C に戻る。区間は自分の記録(<code>GvlLess</code>)をスレッドローカルの
+<code>REGION</code> に置き、取り直している間は外す。その間スレッドは普通に Ruby を
+走らせている状態(<code>Runnable</code>、<code>blocking_tid</code> / <code>blocking_ubf</code> なし)なので、
+割り込みは poll point に届き、別の区間に入ることもでき、fiber を切り替えて
+もよい。手放し直す直前に <code>deliver_pending_now</code> を行う(走っている間に
+積まれた割り込みには ubf が使われていない)。例外は C のフレームを
+巻き戻せないので <code>Executor::callback_errors</code> に置き、区間が終わったところで
+<code>run_foreign</code> が上げる(<code>doc/c_api.md</code> §3.33)。Ruby が作ったのではない
+スレッドには <code>REGION</code> が無く、そこからのコールバックは走らない。</li>
 <li><strong>main のシグナルは送り直す</strong>: main が「保留シグナルを見る → syscall に入る」の間に
 シグナルを受けると、その syscall には <code>EINTR</code> が来ない。保留が残っているあいだ
 main のカーネルスレッドに同じ <code>SIGVTALRM</code> を送り続けて治す

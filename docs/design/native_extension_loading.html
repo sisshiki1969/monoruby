@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-b702165b.js";
+            window.path_to_searchindex_js = "../searchindex-c1e186a2.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -314,7 +314,7 @@ Rust 拡張は <code>panic = "abort"</code> か、境界で <code>catch_unwind</
 一時値）で見せる。<code>mr_gc_register_address</code> 型の永続ルートも
 用意する（クラス定数などに使う）。</li>
 <li>スレッド: ブロッキング呼び出しは拡張側が <code>mr_call_blocking(fn, arg)</code>
-で申告し、GVL を外して実行する（<code>NativeOp::Ext</code>）。
+で申告し、GVL を外して実行する（<code>scheduler::run_foreign</code>）。
 コールバック再入（sqlite3 の <code>create_function</code>、nokogiri の XPath
 ハンドラ）は <code>mr_funcall</code> で行い、その中で raise された例外は
 「stash して C から戻ってから再 raise」の現行規約を ABI として明文化する。</li>
