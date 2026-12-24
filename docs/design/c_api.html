@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-d731548b.js";
+            window.path_to_searchindex_js = "../searchindex-7c034fdc.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -1118,7 +1118,9 @@ bigdecimal gem 4.0.1 の <code>ext/bigdecimal</code> をそのまま層でビル
 <li><strong>層に足したもの</strong>: <code>PUREFUNC</code> / <code>CONSTFUNC</code>、<code>rb_special_const_p</code>、
 <code>rb_thread_local_aref</code> / <code>aset</code>、<code>ruby/subst.h</code> の
 <code>snprintf</code> → <code>ruby_snprintf</code> 置き換え（C のみ。<code>%d</code> <code>%u</code> <code>%s</code> <code>%c</code> と
-l / ll / z だけの書式は stdio を通さずに整形し、それ以外は libc へ）。</li>
+l / ll / z だけの書式は stdio を通さずに整形し、それ以外は <code>rb_sprintf</code> と
+同じ <code>capi_vformat</code> へ。<code>%p</code> は NULL でも 16 桁、無限大と NaN は <code>Inf</code> / <code>NaN</code>、
+<code>%05s</code> は 0 埋めと、libc と違うところは CRuby の BSD vfprintf に合わせる（#3037））。</li>
 <li><strong>速度</strong>: bigdecimal は演算のたびにスレッドローカルの例外モード / 精度上限 /
 丸めモードを <code>rb_thread_local_aref(rb_thread_current(), ...)</code> で読み、結果を
 <code>rb_obj_freeze</code> する。どれも <code>funcall</code> だった（<code>aref</code> 1 回 ≈ 1,900 Ir、
