@@ -3220,6 +3220,34 @@ impl Hashmap {
         self.inner().walk(vm, globals, f)
     }
 
+    /// [`Self::walk`] for a caller that keeps its own place in the Hash
+    /// rather than handing over a closure: the first live pair from
+    /// position `i` on, `i` left at it, or `None` past the last. `bound`
+    /// is [`Self::entry_count`] when the walk begins, and is moved here.
+    /// The caller holds an iteration reference ([`Self::iter_incr`]) and
+    /// roots the pair.
+    #[inline]
+    pub(crate) fn walk_next(
+        &self,
+        i: &mut usize,
+        bound: &mut usize,
+    ) -> Result<Option<(Value, Value)>> {
+        loop {
+            if *i >= *bound {
+                *bound = self.walk_bound(*bound)?;
+                if *i >= *bound {
+                    return Ok(None);
+                }
+            }
+            let pair = self.entry_at(*i);
+            if pair.is_some() {
+                return Ok(pair);
+            }
+            // Deleted.
+            *i += 1;
+        }
+    }
+
     /// See [`HashRef::walk_from`].
     #[inline]
     pub(crate) fn walk_from(

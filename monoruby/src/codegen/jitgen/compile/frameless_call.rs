@@ -66,6 +66,15 @@
 //! (`traceir_to_asmir_inner`), so a rejected callee costs only the blocks
 //! up to it.
 //!
+//! Those blocks include every frameless body compiled beneath them, which
+//! is why a callee is sized up before it is compiled at all
+//! ([`tree_cost`]): the interpreter's inline caches already say which
+//! bodies its calls would bring in, and a tree that cannot fit the chain
+//! (see "Size"), or that is certain to meet a call needing a frame, is
+//! refused without a compile. In a program of small methods that call each
+//! other thirty deep (ruby-bench's 30k_ifelse) every unit used to compile
+//! sixteen levels to find the seventeenth did not fit.
+//!
 //! # Size
 //!
 //! A frameless callee may itself call frameless callees — a getter inside
@@ -398,28 +407,38 @@ fn reached_when_pruned(iseq: &ISeqInfo, target: BasicBlockId, watched: bool) -> 
         if bb == target {
             return true;
         }
-        let end = info[bb].end;
-        let last = iseq.get_pc(end);
-        let cold = if last.is_counted_branch() {
-            last.cold_branch_side()
-                .or_else(|| watched.then(|| last.watch_branch_side()).flatten())
-        } else {
-            None
-        };
-        let fallthrough =
-            (end.to_usize() + 1 < iseq.bytecode().len()).then(|| info.get_bb_id(end + 1));
-        for &succ in info.succ(bb) {
-            let pruned = match cold {
-                Some(true) => Some(succ) != fallthrough,
-                Some(false) => Some(succ) == fallthrough,
-                None => false,
-            };
-            if !pruned {
-                stack.push(succ);
-            }
-        }
+        stack.extend(succs_when_pruned(iseq, bb, watched));
     }
     false
+}
+
+///
+/// The successors of *bb* but for a branch side the counts call cold, or,
+/// with *watched*, a rare one (see [`reached_when_pruned`]).
+///
+fn succs_when_pruned(
+    iseq: &ISeqInfo,
+    bb: BasicBlockId,
+    watched: bool,
+) -> impl Iterator<Item = BasicBlockId> + '_ {
+    let info = &iseq.bb_info;
+    let end = info[bb].end;
+    let last = iseq.get_pc(end);
+    let cold = if last.is_counted_branch() {
+        last.cold_branch_side()
+            .or_else(|| watched.then(|| last.watch_branch_side()).flatten())
+    } else {
+        None
+    };
+    let fallthrough = (end.to_usize() + 1 < iseq.bytecode().len()).then(|| info.get_bb_id(end + 1));
+    info.succ(bb)
+        .iter()
+        .copied()
+        .filter(move |&succ| match cold {
+            Some(true) => Some(succ) == fallthrough,
+            Some(false) => Some(succ) != fallthrough,
+            None => true,
+        })
 }
 
 /// The callee's parameter list and body shape: no block parameter,
@@ -672,6 +691,148 @@ fn frameless_iterator_cached(store: &Store, callid: CallSiteId, cache: &MethodCa
         .is_some_and(|ci| eligible(store, entry.func_id, ci, callid))
 }
 
+/// The cost of a tree that no chain can hold: more than any budget, and
+/// small enough to be added up.
+const NEVER_FRAMELESS: usize = u32::MAX as usize;
+
+///
+/// How many calls deep [`tree_cost`] follows a chain. A body that makes a
+/// call is at least four bytecodes (the prologue, the receiver, the call,
+/// the return), so a chain this deep is over the budget.
+///
+const TREE_COST_DEPTH: usize = FRAMELESS_CHAIN_BUDGET / 4;
+
+///
+/// The cost of the call of *func_id*, the method *iseq_id*, at *callid*
+/// (see [`FramelessCosts`]). *stack* is the bodies the call is in, as far
+/// as the walk that asks has come.
+///
+fn call_cost(
+    store: &Store,
+    costs: &FramelessCosts,
+    func_id: FuncId,
+    iseq_id: ISeqId,
+    callid: CallSiteId,
+    stack: &mut Vec<ISeqId>,
+) -> Option<usize> {
+    let key = (callid, func_id);
+    if let Some(cost) = costs.borrow().get(&key) {
+        return *cost;
+    }
+    let cost = eligible(store, func_id, iseq_id, callid).then(|| {
+        let block = store[callid].block_fid.and_then(|fid| store[fid].is_iseq());
+        tree_cost(store, costs, iseq_id, block, stack)
+    });
+    costs.borrow_mut().insert(key, cost);
+    cost
+}
+
+///
+/// The bytecodes a frameless compile of *iseq_id* would add to its chain:
+/// its own, and those of every body it would run in line — the methods its
+/// inline caches name, and the *block* it was given where it yields.
+/// [`NEVER_FRAMELESS`] when one of its calls needs a frame.
+///
+/// An estimate, for deciding whether to try (`try_frameless_iseq`); what
+/// the compile finds is what counts. It follows the paths that have run:
+/// not a side the counts call cold or rare, which the second attempt or a
+/// later unit leaves to the interpreter, nor past a call never executed,
+/// which compiles to an exit. It can be too high, where the compile knows
+/// more than the caches do — a branch on a constant argument, a receiver
+/// of another class than the interpreter last saw — and the call is then
+/// made in a frame. Where it cannot tell (a site with several receiver
+/// classes, a call an inline generator may take) it counts nothing.
+///
+fn tree_cost(
+    store: &Store,
+    costs: &FramelessCosts,
+    iseq_id: ISeqId,
+    block: Option<ISeqId>,
+    stack: &mut Vec<ISeqId>,
+) -> usize {
+    let iseq = &store[iseq_id];
+    // Not compiled yet: nothing to read.
+    if iseq.is_lazy() {
+        return 0;
+    }
+    // A recursion ends in a call.
+    if stack.contains(&iseq_id) || stack.len() == TREE_COST_DEPTH {
+        return NEVER_FRAMELESS;
+    }
+    stack.push(iseq_id);
+    let mut total = iseq.code_size();
+    let mut seen = vec![false; iseq.bb_info.len()];
+    let mut work = vec![BasicBlockId::new(0)];
+    'blocks: while let Some(bb) = work.pop() {
+        if std::mem::replace(&mut seen[bb.index()], true) {
+            continue;
+        }
+        let (begin, end) = (iseq.bb_info[bb].begin, iseq.bb_info[bb].end);
+        for i in begin.to_usize()..=end.to_usize() {
+            match TraceIr::from_pc(iseq.get_pc(BcIndex::from(i)), store) {
+                TraceIr::MethodCall { callid, cache, .. } => {
+                    let MethodCache::Cached(entry) = cache else {
+                        continue 'blocks;
+                    };
+                    total += site_cost(store, costs, callid, entry.func_id, stack);
+                }
+                TraceIr::Yield { .. } => {
+                    if let Some(block) = block {
+                        total += tree_cost(store, costs, block, None, stack);
+                    }
+                }
+                _ => {}
+            }
+            if total > FRAMELESS_CHAIN_BUDGET {
+                break 'blocks;
+            }
+        }
+        work.extend(succs_when_pruned(iseq, bb, true));
+    }
+    stack.pop();
+    total.min(NEVER_FRAMELESS)
+}
+
+///
+/// What the call at *callid*, whose inline cache names *func_id*, adds to
+/// the chain of the body it is in ([`tree_cost`]).
+///
+fn site_cost(
+    store: &Store,
+    costs: &FramelessCosts,
+    callid: CallSiteId,
+    func_id: FuncId,
+    stack: &mut Vec<ISeqId>,
+) -> usize {
+    let cs = &store[callid];
+    if cs.pmc.is_polymorphic()
+        || store.class_new_fid() == Some(func_id)
+        || store.inline_info.get_inline(func_id).is_some()
+    {
+        return 0;
+    }
+    let func = &store[func_id];
+    match func.kind {
+        FuncKind::ISeq(iseq) => {
+            // Folded, or a trampoline with rules of its own.
+            if store[iseq].hint != ISeqHint::Normal || func.params().forwards() {
+                return 0;
+            }
+            call_cost(store, costs, func_id, iseq, callid, stack).unwrap_or_else(|| {
+                // Some calls of the core's own methods are not compiled as
+                // calls (`(0...n).include?(i)`).
+                if func.meta().is_internal_builtin() && cs.block_fid.is_none() {
+                    0
+                } else {
+                    NEVER_FRAMELESS
+                }
+            })
+        }
+        FuncKind::Builtin { .. } if store.leaf_builtin(func_id).is_none() => NEVER_FRAMELESS,
+        _ => 0,
+    }
+}
+
 /// See `JitContext::frameless_entry`.
 #[derive(Clone, Copy)]
 struct FramelessEntry {
@@ -767,6 +928,45 @@ impl<'a> JitContext<'a> {
         }
         self.frameless.chain_bc = total;
         Some(save)
+    }
+
+    ///
+    /// Can the call of *func_id* at *callid* be tried frameless
+    /// ([`eligible`])? Whether it would fit its chain is asked later
+    /// (`frameless_fits`), of the same table.
+    ///
+    pub(super) fn frameless_eligible(
+        &self,
+        func_id: FuncId,
+        iseq: ISeqId,
+        callid: CallSiteId,
+    ) -> bool {
+        let costs = &self.frameless.costs;
+        call_cost(self.store, costs, func_id, iseq, callid, &mut vec![]).is_some()
+    }
+
+    ///
+    /// Does the tree of the call of *func_id* at *callid*, by its estimate
+    /// ([`tree_cost`]), fit what is left of the chain it would join? One
+    /// that does not is counted as a miss of the budget, whichever way it
+    /// does not fit: the caches it was read from go on changing, so nothing
+    /// is to be remembered about the callee or about the frameless body
+    /// that makes the call.
+    ///
+    pub(super) fn frameless_fits(
+        &mut self,
+        func_id: FuncId,
+        iseq: ISeqId,
+        callid: CallSiteId,
+    ) -> bool {
+        let costs = &self.frameless.costs;
+        let cost = call_cost(self.store, costs, func_id, iseq, callid, &mut vec![]);
+        let fits = cost
+            .is_some_and(|cost| self.frameless_chain_entry_bc() + cost <= FRAMELESS_CHAIN_BUDGET);
+        if !fits {
+            self.frameless.budget_hits += 1;
+        }
+        fits
     }
 
     ///
@@ -914,6 +1114,9 @@ impl<'a> JitContext<'a> {
         }
         if let Some(&watch) = self.frameless.failed.get(&site) {
             self.frameless.watch = watch;
+            return None;
+        }
+        if !self.frameless_fits(func_id, iseq, callid) {
             return None;
         }
         let entry = self.frameless_entry();

@@ -557,3 +557,63 @@ fn json_generator_roots_out_of_ruby_reach() {
         r.uniq
     "##);
 }
+
+/// The generator walks the live Hash, as `rb_hash_foreach` does (#2958):
+/// what a `to_json` or a key's `to_s` did to a pair that is still to come
+/// shows, a deleted one is not written, and the pair being written may
+/// itself be deleted, and collected. Up to 8 pairs, over 8, and by
+/// identity.
+#[test]
+fn json_generator_walks_the_live_hash() {
+    run_test_once(
+        r##"
+        require "json"
+        class JsonLiveVal
+          def initialize(&b) = @b = b
+          def to_json(*) = (@b.call; GC.start; "0")
+        end
+        class JsonLiveKey
+          def initialize(&b) = @b = b
+          def to_s = (@b.call; GC.start; "a" * 3)
+        end
+        acts = [
+          ->(h) { h.delete(:b) },
+          ->(h) { h.delete(:p) },
+          ->(h) { h.delete(h.keys[1]) },
+          ->(h) { h.clear },
+          ->(h) { h.delete_if { |k, _| k != :c } },
+          ->(h) { h[:b] = "new" * 3 },
+          ->(h) { h[:zz] = 1 },
+          ->(h) { h.merge!(zz: 1) },
+          ->(h) { h.merge!((1..20).to_h { [_1, _1] }) },
+        ]
+        res = []
+        [0, 12].each do |pad|
+          [false, true].each do |ident|
+            acts.each do |act|
+              3.times do |where|
+                h = {}
+                h.compare_by_identity if ident
+                h[:p] = "pp"
+                done = false
+                once = -> { act.(h) unless done; done = true }
+                case where
+                when 0 then h["a"] = JsonLiveVal.new(&once)
+                when 1 then h[JsonLiveKey.new(&once)] = "va" * 5
+                when 2 then h["a"] = {"in" => [1, JsonLiveVal.new(&once)], "in2" => 2}
+                end
+                h[:b] = "b" * 9
+                pad.times { h["x#{_1}"] = "x" * _1 }
+                h[:c] = [3, {}]
+                res << (JSON.generate(h) rescue [$!.class, $!.message])
+                # The walk is over, however it ended.
+                h[:later] = 1
+                res << h.size
+              end
+            end
+          end
+        end
+        res
+        "##,
+    );
+}
