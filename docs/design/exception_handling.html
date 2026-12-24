@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-27f41f85.js";
+            window.path_to_searchindex_js = "../searchindex-03e77a79.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -239,7 +239,9 @@ catch point, and defers string formatting to <code>#backtrace</code>.</p>
 <hr>
 <h2 id="2-monorubyerr--the-in-flight-error"><a class="header" href="#2-monorubyerr--the-in-flight-error">2. <code>MonorubyErr</code> — the in-flight error</a></h2>
 <p><code>MonorubyErr</code> is the value held in <code>Executor.exception</code> while an
-error is propagating. It is a Rust struct, <strong>not</strong> a Ruby object:</p>
+error is propagating. It is a Rust struct, <strong>not</strong> a Ruby object, and is held
+as a pointer to its contents (<code>ErrorBody</code>, about 200 bytes), which keeps
+<code>Result&lt;Value&gt;</code> in two registers and the frames of the builtins small (#2960):</p>
 <div class="table-wrapper">
 <table>
 <thead>
