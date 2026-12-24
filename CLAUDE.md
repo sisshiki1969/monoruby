@@ -630,7 +630,7 @@ External crates (fetched from git):
   it through `tests::ensure_extension` (into `target/ext/`, since the
   outer cargo holds the main target dir's lock). `Statement#step` steps
   and reads the whole row in one call. Opening and closing a connection
-  run with the GVL released (`call_blocking`, `NativeOp::Ext`); everything
+  run with the GVL released (`call_blocking`); everything
   else runs inline.
   `create_function` is a real user-defined function: SQLite calls back
   into Ruby from inside `sqlite3_step`, as nokogiri's XPath handlers do.
@@ -753,10 +753,10 @@ reproducible build. It performs two jobs:
      `<root>/stub/` — monoruby's own host-independent replacements for
      C-extension-backed libraries, laid down last so they win name clashes;
      the `stub/` copy is pinned ahead of `$LOAD_PATH` by the require resolver.
-     `gem/prism/` is the prism gem's Ruby half (the version the `ruby-prism`
-     crate links, 2.1.0 today; the vendored Ruby 4.0.9 snapshot carries
-     1.8.2) plus `gem/prism/prism.rb`, monoruby's stand-in for the gem's C
-     extension: `src/builtins/prism.rs` runs libprism's serializers and the
+     `gem/prism/` ships the Ruby half of prism 2.3.0 to match the
+     `ruby-prism` crate. The vendored Ruby 4.0.9 snapshot carries prism
+     1.8.2. `gem/prism/prism.rb` stands in for the gem's C extension.
+     `src/builtins/prism.rs` runs libprism's serializers and the
      gem's `Prism::Serialize` builds the node tree. The serialization format
      is per prism version, so bumping the crate means re-vendoring these
      files from the matching gem — all but `prism.rb` and
@@ -1328,20 +1328,28 @@ The repository vendors `hashbrown/` as a local-path fork (a workspace member).
 path. The old in-tree `rust-smallvec/` and `ruruby-parse/` directories have been
 removed.
 
-The `ruby-prism` Rust wrapper is the published crate from crates.io
-(`ruby-prism = "2.1.0"`, upstream [`ruby/prism`](https://github.com/ruby/prism)).
+monoruby uses `ruby-prism` 2.3.0 from crates.io
+(upstream [`ruby/prism`](https://github.com/ruby/prism)).
 `ruby-prism-sys` ships prism's C source and pre-generated bindings, so the
 build needs neither bindgen/libclang nor a fork carrying vendored sources
 (the old `sisshiki1969/prism` `monoruby-vendored` branch is no longer used).
 The eval / `binding` support (`Options::line`, `Options::scopes` with
 `Scope::locals` / `Scope::forwarding`, `parse_with_options`) is upstream's
-own API. Two things to keep in mind:
+own API.
 
+- Use released Prism versions without patches or forks. Fix integration
+  bugs in monoruby. Issues requiring a change to Prism belong upstream.
+  Accept minor differences caused by CRuby using another Prism version.
+  Test those cases against the linked release and keep the CRuby oracle
+  for shared behavior (see `docs/src/development.md`).
 - A `ParseResult` borrows the `ParseOptions` it was parsed with, so
   `ast::deferred::PrismTree` owns both, boxed, next to the source.
 - prism's default syntax version is its *latest* (Ruby 4.1 in 2.x), so
   `PrismTree::parse` always sets `Version::CRuby4_0`, the Ruby monoruby
   conforms to; move it with the pin.
+- `parser::with_prism_stack` sizes its stack for prism's nesting limit.
+  Since 2.2.0, prism counts nested destructuring parameters toward that
+  limit too (#2867).
 
 To bump prism: change the version in `monoruby/Cargo.toml`, re-vendor the
 gem's Ruby half into `gem/prism/` from the matching `prism-<ver>.gem`
@@ -1349,7 +1357,9 @@ gem's Ruby half into `gem/prism/` from the matching `prism-<ver>.gem`
 `prism/serialize_reader.rb`; `gem/prism.rb` is the gem's `lib/prism.rb`),
 and port any change to the gem's `lib/prism/ffi.rb` options packing
 (`dump_options`) into `gem/prism/prism.rb`, since the serialization format
-and the options blob are per prism version.
+and the options blob are per prism version. Check the C declarations in
+`monoruby/src/builtins/prism.rs` against the new libprism headers. Update
+the prism version in `bin/third-party-notices` and run the script.
 
 ---
 

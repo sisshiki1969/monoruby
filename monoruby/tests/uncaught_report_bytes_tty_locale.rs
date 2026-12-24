@@ -306,6 +306,9 @@ fn uncaught_report_is_highlighted_on_a_tty() {
 #[test]
 fn messages_quote_in_the_locale_encoding() {
     let fx = Fixtures::new("locale");
+    // The two `eval`s are errors of the regexp compiler, whose message
+    // quotes the pattern. What Prism reports itself while parsing
+    // (since 2.3 an unclosed `[` too) quotes the source line instead.
     fx.write(
         "msg.rb",
         r#"def t
@@ -313,8 +316,8 @@ fn messages_quote_in_the_locale_encoding() {
 rescue Exception => e
   p [e.class, e.message, e.message.encoding]
 end
-t { eval("/あ[/") }
-t { eval("/[/") }
+t { eval("/あ\\p{Foo}/") }
+t { eval("/\\p{Foo}/") }
 t { Regexp.new("あ[") }
 t { Regexp.new("a/(") }
 t { Regexp.new("あ\n[") }

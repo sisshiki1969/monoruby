@@ -10,8 +10,8 @@
 # provides is built here the way the gem's FFI backend (`prism/ffi.rb`)
 # builds it: the source is parsed into the serialized form and
 # `Prism::Serialize` (pure Ruby, part of the gem) turns that into the node
-# tree. `dump_options` below is the FFI backend's, verbatim: it packs the
-# options struct `pm_options_read` decodes.
+# tree. `dump_options` follows the FFI backend's `serialize_options` to
+# pack the options struct `pm_options_read` decodes.
 #
 # The serialization format is that of the linked libprism, so the gem and
 # the library must be the same version; `Prism::VERSION` reports the
@@ -163,10 +163,7 @@ module Prism
     end
 
     # Return the value that should be dumped for the command_line option.
-    def dump_options_command_line(options)
-      command_line = options.fetch(:command_line, "")
-      raise ArgumentError, "command_line must be a string" unless command_line.is_a?(String)
-
+    def dump_options_command_line(command_line)
       command_line.each_char.inject(0) do |value, char|
         case char
         when "a" then value | 0b000001
@@ -215,127 +212,187 @@ module Prism
       end
     end
 
-    # Convert the given options into a serialized options string.
-    def dump_options(options)
-      template = +""
-      values = []
-
-      template << "L"
-      if (filepath = options[:filepath])
-        values.push(filepath.bytesize, filepath.b)
-        template << "A*"
-      else
-        values << 0
+    def check_option_type(value, type)
+      unless type === value
+        actual = Kernel.instance_method(:class).bind_call(value)
+        raise TypeError, "wrong argument type #{actual} (expected #{type})"
       end
+      value
+    end
 
-      template << "l"
-      values << options.fetch(:line, 1)
+    def option_string_bytes(value)
+      String.instance_method(:b).bind_call(check_option_type(value, String))
+    end
 
-      template << "L"
-      if (encoding = options[:encoding])
-        name = encoding.is_a?(Encoding) ? encoding.name : encoding
-        values.push(name.bytesize, name.b)
-        template << "A*"
-      else
-        values << 0
-      end
-
-      template << "C"
-      values << (options.fetch(:frozen_string_literal, false) ? 1 : 0)
-
-      template << "C"
-      values << dump_options_command_line(options)
-
-      template << "C"
-      values << dump_options_version(options[:version])
-
-      template << "C"
-      values << (options[:encoding] == false ? 1 : 0)
-
-      template << "C"
-      values << (options.fetch(:main_script, false) ? 1 : 0)
-
-      template << "C"
-      values << (options.fetch(:partial_script, false) ? 1 : 0)
-
-      template << "C"
-      values << (options.fetch(:freeze, false) ? 1 : 0)
-
-      template << "C"
-      values << (options.fetch(:attach_comments, false) ? 1 : 0)
-
-      template << "L"
-      if (scopes = options[:scopes])
-        values << scopes.length
-
-        scopes.each do |scope|
-          locals = nil
-          forwarding = 0
-
-          case scope
-          when Array
-            locals = scope
-          when Scope
-            locals = scope.locals
-
-            scope.forwarding.each do |forward|
-              case forward
-              when :*     then forwarding |= 0x1
-              when :**    then forwarding |= 0x2
-              when :&     then forwarding |= 0x4
-              when :"..." then forwarding |= 0x8
-              else raise ArgumentError, "invalid forwarding value: #{forward}"
-              end
-            end
-          else
-            raise TypeError, "wrong argument type #{scope.class.inspect} (expected Array or Prism::Scope)"
-          end
-
-          template << "L"
-          values << locals.length
-
-          template << "C"
-          values << forwarding
-
-          locals.each do |local|
-            name = local.name
-            template << "L"
-            values << name.bytesize
-
-            template << "A*"
-            values << name.b
-          end
+    def options_line(value)
+      line =
+        if Integer === value
+          value
+        elsif Integer.respond_to?(:try_convert)
+          Integer.try_convert(value)
+        elsif Kernel.instance_method(:respond_to?).bind_call(value, :to_int, true) # Ruby < 3.1
+          value.__send__(:to_int)
         end
-      else
-        values << 0
+
+      if nil.equal?(line)
+        actual = Kernel.instance_method(:class).bind_call(value)
+        raise TypeError, "no implicit conversion of #{actual} into Integer"
       end
 
-      values.pack(template)
+      check_option_type(line, Integer)
+      raise RangeError, "line number out of range: #{line}" unless (-2**31...2**31).cover?(line)
+
+      line
+    end
+
+    def dump_options_scopes(scopes)
+      scopes = Array.new(check_option_type(scopes, Array))
+      bytes = [scopes.length].pack("L")
+
+      scopes.each do |scope|
+        forwarding = 0
+
+        case scope
+        when Array
+          locals = scope
+        when Scope
+          locals = check_option_type(Scope.instance_method(:locals).bind_call(scope), Array)
+          names = check_option_type(Scope.instance_method(:forwarding).bind_call(scope), Array)
+
+          Array.new(names).each do |forward|
+            check_option_type(forward, Symbol)
+
+            case forward
+            when :*     then forwarding |= 0x1
+            when :**    then forwarding |= 0x2
+            when :&     then forwarding |= 0x4
+            when :"..." then forwarding |= 0x8
+            else raise ArgumentError, "invalid forwarding value: #{forward}"
+            end
+          end
+        else
+          raise TypeError, "wrong argument type #{scope.class} (expected Array or Prism::Scope)"
+        end
+
+        locals = Array.new(locals)
+        bytes << [locals.length, forwarding].pack("LC")
+
+        locals.each do |local|
+          name = check_option_type(local, Symbol).to_s
+          bytes << [name.bytesize, name].pack("La*")
+        end
+      end
+
+      bytes
+    end
+
+    # Convert each option when it is visited, just as build_options_i does in
+    # the native extension. The wire format has its own fixed field order.
+    def dump_options(options)
+      filepath = nil
+      line = 1
+      encoding = ""
+      encoding_locked = 0
+      frozen_string_literal = 0
+      command_line = 0
+      version = nil
+      main_script = 0
+      partial_script = 0
+      freeze_result = false
+      attach_comments = 0
+      scopes = nil
+
+      options.each do |key, value|
+        case key
+        when :filepath
+          unless nil.equal?(value)
+            check_option_type(value, String)
+            filepath = value
+          end
+        when :line
+          line = options_line(value) unless nil.equal?(value)
+        when :encoding
+          if false.equal?(value)
+            encoding_locked = 1
+          elsif !nil.equal?(value)
+            encoding = Encoding.find(value)
+            raise ArgumentError, "unknown encoding name - #{value}" unless encoding
+            raise ArgumentError, "invalid source encoding" unless encoding.ascii_compatible?
+            encoding = encoding.name
+          end
+        when :frozen_string_literal
+          frozen_string_literal = value ? 1 : -1 unless nil.equal?(value)
+        when :command_line
+          command_line = dump_options_command_line(option_string_bytes(value)) unless nil.equal?(value)
+        when :version
+          version = dump_options_version(option_string_bytes(value)) unless nil.equal?(value)
+        when :scopes
+          scopes = dump_options_scopes(value) unless nil.equal?(value)
+        when :raise_error
+          # This backend only sends the parser options to libprism.
+        when :main_script
+          main_script = value ? 1 : 0
+        when :partial_script
+          partial_script = value ? 1 : 0
+        when :freeze
+          freeze_result = value ? true : false
+        when :attach_comments
+          attach_comments = value ? 1 : 0
+        else
+          check_option_type(key, Symbol)
+          raise ArgumentError, "unknown keyword: #{key}"
+        end
+      end
+
+      # Option conversions may have changed the filepath. Snapshot it now with
+      # String.new so packing uses the built-in bytesize even if the caller's
+      # String subclass overrides it.
+      filepath = filepath ? String.new(filepath) : ""
+      bytes = [
+        filepath.bytesize,
+        filepath,
+        line,
+        encoding.bytesize,
+        encoding,
+        frozen_string_literal,
+        command_line,
+        version || dump_options_version(nil),
+        encoding_locked,
+        main_script,
+        partial_script,
+        freeze_result ? 1 : 0,
+        attach_comments
+      ].pack("L a* l L a* c C7")
+
+      bytes << (scopes || [0].pack("L"))
+      bytes
     end
   end
 
   # The class-level queries the C extension adds to StringQuery.
   class StringQuery
     class << self
-      # Mirrors the C extension's StringQuery::local? method.
-      def local?(string)
-        query(Prism.__string_query(0, string, string.encoding.name))
+      def local?(string, version: nil)
+        query(0, string, version)
       end
 
-      # Mirrors the C extension's StringQuery::constant? method.
-      def constant?(string)
-        query(Prism.__string_query(1, string, string.encoding.name))
+      def constant?(string, version: nil)
+        query(1, string, version)
       end
 
-      # Mirrors the C extension's StringQuery::method_name? method.
-      def method_name?(string)
-        query(Prism.__string_query(2, string, string.encoding.name))
+      def method_name?(string, version: nil)
+        query(2, string, version)
+      end
+
+      def keyword?(string, version: nil)
+        query(3, string, version)
       end
 
       private
 
-      def query(result)
-        case result
+      def query(kind, string, version)
+        version = Prism.__send__(:dump_options_version, version)
+        case Prism.__string_query(kind, string, string.encoding.name, version)
         when -1 then raise ArgumentError, "Invalid or non ascii-compatible encoding"
         when 0 then false
         else true

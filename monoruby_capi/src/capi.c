@@ -198,9 +198,6 @@ struct capi_thread {
     VALUE break_value;
     /* What `rb_ruby_verbose_ptr` / `rb_ruby_debug_ptr` point at. */
     VALUE verbose, debug;
-    /* Inside a blocking region's function on this kernel thread
-     * (`rb_thread_call_with_gvl`). */
-    int in_nogvl;
     int io_nspare;
     struct capi_io *io_spare[CAPI_IO_SPARE];
     /* What `rb_monoruby_rfile` points at. */
@@ -6018,17 +6015,19 @@ struct nogvl_call {
     void *data;
     void *result;
     int err;
+    /* Where an exception raised by `rb_thread_call_with_gvl`'s function
+     * leaves the region's to. */
+    jmp_buf jb;
 };
 
 static int64_t
 nogvl_trampoline(void *arg)
 {
     struct nogvl_call *c = arg;
-    struct capi_thread *t = capi_own();
-    t->in_nogvl++;
-    c->result = c->func(c->data);
-    c->err = errno;
-    t->in_nogvl--;
+    if (_setjmp(c->jb) == 0) {
+        c->result = c->func(c->data);
+        c->err = errno;
+    }
     return 0;
 }
 
@@ -6037,7 +6036,11 @@ rb_nogvl(void *(*func)(void *), void *data1, rb_unblock_function_t *ubf, void *d
 {
     (void)flags;
     struct capi_frame *saved = frame();
-    struct nogvl_call c = {func, data1, NULL, 0};
+    struct nogvl_call c; /* not zeroed as a whole: `jb` is large */
+    c.func = func;
+    c.data = data1;
+    c.result = NULL;
+    c.err = 0;
     int64_t out;
     /* RUBY_UBF_IO / RUBY_UBF_PROCESS are (void *)-1, the ABI's own spelling of "no function,
        interrupt the syscall"; an older monoruby without the entry drops the ubf. */
@@ -6062,6 +6065,59 @@ void *
 rb_thread_call_without_gvl2(void *(*func)(void *), void *data1, rb_unblock_function_t *ubf, void *data2)
 {
     return rb_nogvl(func, data1, ubf, data2, 0);
+}
+
+struct with_gvl_call {
+    void *(*func)(void *);
+    void *data;
+    void *result;
+};
+
+/* Run by the interpreter, with the GVL. An exception ends here and is left
+ * pending: the frames up to the region's function are the interpreter's
+ * as well, and the GVL has to be released again. */
+static int
+with_gvl_trampoline(void *arg)
+{
+    struct with_gvl_call *c = arg;
+    struct capi_frame *cur = capi_cur;
+    struct capi_frame *outer = frame();
+    struct capi_frame fr;
+    volatile int failed = 1;
+    frame_init(&fr, outer->ctx, outer->block, NULL, outer->owner);
+    capi_own()->cur = &fr;
+    if (_setjmp(fr.jb) == 0) {
+        c->result = c->func(c->data);
+        failed = 0;
+    }
+    capi_cur = cur;
+    return failed;
+}
+
+/* Inside a blocking region (of this extension's, another's or a Fiddle
+ * function declared blocking) the GVL is taken back for `func`. An
+ * exception raised there leaves the region too, as in CRuby: the region's
+ * function is left at once when the region is this extension's own;
+ * another's goes on, with NULL for the result here, and the exception is
+ * raised when it returns. */
+void *
+rb_thread_call_with_gvl(void *(*func)(void *), void *data1)
+{
+    struct with_gvl_call c = {func, data1, NULL};
+    void *region = NULL;
+    if (!HAVE_API(call_with_gvl))
+        return NULL;
+    switch (api->call_with_gvl(with_gvl_trampoline, &c, nogvl_trampoline, &region)) {
+    case 1:
+        return c.result;
+    case 0:
+        /* A bug in CRuby's eyes ("called by a thread which has GVL", or by
+         * no Ruby thread). */
+        return ruby_native_thread_p() ? func(data1) : NULL;
+    }
+    if (region)
+        _longjmp(((struct nogvl_call *)region)->jb, 1);
+    return NULL;
 }
 
 VALUE
@@ -10497,18 +10553,6 @@ rb_ruby_debug_ptr(void)
     return &t->debug;
 }
 
-/* Re-entering Ruby from inside a blocking region is not supported: the
- * region's function runs with no Ruby call to return to (on a pool thread
- * under the green scheduler). openssl's key generation asks for pending
- * interrupts this way; skipping it delivers them once the region returns. */
-void *
-rb_thread_call_with_gvl(void *(*func)(void *), void *data1)
-{
-    if (capi_tp->in_nogvl || !capi_cur)
-        return NULL;
-    return func(data1);
-}
-
 /* ---------------------------------------------------------------------
  * ruby/vm.h
  * --------------------------------------------------------------------- */
@@ -12490,12 +12534,13 @@ rb_thread_check_trap_pending(void)
     return 0;
 }
 
-/* Outside a blocking region's function (rb_nogvl) this thread holds
- * the GVL. */
+/* A Ruby thread holds the GVL except in a blocking region. */
 int
 ruby_thread_has_gvl_p(void)
 {
-    return capi_tp->in_nogvl == 0;
+    if (HAVE_API(call_with_gvl) && api->call_with_gvl(NULL, NULL, NULL, NULL))
+        return 0;
+    return ruby_native_thread_p();
 }
 
 /* --- Exceptions ------------------------------------------------------- */

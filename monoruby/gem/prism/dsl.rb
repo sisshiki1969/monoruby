@@ -568,7 +568,7 @@ module Prism
 
     # Create a new ImplicitNode node.
     #
-    #: (?source: Source, ?node_id: Integer, ?location: Location, ?flags: Integer, ?value: (LocalVariableReadNode | CallNode | ConstantReadNode | LocalVariableTargetNode)) -> ImplicitNode
+    #: (?source: Source, ?node_id: Integer, ?location: Location, ?flags: Integer, ?value: (LocalVariableReadNode | ItLocalVariableReadNode | CallNode | ConstantReadNode | LocalVariableTargetNode)) -> ImplicitNode
     def implicit_node(source: default_source, node_id: 0, location: default_location, flags: 0, value: local_variable_read_node(source: source))
       ImplicitNode.new(source, node_id, location, flags, value)
     end
@@ -1184,6 +1184,16 @@ module Prism
       end
     end
 
+    # Retrieve the value of one of the EmbeddedStatementsNodeFlags flags.
+    #
+    #: (Symbol name) -> Integer
+    def embedded_statements_node_flag(name)
+      case name
+      when :literal_content then EmbeddedStatementsNodeFlags::LITERAL_CONTENT
+      else Kernel.raise ArgumentError, "invalid EmbeddedStatementsNodeFlags flag: #{name.inspect}"
+      end
+    end
+
     # Retrieve the value of one of the EncodingFlags flags.
     #
     #: (Symbol name) -> Integer
@@ -1215,7 +1225,28 @@ module Prism
       case name
       when :frozen then InterpolatedStringNodeFlags::FROZEN
       when :mutable then InterpolatedStringNodeFlags::MUTABLE
+      when :literal_content then InterpolatedStringNodeFlags::LITERAL_CONTENT
       else Kernel.raise ArgumentError, "invalid InterpolatedStringNodeFlags flag: #{name.inspect}"
+      end
+    end
+
+    # Retrieve the value of one of the InterpolatedSymbolNodeFlags flags.
+    #
+    #: (Symbol name) -> Integer
+    def interpolated_symbol_node_flag(name)
+      case name
+      when :contains_interpolation then InterpolatedSymbolNodeFlags::CONTAINS_INTERPOLATION
+      else Kernel.raise ArgumentError, "invalid InterpolatedSymbolNodeFlags flag: #{name.inspect}"
+      end
+    end
+
+    # Retrieve the value of one of the InterpolatedXStringNodeFlags flags.
+    #
+    #: (Symbol name) -> Integer
+    def interpolated_x_string_node_flag(name)
+      case name
+      when :literal_content then InterpolatedXStringNodeFlags::LITERAL_CONTENT
+      else Kernel.raise ArgumentError, "invalid InterpolatedXStringNodeFlags flag: #{name.inspect}"
       end
     end
 
@@ -1225,6 +1256,7 @@ module Prism
     def keyword_hash_node_flag(name)
       case name
       when :symbol_keys then KeywordHashNodeFlags::SYMBOL_KEYS
+      when :contains_only_splats then KeywordHashNodeFlags::CONTAINS_ONLY_SPLATS
       else Kernel.raise ArgumentError, "invalid KeywordHashNodeFlags flag: #{name.inspect}"
       end
     end
@@ -1285,6 +1317,7 @@ module Prism
       when :forced_utf8_encoding then RegularExpressionFlags::FORCED_UTF8_ENCODING
       when :forced_binary_encoding then RegularExpressionFlags::FORCED_BINARY_ENCODING
       when :forced_us_ascii_encoding then RegularExpressionFlags::FORCED_US_ASCII_ENCODING
+      when :contains_interpolation then RegularExpressionFlags::CONTAINS_INTERPOLATION
       else Kernel.raise ArgumentError, "invalid RegularExpressionFlags flag: #{name.inspect}"
       end
     end
@@ -1298,6 +1331,17 @@ module Prism
       when :experimental_everything then ShareableConstantNodeFlags::EXPERIMENTAL_EVERYTHING
       when :experimental_copy then ShareableConstantNodeFlags::EXPERIMENTAL_COPY
       else Kernel.raise ArgumentError, "invalid ShareableConstantNodeFlags flag: #{name.inspect}"
+      end
+    end
+
+    # Retrieve the value of one of the StatementsFlags flags.
+    #
+    #: (Symbol name) -> Integer
+    def statements_flag(name)
+      case name
+      when :contains_pre_execution then StatementsFlags::CONTAINS_PRE_EXECUTION
+      when :leading_semicolon then StatementsFlags::LEADING_SEMICOLON
+      else Kernel.raise ArgumentError, "invalid StatementsFlags flag: #{name.inspect}"
       end
     end
 

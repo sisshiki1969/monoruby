@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 
 use super::*;
+use crate::ext::BlockingCall;
 use crate::value::coerce::CInt;
 use jitgen::{AbstractState, JitContext};
 use libffi::middle::{Arg, Cif, CodePtr, Type};
@@ -397,8 +398,8 @@ struct PreparedFn {
     ///
     /// A C function that blocks in the kernel would otherwise keep every
     /// other Ruby thread waiting for the GVL until it returns. Declaring the
-    /// call blocking sends it through `native_pool::run_blocking`, exactly
-    /// like `File#flock`.
+    /// call blocking sends it through `scheduler::run_foreign`, much like
+    /// `File#flock`.
     blocking: bool,
 }
 
@@ -434,9 +435,8 @@ impl FfiWorkerCall {
     /// Perform the call. Runs without the GVL — must not touch the Ruby
     /// heap or any interpreter state.
     pub(crate) fn run(&self) -> i64 {
-        // A callback the C function makes from here does not run Ruby: this
-        // thread does not hold the GVL (`scheduler::without_gvl` hides the
-        // callback target).
+        // A callback the C function makes from here takes the GVL back
+        // (`call_with_gvl`).
         // SAFETY: see the `Send` justification above.
         let pf: &PreparedFn = unsafe { &*self.site };
         let ffi_args: SmallVec<[Arg; PREPARED_INLINE_ARGS]> =
@@ -620,15 +620,15 @@ fn fiddle_invoke(
     // interpreter. Releasing and retaking the lock is not free, which is why
     // it is opt-in per function rather than the default.
     if pf.blocking {
-        let bits = native_pool::run_blocking(
-            vm,
-            globals,
-            native_pool::NativeOp::Ffi(FfiWorkerCall {
-                site: pf as *const PreparedFn,
-                args: c_args,
-            }),
-        )?
-        .ret;
+        let call = FfiWorkerCall {
+            site: pf as *const PreparedFn,
+            args: c_args,
+        };
+        // As in `with_callback_context`.
+        let temp_base = vm.temp_len();
+        let bits = crate::scheduler::run_foreign(vm, globals, None, || call.run());
+        vm.temp_clear(temp_base);
+        let bits = bits?;
         // SAFETY: the call has returned, so the pointer a string return
         // yields is whatever the C function produced — the same contract the
         // inline path relies on.
@@ -1123,16 +1123,20 @@ fn fiddle_free(
 // gem/ffi_c.rb) convert the raw arguments (Integers and Floats) to their own
 // objects and the result back.
 //
-// A callback runs Ruby only on a thread that is inside a call into C made
-// with the GVL held: a foreign call (`___invoke` / `___call` of a
-// non-blocking function), which is what synchronous C APIs (`qsort`,
-// libvips' `vips_argument_map`) do, or a method of an extension (#2608: a
-// closure's address handed to a C function of another gem). Each such
-// call registers the `Executor` and `Globals` it runs on as its fiber's
-// callback target for its duration (`with_callback_context`,
-// `ext::enter`), innermost last, and a region that releases the GVL hides
-// it (`hide_callback_target`). A callback from any other thread, or from a
-// call that released the GVL, finds none: it warns once and returns 0.
+// A callback runs Ruby only on a Ruby thread that is inside a call into C:
+// a foreign call (`___invoke` / `___call`), which is what synchronous C
+// APIs (`qsort`, libvips' `vips_argument_map`) do, or a method of an
+// extension (#2608: a closure's address handed to a C function of another
+// gem). Each such call registers the `Executor` and `Globals` it runs on
+// as its fiber's callback target for its duration (`with_callback_context`,
+// `ext::enter`), innermost last.
+//
+// A region that releases the GVL (a function declared blocking, an
+// extension's `rb_thread_call_without_gvl`) hides the target
+// (`hide_callback_target`), and a callback from there takes the GVL back
+// for as long as it runs (`call_with_gvl`, #3005), as CRuby's does. A
+// callback from a thread that is no Ruby thread finds neither: it warns
+// once and returns 0.
 //
 // The calls into C a fiber is inside are that fiber's own: a fiber can be
 // switched away from in the middle of one (a block an extension's `each`
@@ -1160,21 +1164,23 @@ pub(crate) struct CallbackTarget {
     globals: *mut Globals,
 }
 
-/// A foreign call Fiddle made with the GVL held: its target, and a number
-/// naming the call (see `callback_context`).
+/// A foreign call Fiddle made, or a call that released the GVL: its
+/// target, and a number naming the call (see `callback_context`).
 struct FiddleCall {
     target: CallbackTarget,
     serial: u64,
+    /// For an extension's call that released the GVL: which.
+    blocking: Option<BlockingCall>,
 }
 
 /// The calls into C a fiber is inside.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CallbackScope {
-    /// The innermost call into C made with the GVL held and not yet
-    /// returned from (null: none). Its address also names the call
+    /// The innermost call into C not yet returned from (null: none). Its
+    /// address also names the call
     /// (`Executor::stash_callback_error`).
     target: *const CallbackTarget,
-    /// The innermost of them that is a foreign call of Fiddle's.
+    /// The innermost of them that is a [`FiddleCall`].
     fiddle: *const FiddleCall,
 }
 
@@ -1334,6 +1340,52 @@ pub(crate) fn callback_context() -> Option<(*mut Executor, *mut Globals, u64)> {
     .map(|c| (c.target.vm, c.target.globals, c.serial))
 }
 
+impl FiddleCall {
+    fn new(vm: &mut Executor, globals: &mut Globals, blocking: Option<BlockingCall>) -> Self {
+        let serial = CALLBACK_SERIAL.with(|s| {
+            s.set(s.get() + 1);
+            s.get()
+        });
+        Self {
+            target: CallbackTarget {
+                vm: vm as *mut _,
+                globals: globals as *mut _,
+            },
+            serial,
+            blocking,
+        }
+    }
+
+    /// The call is about to be made: the innermost call into C of this
+    /// fiber until [`Self::leave`], so that nested foreign calls (a
+    /// callback that calls C again) unwind correctly. `self` must stay
+    /// where it is until then.
+    #[inline(always)]
+    fn enter(&self, vm: &mut Executor) -> CallbackScope {
+        RUNNING.with(|c| c.set(vm));
+        std::mem::replace(
+            &mut vm.callback_scope,
+            CallbackScope {
+                target: &self.target,
+                fiddle: self,
+            },
+        )
+    }
+
+    /// The call has returned: what a callback raised, for the caller to
+    /// raise. (An error is the rare case and a `MonorubyErr` is large:
+    /// only move one when there is one.)
+    #[inline(always)]
+    fn leave(&self, vm: &mut Executor, outer: CallbackScope) -> Option<MonorubyErr> {
+        vm.callback_scope = outer;
+        if vm.has_callback_error() {
+            vm.take_callback_error(&self.target as *const CallbackTarget as usize)
+        } else {
+            None
+        }
+    }
+}
+
 /// Run a foreign call during which closures may call back into Ruby on this
 /// thread, and raise what a callback raised once it returns.
 fn with_callback_context(
@@ -1341,47 +1393,105 @@ fn with_callback_context(
     globals: &mut Globals,
     call: impl FnOnce() -> Result<Value>,
 ) -> Result<Value> {
-    let serial = CALLBACK_SERIAL.with(|s| {
-        s.set(s.get() + 1);
-        s.get()
-    });
     // A C-API extension's function called back through `foreign_ctx` roots
     // its values here until this call returns.
     let temp_base = vm.temp_len();
-    let this = FiddleCall {
-        target: CallbackTarget {
-            vm: vm as *mut _,
-            globals: globals as *mut _,
-        },
-        serial,
-    };
-    // The innermost call into C of this fiber until it returns, so that
-    // nested foreign calls (a callback that calls C again) unwind
-    // correctly.
-    RUNNING.with(|c| c.set(vm));
-    let outer = std::mem::replace(
-        &mut vm.callback_scope,
-        CallbackScope {
-            target: &this.target,
-            fiddle: &this,
-        },
-    );
+    let this = FiddleCall::new(vm, globals, None);
+    let outer = this.enter(vm);
     let res = {
         // Dropped right after the call: a guard rather than a statement
         // after `call()`, which would move the `Result` once more.
         let _errno = SaveErrno;
         call()
     };
-    vm.callback_scope = outer;
+    let err = this.leave(vm, outer);
     vm.temp_clear(temp_base);
-    // An error is the rare case and a `MonorubyErr` is large: only move
-    // one when there is one.
-    if vm.has_callback_error()
-        && let Some(err) = vm.take_callback_error(&this.target as *const CallbackTarget as usize)
-    {
-        return Err(err);
+    match err {
+        Some(err) => Err(err),
+        None => res,
     }
-    res
+}
+
+/// As [`with_callback_context`], for `call`, which releases the GVL for the
+/// C code it runs: callbacks made from there take it back
+/// ([`call_with_gvl`]).
+pub(crate) fn with_blocking_context(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    blocking: Option<BlockingCall>,
+    call: impl FnOnce(&mut Executor) -> i64,
+) -> Result<i64> {
+    let this = FiddleCall::new(vm, globals, blocking);
+    let outer = this.enter(vm);
+    let res = call(vm);
+    match this.leave(vm, outer) {
+        Some(err) => Err(err),
+        None => Ok(res),
+    }
+}
+
+/// The innermost call into C of the fiber running on this thread, if the
+/// thread holds the GVL.
+#[inline]
+fn callback_target() -> Option<&'static CallbackTarget> {
+    // SAFETY: the executor of the fiber running on this thread, set by the
+    // call into C a callback comes from and by every fiber switch since;
+    // and the target registered by a call into C of that fiber which has
+    // not returned (it outlives the callback, not more).
+    unsafe {
+        let vm = RUNNING.with(|c| c.get()).as_ref()?;
+        vm.callback_scope.target.as_ref()
+    }
+}
+
+/// Run `f`, a callback made from the C code of `target`'s call, and keep
+/// its error for that call to raise. Whether `f` ran and did not fail.
+#[inline]
+fn call_back(
+    target: &CallbackTarget,
+    f: impl FnOnce(&mut Executor, &mut Globals) -> Result<()>,
+) -> bool {
+    let call = target as *const CallbackTarget as usize;
+    // SAFETY: the caller of the call into C holds these two exclusively
+    // and does not touch them until it returns.
+    let (vm, globals) = unsafe { (&mut *target.vm, &mut *target.globals) };
+    // After a callback of this call has failed, and under an extension's
+    // method that goes on after a C API function has: Ruby does not run.
+    if vm.callback_failed(call) || vm.has_error() {
+        return false;
+    }
+    match f(vm, globals) {
+        Ok(()) => true,
+        Err(err) => {
+            vm.stash_callback_error(call, err);
+            false
+        }
+    }
+}
+
+/// Run `f` as [`call_back`] does, from C code that this thread runs with
+/// the GVL released: the GVL is taken back for it. `None` when the thread
+/// is not inside such a call; otherwise with the extension's call it is
+/// (none for one of Fiddle's).
+pub(crate) fn call_with_gvl(
+    f: impl FnOnce(&mut Executor, &mut Globals) -> Result<()>,
+) -> Option<(bool, Option<BlockingCall>)> {
+    use crate::scheduler;
+    scheduler::with_gvl_again(|| {
+        // None: a system call of the interpreter's own that called back.
+        let target = callback_target()?;
+        let ok = call_back(target, |vm, globals| {
+            f(vm, globals)?;
+            // What was queued since the last poll point: the thread is
+            // about to block again, where it would be noticed late.
+            let cur = scheduler::current_thread(vm);
+            scheduler::deliver_pending_now(vm, globals, cur, true)
+        });
+        // SAFETY: the fiber is the one that released the GVL, and its
+        // innermost call into C is the one that did (`in_foreign_call`).
+        let blocking = unsafe { (*(*target.vm).callback_scope.fiddle).blocking };
+        Some((ok, blocking))
+    })?
 }
 
 /// What a closure calls: the Ruby callable and its C signature.
@@ -1486,32 +1596,33 @@ unsafe extern "C" fn closure_handler(
     data: &ClosureData,
 ) {
     *result = 0;
-    // SAFETY: the executor of the fiber running on this thread, set by
-    // the call into C this callback comes from and by every fiber switch
-    // since.
-    let running = unsafe { RUNNING.with(|c| c.get()).as_ref() };
-    let target = running.map_or(std::ptr::null(), |vm| vm.callback_scope.target);
-    if target.is_null() {
+    let f = |vm: &mut Executor, globals: &mut Globals| {
+        // SAFETY: libffi's own arguments, for a closure of this signature.
+        unsafe { run_closure(vm, globals, result, args, data) }
+    };
+    if let Some(target) = callback_target() {
+        call_back(target, f);
+    } else if call_with_gvl(f).is_none() {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
             eprintln!(
                 "monoruby: a C callback was called from a thread that is not in a foreign \
-                 call or an extension's method holding the GVL (another thread, or a \
-                 blocking call); it was not run and returned 0"
+                 call or an extension's method (a thread Ruby did not create); it was not \
+                 run and returned 0"
             );
         });
-        return;
     }
-    let call = target as usize;
-    // SAFETY: the target was registered by a call into C of this fiber
-    // that has not returned, whose caller holds these two exclusively and
-    // does not touch them until it does.
-    let (vm, globals) = unsafe { (&mut *(*target).vm, &mut *(*target).globals) };
-    // After a callback of this call has failed, and under an extension's
-    // method that goes on after a C API function has: Ruby does not run.
-    if vm.callback_failed(call) || vm.has_error() {
-        return;
-    }
+}
+
+/// SAFETY: as [`closure_handler`]'s, called by libffi.
+#[inline(always)]
+unsafe fn run_closure(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    result: &mut u64,
+    args: *const *const c_void,
+    data: &ClosureData,
+) -> Result<()> {
     let n = data.arg_codes.len();
     let mut argv = Vec::with_capacity(n);
     for (i, &code) in data.arg_codes.iter().enumerate() {
@@ -1531,13 +1642,8 @@ unsafe extern "C" fn closure_handler(
     for _ in 0..n {
         vm.temp_pop();
     }
-    let res = res.and_then(|v| unsafe {
-        store_closure_result(vm, globals, result as *mut u64, data.ret_code, v)
-    });
-    if let Err(err) = res {
-        *result = 0;
-        vm.stash_callback_error(call, err);
-    }
+    // SAFETY: libffi's return buffer; written only on success.
+    unsafe { store_closure_result(vm, globals, result, data.ret_code, res?) }
 }
 
 /// ### Fiddle.___closure_new(arg_codes, ret_code, callable) -> ClosureHandle

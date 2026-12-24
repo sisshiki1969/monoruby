@@ -22,7 +22,7 @@
 //! thread, and die with their body: `Thread#kill` is still the queued
 //! interrupt the parent module delivers at the next delivery point.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -253,11 +253,49 @@ pub(super) fn interrupt_blocking(thread: Thread) -> bool {
 /// `blocking_tid` for an interrupt's unblocking signal. Delivery of a
 /// pending interrupt is the caller's job (`deliver_pending_now` after
 /// an `EINTR`), as after a park.
+///
+/// C code that `f` runs can come back for the GVL with
+/// [`with_gvl_again`].
 pub(super) fn without_gvl<R>(vm: &mut Executor, f: impl FnOnce() -> R) -> R {
     ensure_main(vm);
-    let mut cur = current();
-    let is_main = SCHEDULER.with(|s| s.borrow().main == Some(cur));
-    {
+    let region = GvlLess {
+        vm,
+        cur: current(),
+        hidden: Cell::new(None),
+        #[cfg(feature = "prof")]
+        wait: Cell::new(None),
+    };
+    region.leave_gvl();
+    let r = f();
+    region.take_gvl();
+    r
+}
+
+thread_local! {
+    /// The GVL-less region this kernel thread is in (null: none, or it
+    /// has the GVL back for the moment, [`with_gvl_again`]).
+    static REGION: Cell<*const GvlLess> = const { Cell::new(std::ptr::null()) };
+}
+
+/// A GVL-less region: what it takes to release the GVL for it and to
+/// take it back.
+struct GvlLess {
+    vm: *mut Executor,
+    cur: Thread,
+    hidden: Cell<Option<crate::builtins::fiddle::HiddenCallbackTarget>>,
+    #[cfg(feature = "prof")]
+    wait: Cell<Option<u64>>,
+}
+
+impl GvlLess {
+    fn leave_gvl(&self) {
+        let mut cur = self.cur;
+        // SAFETY: the executor `without_gvl` was given for the duration of
+        // the region, on its own kernel thread, which holds the GVL here.
+        let vm = unsafe { &mut *self.vm };
+        // Asked each time: a callback can have forked, and the child's only
+        // thread is its main one.
+        let is_main = SCHEDULER.with(|s| s.borrow().main == Some(cur));
         let inner = &mut *cur;
         inner.resume_exec = Some(std::ptr::NonNull::from(&mut *vm));
         // SAFETY: pthread_self has no preconditions.
@@ -269,30 +307,68 @@ pub(super) fn without_gvl<R>(vm: &mut Executor, f: impl FnOnce() -> R) -> R {
         // state without a parker behind it, so `wake_parked` leaves it
         // to `interrupt_blocking` and `check_deadlock` does not count it.
         inner.state = ThreadState::Blocking;
+        if is_main {
+            publish_main_exec(vm);
+        }
+        // C code that the region runs may call a `Fiddle::Closure` this
+        // thread was given while it held the GVL: it must find no
+        // interpreter to run on before it has the GVL again.
+        self.hidden
+            .set(Some(crate::builtins::fiddle::hide_callback_target()));
+        REGION.with(|r| r.set(self));
+        release();
+        #[cfg(test)]
+        if is_main {
+            before_block_hook(BlockSite::GvlLess);
+        }
+        #[cfg(feature = "prof")]
+        self.wait.set(crate::prof::wait_begin());
     }
-    if is_main {
-        publish_main_exec(vm);
+
+    fn take_gvl(&self) {
+        #[cfg(feature = "prof")]
+        crate::prof::wait_end(self.wait.take(), crate::prof::Wait::Blocking);
+        let mut cur = self.cur;
+        acquire(cur);
+        REGION.with(|r| r.set(std::ptr::null()));
+        drop(self.hidden.take());
+        let inner = &mut *cur;
+        inner.state = ThreadState::Runnable;
+        inner.blocking_tid = None;
+        inner.resume_exec = None;
     }
-    // C code that `f` runs may call a `Fiddle::Closure` this thread was
-    // given while it held the GVL: it must find no interpreter to run on.
-    let hidden = crate::builtins::fiddle::hide_callback_target();
-    release();
-    #[cfg(test)]
-    if is_main {
-        before_block_hook(BlockSite::GvlLess);
+}
+
+/// Whether this kernel thread is a Ruby thread inside a GVL-less region
+/// and without the GVL.
+pub(crate) fn in_gvl_less_region() -> bool {
+    REGION.with(|r| !r.get().is_null())
+}
+
+/// Called from C code that a GVL-less region of this thread runs: take
+/// the GVL back, run `f`, and release it again — CRuby's
+/// `rb_thread_call_with_gvl`. `None`, with `f` not run, when the thread is
+/// in no such region (it has the GVL, or is no Ruby thread).
+///
+/// The region is as good as over while `f` runs: the thread is running
+/// Ruby, an interrupt reaches it at a poll point and not through the
+/// region's unblock function, and `f` can enter regions of its own. `f`
+/// must return; nothing may unwind through here.
+pub(crate) fn with_gvl_again<R>(f: impl FnOnce() -> R) -> Option<R> {
+    // SAFETY: set by a `without_gvl` of this kernel thread that is still
+    // running.
+    let region = unsafe { REGION.with(|r| r.get()).as_ref()? };
+    region.take_gvl();
+    let mut cur = region.cur;
+    let ubf = cur.blocking_ubf.take();
+    if !cur.pending.is_empty() {
+        // Queued while the thread was blocked, so no poll was asked for.
+        crate::poll_flag::set_preempt();
     }
-    #[cfg(feature = "prof")]
-    let wait = crate::prof::wait_begin();
     let r = f();
-    #[cfg(feature = "prof")]
-    crate::prof::wait_end(wait, crate::prof::Wait::Blocking);
-    acquire(cur);
-    drop(hidden);
-    let inner = &mut *cur;
-    inner.state = ThreadState::Runnable;
-    inner.blocking_tid = None;
-    inner.resume_exec = None;
-    r
+    cur.blocking_ubf = ubf;
+    region.leave_gvl();
+    Some(r)
 }
 
 /// `native_pool::run_blocking`: the operation runs on the calling kernel
@@ -300,8 +376,7 @@ pub(super) fn without_gvl<R>(vm: &mut Executor, f: impl FnOnce() -> R) -> R {
 /// interrupt's unblocking signal, or on main a trapped signal — and is
 /// handled under the GVL like a park's: the poll point runs, a pending
 /// interrupt is delivered, and the syscall is issued again (they are
-/// all idempotent waits). A foreign call is never re-issued; an `EINTR`
-/// inside it is the callee's own business.
+/// all idempotent waits).
 pub(crate) fn run_blocking(
     vm: &mut Executor,
     globals: &mut Globals,
@@ -313,7 +388,7 @@ pub(crate) fn run_blocking(
     deliver_pending_now(vm, globals, cur, true)?;
     loop {
         let (ret, errno) = without_gvl(vm, || run_op(&op));
-        if errno == libc::EINTR && op.retries_eintr() {
+        if errno == libc::EINTR {
             if crate::executor::execute_gc(vm, globals).is_none() {
                 return Err(vm.take_error());
             }
@@ -322,12 +397,38 @@ pub(crate) fn run_blocking(
         }
         // An interrupt that arrived meanwhile is delivered before the
         // result is handed back, as CRuby checks interrupts on leaving a
-        // blocking region: a foreign call that the unblocking signal cut
-        // short (its `EINTR` is inside `ret`) must not run on as if it
-        // had completed.
+        // blocking region.
         deliver_pending_now(vm, globals, cur, true)?;
         return Ok(Completion { ret, errno });
     }
+}
+
+/// Run `call`, a call into foreign C code that may block, with the GVL
+/// released: an FFI function the binding declared blocking, or an
+/// extension's `call_blocking` (`ext_call`). The raw-data
+/// discipline of [`without_gvl`] is the caller's to keep: `call` holds C
+/// data only.
+///
+/// Closures the C code calls take the GVL back ([`with_gvl_again`]); what
+/// one of them raised is raised here, before an interrupt that is still
+/// pending is looked at. An `EINTR` inside the call is the callee's own
+/// business, and it is never issued again.
+pub(crate) fn run_foreign(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    ext_call: Option<crate::ext::BlockingCall>,
+    call: impl FnOnce() -> i64,
+) -> Result<i64> {
+    ensure_main(vm);
+    let cur = current();
+    deliver_pending_now(vm, globals, cur, true)?;
+    let ret = crate::builtins::fiddle::with_blocking_context(vm, globals, ext_call, |vm| {
+        without_gvl(vm, call)
+    })?;
+    // As in `run_blocking`: a call that the unblocking signal cut short
+    // (its `EINTR` is inside `ret`) must not go on as if it had completed.
+    deliver_pending_now(vm, globals, cur, true)?;
+    Ok(ret)
 }
 
 /// `fd` is about to be closed. A thread parked in `poll(2)` on it would

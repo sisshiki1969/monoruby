@@ -1,10 +1,6 @@
-//! prism's own parse warnings (#2126), each printed as CRuby 4.0.9
-//! prints it and at the level CRuby prints it at.
-//!
-//! prism reports thirty kinds of warning (`PM_WARN_*`); monoruby used
-//! to forward nine of them. The expectations below are CRuby's output
-//! for the same script under `-w` (every warning) and without it (the
-//! default-level ones only).
+//! prism's own parse warnings (#2126). We check CRuby 4.0.9's output
+//! under `-w` (every warning) and without it (default-level warnings),
+//! except where we follow prism 2.3's Float diagnostics below.
 //!
 //! Also: the order of a scope's "assigned but unused variable" warnings
 //! (#2192), and the warnings of a source that ends in a SyntaxError
@@ -312,21 +308,45 @@ fn magic_comments() {
 
 #[test]
 fn comparison_chains_float_range_and_keywords_at_eol() {
+    // prism 2.3 also warns on underflow to zero and keeps digit separators.
     check(
         "verbose_misc",
         "a = 1\np(1 < a < 3) rescue 0\np(1 <= a > 3) rescue 0\np((1 < a) == true)\n\
          x = 1e400\ny = -1.0e400\nz = 123456789012345678901234567890e400\nw = 1e-400\n\
-         p x, y, z, w\nif\n  a\n  1\nelsif\n  a\n  2\nend\nunless\n  a\nend\n",
+         p x, y, z, w\nif\n  a\n  1\nelsif\n  a\n  2\nend\nunless\n  a\nend\np 1_1e4_00, 1_1e-4_00\n",
         &[
             (2, "comparison '<' after comparison"),
             (3, "comparison '>' after comparison"),
             (5, "Float 1e400 out of range"),
             (6, "Float 1.0e400 out of range"),
             (7, "Float 12345678901234567890... out of range"),
+            (8, "Float 1e-400 out of range"),
             (10, "`if` at the end of line without an expression"),
             (13, "`elsif` at the end of line without an expression"),
+            (20, "Float 1_1e4_00 out of range"),
+            (20, "Float 1_1e-4_00 out of range"),
         ],
         &[],
+    );
+}
+
+#[test]
+fn duplicated_float_keys() {
+    // prism 2.3 prints round-trip decimals and a sign for positive imaginary zero.
+    let expected = [
+        (1, "key 1234567.5 is duplicated and overwritten on line 1"),
+        (2, "key 999999.5 is duplicated and overwritten on line 2"),
+        (3, "key 0.00012345678 is duplicated and overwritten on line 3"),
+        (4, "key (0+0.0i) is duplicated and overwritten on line 4"),
+    ];
+    check(
+        "duplicate_floats",
+        "p({1234567.5 => 1, 1234567.5 => 2,\n\
+         999999.5 => 1, 999999.5 => 2,\n\
+         0.00012345678 => 1, 0.00012345678 => 2,\n\
+         0.0i => 1, 0.0i => 2})\n",
+        &expected,
+        &expected,
     );
 }
 

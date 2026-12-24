@@ -144,7 +144,7 @@ C crate への依存は一方向（コア → 拡張）だったので、分離�
   一時値）で見せる。`mr_gc_register_address` 型の永続ルートも
   用意する（クラス定数などに使う）。
 - スレッド: ブロッキング呼び出しは拡張側が `mr_call_blocking(fn, arg)`
-  で申告し、GVL を外して実行する（`NativeOp::Ext`）。
+  で申告し、GVL を外して実行する（`scheduler::run_foreign`）。
   コールバック再入（sqlite3 の `create_function`、nokogiri の XPath
   ハンドラ）は `mr_funcall` で行い、その中で raise された例外は
   「stash して C から戻ってから再 raise」の現行規約を ABI として明文化する。

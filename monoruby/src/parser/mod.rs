@@ -27,27 +27,39 @@ pub(crate) use trace_lines::{SiteOp, SourceLines};
 /// Run *f*, a parse by prism of *source_len* bytes of source, with the
 /// machine stack it can take.
 ///
-/// prism is a recursive-descent parser in C: it cannot be made to check
-/// the stack, and what stops it is its own count of nested expressions
-/// (`PRISM_DEPTH_MAXIMUM`, 10,000: "nesting too deep"). At that limit it
-/// is several megabytes deep, where a fiber's stack is one in all, so a
-/// source that does not surely fit what is left is parsed on a stack
-/// mapped for the call (`machine_stack::with_room`). A level of nesting
-/// takes a byte of source at least, so a short source (most `eval`s)
-/// needs little and is parsed in place.
+/// The Rust bindings use prism's default stack budget, so the parser
+/// relies on its depth limit. prism 2.3 expects about 8 MiB at that
+/// limit (include/prism/options.h). Even a rejected input can get there:
+/// error recovery after nested destructuring parameters takes over
+/// 5 MiB on x86-64 Linux in release builds (#2867). A fiber has 1 MiB.
+/// Short inputs still run in place when there is enough room.
 pub(crate) fn with_prism_stack<R>(source_len: usize, f: impl FnOnce() -> R) -> R {
     /// prism's `PRISM_DEPTH_MAXIMUM`.
     const DEPTH_MAXIMUM: usize = 10_000;
-    /// What one counted level takes at most, measured over the nestable
-    /// constructs on x86-64 Linux (`[[[`, `(((`, `def`, patterns, …):
-    /// 342 bytes when the C is optimized as in a release build, 662 as
-    /// in a debug one. With a margin.
-    const FRAME: usize = if cfg!(debug_assertions) { 896 } else { 448 };
+    const FRAME: usize = 896;
     let depth = source_len
         .saturating_mul(2)
         .saturating_add(64)
         .min(DEPTH_MAXIMUM);
     crate::machine_stack::with_room(depth * FRAME, f)
+}
+
+/// Print the raw prism tree for `--ast`.
+pub fn dump_ast(code: &[u8]) {
+    let result = with_prism_stack(code.len(), || ruby_prism::parse(code));
+    for diag in result.errors() {
+        eprintln!(
+            "prism error at {}..{}: {}",
+            diag.location().start(),
+            diag.location().end(),
+            String::from_utf8_lossy(diag.message()),
+        );
+        // Debug formatting would recursively walk the recovery tree.
+        if diag.message() == b"nesting too deep" {
+            return;
+        }
+    }
+    eprintln!("{:#?}", result.node());
 }
 
 /// Implicit `while gets ... end` wrap requested by the `-n` / `-p`

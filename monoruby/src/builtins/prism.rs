@@ -1,5 +1,5 @@
 use super::*;
-use std::ffi::{c_char, c_int};
+use std::ffi::c_char;
 
 //
 // Prism: the Ruby-level `Prism` module's native half.
@@ -16,7 +16,7 @@ use std::ffi::{c_char, c_int};
 // `prism/prism.so`) builds the public API on them.
 //
 // The serialization format is tied to the prism version: the crate and
-// the vendored gem must agree (both 2.1.0 today; `Prism::VERSION` is
+// the vendored gem must agree (both 2.3.0 today; `Prism::VERSION` is
 // read from the library so a mismatch shows up as a version rather than
 // as garbage). The C signatures are declared here rather than taken from
 // the crate's bindings, which allowlist only what the Rust parser uses.
@@ -31,6 +31,7 @@ struct PmBuffer {
 
 unsafe extern "C" {
     fn pm_version() -> *const c_char;
+    fn pm_ast_version() -> u32;
     fn pm_buffer_new() -> *mut PmBuffer;
     fn pm_buffer_value(buffer: *const PmBuffer) -> *const c_char;
     fn pm_buffer_length(buffer: *const PmBuffer) -> usize;
@@ -50,13 +51,6 @@ unsafe extern "C" {
         data: *const c_char,
     );
     fn pm_serialize_parse_success_p(source: *const u8, size: usize, data: *const c_char) -> bool;
-    fn pm_string_query_local(source: *const u8, length: usize, encoding_name: *const c_char) -> c_int;
-    fn pm_string_query_constant(source: *const u8, length: usize, encoding_name: *const c_char) -> c_int;
-    fn pm_string_query_method_name(
-        source: *const u8,
-        length: usize,
-        encoding_name: *const c_char,
-    ) -> c_int;
 }
 
 /// The head of every `pm_*_node_t` (`pm_node_t`, include/prism/ast.h):
@@ -198,14 +192,17 @@ pub(crate) fn node_id_at(source: &[u8], loc: crate::ast::Loc) -> Option<u32> {
     unsafe {
         let arena = pm_arena_new();
         let parser = pm_parser_new(arena, source.as_ptr(), source.len(), std::ptr::null());
-        let root = crate::parser::with_prism_stack(source.len(), || pm_parse(parser));
-        if !root.is_null() {
-            pm_visit_node(
-                root,
-                node_search_visit,
-                &mut search as *mut NodeSearch as *mut _,
-            );
-        }
+        // Both the parse and the C visitor recurse over nested parameters.
+        crate::parser::with_prism_stack(source.len(), || {
+            let root = pm_parse(parser);
+            if !root.is_null() {
+                pm_visit_node(
+                    root,
+                    node_search_visit,
+                    &mut search as *mut NodeSearch as *mut _,
+                );
+            }
+        });
         pm_parser_free(parser);
         pm_arena_free(arena);
     }
@@ -214,6 +211,9 @@ pub(crate) fn node_id_at(source: &[u8], loc: crate::ast::Loc) -> Option<u32> {
 
 pub(super) fn init(globals: &mut Globals) {
     let klass = globals.define_toplevel_module("Prism").id();
+    // SAFETY: pm_ast_version returns libprism's constant AST version.
+    let ast_version = unsafe { pm_ast_version() };
+    globals.set_constant_by_str(klass, "AST_VERSION", Value::integer(ast_version.into()));
     globals.define_builtin(
         klass,
         builtin_sig("__serialize", SERIALIZE_SIG).module_function(),
@@ -309,15 +309,16 @@ fn parse_success(
     let source = source_v.expect_bytes(&globals.store)?;
     let options = options_v.expect_bytes(&globals.store)?;
     // SAFETY: both slices outlive the call, which only reads them.
-    let ok = unsafe { pm_serialize_parse_success_p(source.as_ptr(), source.len(), options_ptr(options)) };
+    let ok = crate::parser::with_prism_stack(source.len(), || unsafe {
+        pm_serialize_parse_success_p(source.as_ptr(), source.len(), options_ptr(options))
+    });
     Ok(Value::bool(ok))
 }
 
 ///
-/// ### Prism.__string_query(kind, string, encoding_name) -> Integer
+/// ### Prism.__string_query(kind, string, encoding_name, version = 3) -> Integer
 ///
-/// `pm_string_query_{local,constant,method_name}` (kind 0, 1, 2): -1 for
-/// an unusable encoding, 0 false, 1 true.
+/// -1 for an unusable encoding, 0 false, 1 true.
 ///
 #[monoruby_builtin]
 fn string_query(
@@ -328,33 +329,35 @@ fn string_query(
     arg0: Value,
     arg1: Value,
     arg2: Value,
+    arg3: Option<Value>,
 ) -> Result<Value> {
+    use ruby_prism::{StringQuery, Version};
+
     let kind = arg0.expect_integer(&globals.store)?;
     let (string_v, encoding_v) = (arg1, arg2);
     let bytes = string_v.expect_bytes(&globals.store)?;
-    // prism's `pm_slice_type` peeks at the byte *after* the slice (its
-    // trailing `!` / `?` / `=` check runs once the cursor reaches `end`),
-    // which is harmless for CRuby's NUL-terminated strings but reads
-    // whatever follows a bare slice here — `local?("foo")` answered false
-    // whenever the next heap byte happened to be one of those. Hand it a
-    // NUL-terminated copy so the peek is well-defined, as it is under CRuby.
-    let mut string = Vec::with_capacity(bytes.len() + 1);
-    string.extend_from_slice(bytes);
-    string.push(0);
-    let len = bytes.len();
-    let encoding = std::ffi::CString::new(encoding_v.expect_str(&globals.store)?)
-        .map_err(|_| MonorubyErr::argumenterr("encoding name contains a NUL"))?;
-    // SAFETY: `string` (NUL-terminated, `len + 1` bytes) and the C string
-    // outlive the call, which only reads them.
-    let res = unsafe {
-        match kind {
-            0 => pm_string_query_local(string.as_ptr(), len, encoding.as_ptr()),
-            1 => pm_string_query_constant(string.as_ptr(), len, encoding.as_ptr()),
-            2 => pm_string_query_method_name(string.as_ptr(), len, encoding.as_ptr()),
-            _ => return Err(MonorubyErr::argumenterr(format!("unknown query {kind}"))),
-        }
+    let encoding = encoding_v.expect_str(&globals.store)?;
+    if encoding.contains('\0') {
+        return Err(MonorubyErr::argumenterr("encoding name contains a NUL"));
+    }
+    // Use the same version numbers as Prism.dump_options_version.
+    let version = match arg3.map(|v| v.expect_integer(&globals.store)).transpose()? {
+        Some(0) => Version::Latest,
+        Some(1) => Version::CRuby3_3,
+        Some(2) => Version::CRuby3_4,
+        Some(3) | None => Version::CRuby4_0,
+        Some(4) => Version::CRuby4_1,
+        Some(n) => return Err(MonorubyErr::argumenterr(format!("invalid version: {n}"))),
     };
-    Ok(Value::integer(res as i64))
+    let query = StringQuery::new(bytes).encoding(encoding).version(version);
+    let result = match kind {
+        0 => query.is_local(),
+        1 => query.is_constant(),
+        2 => query.is_method_name(),
+        3 => query.is_keyword(),
+        _ => return Err(MonorubyErr::argumenterr(format!("unknown query {kind}"))),
+    };
+    Ok(Value::integer(result.map(i64::from).unwrap_or(-1)))
 }
 
 ///

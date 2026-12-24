@@ -891,6 +891,30 @@ pub struct MrApi {
     ///
     /// Either pointer may be null.
     pub foreign_ctx: unsafe extern "C" fn(out: *mut MrContext, serial: *mut u64) -> c_int,
+    /// CRuby's `rb_thread_call_with_gvl`: called from C code that a
+    /// blocking call of this thread runs without the GVL
+    /// ([`MrApi::call_blocking`], or a Fiddle function declared
+    /// blocking), take the GVL back, run `f(arg)` and release it again.
+    /// `f` returns 0, or nonzero with an error pending in the
+    /// interpreter; it must return, not `longjmp` out.
+    ///
+    /// - `0`: the thread is in no such call (it holds the GVL, or is no
+    ///   Ruby thread); `f` was not run.
+    /// - `1`: `f` ran.
+    /// - `-1`: `f` failed, or an earlier callback of the same blocking
+    ///   call had and `f` was not run. The blocking call raises the error
+    ///   once its function returns, which should be soon; `*region` is
+    ///   the `arg` that function was given if it is `region_f` (the
+    ///   caller's own, which it can then leave at once), else null.
+    ///
+    /// A null `f` only asks: `1` when the thread is in a blocking call
+    /// without the GVL, else `0`. `region` may be null.
+    pub call_with_gvl: unsafe extern "C" fn(
+        f: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+        arg: *mut c_void,
+        region_f: Option<MrBlockingFn>,
+        region: *mut *mut c_void,
+    ) -> c_int,
 }
 
 /// Set in [`MrIoState::mode`] next to the FMODE_* bits for an IO object

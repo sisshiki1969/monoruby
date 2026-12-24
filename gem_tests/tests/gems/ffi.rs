@@ -111,6 +111,47 @@ fn ffi_callbacks() {
     );
 }
 
+// #3005: callbacks of a function attached with `blocking: true`, which is
+// called without the GVL: they take it back, on the main thread and on
+// others at the same time; an exception and a `break` leave the call.
+#[test]
+#[cfg(target_os = "linux")]
+fn ffi_callbacks_blocking() {
+    run_test(
+        r#"
+        require "rubygems"
+        require "ffi"
+        module FfiStubCbBlocking
+          extend FFI::Library
+          ffi_lib FFI::Library::LIBC
+          callback :ffi_stub_cbb_cmp, [:pointer, :pointer], :int
+          attach_function :qsort, [:pointer, :size_t, :size_t, :ffi_stub_cbb_cmp], :void, blocking: true
+        end
+        sort = lambda do |ary, &blk|
+          buf = FFI::MemoryPointer.new(:int, ary.size)
+          buf.write_array_of_int(ary)
+          FfiStubCbBlocking.qsort(buf, ary.size, 4, &blk)
+          buf.read_array_of_int(ary.size)
+        end
+        r = [sort.([5, 3, 9, 1, 7]) { |a, b| a.read_int <=> b.read_int }]
+        r << 3.times.map { |i|
+          Thread.new { sort.([3, 1, 2, i]) { |a, b| Thread.pass; b.read_int <=> a.read_int } }
+        }.map(&:value)
+        begin
+          sort.([2, 1]) { |a, b| raise ArgumentError, "in callback" }
+        rescue => e
+          r << [e.class, e.message]
+        end
+        # Not `buf`: the harness runs this again in the same scope, where
+        # the lambda's (and so its threads') `buf` would be this one.
+        two = FFI::MemoryPointer.new(:int, 2)
+        r << FfiStubCbBlocking.qsort(two, 2, 4) { |a, b| break 42 }
+        r << sort.([2, 1]) { |a, b| sort.([4, 3]) { |c, d| c.read_int <=> d.read_int }[0] - 2 }
+        r
+        "#,
+    );
+}
+
 // #2326: what ruby-vips reads out of GObject's structs — a :string field,
 // a :pointer field (an FFI::Pointer), a callback field (an FFI::Function),
 // :bool, an enum and a 64-bit GType — and `MemoryPointer.new(StructClass)`

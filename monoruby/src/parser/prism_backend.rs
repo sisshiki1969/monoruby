@@ -580,6 +580,16 @@ fn try_prism_inner(
     };
     let mut errors: Vec<super::parse_error::Diagnostic> = result
         .errors()
+        // Recovery past the depth limit can produce over a million
+        // follow-up errors (#2867). Report the limit and stop before
+        // copying and sorting the rest.
+        .scan(false, |finished, diagnostic| {
+            if *finished {
+                return None;
+            }
+            *finished = diagnostic.message() == b"nesting too deep";
+            Some(diagnostic)
+        })
         .filter(|d| !is_regexp_escape_left_to_preprocess(d, regexp_check_encoding))
         .filter(|d| {
             let msg = d.message();

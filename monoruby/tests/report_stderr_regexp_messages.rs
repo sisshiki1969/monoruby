@@ -2,8 +2,7 @@
 //! `$stderr` (#2253); `RegexpError` messages carry the pattern's
 //! encoding and CRuby's name for an unclosed `\p{` (#2254);
 //! `Regexp#to_s` escapes a bare `/` and control characters (#2255);
-//! a regexp literal with a backslash in it is marked whole in a syntax
-//! error report (#2256).
+//! regexp syntax errors use the linked Prism's diagnostic spans (#2256).
 
 use monoruby::tests::*;
 use std::process::Command;
@@ -137,18 +136,28 @@ fn regexp_to_s_escapes_slash_and_controls() {
 }
 
 #[test]
-fn regexp_literal_with_a_backslash_is_marked_whole() {
-    run_test_once(
+fn regexp_literal_diagnostics_follow_prism() {
+    // Prism 2.3 quotes the pattern and points inside escaped literals.
+    // CRuby 4.0's Prism 1.8 instead marks the whole escaped literal.
+    let count = run_test_no_result_check(
         r##"
+        require "prism"
         ['/a\/(/', '/\d(/', '/a\n(/', '/\\\\(/', '/a\/(/i', 'x = 1; /a\/(/m', '%r{a\/(}',
          '%r{a/(}', '%r{\{(}', '/(a\/)(/', "/a\n\\/(/", '/\//; /(/', '/a\/(/ + 1',
          'p(/\/(?<>a)/)', '/(/', '/a(/', 'x = /ab(c/i', "/a\n(/", 'if /a\/(/; end',
-         '/\/*/', '/\/(?z)/', '/\/[]/'].map do |src|
-          eval(src)
-          :ok
-        rescue SyntaxError => e
-          e.message.lines.drop(1).join
-        end
+         '/\/*/', '/\/(?z)/', '/\/[]/'].each do |src|
+          diagnostic = Prism.parse(src).errors.first
+          begin
+            eval(src)
+            raise "accepted #{src}" if diagnostic
+          rescue SyntaxError => e
+            loc = diagnostic.location
+            marker = "^" + "~" * (loc.length - 1).clamp(0, loc.length)
+            expected = "| " + " " * loc.start_column + marker + " " + diagnostic.message
+            raise e.message unless e.message.include?(expected)
+          end
+        end.size
         "##,
     );
+    assert_eq!(count.try_fixnum(), Some(22));
 }
