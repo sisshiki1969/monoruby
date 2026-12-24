@@ -1726,9 +1726,9 @@ ffi gem 1.17.4 の `ffi_c`（`gem install ffi --platform ruby`）は層で
   層のどのフレームにも入らずに走る。以前は `ruby_native_thread_p()` が 0
   になり、ffi はそれを「Ruby のスレッドではない」と読んで非同期コールバック
   用のスレッドに仕事を回し、そのスレッドが GVL を取れずに止まっていた。
-  Fiddle の呼び出しの間はスレッドローカルに `Executor` / `Globals` が
-  置かれている（Fiddle 自身のクロージャ用の `CALLBACK_CONTEXT`）ので、ABI の
-  `foreign_ctx` がそれを `MrContext` として渡す。`capi.c` の `frame()` は
+  Fiddle の呼び出しの間はその `Executor` / `Globals` が走っているファイバーの
+  `Executor::callback_scope` に置かれている（Fiddle 自身のクロージャが使う）
+  ので、ABI の `foreign_ctx` がそれを `MrContext` として渡す。`capi.c` の `frame()` は
   層のフレームが無いとき `ambient_frame()` に落ち、スレッドごとに 1 つの
   フレームをこの文脈で使う（Fiddle の呼び出し 1 回ごとに通し番号が変わり、
   そこで作り直す。temp スタックは `with_callback_context` が呼び出し前の
@@ -1742,6 +1742,15 @@ ffi gem 1.17.4 の `ffi_c`（`gem install ffi --platform ruby`）は層で
   monoruby の Fiddle は GVL を持ったまま呼ぶので、
   `ruby_thread_has_gvl_p()` はここで 1（CRuby の Fiddle は既定で GVL を
   放すので 0。`need_gvl: true` なら同じ）。
+- **拡張のメソッドから呼ばれた `Fiddle::Closure`**（#2608）。クロージャの
+  関数ポインタを拡張の C 関数が呼ぶと、Fiddle の呼び出しの中ではないので
+  走らせるインタプリタが見つからず、警告を出して 0 を返していた。いまは
+  拡張へ入る口（`ext::enter`: メソッド、`Init_`、グローバル変数のフック）も
+  `callback_scope` に自分の `MrContext` を登録する。クロージャの中で上がった
+  例外は C のフレームを巻き戻せないので `Executor::callback_errors` に置かれ、
+  拡張の関数が戻ったところで上がる（CRuby は `longjmp` でその場から抜ける
+  ので、C 関数の残りは走らない）。GVL を放した領域から呼ばれたクロージャは
+  いまも走らない（#3005）。
 - **`long` を超える `to_int` の答え**（#2596）。`NUM2ULL` / `NUM2ULONG` /
   `rb_to_int` に `to_int` を持つオブジェクトを渡すと、変換はコアの
   `int_get`（C の `long` まで）に任せていたので、`to_int` が 2**63 以上を

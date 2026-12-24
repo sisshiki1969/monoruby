@@ -352,6 +352,38 @@ fn make_ctx(
     }
 }
 
+// A context's `vm` and `globals` words are what a closure called from the
+// extension's C code runs Ruby on (`builtins::fiddle::CallbackTarget`).
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(offset_of!(MrContext, globals) == offset_of!(MrContext, vm) + size_of::<usize>());
+};
+
+/// Call into an extension with `ctx`, as this thread's innermost call into
+/// C for the duration: a `Fiddle::Closure` (an ffi callback) whose address
+/// the extension's C code calls runs its Ruby callable on `ctx`'s
+/// interpreter (#2608). What such a callback raised is left pending in
+/// `vm` when the call returns, unless the extension has raised already.
+///
+/// The cost on a call is one thread-local word written, one word of `vm`
+/// swapped and put back, and one test of `vm`.
+#[inline(always)]
+fn enter<R>(vm: &mut Executor, ctx: &mut MrContext, call: impl FnOnce(*mut MrContext) -> R) -> R {
+    use crate::builtins::fiddle;
+    let ctx: *mut MrContext = ctx;
+    // SAFETY: inside `*ctx`, by the assertion above.
+    let target = unsafe { (&raw const (*ctx).vm).cast::<fiddle::CallbackTarget>() };
+    let outer = fiddle::enter_foreign(vm, target);
+    let res = call(ctx);
+    fiddle::leave_foreign(vm, outer);
+    if vm.has_callback_error()
+        && let Some(err) = vm.take_callback_error(target as usize)
+    {
+        set_err(vm, err);
+    }
+    res
+}
+
 /// The interpreter behind a context. Every table entry starts here.
 ///
 /// # Safety
@@ -475,17 +507,17 @@ extern "C" fn ext_method_trampoline(
     let temp_base = vm.temp_len();
     let mut ctx = make_ctx(vm, globals, Some(lfp), Some(pc));
     // SAFETY: the extension's own function, with the arguments it declared.
-    let res = unsafe {
+    let res = enter(vm, &mut ctx, |ctx| unsafe {
         match m.f {
             ExtFn::Plain(f) => f(
-                &mut ctx,
+                ctx,
                 lfp.self_val().id(),
                 argv.len() as c_int,
                 argv.as_ptr(),
                 block,
             ),
             ExtFn::Data(f, data) => f(
-                &mut ctx,
+                ctx,
                 lfp.self_val().id(),
                 argv.len() as c_int,
                 argv.as_ptr(),
@@ -493,7 +525,7 @@ extern "C" fn ext_method_trampoline(
                 data,
             ),
         }
-    };
+    });
     vm.temp_clear(temp_base);
     if let Some(frame) = kw_frame
         && let Some(i) = globals.ext.kw_frames.iter().rposition(|f| *f == frame)
@@ -710,7 +742,7 @@ fn load_extension_inner(vm: &mut Executor, globals: &mut Globals, path: &Path) -
     let temp_base = vm.temp_len();
     let mut ctx = make_ctx(vm, globals, None, None);
     // SAFETY: the extension's initializer, with the context it expects.
-    let rc = unsafe { init(&mut ctx) };
+    let rc = enter(vm, &mut ctx, |ctx| unsafe { init(ctx) });
     vm.temp_clear(temp_base);
     if vm.has_error() {
         return Err(vm.take_error());
@@ -781,7 +813,7 @@ fn load_capi_extension(
     let mut ctx = make_ctx(vm, globals, None, None);
     // SAFETY: the layer's entry point with a live context and the
     // extension's `void Init_<name>(void)`.
-    let rc = unsafe { capi_init(&mut ctx, init) };
+    let rc = enter(vm, &mut ctx, |ctx| unsafe { capi_init(ctx, init) });
     vm.temp_clear(temp_base);
     if vm.has_error() {
         return Err(vm.take_error());
@@ -1325,7 +1357,7 @@ pub(crate) fn gvar_native_get(
     let temp_base = vm.temp_len();
     let mut ctx = make_ctx(vm, globals, None, None);
     // SAFETY: the extension's own function, with the data it registered.
-    let res = unsafe { getter(&mut ctx, hook.data) };
+    let res = enter(vm, &mut ctx, |ctx| unsafe { getter(ctx, hook.data) });
     vm.temp_clear(temp_base);
     if vm.has_error() {
         let err = vm.take_error();
@@ -1356,7 +1388,9 @@ pub(crate) fn gvar_native_set(
     let temp_base = vm.temp_len();
     let mut ctx = make_ctx(vm, globals, None, None);
     // SAFETY: as in `gvar_native_get`.
-    let rc = unsafe { setter(&mut ctx, hook.data, val.id()) };
+    let rc = enter(vm, &mut ctx, |ctx| unsafe {
+        setter(ctx, hook.data, val.id())
+    });
     vm.temp_clear(temp_base);
     if vm.has_error() {
         return Err(vm.take_error());

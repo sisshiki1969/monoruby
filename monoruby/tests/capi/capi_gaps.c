@@ -580,6 +580,65 @@ fc_protect(long x)
     return NUM2LONG(r);
 }
 
+/* Functions Fiddle made (`Fiddle::Closure`), called by a method of the
+ * extension: `n` times, the answers summed up. */
+static VALUE
+g_fp_int(VALUE self, VALUE addr, VALUE x, VALUE n)
+{
+    int (*fp)(int) = (int (*)(int))(uintptr_t)NUM2ULL(addr);
+    int sum = 0;
+    (void)self;
+    for (int i = 0; i < NUM2INT(n); i++)
+        sum += fp(NUM2INT(x) + i);
+    return INT2NUM(sum);
+}
+
+static VALUE
+g_fp_void(VALUE self, VALUE addr)
+{
+    void (*fp)(void) = (void (*)(void))(uintptr_t)NUM2ULL(addr);
+    (void)self;
+    fp();
+    return Qnil;
+}
+
+/* The same from the hooks of a global variable. */
+static int (*fp_gvar)(int);
+
+static VALUE
+fp_gvar_get(ID id, VALUE *data)
+{
+    (void)id;
+    (void)data;
+    return INT2NUM(fp_gvar(1));
+}
+
+static void
+fp_gvar_set(VALUE val, ID id, VALUE *data)
+{
+    (void)id;
+    (void)data;
+    fp_gvar(NUM2INT(val));
+}
+
+static VALUE
+g_fp_gvar(VALUE self, VALUE addr)
+{
+    (void)self;
+    fp_gvar = (int (*)(int))(uintptr_t)NUM2ULL(addr);
+    rb_define_virtual_variable("$capi_gaps_fp", fp_gvar_get, fp_gvar_set);
+    return Qnil;
+}
+
+static VALUE
+g_yield_twice(VALUE self)
+{
+    (void)self;
+    rb_yield(INT2FIX(1));
+    rb_yield(INT2FIX(2));
+    return Qnil;
+}
+
 static VALUE
 g_fc_set(VALUE self, VALUE callable)
 {
@@ -657,4 +716,8 @@ Init_capi_gaps(void)
     rb_gc_register_address(&fc_callable);
     rb_define_singleton_method(m, "fc_set", g_fc_set, 1);
     rb_define_singleton_method(m, "fc_addrs", g_fc_addrs, 0);
+    rb_define_singleton_method(m, "fp_int", g_fp_int, 3);
+    rb_define_singleton_method(m, "fp_void", g_fp_void, 1);
+    rb_define_singleton_method(m, "fp_gvar", g_fp_gvar, 1);
+    rb_define_singleton_method(m, "yield_twice", g_yield_twice, 0);
 }

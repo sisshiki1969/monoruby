@@ -1877,6 +1877,8 @@ impl Globals {
     ) -> Result<Value> {
         let code: Vec<u8> = code.into();
         let program_name = path.to_string_lossy().to_string();
+        // Declared first, so dropped after the executor.
+        let _forget = crate::builtins::fiddle::ForgetRunning;
         let mut executor = Executor::init(self, &program_name)?;
         executor.init_stack_limit(self);
         #[cfg(feature = "prof")]

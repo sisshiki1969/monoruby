@@ -570,6 +570,19 @@ pub struct Executor {
     /// the error may be the only reference to its exception object.
     ///
     held_errors: Vec<MonorubyErr>,
+    ///
+    /// What a Ruby callable raised (or threw, or broke out with) while C
+    /// code was calling it through a function pointer (a
+    /// `Fiddle::Closure`), each with the call into C it happened under
+    /// (`builtins::fiddle::CallbackTarget`, by address). The C frames in
+    /// between cannot be unwound, so the error waits here until that call
+    /// returns, which raises it. Innermost last. Marked like `exception`.
+    ///
+    callback_errors: Vec<(usize, MonorubyErr)>,
+    ///
+    /// The calls into C this fiber is inside (`builtins::fiddle`).
+    ///
+    pub(crate) callback_scope: crate::builtins::fiddle::CallbackScope,
     /// The `Fiber` object whose body is currently executing on this
     /// `Executor`, or `None` for a thread's root context (which falls back
     /// to the per-thread root Fiber object). Exposed as `Fiber.current` so
@@ -682,6 +695,8 @@ impl std::default::Default for Executor {
             deferred_unwind: vec![],
             deferred_top_lfp: None,
             held_errors: vec![],
+            callback_errors: vec![],
+            callback_scope: crate::builtins::fiddle::CallbackScope::NONE,
             current_fiber: None,
             fiber_locals: None,
             resuming_fiber: None,
@@ -781,6 +796,9 @@ impl alloc::GC<RValue> for Executor {
             err.mark(alloc);
         }
         for err in &self.held_errors {
+            err.mark(alloc);
+        }
+        for (_, err) in &self.callback_errors {
             err.mark(alloc);
         }
         for arg in &self.trace_args {

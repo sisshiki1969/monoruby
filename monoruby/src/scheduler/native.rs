@@ -273,6 +273,9 @@ pub(super) fn without_gvl<R>(vm: &mut Executor, f: impl FnOnce() -> R) -> R {
     if is_main {
         publish_main_exec(vm);
     }
+    // C code that `f` runs may call a `Fiddle::Closure` this thread was
+    // given while it held the GVL: it must find no interpreter to run on.
+    let hidden = crate::builtins::fiddle::hide_callback_target();
     release();
     #[cfg(test)]
     if is_main {
@@ -284,6 +287,7 @@ pub(super) fn without_gvl<R>(vm: &mut Executor, f: impl FnOnce() -> R) -> R {
     #[cfg(feature = "prof")]
     crate::prof::wait_end(wait, crate::prof::Wait::Blocking);
     acquire(cur);
+    drop(hidden);
     let inner = &mut *cur;
     inner.state = ThreadState::Runnable;
     inner.blocking_tid = None;
@@ -524,6 +528,7 @@ fn run_body(globals: &mut Globals, mut thread: Thread) {
         handle,
         crate::prof::active().then(|| prof_thread_label(&thread)),
     );
+    let _forget = crate::builtins::fiddle::ForgetRunning;
     // This kernel thread's stack is the primary context of the body:
     // the same budget as the process main thread's.
     handle.init_stack_limit(globals);
