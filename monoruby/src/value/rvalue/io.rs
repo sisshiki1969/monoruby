@@ -440,16 +440,19 @@ fn read_all(reader: &mut impl Read, out: &mut Vec<u8>) -> std::io::Result<()> {
     }
 }
 
-/// Signal-interruptible replacement for `BufRead::read_until`. Returns the
-/// number of bytes appended to `out`; on `Interrupted`, bytes read so far
-/// remain in `out`.
+/// Signal-interruptible replacement for `BufRead::read_until`: append to
+/// `line` what `reader` holds through the byte `find` locates, or until
+/// `line` is `limit` bytes long. `find` is given the line so far and the
+/// bytes that come next, and answers the index of the last byte to take.
+/// `true` when the stream ended before either; on `Interrupted`, bytes
+/// read so far remain in `line`.
 fn read_until_step(
     reader: &mut impl BufRead,
-    find: impl Fn(&[u8]) -> Option<usize>,
-    out: &mut Vec<u8>,
-) -> std::io::Result<usize> {
-    let mut total = 0;
-    loop {
+    limit: usize,
+    find: &mut impl FnMut(&[u8], &[u8]) -> Option<usize>,
+    line: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    while line.len() < limit {
         // See `read_upto` on why this is checked before every kernel entry.
         if signal_pending() {
             return Err(std::io::ErrorKind::Interrupted.into());
@@ -465,23 +468,63 @@ fn read_until_step(
                 }
                 Err(e) => return Err(e),
             };
-            match find(avail) {
-                Some(i) => {
-                    out.extend_from_slice(&avail[..=i]);
-                    (true, i + 1)
-                }
-                None => {
-                    out.extend_from_slice(avail);
-                    (false, avail.len())
-                }
+            if avail.is_empty() {
+                return Ok(true);
             }
+            let avail = &avail[..avail.len().min(limit - line.len())];
+            let found = find(line, avail);
+            let used = found.map_or(avail.len(), |i| i + 1);
+            line.extend_from_slice(&avail[..used]);
+            (found.is_some(), used)
         };
         reader.consume(used);
-        total += used;
-        if found || used == 0 {
-            return Ok(total);
+        if found {
+            break;
         }
     }
+    Ok(false)
+}
+
+/// Whether `line` followed by `next` ends with `sep`.
+fn joined_ends_with(line: &[u8], next: &[u8], sep: &[u8]) -> bool {
+    match sep.len().checked_sub(next.len()) {
+        None | Some(0) => next.ends_with(sep),
+        Some(n) => line.ends_with(&sep[..n]) && next == &sep[n..],
+    }
+}
+
+/// Whether `line` ends with the separator `sep` of a line read (empty for
+/// paragraph mode).
+fn ends_line(line: &[u8], sep: &[u8]) -> bool {
+    line.ends_with(if sep.is_empty() { b"\n\n" } else { sep })
+}
+
+/// Where the first `sep` that ends in `next`, the bytes that come after
+/// `line`, has its last byte. It counts only when it ends on a boundary of
+/// the line's code units, `unit` bytes each.
+fn find_sep(line: &[u8], next: &[u8], sep: &[u8], unit: usize) -> Option<usize> {
+    let n = sep.len();
+    if n == 1 && unit == 1 {
+        return memchr::memchr(sep[0], next);
+    }
+    if n == 0 {
+        return None;
+    }
+    let aligned = |end: usize| unit == 1 || (line.len() + end + 1) % unit == 0;
+    // One that starts in `line`.
+    let head = next.len().min(n - 1);
+    if !line.is_empty()
+        && let Some(end) =
+            (0..head).find(|&end| aligned(end) && joined_ends_with(line, &next[..=end], sep))
+    {
+        return Some(end);
+    }
+    // One in `next`: scanned for by its last byte that is not NUL (text in
+    // a wide encoding is full of NULs).
+    let k = sep.iter().rposition(|&b| b != 0).unwrap_or(n - 1);
+    memchr::memchr_iter(sep[k], next.get(k..)?)
+        .find(|&start| aligned(start + n - 1) && next[start..].starts_with(sep))
+        .map(|start| start + n - 1)
 }
 
 /// Pull up to `need` bytes from a buffered reader for `readpartial`.
@@ -2515,81 +2558,68 @@ impl IoInner {
 
     /// Read one `\n`-terminated line as raw bytes (pushback-aware).
     pub fn read_line_bytes(&mut self) -> Result<Option<Vec<u8>>> {
-        self.read_line_bytes_by(|b: &[u8]| memchr::memchr(b'\n', b))
+        let mut line = Vec::new();
+        self.read_line_by(&mut line, None, |_, next| memchr::memchr(b'\n', next))?;
+        Ok((!line.is_empty()).then_some(line))
     }
 
-    /// [`Self::read_line_bytes`] up to whatever `find` locates: the bytes
-    /// through the first match, or to the end of the stream.
-    fn read_line_bytes_by(
+    /// The bulk reader behind every line read (pushback-aware): append to
+    /// `line`, which may hold the line's first bytes already, through the
+    /// byte `find` locates or until `line` is `limit` bytes long. `find` is
+    /// given the line so far and the bytes that come next. Answers whether
+    /// the stream ended before either.
+    ///
+    /// On a restartable interrupt (signal or would-block), all of `line`
+    /// goes back in front of the stream: the read, retried after a
+    /// `Signal.trap` handler or once the fd is ready, starts over.
+    fn read_line_by(
         &mut self,
-        find: impl Fn(&[u8]) -> Option<usize> + Copy,
-    ) -> Result<Option<Vec<u8>>> {
+        line: &mut Vec<u8>,
+        limit: Option<usize>,
+        mut find: impl FnMut(&[u8], &[u8]) -> Option<usize>,
+    ) -> Result<bool> {
         self.flush_wbuf_before_read()?;
-        if self.pushback_len() > 0 {
-            let cell = self.pushback_cell().unwrap();
-            let nl = find(&cell.borrow());
-            match nl {
-                Some(idx) => {
-                    return Ok(Some(self.take_pushback(Some(idx + 1))));
-                }
-                None => {
-                    let mut line = self.take_pushback(None);
-                    match self.read_line_bytes_underlying(find) {
-                        Ok(rest) => line.extend_from_slice(&rest.unwrap_or_default()),
-                        Err(err) => {
-                            // See `read_more_preserving`.
-                            if err.is_signal_interrupt() || err.is_would_block_interrupt() {
-                                let _ = self.unget(&line);
-                            }
-                            return Err(err);
-                        }
-                    }
-                    // `line` is non-empty: the pushback supplied at least
-                    // one byte.
-                    return Ok(Some(line));
-                }
+        let limit = limit.unwrap_or(usize::MAX);
+        if self.pushback_len() > 0 && line.len() < limit {
+            let mut pb = self.pushback_cell().unwrap().borrow_mut();
+            let next = &pb[..pb.len().min(limit - line.len())];
+            let found = find(line, next);
+            let n = found.map_or(next.len(), |i| i + 1);
+            if n == pb.len() && line.is_empty() {
+                // All of it: take the buffer over rather than copy it.
+                *line = std::mem::take(&mut *pb);
+            } else {
+                line.extend(pb.drain(..n));
+            }
+            if found.is_some() {
+                return Ok(false);
             }
         }
-        self.read_line_bytes_underlying(find)
-    }
-
-    fn read_line_bytes_underlying(
-        &mut self,
-        find: impl Fn(&[u8]) -> Option<usize>,
-    ) -> Result<Option<Vec<u8>>> {
-        let mut buf = Vec::new();
-        // See `read_underlying`: on a restartable interrupt, push already-
-        // read bytes back so the retried getline sees them first.
-        let interrupted = |kind: std::io::ErrorKind,
-                           partial: Vec<u8>,
-                           pushback: Option<&RefCell<Vec<u8>>>|
-         -> MonorubyErr {
-            if !partial.is_empty()
-                && let Some(cell) = pushback
-            {
-                cell.borrow_mut().splice(0..0, partial);
-            }
-            interrupt_marker(kind)
+        if line.len() >= limit {
+            return Ok(false);
+        }
+        let interrupted = |e: std::io::Error, line: &[u8], pushback: &RefCell<Vec<u8>>| {
+            pushback.borrow_mut().splice(0..0, line.iter().copied());
+            interrupt_marker(e.kind())
         };
-        let size = match &mut self.kind {
-            IoKind::Closed(..) | IoKind::Uninit => return Err(self.closed_error()),
+        match &mut self.kind {
+            IoKind::Closed(..) | IoKind::Uninit => Err(self.closed_error()),
             IoKind::Stdin => {
-                let res = read_until_step(&mut *stdin_buf(), find, &mut buf);
-                res.map_err(|e| stdin_read_err(e, &buf))?
+                let res = read_until_step(&mut *stdin_buf(), limit, &mut find, line);
+                res.map_err(|e| stdin_read_err(e, line))
             }
-            IoKind::Stdout => return Err(MonorubyErr::argumenterr("can't read from $stdin")),
-            IoKind::Stderr => return Err(MonorubyErr::argumenterr("can't read from $stderr")),
+            IoKind::Stdout => Err(MonorubyErr::argumenterr("can't read from $stdin")),
+            IoKind::Stderr => Err(MonorubyErr::argumenterr("can't read from $stderr")),
             IoKind::File(file) => {
                 if !file.readable {
                     return Err(MonorubyErr::ioerr("not opened for reading"));
                 }
                 let file = Rc::get_mut(file).unwrap();
-                match read_until_step(&mut *file.reader, &find, &mut buf) {
-                    Ok(n) => n,
+                match read_until_step(&mut *file.reader, limit, &mut find, line) {
                     Err(e) if is_interrupt_kind(e.kind()) => {
-                        return Err(interrupted(e.kind(), buf, Some(&file.pushback)));
+                        Err(interrupted(e, line, &file.pushback))
                     }
-                    Err(e) => return Err(file.fillbuf_error(&e)),
+                    res => res.map_err(|e| file.fillbuf_error(&e)),
                 }
             }
             IoKind::Popen(popen) => {
@@ -2598,24 +2628,20 @@ impl IoInner {
                     .reader
                     .as_mut()
                     .ok_or_else(|| MonorubyErr::ioerr("not opened for reading"))?;
-                match read_until_step(reader, &find, &mut buf) {
-                    Ok(n) => n,
+                match read_until_step(reader, limit, &mut find, line) {
                     Err(e) if is_interrupt_kind(e.kind()) => {
-                        return Err(interrupted(e.kind(), buf, Some(&popen.pushback)));
+                        Err(interrupted(e, line, &popen.pushback))
                     }
-                    Err(e) => return Err(MonorubyErr::ioerr(e.to_string())),
+                    res => res.map_err(|e| MonorubyErr::ioerr(e.to_string())),
                 }
             }
-        };
-        if size == 0 {
-            return Ok(None);
         }
-        Ok(Some(buf))
     }
 
-    /// Read one byte (pushback-aware). `None` at EOF.
+    /// Read one byte (pushback-aware), through the read buffer. `None` at
+    /// EOF.
     fn read1(&mut self) -> Result<Option<u8>> {
-        Ok(self.read(Some(1))?.first().copied())
+        Ok(self.read_buffered(Some(1))?.first().copied())
     }
 
     /// `read1` for the getline accumulation loops: on a restartable
@@ -2663,99 +2689,40 @@ impl IoInner {
         if self.universal_newline() {
             return self.getline_universal(sep, limit, enc);
         }
-        match sep {
-            None => {
-                let mut buf = self.read(limit)?;
-                if buf.is_empty() {
-                    return Ok(None);
-                }
-                if limit == Some(buf.len()) {
-                    self.complete_partial_char(&mut buf, enc)?;
-                }
-                Ok(Some(buf))
+        let mut buf = Vec::new();
+        let eof = match sep {
+            None if limit.is_none() => {
+                buf = self.read(None)?;
+                true
             }
+            None => self.read_line_by(&mut buf, limit, |_, _| None)?,
+            // The default record separator, nearly always.
+            Some(b"\n") if limit.is_none() => return self.read_line_bytes(),
             Some([]) => {
                 // Paragraph mode: skip the blank lines between paragraphs.
-                let mut buf = Vec::new();
-                loop {
-                    match self.read1_preserving(&buf)? {
-                        None => return Ok(None),
-                        Some(b'\n') => continue,
-                        Some(b) => {
-                            buf.push(b);
-                            break;
-                        }
-                    }
-                }
-                let mut eof = false;
-                loop {
-                    if let Some(l) = limit
-                        && buf.len() >= l
-                    {
-                        self.complete_partial_char(&mut buf, enc)?;
-                        break;
-                    }
-                    match self.read1_preserving(&buf)? {
-                        None => {
-                            eof = true;
-                            break;
-                        }
-                        Some(b) => {
-                            buf.push(b);
-                            if buf.ends_with(b"\n\n") {
-                                break;
-                            }
-                        }
-                    }
-                }
-                if !eof {
-                    // Swallow any further blank lines so the stream is
-                    // positioned at the start of the next paragraph
-                    // (CRuby's `if (rspara && c != EOF) swallow(fptr,
-                    // '\n')`: after a line the limit cut, too, #2247).
-                    loop {
-                        match self.read1_preserving(&buf)? {
-                            Some(b'\n') => continue,
-                            Some(b) => {
-                                let _ = self.unget(&[b]);
-                                break;
-                            }
-                            None => break,
-                        }
-                    }
-                }
-                Ok(Some(buf))
+                self.skip_units(b"\n", &[])?;
+                self.read_line_by(&mut buf, limit, |line, next| {
+                    find_sep(line, next, b"\n\n", 1)
+                })?
             }
             Some(s) => {
-                // Fast path for the default record separator.
-                if s == b"\n" && limit.is_none() {
-                    return self.read_line_bytes();
-                }
-                let mut buf = Vec::new();
-                loop {
-                    if let Some(l) = limit
-                        && buf.len() >= l
-                    {
-                        self.complete_partial_char(&mut buf, enc)?;
-                        break;
-                    }
-                    match self.read1_preserving(&buf)? {
-                        None => break,
-                        Some(b) => {
-                            buf.push(b);
-                            if buf.ends_with(s) {
-                                break;
-                            }
-                        }
-                    }
-                }
-                if buf.is_empty() {
-                    Ok(None)
-                } else {
-                    Ok(Some(buf))
-                }
+                self.read_line_by(&mut buf, limit, |line, next| find_sep(line, next, s, 1))?
             }
+        };
+        if buf.is_empty() {
+            return Ok(None);
         }
+        if limit.is_some_and(|l| buf.len() >= l) && !sep.is_some_and(|s| ends_line(&buf, s)) {
+            self.complete_partial_char(&mut buf, enc)?;
+        }
+        if sep == Some(b"") && !eof {
+            // Swallow any further blank lines so the stream is positioned
+            // at the start of the next paragraph (CRuby's `if (rspara && c
+            // != EOF) swallow(fptr, '\n')`: after a line the limit cut,
+            // too, #2247).
+            self.skip_units(b"\n", &buf)?;
+        }
+        Ok(Some(buf))
     }
 
     /// One byte of the stream as a universal-newline read sees it: a
@@ -2819,11 +2786,13 @@ impl IoInner {
         // "\r" or "\n", so read up to either in bulk. (Characters
         // pending in `cbuf` take the byte-at-a-time path below.)
         if sep == Some(b"\n".as_slice()) && limit.is_none() && self.char_pending_len() == 0 {
-            let Some(mut line) =
-                self.read_line_bytes_by(|b: &[u8]| memchr::memchr2(b'\n', b'\r', b))?
-            else {
+            let mut line = Vec::new();
+            self.read_line_by(&mut line, None, |_, next| {
+                memchr::memchr2(b'\n', b'\r', next)
+            })?;
+            if line.is_empty() {
                 return Ok(None);
-            };
+            }
             if line.last() == Some(&b'\r') {
                 match self.read1_preserving(&line)? {
                     Some(b'\n') | None => {}
@@ -2847,28 +2816,56 @@ impl IoInner {
                 }
             }
         }
-        let end: Option<&[u8]> = if paragraph { Some(b"\n\n") } else { sep };
+        let end: &[u8] = if paragraph {
+            b"\n\n"
+        } else {
+            sep.unwrap_or_default()
+        };
         let mut eof = false;
+        let mut in_bulk = false;
         loop {
-            if let Some(l) = limit
-                && buf.len() >= l
-            {
+            if limit.is_some_and(|l| buf.len() >= l) {
                 self.complete_partial_char(&mut buf, enc)?;
                 break;
             }
-            match self.read1_universal(&buf)? {
-                None => {
-                    eof = true;
+            // In bulk up to the next "\r", once the characters in `cbuf`
+            // are used up. The converted line can go back in front of the
+            // raw bytes when the read is interrupted (it reads the same
+            // again) unless `ungetc` put a "\r" in it.
+            in_bulk = in_bulk || self.char_pending_len() == 0 && !buf.contains(&b'\r');
+            if in_bulk {
+                let mut cr = false;
+                eof = self.read_line_by(&mut buf, limit, |line, next| {
+                    let at = memchr::memchr(b'\r', next);
+                    let found = find_sep(line, &next[..at.unwrap_or(next.len())], end, 1);
+                    cr = found.is_none() && at.is_some();
+                    found.or(at)
+                })?;
+                if eof {
                     break;
                 }
-                Some(b) => {
-                    buf.push(b);
-                    if let Some(e) = end
-                        && buf.ends_with(e)
-                    {
+                if !cr {
+                    if !end.is_empty() && buf.ends_with(end) {
                         break;
                     }
+                    continue;
                 }
+                match self.read1_preserving(&buf)? {
+                    Some(b'\n') | None => {}
+                    Some(b) => self.unget(&[b])?,
+                }
+                *buf.last_mut().unwrap() = b'\n';
+            } else {
+                match self.read1_universal(&buf)? {
+                    None => {
+                        eof = true;
+                        break;
+                    }
+                    Some(b) => buf.push(b),
+                }
+            }
+            if !end.is_empty() && buf.ends_with(end) {
+                break;
             }
         }
         if paragraph && !eof {
@@ -2914,56 +2911,21 @@ impl IoInner {
         if let Some(lf) = lf {
             self.skip_units(lf, &[])?;
         }
-        let mut eof = false;
-        let mut buf = match sep {
-            None => {
-                let buf = self.read(limit)?;
-                if buf.is_empty() {
-                    return Ok(None);
-                }
-                buf
+        // A limit inside a code unit takes in the rest of it.
+        let limit = limit.map(|l| l.next_multiple_of(unit));
+        let mut buf = Vec::new();
+        let eof = match sep {
+            None if limit.is_none() => {
+                buf = self.read(None)?;
+                true
             }
-            Some(s) if limit.is_none() && Self::unit_sep_needle(s, unit).is_some() => {
-                let buf = self.read_to_unit_sep(s, unit)?;
-                if buf.is_empty() {
-                    return Ok(None);
-                }
-                eof = buf.len() % unit != 0 || !buf.ends_with(s);
-                buf
-            }
-            Some(s) => {
-                let mut buf = Vec::new();
-                loop {
-                    if let Some(l) = limit
-                        && buf.len() >= l
-                        && buf.len() % unit == 0
-                    {
-                        break;
-                    }
-                    match self.read1_preserving(&buf)? {
-                        None => {
-                            eof = true;
-                            break;
-                        }
-                        Some(b) => {
-                            buf.push(b);
-                            if buf.len() % unit == 0 && !s.is_empty() && buf.ends_with(s) {
-                                break;
-                            }
-                        }
-                    }
-                }
-                if buf.is_empty() {
-                    return Ok(None);
-                }
-                buf
+            sep => {
+                let sep = sep.unwrap_or_default();
+                self.read_line_by(&mut buf, limit, |line, next| find_sep(line, next, sep, unit))?
             }
         };
-        while buf.len() % unit != 0 {
-            match self.read1_preserving(&buf)? {
-                None => break,
-                Some(b) => buf.push(b),
-            }
+        if buf.is_empty() {
+            return Ok(None);
         }
         if limit.is_some_and(|l| buf.len() >= l) {
             // The limit fell inside a surrogate pair.
@@ -3002,36 +2964,40 @@ impl IoInner {
         if let Some(lf) = lf {
             self.skip_units(lf, &[])?;
         }
-        let mut buf = Vec::new();
+        let sep = sep.unwrap_or_default();
         let mut len = 0;
-        let mut eof = false;
-        while len < limit {
-            let start = buf.len();
-            loop {
-                match self.read1_preserving(&buf)? {
-                    None => {
-                        eof = true;
-                        break;
+        // The first bytes of a character that goes on in what comes next.
+        let mut part = Vec::new();
+        let mut buf = Vec::new();
+        let eof = self.read_line_by(&mut buf, None, |line, next| {
+            let mut at = 0;
+            while at < next.len() {
+                let whole = part.is_empty().then(|| precise_mbclen(ext, next, at));
+                let start = at;
+                if let Some(PreciseLen::Char(n)) = whole {
+                    at += n;
+                    len += conv_len(&next[start..at]);
+                } else {
+                    // Byte by byte, up to where it is no character any more.
+                    loop {
+                        if at == next.len() {
+                            return None;
+                        }
+                        part.push(next[at]);
+                        at += 1;
+                        if !matches!(precise_mbclen(ext, &part, 0), PreciseLen::NeedMore) {
+                            break;
+                        }
                     }
-                    Some(b) => buf.push(b),
+                    len += conv_len(&part);
+                    part.clear();
                 }
-                if !matches!(precise_mbclen(ext, &buf, start), PreciseLen::NeedMore) {
-                    break;
+                if len >= limit || !sep.is_empty() && joined_ends_with(line, &next[..at], sep) {
+                    return Some(at - 1);
                 }
             }
-            if buf.len() > start {
-                len += conv_len(&buf[start..]);
-            }
-            if eof {
-                break;
-            }
-            if let Some(s) = sep
-                && !s.is_empty()
-                && buf.ends_with(s)
-            {
-                break;
-            }
-        }
+            None
+        })?;
         if buf.is_empty() {
             return Ok(None);
         }
@@ -3048,7 +3014,7 @@ impl IoInner {
     /// interrupted and will be retried (see `read1_preserving`).
     fn skip_units(&mut self, lf: &[u8], acc: &[u8]) -> Result<()> {
         loop {
-            match self.read(Some(lf.len())) {
+            match self.read_buffered(Some(lf.len())) {
                 Ok(u) if u == lf => {}
                 Ok(u) => {
                     if !u.is_empty() {
@@ -3066,62 +3032,6 @@ impl IoInner {
                 }
             }
         }
-    }
-
-    /// The byte [`Self::read_to_unit_sep`] scans the stream for: the last
-    /// byte of `sep` that is not NUL (text in a wide encoding is full of
-    /// NULs), as its index in `sep`. `None` when the bytes after it reach
-    /// into another code unit — a separator ending in U+0000, or an empty
-    /// one — which the scan below does not cover.
-    fn unit_sep_needle(sep: &[u8], unit: usize) -> Option<usize> {
-        let k = sep.iter().rposition(|&b| b != 0)?;
-        (sep.len() - 1 - k < unit).then_some(k)
-    }
-
-    /// The line [`Self::getline_units`] reads when there is no limit, taken
-    /// off the buffer in bulk: everything up to the next occurrence of the
-    /// separator's needle byte ([`Self::unit_sep_needle`]) at a time, and a
-    /// look at the separator's remaining bytes only where the needle sits
-    /// at the right offset of a code unit after the separator's head.
-    /// (Reading byte by byte cost ~900 instructions a byte.) Empty at EOF.
-    fn read_to_unit_sep(&mut self, sep: &[u8], unit: usize) -> Result<Vec<u8>> {
-        let k = Self::unit_sep_needle(sep, unit).unwrap();
-        let (needle, after) = (sep[k], sep.len() - 1 - k);
-        // See `read1_preserving`: what was read so far goes back in front
-        // of the stream when the read is interrupted and will be retried.
-        let keep = |io: &mut Self, err: MonorubyErr, buf: &[u8]| {
-            if (err.is_signal_interrupt() || err.is_would_block_interrupt()) && !buf.is_empty() {
-                let _ = io.unget(buf);
-            }
-            err
-        };
-        let mut buf = Vec::new();
-        loop {
-            match self.read_line_bytes_by(|b: &[u8]| memchr::memchr(needle, b)) {
-                Ok(Some(chunk)) if buf.is_empty() => buf = chunk,
-                Ok(Some(chunk)) => buf.extend_from_slice(&chunk),
-                Ok(None) => break,
-                Err(err) => return Err(keep(self, err, &buf)),
-            }
-            // Not a separator when the needle is at another offset of its
-            // code unit, or follows something else than the separator's
-            // head. Its last `after` bytes are NULs within the needle's
-            // own unit, so no later separator's needle is among them and
-            // reading them here skips none.
-            if (buf.len() + after) % unit != 0 || !buf.ends_with(&sep[..=k]) {
-                continue;
-            }
-            if after > 0 {
-                match self.read(Some(after)) {
-                    Ok(tail) => buf.extend_from_slice(&tail),
-                    Err(err) => return Err(keep(self, err, &buf)),
-                }
-            }
-            if buf.ends_with(sep) {
-                break;
-            }
-        }
-        Ok(buf)
     }
 
     /// After a limit cut, read up to 16 extra bytes to complete the
