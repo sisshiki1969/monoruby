@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-66cd0799.js";
+            window.path_to_searchindex_js = "../searchindex-95303e88.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -1848,9 +1848,9 @@ monoruby はクラスごとに alloc 関数の写しを持つので、
 層のどのフレームにも入らずに走る。以前は <code>ruby_native_thread_p()</code> が 0
 になり、ffi はそれを「Ruby のスレッドではない」と読んで非同期コールバック
 用のスレッドに仕事を回し、そのスレッドが GVL を取れずに止まっていた。
-Fiddle の呼び出しの間はスレッドローカルに <code>Executor</code> / <code>Globals</code> が
-置かれている（Fiddle 自身のクロージャ用の <code>CALLBACK_CONTEXT</code>）ので、ABI の
-<code>foreign_ctx</code> がそれを <code>MrContext</code> として渡す。<code>capi.c</code> の <code>frame()</code> は
+Fiddle の呼び出しの間はその <code>Executor</code> / <code>Globals</code> が走っているファイバーの
+<code>Executor::callback_scope</code> に置かれている（Fiddle 自身のクロージャが使う）
+ので、ABI の <code>foreign_ctx</code> がそれを <code>MrContext</code> として渡す。<code>capi.c</code> の <code>frame()</code> は
 層のフレームが無いとき <code>ambient_frame()</code> に落ち、スレッドごとに 1 つの
 フレームをこの文脈で使う（Fiddle の呼び出し 1 回ごとに通し番号が変わり、
 そこで作り直す。temp スタックは <code>with_callback_context</code> が呼び出し前の
@@ -1864,6 +1864,15 @@ Fiddle の呼び出しの間はスレッドローカルに <code>Executor</code>
 monoruby の Fiddle は GVL を持ったまま呼ぶので、
 <code>ruby_thread_has_gvl_p()</code> はここで 1（CRuby の Fiddle は既定で GVL を
 放すので 0。<code>need_gvl: true</code> なら同じ）。</li>
+<li><strong>拡張のメソッドから呼ばれた <code>Fiddle::Closure</code></strong>（#2608）。クロージャの
+関数ポインタを拡張の C 関数が呼ぶと、Fiddle の呼び出しの中ではないので
+走らせるインタプリタが見つからず、警告を出して 0 を返していた。いまは
+拡張へ入る口（<code>ext::enter</code>: メソッド、<code>Init_</code>、グローバル変数のフック）も
+<code>callback_scope</code> に自分の <code>MrContext</code> を登録する。クロージャの中で上がった
+例外は C のフレームを巻き戻せないので <code>Executor::callback_errors</code> に置かれ、
+拡張の関数が戻ったところで上がる（CRuby は <code>longjmp</code> でその場から抜ける
+ので、C 関数の残りは走らない）。GVL を放した領域から呼ばれたクロージャは
+いまも走らない（#3005）。</li>
 <li><strong><code>long</code> を超える <code>to_int</code> の答え</strong>（#2596）。<code>NUM2ULL</code> / <code>NUM2ULONG</code> /
 <code>rb_to_int</code> に <code>to_int</code> を持つオブジェクトを渡すと、変換はコアの
 <code>int_get</code>（C の <code>long</code> まで）に任せていたので、<code>to_int</code> が 2**63 以上を
