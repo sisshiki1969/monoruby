@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-cd375db0.js";
+            window.path_to_searchindex_js = "../searchindex-04e7ad5e.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -450,7 +450,8 @@ struct Metadata {          // rvalue.rs
 <tr><td>5</td><td><code>0b0010_0000</code></td><td>FSTR(fstring 表に登録された String。旧 REMEMBERED で、「remembered set 登録済み」は専用ビットではなく <strong><code>OLD ∧ ¬WB_ARMED</code> で導出</strong>する)</td></tr>
 <tr><td>6</td><td><code>0b0100_0000</code></td><td><strong>WB_ARMED</strong>(old かつ未 remembered = 書き込みバリアの slow path 対象)</td></tr>
 <tr><td>7</td><td><code>0b1000_0000</code></td><td>CHILLED_LITERAL(リテラル由来の chilled 文字列;警告文言の出し分け用)</td></tr>
-<tr><td>8..14</td><td><code>0x7f00</code></td><td><strong>age</strong>(生存回数;<code>RGENGC_OLD_AGE</code> で昇格、<code>AGE_MAX</code> = 127 で飽和。<code>set_age</code> がまとめて書き換えるので、下位バイトのフラグはここに置かないこと)</td></tr>
+<tr><td>8..13</td><td><code>0x3f00</code></td><td><strong>age</strong>(生存回数;<code>RGENGC_OLD_AGE</code> で昇格、<code>AGE_MAX</code> = 63 で飽和。<code>set_age</code> がまとめて書き換えるので、下位バイトのフラグはここに置かないこと)</td></tr>
+<tr><td>14</td><td><code>0x4000</code></td><td>OBJECT_ID(<code>object_id</code> を発行済みで、<code>globals::ObjectIdTable</code> の自分のアドレスのエントリが有効。§6.7。<code>NEWBORN_FLAG_MASK</code> には含めない)</td></tr>
 <tr><td>15</td><td><code>0x8000</code></td><td>FINALIZER(<code>ObjectSpace.define_finalizer</code> の表 <code>globals::FinalizerTable</code> にエントリがある。CRuby の <code>FL_FINALIZE</code> 相当。<code>dup</code> / <code>clone</code> はこのビットが立っているときだけ表を引く。<code>NEWBORN_FLAG_MASK</code> には含めず、コピーはビットなしで始まる)</td></tr>
 </tbody>
 </table>
@@ -597,8 +598,8 @@ GC 時間全体で −50% になった(§6.4 の変更込み。12 反復の GC �
 ルートとして持ち、オブジェクトは弱く持つ。マークされなかったオブジェクトのエントリを
 「死んだ」と記録し(<code>collect_dead</code>)、その時点のマークで WeakMap を掃除したうえで、
 死んだオブジェクトとそこから辿れるものをマークし直す(<code>resurrect</code> →
-<code>Allocator::scan_resurrected</code>)。この回では回収しない。<code>object_id</code> はアドレスなので、
-ファイナライザが終わるまでセルを他のオブジェクトに渡せないため。昇格フェーズは
+<code>Allocator::scan_resurrected</code>)。この回では回収しない。ファイナライザに渡す
+<code>object_id</code> を実行時に引く(未発行ならそこで発行する)ため。昇格フェーズは
 終わっているので加齢はしない。</li>
 <li>収集から戻ると <code>settle</code> が死んだエントリを登録順に実行待ちの列へ移し、<code>execute_gc</code> が
 同じセーフポイントで実行する。実行待ちの列と実行中のエントリはルート。ファイナライザ内の
@@ -616,6 +617,20 @@ GC 時間全体で −50% になった(§6.4 の変更込み。12 反復の GC �
 死んだオブジェクトが 1 回分だけ残ることで、割り当てた全ページにセルが 1 つずつ残り、
 空になるページがなくなってヒープが伸び続けるのを防ぐ(640 万個で 399 MB → 70 MB)。</li>
 <li>プロセス終了時は、実行待ちの列、表の残りの順に実行する(<code>Executor::run_finalizers</code>)。</li>
+</ul>
+<h3 id="67-object_id-の表globalsobjectidtable"><a class="header" href="#67-object_id-の表globalsobjectidtable">6.7 <code>object_id</code> の表(<code>globals::ObjectIdTable</code>)</a></h3>
+<p><code>object_id</code> はアドレスではなく、初めて呼ばれたときに発行する連番(8 から始まる 8 の倍数。
+CRuby と同じ)。CRuby はオブジェクトの内部フィールドに持つが、monoruby は <code>Globals</code> の
+ハッシュ表にアドレスをキーとして持つ。</p>
+<ul>
+<li>エントリは、セルのヘッダに OBJECT_ID ビットがあるときだけ有効。再利用されたセルは
+ビットなしで始まるので、前のオブジェクトの番号が読まれることはなく、新しいオブジェクトが
+<code>object_id</code> を呼んだ時点で上書きされる。</li>
+<li>したがってコレクタはこの表に何もしない。ルートではなく、マークもスイープも表を見ない。</li>
+<li>死んだオブジェクトのエントリは、表が前回の掃除の後の 2 倍に育ったときにまとめて捨てる。
+残すのは、生きていて、ビットがあり、<code>is_unswept_garbage</code> でないセルのエントリ。
+アリーナのページは OS に返した後もマップされたままなので、古いアドレスのヘッダを読んでよい。</li>
+<li>アドレスが要る表示(<code>Thread#to_s</code> など)は <code>ObjectSpace.__address</code> を使う。</li>
 </ul>
 <p>CRuby との違い: 死んだオブジェクトの中身とそこから辿れるものが、収集 1 回分(旧世代なら
 次のメジャーまで)長く残る。CRuby は中身をすぐ解放し、セルだけを保持する。</p>
