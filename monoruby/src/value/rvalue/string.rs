@@ -6143,11 +6143,13 @@ pub(crate) fn string_snapshot(mut receiver: Value) -> Value {
         inner.is_shared() || inner.owned_spilled()
     };
     if shareable {
-        let (root, base) = ensure_shared_root(&mut receiver, false);
+        let (mut root, base) = ensure_shared_root(&mut receiver, false);
         let inner = receiver.as_rstring_inner();
         let (len, ty, cr) = (inner.len(), inner.encoding(), inner.cr.get());
         let root_inner = root.as_rstring_inner();
         if base == root_inner.as_ptr() && len == root_inner.len() && ty == root_inner.encoding() {
+            // `MatchData#string` answers it.
+            root.rvalue_mut().set_hidden_root(false);
             return root;
         }
         // The receiver is a sharer viewing a sub-range of the root's
@@ -6417,6 +6419,7 @@ fn ensure_shared_root(parent: &mut Value, grow: bool) -> (Value, *const u8) {
     };
     let mut root = Value::string_from_inner(RStringInner::from(buf, ty, cr));
     root.set_frozen();
+    root.rvalue_mut().set_hidden_root(true);
     let root_inner = root.as_rstring_inner();
     let (ptr, len) = (root_inner.as_ptr(), root_inner.len());
     // Overwriting the (empty, heap-free) owned content with the shared
