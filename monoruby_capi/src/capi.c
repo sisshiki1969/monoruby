@@ -750,10 +750,20 @@ monoruby_capi_init(MrContext *c, void (*init)(void))
  * Formatting: printf with CRuby's PRIsVALUE
  * --------------------------------------------------------------------- */
 
+/* A growing string; `p` starts as the caller's own `cap` bytes (or NULL),
+ * and is malloc'ed (`heap`) once those are full. */
 struct sbuf {
     char *p;
     size_t len, cap;
+    int heap;
 };
+
+static void
+sb_free(struct sbuf *b)
+{
+    if (b->heap)
+        free(b->p);
+}
 
 static void
 sb_add(struct sbuf *b, const char *s, size_t n)
@@ -762,12 +772,15 @@ sb_add(struct sbuf *b, const char *s, size_t n)
         size_t cap = b->cap ? b->cap : 64;
         while (cap < b->len + n + 1)
             cap *= 2;
-        char *p = realloc(b->p, cap);
+        char *p = realloc(b->heap ? b->p : NULL, cap);
         if (!p) {
-            free(b->p);
+            sb_free(b);
             rb_memerror();
         }
+        if (!b->heap && b->len)
+            memcpy(p, b->p, b->len);
         b->p = p;
+        b->heap = 1;
         b->cap = cap;
     }
     memcpy(b->p + b->len, s, n);
@@ -803,10 +816,40 @@ sb_printf(struct sbuf *b, const char *spec, ...)
     va_end(ap2);
 }
 
+/* `n` bytes of `s` after `sign`, in a field of `width`: on the left with
+ * `minus`, else on the right, after zeros instead of spaces with `zero`
+ * (CRuby's BSD vfprintf does that to strings and characters too). A
+ * negative width is one from a `*`: `minus`. */
+static void
+sb_pad(struct sbuf *b, const char *sign, const char *s, size_t n, long width, int minus, int zero)
+{
+    size_t signlen = strlen(sign);
+    if (width < 0) {
+        minus = 1;
+        width = -width;
+    }
+    long pad = width - (long)(signlen + n);
+    if (zero && !minus)
+        sb_add(b, sign, signlen);
+    if (!minus)
+        for (long i = 0; i < pad; i++)
+            sb_add(b, zero ? "0" : " ", 1);
+    if (!zero || minus)
+        sb_add(b, sign, signlen);
+    sb_add(b, s, n);
+    if (minus)
+        for (long i = 0; i < pad; i++)
+            sb_add(b, " ", 1);
+}
+
 enum { LEN_NONE, LEN_HH, LEN_H, LEN_L, LEN_LL, LEN_Z, LEN_J, LEN_T, LEN_BIG_L };
 
+/* What CRuby's BSD_vfprintf makes of `fmt`: the numbers are libc's, the
+ * conversions the two print differently (strings, characters, pointers,
+ * infinities and NaN) are put together here. PRIsVALUE is one only with
+ * `values`: rb_sprintf and its relatives have it, snprintf does not. */
 static void
-capi_vformat(struct sbuf *b, const char *fmt, va_list ap)
+capi_vformat(struct sbuf *b, const char *fmt, va_list ap, int values)
 {
     const char *p = fmt;
     while (*p) {
@@ -823,13 +866,17 @@ capi_vformat(struct sbuf *b, const char *fmt, va_list ap)
             p++;
             continue;
         }
-        int plus = 0, minus = 0, nstar = 0, w[2] = {0, 0};
+        int plus = 0, minus = 0, space = 0, zero = 0, nstar = 0, w[2] = {0, 0};
         long width = 0, prec = -1;
-        while (*p && strchr("-+ #0", *p)) {
+        while (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0') {
             if (*p == '+')
                 plus = 1;
             else if (*p == '-')
                 minus = 1;
+            else if (*p == ' ')
+                space = 1;
+            else if (*p == '0')
+                zero = 1;
             p++;
         }
         if (*p == '*') {
@@ -875,7 +922,7 @@ capi_vformat(struct sbuf *b, const char *fmt, va_list ap)
         if (!conv)
             break;
         p++;
-        if (conv == 'i' && len == LEN_L && *p == '\v') {
+        if (values && conv == 'i' && len == LEN_L && *p == '\v') {
             /* PRIsVALUE: to_s, or inspect with the `+` flag. */
             p++;
             VALUE v = va_arg(ap, VALUE);
@@ -885,17 +932,7 @@ capi_vformat(struct sbuf *b, const char *fmt, va_list ap)
             long n = RSTRING_LEN(s);
             if (prec >= 0 && prec < n)
                 n = prec;
-            if (width < 0) {
-                minus = 1;
-                width = -width;
-            }
-            if (!minus)
-                for (long i = n; i < width; i++)
-                    sb_add(b, " ", 1);
-            sb_add(b, RSTRING_PTR(s), (size_t)n);
-            if (minus)
-                for (long i = n; i < width; i++)
-                    sb_add(b, " ", 1);
+            sb_pad(b, "", RSTRING_PTR(s), (size_t)n, width, minus, zero);
             continue;
         }
         char spec[64];
@@ -936,9 +973,27 @@ capi_vformat(struct sbuf *b, const char *fmt, va_list ap)
             default: EMIT(unsigned int); break;
             }
             break;
-        case 'c': EMIT(int); break;
-        case 's': EMIT(const char *); break;
-        case 'p': EMIT(void *); break;
+        case 'c': {
+            char c = (char)va_arg(ap, int);
+            sb_pad(b, "", &c, 1, width, minus, zero);
+            break;
+        }
+        case 's': {
+            const char *t = va_arg(ap, const char *);
+            if (!t)
+                t = "(null)";
+            size_t n = prec >= 0 ? strnlen(t, (size_t)prec) : strlen(t);
+            sb_pad(b, "", t, n, width, minus, zero);
+            break;
+        }
+        case 'p': {
+            /* All the digits, NULL's too, whatever the precision. */
+            char t[2 + 2 * sizeof(void *) + 1];
+            int n = snprintf(t, sizeof(t), "0x%0*" PRIxPTR, (int)(2 * sizeof(void *)),
+                             (uintptr_t)va_arg(ap, void *));
+            sb_pad(b, "", t, (size_t)n, width, minus, 0);
+            break;
+        }
         case 'f': case 'F': case 'e': case 'E':
         case 'g': case 'G': case 'a': case 'A':
             if (len == LEN_BIG_L) {
@@ -947,21 +1002,9 @@ capi_vformat(struct sbuf *b, const char *fmt, va_list ap)
             else {
                 double x = va_arg(ap, double);
                 if (isinf(x) || isnan(x)) {
-                    /* CRuby's spellings (BSD vfprintf), not libc's
-                     * "inf" / "nan"; a width in the spec pads on the left. */
-                    char t[8];
-                    snprintf(t, sizeof(t), "%s%s", isnan(x) ? "" : x < 0 ? "-" : plus ? "+" : "",
-                             isnan(x) ? "NaN" : "Inf");
-                    const char *q = start + 1;
-                    while (*q && strchr("+- #0", *q))
-                        q++;
-                    int width = 0;
-                    if (*q == '*')
-                        width = nstar ? w[0] : 0;
-                    else
-                        while (*q >= '0' && *q <= '9')
-                            width = width * 10 + (*q++ - '0');
-                    sb_printf(b, "%*s", width, t);
+                    /* CRuby's spellings, not libc's "inf" / "nan". */
+                    const char *sign = x < 0 ? "-" : plus ? "+" : space ? " " : "";
+                    sb_pad(b, sign, isnan(x) ? "NaN" : "Inf", 3, width, minus, zero);
                 }
                 else if (nstar == 0) {
                     sb_printf(b, spec, x);
@@ -976,7 +1019,8 @@ capi_vformat(struct sbuf *b, const char *fmt, va_list ap)
             break;
         case 'n': (void)va_arg(ap, void *); break;
         default:
-            sb_add(b, start, (size_t)(p - start));
+            /* Not a conversion: the character itself. */
+            sb_pad(b, "", &conv, 1, width, minus, zero);
             break;
         }
 #undef EMIT
@@ -987,14 +1031,13 @@ capi_vformat(struct sbuf *b, const char *fmt, va_list ap)
 static const char *
 vformat_buf(const char *fmt, va_list ap, size_t *lenp)
 {
-    struct sbuf b = {NULL, 0, 0};
-    capi_vformat(&b, fmt, ap);
+    char small[256];
+    struct sbuf b = {small, 0, sizeof(small), 0};
+    capi_vformat(&b, fmt, ap, 1);
     char *out = frame_buf(b.len + 1);
-    if (b.p)
-        memcpy(out, b.p, b.len + 1);
-    else
-        out[0] = 0;
-    free(b.p);
+    memcpy(out, b.p, b.len);
+    out[b.len] = 0;
+    sb_free(&b);
     *lenp = b.len;
     return out;
 }
@@ -1072,7 +1115,10 @@ static CAPI_NORETURN void
 vbug(const char *what, const char *fmt, va_list ap)
 {
     fprintf(stderr, "[%s] ", what);
-    vfprintf(stderr, fmt, ap);
+    struct sbuf b = {NULL, 0, 0, 0};
+    capi_vformat(&b, fmt, ap, 0);
+    if (b.p)
+        fwrite(b.p, 1, b.len, stderr);
     fputc('\n', stderr);
     abort();
 }
@@ -9510,18 +9556,24 @@ rb_str_conv_enc_opts(VALUE str, rb_encoding *from, rb_encoding *to, int ecflags,
  * ruby_snprintf / ruby_vsnprintf (ruby/subst.h)
  * --------------------------------------------------------------------- */
 
-/* Whether every conversion in `fmt` is one the fast path formats: %%,
- * %c, %s and d/i/u with an optional l, ll or z, without flags, width or
- * precision. */
+/* What it takes to format `fmt` as CRuby does. SUBST_SIMPLE: every
+ * conversion is one of %%, %c, %s and d/i/u with an optional l, ll or z,
+ * without flags, width or precision, which `ruby_vsnprintf` does itself.
+ * SUBST_LIBC: some have more to them, but all are of integers, where libc
+ * agrees with CRuby. SUBST_OTHER: `capi_vformat`. */
+enum { SUBST_SIMPLE, SUBST_LIBC, SUBST_OTHER };
+
 static int
-subst_simple_format(const char *fmt)
+subst_classify(const char *fmt)
 {
+    int kind = SUBST_SIMPLE;
     for (const char *p = fmt; *p; p++) {
         if (*p != '%')
             continue;
         p++;
         if (*p == '%' || *p == 'c' || *p == 's')
             continue;
+        const char *q = p;
         if (*p == 'z')
             p++;
         else if (*p == 'l') {
@@ -9529,17 +9581,38 @@ subst_simple_format(const char *fmt)
             if (*p == 'l')
                 p++;
         }
-        if (*p != 'd' && *p != 'i' && *p != 'u')
-            return 0;
+        if (*p == 'd' || *p == 'i' || *p == 'u')
+            continue;
+        /* strspn / strchr would cost more than the formatting. */
+        for (p = q; (*p >= '0' && *p <= '9') || *p == '-' || *p == '+' || *p == ' ' || *p == '#' ||
+                    *p == '.' || *p == '*' || *p == 'h' || *p == 'l' || *p == 'z' || *p == 'j' || *p == 't';
+             p++)
+            ;
+        if (*p != 'd' && *p != 'i' && *p != 'u' && *p != 'x' && *p != 'X' && *p != 'o')
+            return SUBST_OTHER;
+        kind = SUBST_LIBC;
     }
-    return 1;
+    return kind;
 }
 
 int
 ruby_vsnprintf(char *str, size_t n, const char *fmt, va_list ap)
 {
-    if (!subst_simple_format(fmt))
+    int kind = subst_classify(fmt);
+    if (kind == SUBST_LIBC)
         return vsnprintf(str, n, fmt, ap);
+    if (kind == SUBST_OTHER) {
+        char small[256];
+        struct sbuf b = {small, 0, sizeof(small), 0};
+        capi_vformat(&b, fmt, ap, 0);
+        if (n) {
+            size_t m = b.len < n ? b.len : n - 1;
+            memcpy(str, b.p, m);
+            str[m] = '\0';
+        }
+        sb_free(&b);
+        return (int)b.len;
+    }
     size_t len = 0;
     /* `ch` is evaluated exactly once, whether or not it fits: the
        arguments below have side effects (va_arg, --nd). */

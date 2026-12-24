@@ -41,6 +41,19 @@ r = D.export_to_enc(src, Encoding::UTF_8)
 p r[1], src.bytes
 p D.export_to_enc("plain", Encoding::UTF_8)
 p D.sprintf_value(8, 5, "Hello"), D.sprintf_value(0, 3, "Hello"), D.sprintf_value(0, 8, :sym)
+# What CRuby's own vfprintf prints differently from libc's (#3037): a pointer
+# has all its digits, NULL too; "Inf" and "NaN"; zeros before a string.
+["", "3", "24", "-24", "024", ".3"].each do |w|
+  [0, 0x4d2, 2**64 - 1].each { p D.format_one("%#{w}p", _1, false) }
+  [nil, "abcde"].each { p D.format_one("%#{w}s", _1, false) }
+  [Float::NAN, Float::INFINITY, -Float::INFINITY, -2.5].each do |f|
+    ["f", "E", "g"].each { p D.format_one("%#{w}#{_1}", f, false) }
+  end
+  p D.format_one("%#{w}c", 65, false), D.format_one("%#{w}x", 1234, false)
+end
+p D.format_one("%+f", Float::NAN, false), D.format_one("% 08f", Float::INFINITY, false)
+p D.format_one("%+-8.2fd", 1.5, false), D.format_one("%5%|%d", 7, false), D.format_one("%k%d", 7, false)
+p t { D.format_one("NULL pointer at %p", 0, true) }
 p D.value_cstr("Hello".encode("UTF-16BE")), t { D.value_cstr("a\0b") }, t { D.value_cstr("a\0".encode("UTF-16LE")) }
 # rb_str_modify refuses a String that Ruby code has locked for the time of
 # a block (`rb_str_locktmp`, `IO::Buffer.for`).
