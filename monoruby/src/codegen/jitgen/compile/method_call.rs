@@ -5661,7 +5661,8 @@ impl AbstractState {
         } else if !callsite.forwarding
             && callsite.pos_num >= 1
             && callsite.splat_pos() == [callsite.pos_num - 1]
-            && !callsite.kw_may_exists()
+            && (!callsite.kw_may_exists()
+                || (callsite.kw_args().is_empty() && callsite.hash_splat_pos().len() == 1))
             && callee.post_num() == 0
             && !callee.single_arg_expand()
             && callee.reqopt_num() + 1 >= callsite.pos_num
@@ -5683,7 +5684,11 @@ impl AbstractState {
             // other length or a non-Array operand (whose bind may coerce
             // or raise) falls back to the generic runtime inside the
             // emitted code. The site passes no keyword (`kw_may_exists`),
-            // so no kw-rest guard is needed and the callee's keyword
+            // or its one keyword source is a `**h` — `g(*args, **opts)`,
+            // what a delegator that also looks at `args` is made of —
+            // which the lowering reads first (`kwrest_guard`): nil or an
+            // empty Hash passes nothing, anything else is the runtime's.
+            // Either way the callee's keyword
             // parameters are all left unbound — which a required keyword
             // forbids (the runtime raises for it). An Array whose last
             // element is a `ruby2_keywords` Hash still carries keywords
@@ -5702,7 +5707,7 @@ impl AbstractState {
                 recv: callsite.recv,
                 args: callsite.args,
                 lead_num: callsite.pos_num - 1,
-                kwrest_guard: None,
+                kwrest_guard: callsite.hash_splat_pos().first().copied(),
                 deferred_src: None,
                 kw_route: None,
             });

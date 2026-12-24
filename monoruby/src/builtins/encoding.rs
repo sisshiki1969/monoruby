@@ -3046,15 +3046,14 @@ pub(crate) fn rb_inspect_in(
 ///
 /// A nested Array / Hash whose `inspect` is still the builtin is
 /// rendered from here (see [`Walker`]): one Rust call per nesting level,
-/// which is why this is inlined into the walk and passes its error
-/// boxed.
+/// which is why this is inlined into the walk.
 #[inline(always)]
 pub(crate) fn rb_inspect_deep(
     vm: &mut Executor,
     globals: &mut Globals,
     obj: Value,
     resenc: Encoding,
-) -> Deep<Value> {
+) -> Result<Value> {
     if let Some(rv) = obj.try_rvalue() {
         let walker = match rv.ty() {
             ObjTy::ARRAY => Some(Walker::ArrayInspect),
@@ -3066,7 +3065,7 @@ pub(crate) fn rb_inspect_deep(
                 .store
                 .is_walker(rv.class(), IdentId::INSPECT, walker)
         {
-            crate::machine_stack::check_deep()?;
+            crate::machine_stack::check()?;
             // A nested Array / Hash is reachable only through what holds
             // it, which an element's `inspect` may change: it is held
             // while it is rendered.
@@ -3090,16 +3089,16 @@ pub(crate) fn rb_inspect_deep(
     inspect_by_call(vm, globals, obj, resenc)
 }
 
-/// The call of [`rb_inspect_deep`], out of line: its `MonorubyErr` is in
-/// a frame that is gone before the walk goes on.
+/// The call of [`rb_inspect_deep`], out of line: its frame is gone before
+/// the walk goes on.
 #[inline(never)]
 fn inspect_by_call(
     vm: &mut Executor,
     globals: &mut Globals,
     obj: Value,
     resenc: Encoding,
-) -> Deep<Value> {
-    Ok(rb_inspect_in(vm, globals, obj, resenc)?)
+) -> Result<Value> {
+    rb_inspect_in(vm, globals, obj, resenc)
 }
 
 /// `obj.inspect`, as `rb_obj_as_string` turns its answer into a String.
@@ -3246,11 +3245,11 @@ impl InspectBuf {
     }
 
     /// [`append`](Self::append) of the String *piece* an element's
-    /// `inspect` answered, with its error boxed, out of line (for a walk
-    /// that is one level of a native recursion).
+    /// `inspect` answered, out of line (for a walk that is one level of
+    /// a native recursion).
     #[inline(never)]
-    pub(crate) fn append_deep(&mut self, store: &Store, piece: Value) -> Deep<()> {
-        Ok(self.append(store, piece.as_rstring_inner())?)
+    pub(crate) fn append_deep(&mut self, store: &Store, piece: Value) -> Result<()> {
+        self.append(store, piece.as_rstring_inner())
     }
 
     /// [`append_deep`](Self::append_deep) of the rendering that starts
@@ -3263,14 +3262,14 @@ impl InspectBuf {
         piece: Value,
         first: bool,
         sep: &str,
-    ) -> Deep<()> {
+    ) -> Result<()> {
         let piece = piece.as_rstring_inner();
         if first {
             self.copy_encoding(piece);
         } else {
             self.cat(sep);
         }
-        Ok(self.append(store, piece)?)
+        self.append(store, piece)
     }
 
     pub(crate) fn into_value(self) -> Value {
@@ -4532,7 +4531,14 @@ fn undefined_as_the_conversion_words_it(
         let in_src = if read_as == src_enc || (read_as == E::UTF8 && src_enc.is_utf8_compatible()) {
             stream.error_bytes.clone()
         } else {
-            transcode_bytes_with_opts(&stream.error_bytes, read_as, src_enc, &plain, store).ok()?
+            // Half-width kana are full-width ones once CP50220 has
+            // written them: not the character that was refused.
+            transcode_bytes_with_opts(&stream.error_bytes, read_as, src_enc, &plain, store)
+                .ok()
+                .filter(|own| {
+                    transcode_bytes_with_opts(own, src_enc, read_as, &plain, store)
+                        .map_or(true, |back| back == stream.error_bytes)
+                })?
         };
         transcode_bytes_with_opts(&in_src, src_enc, dst_enc, &plain, store)
             .err()
@@ -4610,7 +4616,18 @@ fn store_conversion_outcome(
             error_bytes: meta.error_bytes.clone(),
             readagain_bytes: meta.readagain_bytes.clone(),
         };
-        if matches!(result, StreamConvertResult::UndefinedConversion) {
+        if matches!(result, StreamConvertResult::UndefinedConversion)
+            && meta.decode_stage
+            && let Some(((stage_src, stage_dst), message)) =
+                source_cell_refusal(&meta.error_bytes, src_enc, dst_enc)
+        {
+            ConverterError {
+                message,
+                stage_src,
+                stage_dst,
+                ..stream
+            }
+        } else if matches!(result, StreamConvertResult::UndefinedConversion) {
             undefined_as_the_conversion_words_it(store, &stream, src_enc, dst_enc).unwrap_or(stream)
         } else {
             stream
@@ -5890,7 +5907,10 @@ fn parse_enc_err_pair(msg: &str) -> Option<(String, String)> {
             // does; the hop's own transcoder can spell its source
             // another way, and DoCoMo's two do: `UTF8-DOCOMO` next to
             // `SJIS-DOCOMO`, `UTF8-DoCoMo` next to anything else.
+            // CP5022x's writes `cp51932`, which the next reads as
+            // `CP51932` (#2994).
             let src = match (hops[i], hop_dst.trim()) {
+                ("cp51932", _) => "CP51932",
                 ("UTF8-DoCoMo", "SJIS-DOCOMO") => "UTF8-DOCOMO",
                 ("UTF8-DOCOMO", dst) if dst != "SJIS-DOCOMO" => "UTF8-DoCoMo",
                 (src, _) => src,

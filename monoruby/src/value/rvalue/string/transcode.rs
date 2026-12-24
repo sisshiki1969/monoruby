@@ -4208,15 +4208,71 @@ pub(crate) fn chain_names(chain: &[crate::value::Encoding]) -> String {
         .join(" to ")
 }
 
-/// The name of hop `i` of a chain: the encoding's, except that CRuby's
-/// transcoder *out of* CP50220 / CP50221 calls its destination
-/// `cp51932`, in lower case, where the one into them says `CP51932`.
+/// The name of encoding `i` of a chain: what the transcoder that writes
+/// it calls it, and the first is named by the one that reads it.
 fn chain_hop_name(chain: &[crate::value::Encoding], i: usize) -> String {
-    use crate::value::Encoding as E;
-    if i == 1 && chain[1] == cp51932_enc() && matches!(chain[0], E::Other(1) | E::Other(2)) {
-        return "cp51932".to_string();
+    match i {
+        _ if chain.len() < 2 => transcoder_spelling(chain[i].name()),
+        0 => hop_names(chain[0], chain[1]).0,
+        _ => hop_names(chain[i - 1], chain[i]).1,
     }
-    transcoder_spelling(chain[i].name())
+}
+
+/// The names CRuby's transcoder from `from` to `to` gives its two ends,
+/// which is what an error in that hop reports.
+///
+/// They are the encodings' ([`transcoder_spelling`]) but for two
+/// tables that spell the neighbour their own way: the one out of
+/// CP50220 / CP50221 writes `cp51932`, in lower case, which the next
+/// one reads as `CP51932`; and `SJIS-DOCOMO` is next to `UTF8-DOCOMO`,
+/// which is `UTF8-DoCoMo` next to anything else.
+pub(crate) fn hop_names(
+    from: crate::value::Encoding,
+    to: crate::value::Encoding,
+) -> (String, String) {
+    use crate::value::Encoding as E;
+    let spell = |e: E, next_to: E| match (e.name(), next_to.name()) {
+        ("UTF8-DoCoMo", "SJIS-DoCoMo") => "UTF8-DOCOMO".to_string(),
+        (name, _) => transcoder_spelling(name),
+    };
+    let written = if to == cp51932_enc() && matches!(from, E::Other(1) | E::Other(2)) {
+        "cp51932".to_string()
+    } else {
+        spell(to, from)
+    };
+    (spell(from, to), written)
+}
+
+/// The error for `cell`, a character of the source that stands for
+/// nothing: the hop that gave up and the message.
+///
+/// The hop is the first with a table, the one that reads the cell. It
+/// is the source's own, except behind the escape sequences and lead
+/// bytes of the JIS lines, which are taken off without a look at the
+/// cells: ISO-2022-JP's are EUC-JP's there, and those of CP50220 /
+/// CP50221 are CP51932's (#2994). `None` when the pair has no path.
+pub(crate) fn source_cell_refusal(
+    cell: &[u8],
+    src_enc: crate::value::Encoding,
+    dst_enc: crate::value::Encoding,
+) -> Option<((String, String), String)> {
+    use crate::value::Encoding as E;
+    let chain = econv_path(src_enc, dst_enc)?;
+    let reads = match src_enc {
+        E::Iso2022Jp => E::EUC_JP,
+        E::Other(1) | E::Other(2) => cp51932_enc(),
+        _ if src_enc == stateless_enc() => E::EUC_JP,
+        _ => src_enc,
+    };
+    let at = chain.iter().position(|&e| e == reads)?;
+    let stage = hop_names(reads, *chain.get(at + 1)?);
+    let message = canonical_econv_message(format!(
+        "{} to {} in conversion from {}",
+        quote_error_bytes(cell),
+        stage.1,
+        chain_names(&chain)
+    ));
+    Some((stage, message))
 }
 
 /// The one character `bytes` are the UTF-8 of, if they are.
@@ -4241,6 +4297,9 @@ pub(crate) fn wrapper_dst_undefined(
     w: JisWrapper,
 ) {
     use crate::value::Encoding as E;
+    if meta.decode_stage && word_source_cell(meta, src_enc, dst_enc) {
+        return;
+    }
     if w.inner == stateless_kddi_enc() {
         // The hop into stateless-ISO-2022-JP-KDDI is a byte table from
         // UTF8-KDDI, and its refusal is worded by the inner stream
@@ -4258,15 +4317,6 @@ pub(crate) fn wrapper_dst_undefined(
     let chain = jis_family_chain(src_enc, dst_enc).unwrap_or_else(|| vec![src_enc, dst_enc]);
     let names = chain_names(&chain);
     let (stage, message) = match single_utf8_char(&meta.error_bytes) {
-        // A byte a single-byte source has no character for: its own
-        // hop into UTF-8 is the one that gave up (#2912).
-        _ if meta.decode_stage && source_byte_table(src_enc).is_some() => (
-            (chain_hop_name(&chain, 0), E::UTF8.name().to_string()),
-            format!(
-                "{} to UTF-8 in conversion from {names}",
-                quote_error_bytes(&meta.error_bytes)
-            ),
-        ),
         Some(c)
             if !meta.decode_stage
                 && !meta
@@ -4307,30 +4357,19 @@ pub(crate) fn wrapper_dst_undefined(
     meta.message = Some(message);
 }
 
-/// The same for a cell a wrapper's *source* read that the far end has
-/// no character for: the hop that gave up is the line's gateway into
-/// UTF-8, and the chain is spelled whole.
-fn wrapper_src_undefined(
+/// Name an error in a character of the source that stands for nothing
+/// ([`source_cell_refusal`]). Whether there was a hop to name.
+pub(crate) fn word_source_cell(
     meta: &mut ErrMeta,
     src_enc: crate::value::Encoding,
     dst_enc: crate::value::Encoding,
-) {
-    use crate::value::Encoding as E;
-    let Some(chain) = jis_family_chain(src_enc, dst_enc) else {
-        return;
+) -> bool {
+    let Some((stage, message)) = source_cell_refusal(&meta.error_bytes, src_enc, dst_enc) else {
+        return false;
     };
-    let Some(at) = chain.iter().position(|&e| e == E::UTF8) else {
-        return;
-    };
-    if at == 0 {
-        return;
-    }
-    meta.stage = Some((chain[at - 1].name().to_string(), "UTF-8".to_string()));
-    meta.message = Some(format!(
-        "{} to UTF-8 in conversion from {}",
-        quote_error_bytes(&meta.error_bytes),
-        chain_names(&chain)
-    ));
+    meta.stage = Some(stage);
+    meta.message = Some(message);
+    true
 }
 
 /// `Some(enc)` when `enc` is one of the stateless-ISO-2022-JP pair.
@@ -4978,7 +5017,8 @@ pub(crate) fn error_on_dummy_wide(
     err.message = err
         .message
         .replace(&format!("from {from} to "), &format!("from {to} to "));
-    if let Some((detail, _)) = &mut err.payload
+    let body = &mut *err;
+    if let Some((detail, _)) = &mut body.payload
         && let Some(fields) = detail.try_array_ty()
         && fields
             .first()
@@ -4999,10 +5039,10 @@ pub(crate) fn error_on_dummy_wide(
             && again.is_nil()
             && *incomplete == Value::bool(false)
             && bad.is_rstring_inner().is_some_and(|b| b.len() < 4)
-            && err.message.starts_with('"')
+            && body.message.starts_with('"')
         {
             *incomplete = Value::bool(true);
-            err.message.insert_str(0, "incomplete ");
+            body.message.insert_str(0, "incomplete ");
         }
         *detail = Value::array_from_vec(fields);
     }
@@ -7321,26 +7361,27 @@ fn carrier_stream(
                 .ok()
                 .filter(|b| single_utf8_char(b).is_some())
             };
-            let (error_bytes, stage, message) =
-                match (unicode, carrier_pua_bytes(&own, src_enc, store)) {
-                    (Some(u), _) => (u, None, None),
-                    (None, Some(pua)) => {
-                        let named = opts.report_src.unwrap_or(src_enc);
-                        (
-                            pua.clone(),
-                            Some((
-                                carrier_utf8_form(src_enc)
-                                    .map_or(src_enc, |e| e)
-                                    .name()
-                                    .to_string(),
-                                "UTF-8".to_string(),
-                            )),
-                            Some(carrier_no_unicode_message(&pua, named, dst_enc)),
-                        )
-                    }
-                    // A cell the carrier holds nothing in at all.
-                    (None, None) => (own, None, None),
-                };
+            let pua = carrier_pua_bytes(&own, src_enc, store);
+            let decode_stage = unicode.is_none() && pua.is_none();
+            let (error_bytes, stage, message) = match (unicode, pua) {
+                (Some(u), _) => (u, None, None),
+                (None, Some(pua)) => {
+                    let named = opts.report_src.unwrap_or(src_enc);
+                    (
+                        pua.clone(),
+                        Some((
+                            carrier_utf8_form(src_enc)
+                                .map_or(src_enc, |e| e)
+                                .name()
+                                .to_string(),
+                            "UTF-8".to_string(),
+                        )),
+                        Some(carrier_no_unicode_message(&pua, named, dst_enc)),
+                    )
+                }
+                // A cell the carrier holds nothing in at all.
+                (None, None) => (own, None, None),
+            };
             return (
                 StreamConvertResult::UndefinedConversion,
                 through,
@@ -7350,6 +7391,7 @@ fn carrier_stream(
                     readagain_bytes: vec![],
                     stage,
                     message,
+                    decode_stage,
                     ..ErrMeta::default()
                 },
             );
@@ -7478,6 +7520,10 @@ pub(crate) fn stream_convert(
         && jis_wrapper(dst_enc).is_some();
     if (carrier_vendor(src_enc).is_some() || carrier_vendor(dst_enc).is_some())
         && !carrier_into_stateful
+        // ISO-2022-JP-KDDI is on the carrier's own line, which its
+        // wrapper below reads: its emoji go to the carriers without
+        // passing through UTF-8.
+        && !kddi_wrapper(src_enc)
     {
         return carrier_stream(
             src_bytes,
@@ -7553,49 +7599,27 @@ pub(crate) fn stream_convert(
                     return (kind, src_bytes.len(), out, ErrMeta::default());
                 }
                 Err(stop) => {
-                    let (head, head_left) =
-                        (w.read)(&src_bytes[..stop.at], opts.iso_state.read).unwrap_or_default();
-                    let (kind, consumed, out, mut meta) =
-                        stream_convert(&head, w.inner, dst_enc, max_dst_bytes, true, opts, store);
-                    // The destination filling up happens first.
-                    // CRuby reads the source in order, so a cap
-                    // that stops among the bytes *before* the
-                    // malformed run reports itself and leaves the
-                    // run for the next call to trip over (#1609).
-                    // So does a character with no place in the
-                    // destination (#2941).
-                    if matches!(
+                    // CRuby reads the source in order, so what
+                    // stands before the malformed run is converted
+                    // first: a cap that stops there, a character
+                    // with no place in the destination or a run the
+                    // next hop refuses is this call's outcome, and
+                    // the run is left for the next call to trip over
+                    // (#1609, #2941).
+                    let (kind, consumed, out, mut meta) = stream_convert(
+                        &src_bytes[..stop.at],
+                        src_enc,
+                        dst_enc,
+                        max_dst_bytes,
+                        true,
+                        opts,
+                        store,
+                    );
+                    if !matches!(
                         kind,
-                        StreamConvertResult::DestinationBufferFull
-                            | StreamConvertResult::UndefinedConversion
+                        StreamConvertResult::Finished | StreamConvertResult::SourceBufferEmpty
                     ) {
-                        let through = if consumed == head.len() {
-                            stop.at
-                        } else {
-                            pivot_prefix_consumed_in(
-                                src_bytes, src_enc, w.inner, consumed, opts, store,
-                            )
-                        };
-                        // What the cap read ahead is counted in
-                        // stateless bytes, as below (#1619).
-                        let read_to = if meta.dst_full_extra == 0 {
-                            through
-                        } else {
-                            pivot_prefix_consumed_in(
-                                src_bytes,
-                                src_enc,
-                                w.inner,
-                                consumed + meta.dst_full_extra,
-                                opts,
-                                store,
-                            )
-                        };
-                        meta.dst_full_extra = read_to.saturating_sub(through);
-                        meta.iso_state_out.read =
-                            (w.read)(&src_bytes[..read_to], opts.iso_state.read)
-                                .map(|(_, left)| left)
-                                .unwrap_or(opts.iso_state.read);
-                        return (kind, through, out, meta);
+                        return (kind, consumed, out, meta);
                     }
                     let kind = if stop.incomplete && partial_input {
                         StreamConvertResult::SourceBufferEmpty
@@ -7606,10 +7630,10 @@ pub(crate) fn stream_convert(
                     };
                     meta.error_bytes = stop.error.clone();
                     meta.readagain_bytes = stop.again.clone();
-                    // The designation the chunk left in effect is
-                    // the one its next chunk resumes in — a cell
-                    // split across two calls is read as a cell.
-                    meta.iso_state_out.read = head_left;
+                    // The designation the text in front left in effect
+                    // (`meta.iso_state_out`) is the one the next chunk
+                    // resumes in: a cell split across two calls is read
+                    // as a cell.
                     let through = if matches!(kind, StreamConvertResult::InvalidByteSequence) {
                         (stop.at + stop.error.len() + stop.again.len()).min(src_bytes.len())
                     } else {
@@ -7722,7 +7746,7 @@ pub(crate) fn stream_convert(
             );
             meta.iso_state_out.read = left;
             if matches!(kind, StreamConvertResult::UndefinedConversion) && meta.decode_stage {
-                wrapper_src_undefined(&mut meta, src_enc, dst_enc);
+                word_source_cell(&mut meta, src_enc, dst_enc);
             }
             // A cap stops part way through the rewrite, so the source
             // bytes it read are the ones that produced the stateless
@@ -9987,14 +10011,34 @@ pub(crate) fn invalid_byte_sequence(
     // reports UTF-8 as its destination however far the conversion was
     // headed, where a broken UTF-8 source reports the real one.
     let (stage_src, stage_dst) = error_stage_names(src_enc, dst_enc, true);
+    invalid_bytes_in_hop(
+        store,
+        msg,
+        (&stage_src, &stage_dst),
+        &err,
+        &again,
+        incomplete,
+    )
+}
+
+/// The `Encoding::InvalidByteSequenceError` for the bytes `err`, met by
+/// the hop named `stage`.
+pub(crate) fn invalid_bytes_in_hop(
+    store: &Store,
+    msg: String,
+    stage: (&str, &str),
+    err: &[u8],
+    again: &[u8],
+    incomplete: bool,
+) -> MonorubyErr {
     let detail = Value::array_from_vec(vec![
-        Value::string_from_str(&stage_src),
-        Value::string_from_str(&stage_dst),
-        binary_string(&err),
+        Value::string_from_str(stage.0),
+        Value::string_from_str(stage.1),
+        binary_string(err),
         if again.is_empty() {
             Value::nil()
         } else {
-            binary_string(&again)
+            binary_string(again)
         },
         Value::bool(incomplete),
     ]);
@@ -10044,20 +10088,10 @@ fn error_stage_encodings(
     }
     if decode_stage {
         // The hop that reads the source is the conversion path's
-        // first, and inside the JIS family that is a neighbour on the
-        // line rather than the pivot: ISO-2022-JP hands its bytes to
-        // stateless-ISO-2022-JP, which hands them to EUC-JP (#1609).
-        if let Some(chain) = jis_family_chain(src_enc, dst_enc) {
-            return (chain_hop_name(&chain, 0), chain_hop_name(&chain, 1));
-        }
-        // A carrier's Shift_JIS is read by the hop into the same
-        // carrier's UTF-8, not by one into the pivot.
-        if carrier_vendor(src_enc).is_some()
-            && !src_enc.is_utf8_compatible()
-            && let Some(path) = econv_path(src_enc, dst_enc)
-            && path.len() > 1
-        {
-            return (src_enc.name().to_string(), path[1].name().to_string());
+        // first: a neighbour on the line inside the JIS family (#1609),
+        // the carrier's own UTF-8 for a carrier.
+        if let Some(path) = econv_path(src_enc, dst_enc) {
+            return hop_names(path[0], path[1]);
         }
         let stage_dst = if is_the_utf8_pivot(src_enc) {
             dst_enc.name().to_string()

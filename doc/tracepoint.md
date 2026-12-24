@@ -918,7 +918,7 @@ job。参照するだけならロードでき、呼ぶと `NotImplementedError`
   | `benchmark/so_nbody.rb` | 1,770,134,772 | 1,770,194,065 (+0.00%) | |
 
   コンパイル済みの `Fiber.yield` に足したのは `testb` と分岐 1 つ。Rust 側は、
-  追跡していないとき `Result<Value>`（`MonorubyErr` を含むので約 200 バイト）
+  追跡していないとき `Result<Value>`（この計測の時点では `MonorubyErr` を値で含み、約 200 バイト）
   を余計に動かさないよう、ビットを見てから結果を作る関数を末尾で呼ぶ形に
   してある（素直に書いた最初の版は 1 往復 +47 Ir だった）。
 
