@@ -9,17 +9,20 @@
 # cannot be built on the C API layer, and the host CRuby's objspace.so
 # found on `$LOAD_PATH` is rightly refused.
 #
-# What is here: the allocation-site queries. monoruby does not record
-# where objects were allocated, which is what CRuby answers too for every
-# object allocated while `trace_object_allocations` is off: nil. That is
-# all the debug gem asks (`p` / `pp` print "allocated at" when there is
-# an answer), and it requires this file unconditionally.
+# Every function of it is a stub (#1951): it takes the arguments CRuby's
+# takes and answers with a value of the same kind, but measures, counts and
+# records nothing. That is enough for a program that calls them on the way
+# to something else (the debug gem requires this file unconditionally).
 #
-# What is not (#1951): the allocation tracer itself
-# (`trace_object_allocations` and its `_start` / `_stop` / `_clear`),
-# the size and count queries (`memsize_of`, `count_objects_size`, ...),
-# `reachable_objects_from` and `dump`. They are left undefined rather
-# than answering wrongly, so `respond_to?` tells a library the truth.
+# - The allocation-site queries answer nil, as CRuby's do for an object
+#   allocated while `trace_object_allocations` is off, and the tracer
+#   itself only runs its block.
+# - `memsize_of` is the size of the object's heap cell, without what the
+#   object owns outside it.
+# - The counts are the Hash that was passed, or an empty one, and the
+#   references of an object are an empty Array.
+# - `dump`, `dump_all` and `dump_shapes` raise NotImplementedError: a heap
+#   dump with nothing in it would only mislead whoever reads the file.
 
 module ObjectSpace
   module_function
@@ -38,4 +41,63 @@ module ObjectSpace
 
   # The GC generation *obj* was allocated in.
   def allocation_generation(obj) = nil
+
+  # Runs the block. Nothing is recorded.
+  def trace_object_allocations = yield
+
+  def trace_object_allocations_start = nil
+  def trace_object_allocations_stop = nil
+  def trace_object_allocations_clear = nil
+  def trace_object_allocations_debug_start = nil
+
+  # The size of *obj*'s heap cell in bytes, 0 for an immediate (and for
+  # any Float, whether or not it fits in one).
+  def memsize_of(obj)
+    case obj
+    when nil, true, false, Symbol, Float then 0
+    when Integer then obj.bit_length < 63 ? 0 : 64
+    else 64
+    end
+  end
+
+  def memsize_of_all(klass = nil)
+    raise TypeError, "class or module required" unless klass.nil? || Module === klass
+    0
+  end
+
+  def count_objects_size(result = nil) = __count_result(result)
+  def count_symbols(result = nil) = __count_result(result)
+  def count_nodes(result = nil) = __count_result(result)
+  def count_tdata_objects(result = nil) = __count_result(result)
+  def count_imemo_objects(result = nil) = __count_result(result)
+
+  # The Hash a count is stored in.
+  def __count_result(result)
+    raise TypeError, "non-hash given" unless result.nil? || Hash === result
+    result || {}
+  end
+  private_class_method :__count_result
+
+  # nil for an immediate, as in CRuby.
+  def reachable_objects_from(obj) = memsize_of(obj) == 0 ? nil : []
+  def reachable_objects_from_root = {}
+
+  def internal_class_of(obj) = ::Kernel.instance_method(:class).bind_call(obj)
+
+  def internal_super_of(obj)
+    raise ArgumentError, "class or module is expected" unless Module === obj
+    Class === obj ? obj.superclass : nil
+  end
+
+  def dump(obj, output: :string)
+    raise NotImplementedError, "ObjectSpace.dump is not implemented on monoruby"
+  end
+
+  def dump_all(output: :file, full: false, since: nil, shapes: true)
+    raise NotImplementedError, "ObjectSpace.dump_all is not implemented on monoruby"
+  end
+
+  def dump_shapes(output: :file, since: 0)
+    raise NotImplementedError, "ObjectSpace.dump_shapes is not implemented on monoruby"
+  end
 end

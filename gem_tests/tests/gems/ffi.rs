@@ -152,6 +152,71 @@ fn ffi_callbacks_blocking() {
     );
 }
 
+// #2599: callbacks made on threads that C created. A Ruby thread runs them
+// while the C thread waits: arguments and results, several at once, an
+// exception (the C side gets NULL), a fork, a Ractor; and the threads
+// ffi_c.so has for it.
+#[test]
+#[cfg(target_os = "linux")]
+fn ffi_callbacks_from_foreign_threads() {
+    run_test_once(
+        r#"
+        require "rubygems"
+        require "ffi"
+        module FfiStubCbForeign
+          extend FFI::Library
+          ffi_lib FFI::Library::LIBC
+          callback :ffi_stub_cbf_start, [:pointer], :pointer
+          attach_function :pthread_create, [:pointer, :pointer, :ffi_stub_cbf_start, :pointer], :int
+          attach_function :pthread_join, [:ulong, :pointer], :int, blocking: true
+
+          # What `body`, run on a new C thread for each of `args`, returns.
+          def self.on_threads(args, body)
+            ids = args.map do |a|
+              id = FFI::MemoryPointer.new(:ulong)
+              raise unless pthread_create(id, nil, body, FFI::Pointer.new(a)) == 0
+              id.read_ulong
+            end
+            ids.map do |id|
+              res = FFI::MemoryPointer.new(:pointer)
+              raise unless pthread_join(id, res) == 0
+              res.read_pointer.address
+            end
+          end
+          freeze
+        end
+        lib = FfiStubCbForeign
+        threads = []
+        double = proc do |x|
+          threads << Thread.current
+          Thread.pass
+          GC.start if x.address == 3
+          FFI::Pointer.new(x.address * 2)
+        end
+        r = [lib.on_threads([1, 2, 3, 4], double), lib.on_threads([5], double)]
+        r << threads.uniq.size << threads.map(&:name).uniq << threads.include?(Thread.current)
+        r << lib.on_threads([1, 2], proc { |x| raise "in callback" if x.address == 1; x })
+        dispatcher = Thread.list.select { |t| t.name == "FFI Callback Dispatcher" }
+        r << dispatcher.size << dispatcher[0].thread_variable_get(:fork_safe)
+
+        pid = fork do
+          ok = lib.on_threads([7, 8], double) == [14, 16]
+          exit!(ok ? 42 : 1)
+        end
+        r << Process.wait2(pid)[1].exitstatus
+        r << lib.on_threads([9], double)
+
+        r << Ractor.new(lib) { |l|
+          me = Ractor.current
+          same = nil
+          body = proc { |x| same = Ractor.current == me; x }
+          [l.on_threads([6], body), same]
+        }.value
+        r
+        "#,
+    );
+}
+
 // #2326: what ruby-vips reads out of GObject's structs — a :string field,
 // a :pointer field (an FFI::Pointer), a callback field (an FFI::Function),
 // :bool, an enum and a 64-bit GType — and `MemoryPointer.new(StructClass)`

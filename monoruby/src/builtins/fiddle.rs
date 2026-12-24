@@ -1427,8 +1427,9 @@ fn fiddle_free(
 // extension's `rb_thread_call_without_gvl`) hides the target
 // (`hide_callback_target`), and a callback from there takes the GVL back
 // for as long as it runs (`call_with_gvl`, #3005), as CRuby's does. A
-// callback from a thread that is no Ruby thread finds neither: it warns
-// once and returns 0.
+// callback from a thread that is no Ruby thread finds neither: a closure
+// of `FFI`'s hands it to a Ruby thread and waits for it, as ffi_c.so's do
+// (`ForeignCall`); any other warns once and returns 0.
 //
 // The calls into C a fiber is inside are that fiber's own: a fiber can be
 // switched away from in the middle of one (a block an extension's `each`
@@ -1801,6 +1802,78 @@ struct ClosureData {
     callable: Value,
     arg_codes: Vec<i64>,
     ret_code: i64,
+    /// The write end of the pipe on which `FFI`'s dispatcher thread waits
+    /// for the [`ForeignCall`]s of this closure (`FFI::AsyncDispatcher`,
+    /// which `callable` keeps alive).
+    dispatcher: Option<i32>,
+}
+
+/// A call of a closure on a thread that is no Ruby thread, which cannot run
+/// Ruby. It lies on that thread's stack: the thread sends its address to
+/// the dispatcher and sleeps until a Ruby thread has run it
+/// ([`fiddle_foreign_run`]).
+struct ForeignCall {
+    cif: *const libffi::low::ffi_cif,
+    result: *mut u64,
+    args: *const *const c_void,
+    data: *const ClosureData,
+    done: std::sync::Mutex<bool>,
+    cond: std::sync::Condvar,
+}
+
+impl ForeignCall {
+    /// Send the call to the dispatcher that reads `fd` and wait until it
+    /// has been run. False if it could not be sent.
+    fn dispatch(&self, fd: i32) -> bool {
+        let addr = (self as *const Self as usize).to_ne_bytes();
+        // SAFETY: a write of a local; one this short goes into a pipe whole.
+        while unsafe { libc::write(fd, addr.as_ptr() as *const _, addr.len()) } < 0 {
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                return false;
+            }
+        }
+        let done = self.done.lock().unwrap();
+        drop(self.cond.wait_while(done, |done| !*done).unwrap());
+        true
+    }
+}
+
+/// ### Fiddle.___foreign_run(address) -> nil
+///
+/// Run a callback made on a thread Ruby did not create, on this one, and
+/// let that thread go on. `address` is what the dispatcher read from the
+/// pipe given to `___closure_new`, and good for one call.
+#[monoruby_builtin]
+fn fiddle_foreign_run(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    addr: i64,
+) -> Result<Value> {
+    // SAFETY: a `ForeignCall` whose thread stays in `dispatch` until `done`,
+    // and with it libffi's arguments and result; its closure is one C still
+    // calls, so the program keeps it.
+    let call = unsafe { &*(addr as usize as *const ForeignCall) };
+    let res = unsafe {
+        run_closure(
+            vm,
+            globals,
+            &*call.cif,
+            &mut *call.result,
+            call.args,
+            &*call.data,
+        )
+    };
+    // Also when the callback raised or its thread was killed: the C thread
+    // gets 0. Notified under the lock, since `call` is gone once the other
+    // side has it.
+    let mut done = call.done.lock().unwrap();
+    *done = true;
+    call.cond.notify_one();
+    drop(done);
+    res?;
+    Ok(Value::nil())
 }
 
 /// The payload of a `Fiddle::ClosureHandle`. `closure` borrows `data`
@@ -1932,6 +2005,17 @@ unsafe extern "C" fn closure_handler(
     if let Some(target) = callback_target() {
         call_back(target, f);
     } else if call_with_gvl(f).is_none() {
+        let call = ForeignCall {
+            cif,
+            result,
+            args,
+            data,
+            done: std::sync::Mutex::new(false),
+            cond: std::sync::Condvar::new(),
+        };
+        if data.dispatcher.is_some_and(|fd| call.dispatch(fd)) {
+            return;
+        }
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
             eprintln!(
@@ -1978,7 +2062,10 @@ unsafe fn run_closure(
     unsafe { store_closure_result(vm, globals, result, data.ret_code, (*cif.rtype).size, res?) }
 }
 
-/// ### Fiddle.___closure_new(arg_codes, ret_code, callable) -> ClosureHandle
+/// ### Fiddle.___closure_new(arg_codes, ret_code, callable, dispatcher = nil) -> ClosureHandle
+///
+/// `dispatcher` is the file descriptor to which a call from a thread Ruby
+/// did not create is sent ([`ForeignCall`]).
 #[monoruby_builtin]
 fn fiddle_closure_new(
     _vm: &mut Executor,
@@ -1988,6 +2075,7 @@ fn fiddle_closure_new(
     arg0: Value,
     arg1: Value,
     callable: Value,
+    dispatcher: Option<i64>,
 ) -> Result<Value> {
     let codes_ary = arg0.expect_array_ty(globals)?;
     let (arg_codes, arg_types) = c_arg_types(globals, codes_ary)?;
@@ -1997,6 +2085,7 @@ fn fiddle_closure_new(
         callable,
         arg_codes,
         ret_code,
+        dispatcher: dispatcher.map(|fd| fd as i32),
     });
     // SAFETY: `data` is boxed and owned by the same `FiddleClosure` as the
     // closure, which is dropped first (field order), so the reference never
@@ -2088,6 +2177,10 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(
         fiddle,
         builtin_sig("___closure_addr", FIDDLE_CLOSURE_ADDR_SIG).module_function(),
+    );
+    globals.define_builtin(
+        fiddle,
+        builtin_sig("___foreign_run", FIDDLE_FOREIGN_RUN_SIG).module_function(),
     );
     globals.define_builtin(
         fiddle,
