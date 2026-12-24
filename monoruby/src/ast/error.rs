@@ -2,33 +2,24 @@ use super::*;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParseErr {
-    pub kind: ParseErrKind,
+    pub(crate) kind: ParseErrDiagnostics,
     pub loc: Loc,
     pub source_info: SourceInfoRef,
 }
 
 #[derive(Clone, PartialEq)]
-pub enum ParseErrKind {
-    UnexpectedEOF,
-    SyntaxError(String),
+pub(crate) struct ParseErrDiagnostics {
     /// What prism reported for a source that does not parse, as the
     /// error CRuby raises for it (`pm_parse_process_error`): its class,
     /// and its message in the encoding of the source (#2230).
-    Diagnostics {
-        level: crate::parser::ErrorLevel,
-        message: Vec<u8>,
-        encoding: crate::value::Encoding,
-    },
+    pub level: crate::parser::ErrorLevel,
+    pub message: Vec<u8>,
+    pub encoding: crate::value::Encoding,
 }
 
-impl std::fmt::Debug for ParseErrKind {
+impl std::fmt::Debug for ParseErrDiagnostics {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnexpectedEOF => write!(f, "SyntaxError (Unexpected EOF.)"),
-            Self::SyntaxError(msg) => write!(f, "SyntaxError ({})", msg),
-            Self::Diagnostics { level, message, .. } => {
-                write!(f, "{level:?} ({})", String::from_utf8_lossy(message))
-            }
-        }
+        let level = self.level;
+        write!(f, "{level:?} ({})", String::from_utf8_lossy(&self.message))
     }
 }

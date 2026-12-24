@@ -1,5 +1,5 @@
 use crate::RValue;
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
@@ -104,12 +104,9 @@ pub(crate) mod malloc_stats {
 
     /// Bucket i covers sizes up to `16 << i`; the last bucket is open-ended.
     pub(crate) const BUCKETS: usize = 13; // 16B .. 32KB, then >32KB
-    static ALLOC_COUNT: [AtomicUsize; BUCKETS] =
-        [const { AtomicUsize::new(0) }; BUCKETS];
-    static ALLOC_BYTES: [AtomicUsize; BUCKETS] =
-        [const { AtomicUsize::new(0) }; BUCKETS];
-    static DEALLOC_COUNT: [AtomicUsize; BUCKETS] =
-        [const { AtomicUsize::new(0) }; BUCKETS];
+    static ALLOC_COUNT: [AtomicUsize; BUCKETS] = [const { AtomicUsize::new(0) }; BUCKETS];
+    static ALLOC_BYTES: [AtomicUsize; BUCKETS] = [const { AtomicUsize::new(0) }; BUCKETS];
+    static DEALLOC_COUNT: [AtomicUsize; BUCKETS] = [const { AtomicUsize::new(0) }; BUCKETS];
 
     fn bucket(size: usize) -> usize {
         // 0..=16 -> 0, 17..=32 -> 1, ... 16KB+1..=32KB -> 11, larger -> 12
@@ -184,7 +181,11 @@ pub(crate) mod malloc_stats {
         // addr2line (the binary is position-independent).
         let base = std::fs::read_to_string("/proc/self/maps")
             .ok()
-            .and_then(|m| m.lines().next().map(|l| l.split('-').next().unwrap_or("0").to_string()))
+            .and_then(|m| {
+                m.lines()
+                    .next()
+                    .map(|l| l.split('-').next().unwrap_or("0").to_string())
+            })
             .unwrap_or_else(|| "0".to_string());
         eprintln!("alloc-trace: {used} samples, load base 0x{base}");
         for slot in 0..used {
@@ -216,7 +217,10 @@ pub(crate) mod malloc_stats {
             if p.is_null() {
                 None
             } else {
-                std::ffi::CStr::from_ptr(p).to_str().ok().and_then(|s| s.parse::<usize>().ok())
+                std::ffi::CStr::from_ptr(p)
+                    .to_str()
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
             }
         };
         B.store(v.map_or(1, |b| b + 2), Ordering::Relaxed);
@@ -1526,10 +1530,6 @@ impl<T: GCBox> Allocator<T> {
         }
     }
 
-
-
-
-
     fn new_page(&mut self) -> PageRef<T> {
         let base = self.arena_base.as_ptr() as usize;
         let head = self.head_page.as_ptr() as usize;
@@ -1724,9 +1724,8 @@ impl<T: GCBox> Allocator<T> {
             .filter(|page| {
                 // SAFETY: `page` is an `ALLOC_SIZE`-sized block of the arena
                 // mapping and `vec` holds one byte per OS page of it.
-                let rc = unsafe {
-                    libc::mincore(page.as_ptr() as _, ALLOC_SIZE, vec.as_mut_ptr() as _)
-                };
+                let rc =
+                    unsafe { libc::mincore(page.as_ptr() as _, ALLOC_SIZE, vec.as_mut_ptr() as _) };
                 rc == 0 && vec.iter().any(|b| b & 1 != 0)
             })
             .count()
@@ -3342,7 +3341,7 @@ impl<T: GCBox> Page<T> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod arena_reservation_tests {
-    use super::{reserve_arena, ALLOC_SIZE};
+    use super::{ALLOC_SIZE, reserve_arena};
 
     /// The kernel's flags for the mapping containing `addr`, as
     /// `/proc/self/smaps` reports them (`nr` = `MAP_NORESERVE`, `ac` =
@@ -3353,10 +3352,8 @@ mod arena_reservation_tests {
         for line in smaps.lines() {
             if let Some((range, _)) = line.split_once(' ')
                 && let Some((lo, hi)) = range.split_once('-')
-                && let (Ok(lo), Ok(hi)) = (
-                    usize::from_str_radix(lo, 16),
-                    usize::from_str_radix(hi, 16),
-                )
+                && let (Ok(lo), Ok(hi)) =
+                    (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
             {
                 here = (lo..hi).contains(&addr);
             }
@@ -3394,8 +3391,12 @@ pub(crate) fn physical_memory() -> usize {
 
 fn query_physical_memory() -> usize {
     // SAFETY: `sysconf` only reads system configuration.
-    let (pages, page_size) =
-        unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
+    let (pages, page_size) = unsafe {
+        (
+            libc::sysconf(libc::_SC_PHYS_PAGES),
+            libc::sysconf(libc::_SC_PAGESIZE),
+        )
+    };
     if pages <= 0 || page_size <= 0 {
         return usize::MAX;
     }
@@ -3441,7 +3442,10 @@ mod arena_size_tests {
         assert_eq!(MAX_PAGES, arena_pages_within(192 * GIB));
         assert_eq!(MAX_PAGES / 2, arena_pages_within(192 * GIB - 1));
         // 7.5 GiB: 2.5 GiB for the arena, so 2 GiB.
-        assert_eq!((2 * GIB) as usize / ALLOC_SIZE, arena_pages_within(15 * GIB / 2));
+        assert_eq!(
+            (2 * GIB) as usize / ALLOC_SIZE,
+            arena_pages_within(15 * GIB / 2)
+        );
         assert_eq!(MIN_ARENA_PAGES, arena_pages_within(GIB));
         assert_eq!(MIN_ARENA_PAGES, arena_pages_within(0));
     }

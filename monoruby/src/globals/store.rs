@@ -318,7 +318,8 @@ impl Store {
     /// The encoding an escaped `#inspect` rendering carries. Only
     /// meaningful where [`inspect_escape`](Store::inspect_escape) holds.
     pub(crate) fn inspect_escape_encoding(&self) -> crate::value::Encoding {
-        self.inspect_escape.unwrap_or(crate::value::Encoding::UsAscii)
+        self.inspect_escape
+            .unwrap_or(crate::value::Encoding::UsAscii)
     }
 
     pub(crate) fn set_inspect_escape(&mut self, enc: Option<crate::value::Encoding>) {
@@ -511,7 +512,9 @@ impl Store {
             .callsite_info
             .iter()
             .filter(|c| {
-                !c.splat_pos().is_empty() || !c.kw_args().is_empty() || !c.hash_splat_pos().is_empty()
+                !c.splat_pos().is_empty()
+                    || !c.kw_args().is_empty()
+                    || !c.hash_splat_pos().is_empty()
             })
             .count();
         writeln!(
@@ -521,7 +524,12 @@ impl Store {
         )
         .unwrap();
         let mut row = |name: &str, bytes: usize| {
-            writeln!(out, "  {name:<22} {:>9.2} MB", bytes as f64 / (1 << 20) as f64).unwrap()
+            writeln!(
+                out,
+                "  {name:<22} {:>9.2} MB",
+                bytes as f64 / (1 << 20) as f64
+            )
+            .unwrap()
         };
         row("ISeqInfo headers", headers);
         row("bytecode", iseq.bytecode);
@@ -890,11 +898,7 @@ impl Store {
     /// escapes — an ordinary redefinition rather than a refinement. The JIT
     /// must never inline one of these; see
     /// [`Self::basic_op_refined_in_scope`] for the other half.
-    pub(crate) fn basic_op_globally_redefined_for(
-        &self,
-        class_id: ClassId,
-        name: IdentId,
-    ) -> bool {
+    pub(crate) fn basic_op_globally_redefined_for(&self, class_id: ClassId, name: IdentId) -> bool {
         self.basic_ops.globally_redefined_pair(class_id, name)
     }
 
@@ -993,7 +997,10 @@ impl Store {
     }
 
     #[cold]
-    fn get_class_path_raw_named(&self, class: ClassId) -> Option<(Vec<u8>, crate::value::Encoding)> {
+    fn get_class_path_raw_named(
+        &self,
+        class: ClassId,
+    ) -> Option<(Vec<u8>, crate::value::Encoding)> {
         if self.classes[class].get_name().is_none()
             || self.classes.is_name_erased(class)
             || self.classes[class].is_name_explicit_temporary()
@@ -1084,7 +1091,11 @@ impl Store {
     /// instance and singleton copies `module_function` creates) is
     /// labeled by the owner that actually dispatched — `Q.f` when
     /// called on the module, `Q#f` from an instance (CRuby).
-    pub(crate) fn func_description_for(&self, func_id: FuncId, frame_self: Option<Value>) -> String {
+    pub(crate) fn func_description_for(
+        &self,
+        func_id: FuncId,
+        frame_self: Option<Value>,
+    ) -> String {
         self.func_description_hinted(func_id, Self::label_hint(frame_self))
     }
 
@@ -1251,7 +1262,10 @@ impl Store {
             // CRuby names a plain object's singleton method by the bare
             // method name (only class/module singletons get the
             // `Owner.name` form).
-            Some(obj) => match obj.is_class_or_module().and_then(|class| qual(self, class.id())) {
+            Some(obj) => match obj
+                .is_class_or_module()
+                .and_then(|class| qual(self, class.id()))
+            {
                 Some(owner) => format!("{owner}.{name}"),
                 None => name,
             },
@@ -1620,7 +1634,8 @@ impl Store {
         // a lambda). eval bodies and lambdas are otherwise both
         // method-style (no own params), so this flag is what keeps their
         // non-local-vs-local `return` semantics apart.
-        let (fid, compile_info) = self.new_block(outer, compile_info, true, loc, result.source_info)?;
+        let (fid, compile_info) =
+            self.new_block(outer, compile_info, true, loc, result.source_info)?;
         let iseq = self[fid].is_iseq().unwrap();
         self[iseq].is_eval = true;
         self[iseq].eval_body = true;
@@ -2076,8 +2091,10 @@ fn flatten_destruct(
             }
             DestructEntry::Rest(name, _) => {
                 rest_pos = Some(i);
-                destruct_args
-                    .push(name.as_ref().map(|n| IdentId::get_id_from_source(n, src_enc)));
+                destruct_args.push(
+                    name.as_ref()
+                        .map(|n| IdentId::get_id_from_source(n, src_enc)),
+                );
             }
             DestructEntry::Nested(_, _) => {
                 // Temp slot: the parent `ExpandArray` writes the sub-array
@@ -2162,7 +2179,13 @@ impl Store {
                     let src = args_names.len();
                     args_names.push(None);
                     required_num += 1;
-                    flatten_destruct(&entries, ExpandSrc::Surface(src), &mut expand, &mut destruct_args, src_enc);
+                    flatten_destruct(
+                        &entries,
+                        ExpandSrc::Surface(src),
+                        &mut expand,
+                        &mut destruct_args,
+                        src_enc,
+                    );
                 }
                 ParamKind::PostDestruct(entries) => {
                     // Same as `Destruct`, but the surface slot lives in the
@@ -2171,7 +2194,13 @@ impl Store {
                     let src = args_names.len();
                     args_names.push(None);
                     post_num += 1;
-                    flatten_destruct(&entries, ExpandSrc::Surface(src), &mut expand, &mut destruct_args, src_enc);
+                    flatten_destruct(
+                        &entries,
+                        ExpandSrc::Surface(src),
+                        &mut expand,
+                        &mut destruct_args,
+                        src_enc,
+                    );
                 }
                 ParamKind::Optional(name, deref!(initializer)) => {
                     let local = BcLocal(args_names.len() as u16);
@@ -2577,6 +2606,7 @@ impl ClassInfoTable {
 
     /// What the machine code reads: is an instance of *class* a *target*,
     /// a class at *depth* (`display_depth`)?
+    #[cfg(debug_assertions)]
     pub(crate) fn display_is_a(&self, class: ClassId, target: ClassId, depth: u32) -> bool {
         self.display(class).get(depth as usize) == Some(&target.u32())
     }
@@ -2629,11 +2659,7 @@ impl ClassInfoTable {
     /// `define_method`), falling back to `name` itself when the
     /// method is not found. Seeds `Method#original_name` for
     /// `Object#method`, `Module#instance_method`, … .
-    pub(crate) fn original_name_by_class_id(
-        &self,
-        class_id: ClassId,
-        name: IdentId,
-    ) -> IdentId {
+    pub(crate) fn original_name_by_class_id(&self, class_id: ClassId, name: IdentId) -> IdentId {
         self.search_method_by_class_id(class_id, name)
             .map(|e| e.original_name())
             .unwrap_or(name)

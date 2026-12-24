@@ -153,7 +153,7 @@ impl Store {
     /// set later goes after it. Clearing a memo again and again
     /// (`remove_instance_variable(:@memo)`) costs no allocation that way.
     ///
-    fn record_ivar_order(&mut self, mut base: Value, removed: IdentId, removed_id: IvarId) {
+    fn record_ivar_order(&mut self, base: Value, removed: IdentId, removed_id: IvarId) {
         let class_id = base.class();
         let info = &self.classes[class_id];
         let rval = base.rvalue();

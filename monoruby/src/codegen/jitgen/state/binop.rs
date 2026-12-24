@@ -387,7 +387,11 @@ impl AbstractState {
         //    sequence, which reads the shared operand before any untag — so it
         //    may compute in place in the shared register too.
         let double = kind == BinOpK::Add && lhs_gp == rhs_gp;
-        let extra_pinned: &[GP] = if double && !rhs_clobbered { &[] } else { &[rhs_gp] };
+        let extra_pinned: &[GP] = if double && !rhs_clobbered {
+            &[]
+        } else {
+            &[rhs_gp]
+        };
         let plan = self.plan_dst_reg(ir, lhs, lhs_gp, !rhs_clobbered, extra_pinned, dst);
         // 3. Snapshot the deopt write-back *before* clearing: it must re-home the
         //    dirty residents that are live at this op's PC — which includes a
@@ -575,7 +579,11 @@ impl AbstractState {
                 ir.reg2stack(reg, slot);
             }
         }
-        if in_place { DstPlan::InPlace } else { DstPlan::Fresh }
+        if in_place {
+            DstPlan::InPlace
+        } else {
+            DstPlan::Fresh
+        }
     }
 
     /// The post-snapshot half of [`Self::plan_dst_reg`]: drop the stale cache
@@ -600,14 +608,20 @@ impl AbstractState {
             return p;
         }
         if plan == DstPlan::InPlace {
-            debug_assert!(self.gp_regfile.will_hold_at_most(lhs_gp, lhs, next_sp, None));
+            debug_assert!(
+                self.gp_regfile
+                    .will_hold_at_most(lhs_gp, lhs, next_sp, None)
+            );
             self.gp_regfile.invalidate(lhs);
             return lhs_gp;
         }
         let mut pinned = vec![lhs_gp];
         pinned.extend_from_slice(extra_pinned);
         let (gp, spills) = self.gp_regfile.alloc_reg(&pinned);
-        debug_assert!(spills.is_empty(), "reserve() must have made room before the snapshot");
+        debug_assert!(
+            spills.is_empty(),
+            "reserve() must have made room before the snapshot"
+        );
         for (reg, slot) in spills {
             ir.reg2stack(reg, slot);
         }
@@ -745,7 +759,13 @@ impl AbstractState {
         fpr
     }
 
-    pub(crate) fn binop_float(&mut self, ir: &mut AsmIr, kind: BinOpK, dst: Option<SlotId>, info: FBinOpInfo) {
+    pub(crate) fn binop_float(
+        &mut self,
+        ir: &mut AsmIr,
+        kind: BinOpK,
+        dst: Option<SlotId>,
+        info: FBinOpInfo,
+    ) {
         match self.plan_binop_float(kind, info) {
             FloatBinOpPlan::Fold(result) => {
                 // `plan_binop_float` already verified `Immediate::flonum`, so this
@@ -810,7 +830,12 @@ impl AbstractState {
     /// constant on the other side: `fixnum <op> B` orders by B's sign
     /// alone (equality never holds), flipped when B is the lhs. `None`
     /// when neither side is a bignum constant.
-    fn bigint_cmp_fold_plan(&self, kind: CmpKind, lhs: SlotId, rhs: SlotId) -> Option<(SlotId, bool)> {
+    fn bigint_cmp_fold_plan(
+        &self,
+        kind: CmpKind,
+        lhs: SlotId,
+        rhs: SlotId,
+    ) -> Option<(SlotId, bool)> {
         let (var, const_above, const_on_lhs) = if let Some(pos) = self.is_bigint_literal_sign(rhs) {
             (lhs, pos, false)
         } else if let Some(pos) = self.is_bigint_literal_sign(lhs) {
@@ -957,8 +982,16 @@ impl AbstractState {
         self.guard_float_cmp_exact(ir, info);
         if let Some(op) = self.imm_operand(info, true) {
             let lhs = self.load_imm_operand(ir, op, true);
-            let kind = if op.swapped { int_range::flip(kind) } else { kind };
-            ir.push(AsmInst::FloatCmpImm { kind, lhs, rhs: op.imm });
+            let kind = if op.swapped {
+                int_range::flip(kind)
+            } else {
+                kind
+            };
+            ir.push(AsmInst::FloatCmpImm {
+                kind,
+                lhs,
+                rhs: op.imm,
+            });
         } else {
             let binary_fpr = self.load_binary_fpr(ir, info, true);
             ir.push(AsmInst::FloatCmp {
@@ -1128,7 +1161,7 @@ impl AbstractState {
     /// branch's temp. The block-terminator protocol of
     /// [`Self::gen_cmp_integer_flags`].
     ///
-    pub(crate) fn gen_kind_of_flags(
+    pub(in crate::codegen::jitgen) fn gen_kind_of_flags(
         &mut self,
         ir: &mut AsmIr,
         dst: SlotId,
@@ -1239,7 +1272,6 @@ impl AbstractState {
         (lhs, rhs, dst)
     }
 
-
     ///
     /// `Integer#-@`: fold a state-known fixnum (unless negating it leaves
     /// the fixnum range), else guard the operand and negate in place —
@@ -1307,7 +1339,11 @@ impl AbstractState {
     ) {
         debug_assert!(matches!(kind, UnOpK::Neg | UnOpK::Pos));
         if let Some(f) = self.is_flonum_literal(src) {
-            let res = if kind == UnOpK::Neg { -f.get() } else { f.get() };
+            let res = if kind == UnOpK::Neg {
+                -f.get()
+            } else {
+                f.get()
+            };
             if self.def_C_float(dst, res) {
                 return;
             }
@@ -1438,7 +1474,11 @@ impl AbstractState {
             self.flush_gp_keep_pin(ir);
             ir.push(AsmInst::FloatCmpFlagsImm { lhs, rhs: op.imm });
             self.def_C(dst, Value::nil());
-            let kind = if op.swapped { int_range::flip(kind) } else { kind };
+            let kind = if op.swapped {
+                int_range::flip(kind)
+            } else {
+                kind
+            };
             return Some(CondFlags::Float(kind));
         }
         let mode = self.load_binary_fpr(ir, info, true);

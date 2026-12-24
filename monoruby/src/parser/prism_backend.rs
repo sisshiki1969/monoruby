@@ -34,9 +34,9 @@ use ruby_prism::{
 
 use crate::ast::LocalsContext;
 use crate::ast::{
-    AnonForwarding, ConstInfo, DeferCtx, DeferredDef, PrismTree,
-    ArgList, BinOp, BlockInfo, CmpKind, DestructEntry, Loc, LvarCollector, NReal, Node, NodeKind,
-    ParamKind, ParseResult, SourceInfoRef, UnOp,
+    AnonForwarding, ArgList, BinOp, BlockInfo, CmpKind, ConstInfo, DeferCtx, DeferredDef,
+    DestructEntry, Loc, LvarCollector, NReal, Node, NodeKind, ParamKind, ParseResult, PrismTree,
+    SourceInfoRef, UnOp,
 };
 use crate::globals::{ExternalContext, MonorubyErr};
 use crate::id_table::IdentId;
@@ -125,8 +125,7 @@ pub(super) fn lower_deferred_def(
     deferred: &DeferredDef,
 ) -> Result<(BlockInfo, Vec<(String, bool)>), MonorubyErr> {
     let ctx = deferred.ctx();
-    let mut lowerer =
-        Lowerer::new_deferred(ctx, deferred.scope_level(), deferred.pm_temp());
+    let mut lowerer = Lowerer::new_deferred(ctx, deferred.scope_level(), deferred.pm_temp());
     let info = lowerer.lower_def_body(deferred.node())?;
     Ok((info, lowerer.warnings))
 }
@@ -329,7 +328,6 @@ enum CallBlock {
     /// Caller flips `ArgList::delegate_block`.
     Delegate,
 }
-
 
 fn try_prism_inner(
     mut code: Vec<u8>,
@@ -689,7 +687,7 @@ fn try_prism_inner(
         let (level, message) =
             super::parse_error::process_error(&source, &filepath, &errors, stderr_highlight());
         return Err(MonorubyErr::parse(crate::ast::ParseErr {
-            kind: crate::ast::ParseErrKind::Diagnostics {
+            kind: crate::ast::ParseErrDiagnostics {
                 level,
                 message,
                 encoding: regexp_check_encoding,
@@ -704,12 +702,13 @@ fn try_prism_inner(
     // ends right at `__END__` with no newline). Computed here rather than
     // at the end because it reads `code`, which borrows the tree `ctx`
     // is about to take.
-    let data_offset = data_loc_start.map(|start| {
-        match code[start..].iter().position(|&b| b == b'\n') {
-            Some(i) => start + i + 1,
-            None => code.len(),
-        }
-    });
+    let data_offset =
+        data_loc_start.map(
+            |start| match code[start..].iter().position(|&b| b == b'\n') {
+                Some(i) => start + i + 1,
+                None => code.len(),
+            },
+        );
 
     // `__FILE__` is in the encoding of the path String CRuby compiled
     // the source under (#2096). Two names are not that String's: CRuby
@@ -770,7 +769,6 @@ fn try_prism_inner(
         data_offset,
     })
 }
-
 
 /// A read of a local of the scope being lowered: the operand shape
 /// bytecodegen reads in place (an outer local is loaded into a temp).
@@ -917,7 +915,6 @@ fn is_constant_literal(kind: &NodeKind) -> bool {
             | NodeKind::Symbol(_)
     )
 }
-
 
 /// 1-based line number of `offset` in `source`, used to inline
 /// `__LINE__`.
@@ -1085,7 +1082,11 @@ fn is_regexp_escape_left_to_preprocess(
     }
     // The location is the literal, `/body/flags` or `%r<d>body<d>flags`.
     let lit = diag.location().as_slice();
-    let flags_len = lit.iter().rev().take_while(|b| b.is_ascii_alphabetic()).count();
+    let flags_len = lit
+        .iter()
+        .rev()
+        .take_while(|b| b.is_ascii_alphabetic())
+        .count();
     let open = if lit.starts_with(b"%r") { 2 } else { 0 };
     let close = lit.len() - flags_len - 1;
     let (body, flags) = (&lit[(open + 1).min(close)..close], &lit[close + 1..]);

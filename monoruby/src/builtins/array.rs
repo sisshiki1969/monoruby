@@ -1283,9 +1283,9 @@ fn mul(
             &mut state,
         )?;
         let enc = state.map(|(e, _)| e).unwrap_or(Encoding::UsAscii);
-        Ok(Value::string_from_inner(RStringInner::from_encoding_scanned(
-            &out, enc,
-        )))
+        Ok(Value::string_from_inner(
+            RStringInner::from_encoding_scanned(&out, enc),
+        ))
     } else if let Ok(s) = arg.coerce_to_str(vm, globals) {
         // Try to_str coercion for join
         let sep_inner = RStringInner::from_str_scanned(s.as_str());
@@ -1308,9 +1308,9 @@ fn mul(
             &mut state,
         )?;
         let enc = state.map(|(e, _)| e).unwrap_or(Encoding::UsAscii);
-        Ok(Value::string_from_inner(RStringInner::from_encoding_scanned(
-            &out, enc,
-        )))
+        Ok(Value::string_from_inner(
+            RStringInner::from_encoding_scanned(&out, enc),
+        ))
     } else {
         // Try to_int coercion for repeat
         let v = arg.num2long(vm, globals)?;
@@ -1548,7 +1548,9 @@ fn array_concat(
     state.load(ir, args, GP::Rsi);
     let using_fpr = state.get_using_fpr(ir);
     ir.fpr_save(using_fpr);
-    ir.inline_keeping_ivar_base(move |r#gen, _, _, _| r#gen.emit_array_concat1(ary_concat1 as *const () as u64));
+    ir.inline_keeping_ivar_base(move |r#gen, _, _, _| {
+        r#gen.emit_array_concat1(ary_concat1 as *const () as u64)
+    });
     ir.fpr_restore(using_fpr);
     state.def_reg2acc_class(ir, GP::Rax, dst, recv_class.id());
     true
@@ -1647,7 +1649,9 @@ fn array_shl(
     state.drop_consumed_gp(&[recv, args], dst);
     let using_fpr = state.get_using_fpr(ir);
     ir.fpr_save(using_fpr);
-    ir.inline_keeping_ivar_base(move |r#gen, _, _, _| r#gen.emit_array_shl(ary_shl as *const () as u64, wb));
+    ir.inline_keeping_ivar_base(move |r#gen, _, _, _| {
+        r#gen.emit_array_shl(ary_shl as *const () as u64, wb)
+    });
     ir.fpr_restore(using_fpr);
     state.def_reg2acc_class(ir, GP::Rax, dst, recv_class.id());
     true
@@ -1966,9 +1970,8 @@ fn cmp_arrays_inline(
     }
     // No pair decided, or this very pair is already being compared
     // further up: the lengths as they are now do.
-    Ok(res?.unwrap_or_else(|| {
-        Value::integer(lhs.as_array().len().cmp(&rhs.as_array().len()) as i64)
-    }))
+    Ok(res?
+        .unwrap_or_else(|| Value::integer(lhs.as_array().len().cmp(&rhs.as_array().len()) as i64)))
 }
 
 /// `l <=> r` for a pair of elements: by [`cmp_arrays`] itself for two
@@ -2963,37 +2966,11 @@ fn join(
     // triple. Carrying the code range lets the join propagate
     // CRuby's "left-encoding wins on 7-bit content" rule even
     // when the separator is the first non-empty thing emitted.
-    let (sep_bytes, sep_enc, sep_cr): (Vec<u8>, Encoding, CodeRange) =
-        if let Some(sep) = &arg0 {
-            if sep.is_nil() {
-                match get_output_field_separator(globals) {
-                    Some(s) => {
-                        let inner = RStringInner::from_str_scanned(&s);
-                        let bytes = inner.as_bytes().to_vec();
-                        let enc = inner.encoding();
-                        let cr = inner.code_range();
-                        (bytes, enc, cr)
-                    }
-                    None => (Vec::new(), Encoding::UsAscii, CodeRange::SevenBit),
-                }
-            } else if let Some(inner) = sep.is_rstring_inner() {
-                (
-                    inner.as_bytes().to_vec(),
-                    inner.encoding(),
-                    inner.code_range(),
-                )
-            } else {
-                let s = sep.coerce_to_string(vm, globals)?;
-                let inner = RStringInner::from_str_scanned(s.as_str());
-                let bytes = inner.as_bytes().to_vec();
-                let enc = inner.encoding();
-                let cr = inner.code_range();
-                (bytes, enc, cr)
-            }
-        } else {
+    let (sep_bytes, sep_enc, sep_cr): (Vec<u8>, Encoding, CodeRange) = if let Some(sep) = &arg0 {
+        if sep.is_nil() {
             match get_output_field_separator(globals) {
                 Some(s) => {
-                    let inner = RStringInner::from_str_scanned(s.as_str());
+                    let inner = RStringInner::from_str_scanned(&s);
                     let bytes = inner.as_bytes().to_vec();
                     let enc = inner.encoding();
                     let cr = inner.code_range();
@@ -3001,7 +2978,32 @@ fn join(
                 }
                 None => (Vec::new(), Encoding::UsAscii, CodeRange::SevenBit),
             }
-        };
+        } else if let Some(inner) = sep.is_rstring_inner() {
+            (
+                inner.as_bytes().to_vec(),
+                inner.encoding(),
+                inner.code_range(),
+            )
+        } else {
+            let s = sep.coerce_to_string(vm, globals)?;
+            let inner = RStringInner::from_str_scanned(s.as_str());
+            let bytes = inner.as_bytes().to_vec();
+            let enc = inner.encoding();
+            let cr = inner.code_range();
+            (bytes, enc, cr)
+        }
+    } else {
+        match get_output_field_separator(globals) {
+            Some(s) => {
+                let inner = RStringInner::from_str_scanned(s.as_str());
+                let bytes = inner.as_bytes().to_vec();
+                let enc = inner.encoding();
+                let cr = inner.code_range();
+                (bytes, enc, cr)
+            }
+            None => (Vec::new(), Encoding::UsAscii, CodeRange::SevenBit),
+        }
+    };
 
     let mut visited: HashSet<u64> = HashSet::default();
     visited.insert(ary.id());
@@ -3096,10 +3098,9 @@ fn merge_join_state(
     // is 7-bit, so the negotiation sees no difference.
     let combined_cr = match (cur_cr, other_cr) {
         (CodeRange::SevenBit, CodeRange::SevenBit) => CodeRange::SevenBit,
-        (
-            CodeRange::SevenBit | CodeRange::Valid,
-            CodeRange::SevenBit | CodeRange::Valid,
-        ) => CodeRange::Valid,
+        (CodeRange::SevenBit | CodeRange::Valid, CodeRange::SevenBit | CodeRange::Valid) => {
+            CodeRange::Valid
+        }
         _ => CodeRange::Unknown,
     };
     Some((combined_enc, combined_cr))
@@ -3158,10 +3159,11 @@ fn array_join(
             // Inline-append the separator: no temporary string,
             // just merge `(sep_enc, sep_cr)` into the running
             // state and copy bytes.
-            let new_state = merge_join_state(*state, out.len(), sep_enc, sep_cr, sep.len()).ok_or_else(|| {
-                let cur_enc = state.map(|(e, _)| e).unwrap_or(Encoding::UsAscii);
-                MonorubyErr::incompatible_encoding(&globals.store, cur_enc, sep_enc)
-            })?;
+            let new_state = merge_join_state(*state, out.len(), sep_enc, sep_cr, sep.len())
+                .ok_or_else(|| {
+                    let cur_enc = state.map(|(e, _)| e).unwrap_or(Encoding::UsAscii);
+                    MonorubyErr::incompatible_encoding(&globals.store, cur_enc, sep_enc)
+                })?;
             out.extend_from_slice(sep);
             *state = Some(new_state);
         }
@@ -4328,28 +4330,6 @@ fn sort_indices_by_keys(
     })
 }
 
-/// Build an `Enumerator` for an `Array` iterator that has the same size
-/// as the receiver: every method here yields exactly `self.length`
-/// elements (`each`, `select`, `reject`, `sort_by`, …), so we attach
-/// that as the size hint so `enum.size` returns the right value
-/// without running the iteration. Mirrors the size proc CRuby ships
-/// with each builtin's no-block branch.
-fn array_enumerator(
-    vm: &mut Executor,
-    globals: &Globals,
-    self_val: Value,
-    method: IdentId,
-    pc: BytecodePtr,
-) -> Result<Value> {
-    // The Enumerator records the name the *call site* used, so
-    // `[1, 2].select` reads `…:select` rather than `…:filter` (CRuby's
-    // `rb_frame_this_func()`). `method` is the definition name, and the
-    // fallback wherever the call site cannot be trusted to name it.
-    let method = super::kernel::invoked_name(vm, globals, self_val, method);
-    let size = Value::integer(self_val.as_array().len() as i64);
-    vm.generate_enumerator_with_size(method, self_val, vec![], pc, Some(size))
-}
-
 ///
 /// `Array#__any_truthy?` (internal): `any?` without a block or a pattern.
 ///
@@ -4375,12 +4355,7 @@ fn all_truthy(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 /// uses `match?` semantics (`RegexpInner::match_pred`) so `$~` /
 /// `Regexp.last_match` are NOT modified (matches CRuby's grep). For other
 /// patterns, falls back to `===` via `cmp_teq_values_bool`.
-fn grep_match(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    pattern: Value,
-    v: Value,
-) -> Result<bool> {
+fn grep_match(vm: &mut Executor, globals: &mut Globals, pattern: Value, v: Value) -> Result<bool> {
     if pattern.is_regex().is_some() {
         // `grep_regexp_i`: an element that is neither a Symbol nor
         // convertible to a String is no match; the rest are matched as
@@ -4690,7 +4665,11 @@ fn wrap_rotate_count(cnt: i64, ary_len: i64) -> usize {
         // `cnt % ary_len` is `-(|cnt| % ary_len)` in Rust (truncating), so
         // negating the remainder gives `|cnt| % ary_len` without ever
         // evaluating `-cnt` (which overflows at `i64::MIN`).
-        if cnt > -ary_len { -cnt } else { -(cnt % ary_len) }
+        if cnt > -ary_len {
+            -cnt
+        } else {
+            -(cnt % ary_len)
+        }
     }
     .try_into()
     .expect("wrapped rotation count is in 0..ary_len")
@@ -5412,12 +5391,7 @@ impl Rng {
 
     /// CRuby's `RAND_UPTO(max)`: a uniform integer in `[0, max)`. `max`
     /// must be positive, as it is at every one of CRuby's draw sites.
-    fn rand_upto(
-        &mut self,
-        vm: &mut Executor,
-        globals: &mut Globals,
-        max: usize,
-    ) -> Result<usize> {
+    fn rand_upto(&mut self, vm: &mut Executor, globals: &mut Globals, max: usize) -> Result<usize> {
         debug_assert!(max > 0);
         let limit = max as u64 - 1;
         match self {

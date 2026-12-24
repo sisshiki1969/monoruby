@@ -3521,7 +3521,7 @@ pub(crate) fn cell_decode<'a>(
                             // undefined conversion.
                             if cell == [0x80] && enc.name() == "CP949" {
                                 out.push('\u{FFFD}');
-                                had_invalid = true;
+                                //had_invalid = true;
                                 invalid_at.get_or_insert(p);
                                 p += n;
                                 continue;
@@ -8080,7 +8080,7 @@ pub(crate) fn stream_convert(
                     // and CRuby writes it: the error stops the
                     // conversion, it does not undo what came before
                     // (#1609).
-                    let (mut out, left) = (w.write)(&stateless[..at], opts.iso_state.write, false)
+                    let (out, left) = (w.write)(&stateless[..at], opts.iso_state.write, false)
                         .unwrap_or_default();
                     // Reaching here means the *stateless* bytes are
                     // malformed, and those are either `src_bytes`

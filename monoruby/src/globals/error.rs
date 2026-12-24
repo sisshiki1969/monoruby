@@ -1,4 +1,4 @@
-use crate::ast::{Loc, ParseErr, ParseErrKind, SourceInfoRef};
+use crate::ast::{Loc, ParseErr, ParseErrDiagnostics, SourceInfoRef};
 
 /// Reserved message of the internal [`MonorubyErr::signal_interrupt`]
 /// marker error. Chosen to be unmistakable if a bug ever lets it leak to
@@ -1071,46 +1071,34 @@ impl MonorubyErr {
 // Parser level errors.
 impl MonorubyErr {
     pub fn parse(error: ParseErr) -> MonorubyErr {
-        let msg = match error.kind {
-            ParseErrKind::SyntaxError(msg) => msg.to_string(),
-            ParseErrKind::UnexpectedEOF => "unexpected end-of-file.".to_string(),
-            ParseErrKind::Diagnostics {
-                level,
-                message,
-                encoding,
-            } => {
-                // The error of a source that does not parse is raised
-                // by whoever asked for the parse (`eval`, `require`, the
-                // interpreter for its script): the source itself is no
-                // frame of its backtrace. `SyntaxError#path` names it.
-                use crate::parser::ErrorLevel;
-                let kind = match level {
-                    ErrorLevel::Syntax => MonorubyErrKind::Syntax,
-                    ErrorLevel::Argument => MonorubyErrKind::Arguments,
-                    ErrorLevel::Load => MonorubyErrKind::Load(PathBuf::new()),
-                };
-                let mut err = MonorubyErr::new(kind, String::from_utf8_lossy(&message));
-                if encoding != crate::value::Encoding::UTF8
-                    || std::str::from_utf8(&message).is_err()
-                {
-                    err.raw_message = Some((message, encoding));
-                }
-                if level == ErrorLevel::Syntax {
-                    err.payload = Some((
-                        crate::globals::source_path_value(&error.source_info),
-                        SYNTAX_PATH_PAYLOAD,
-                    ));
-                }
-                return err;
+        let ParseErrDiagnostics {
+            level,
+            message,
+            encoding,
+        } = error.kind;
+        {
+            // The error of a source that does not parse is raised
+            // by whoever asked for the parse (`eval`, `require`, the
+            // interpreter for its script): the source itself is no
+            // frame of its backtrace. `SyntaxError#path` names it.
+            use crate::parser::ErrorLevel;
+            let kind = match level {
+                ErrorLevel::Syntax => MonorubyErrKind::Syntax,
+                ErrorLevel::Argument => MonorubyErrKind::Arguments,
+                ErrorLevel::Load => MonorubyErrKind::Load(PathBuf::new()),
+            };
+            let mut err = MonorubyErr::new(kind, String::from_utf8_lossy(&message));
+            if encoding != crate::value::Encoding::UTF8 || std::str::from_utf8(&message).is_err() {
+                err.raw_message = Some((message, encoding));
             }
-        };
-        MonorubyErr::new_with_loc(
-            MonorubyErrKind::Syntax,
-            msg,
-            error.loc,
-            error.source_info,
-            None,
-        )
+            if level == ErrorLevel::Syntax {
+                err.payload = Some((
+                    crate::globals::source_path_value(&error.source_info),
+                    SYNTAX_PATH_PAYLOAD,
+                ));
+            }
+            err
+        }
     }
 
     pub fn is_unexpected_eof(&self) -> bool {
