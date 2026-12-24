@@ -2766,25 +2766,31 @@ fn thread_new_at_the_thread_limit() {
     // its own (`scheduler::kicker`), which is not the one to refuse.
     run_test_no_result_check("nil");
     for nth in [0, 1] {
-        crate::native_thread::refused::nth(nth);
-        let v = run_test_no_result_check(
-            r##"
-            ran = false
-            res = begin
-              Thread.new { ran = true }
-              "no error"
-            rescue ThreadError => e
-              e.message
-            end
-            list = Thread.list.size
-            done = false
-            t = Thread.new { done = true; 42 }
-            until done; end
-            [res, ran, list, t.value] ==
-              ["can't create Thread: Resource temporarily unavailable", false, 1, 42]
-            "##,
-        );
-        assert!(!crate::native_thread::refused::pending());
-        assert_eq!(v, crate::Value::bool(true), "refused thread: {nth}");
+        // On an OS thread, so an interpreter, of its own (#3019): the
+        // timer of the round before may still be there, asked to stop,
+        // and `Thread.new` keeps such a timer instead of starting one.
+        let round = std::thread::spawn(move || {
+            crate::native_thread::refused::nth(nth);
+            let v = run_test_no_result_check(
+                r##"
+                ran = false
+                res = begin
+                  Thread.new { ran = true }
+                  "no error"
+                rescue ThreadError => e
+                  e.message
+                end
+                list = Thread.list.size
+                done = false
+                t = Thread.new { done = true; 42 }
+                until done; end
+                [res, ran, list, t.value] ==
+                  ["can't create Thread: Resource temporarily unavailable", false, 1, 42]
+                "##,
+            );
+            assert!(!crate::native_thread::refused::pending());
+            assert_eq!(v, crate::Value::bool(true), "refused thread: {nth}");
+        });
+        round.join().unwrap();
     }
 }
