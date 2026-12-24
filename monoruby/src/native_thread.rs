@@ -74,6 +74,10 @@ pub(crate) fn spawn<F: FnOnce() + Send + 'static>(
     stack_size: usize,
     body: F,
 ) -> io::Result<JoinHandle> {
+    #[cfg(test)]
+    if refused::take() {
+        return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+    }
     let finished = Arc::new(AtomicBool::new(false));
     let start = Box::new(Start {
         body,
@@ -102,6 +106,32 @@ pub(crate) fn spawn<F: FnOnce() + Send + 'static>(
             tid: Some(tid.assume_init()),
             finished,
         })
+    }
+}
+
+/// A kernel that refuses a thread, as at the process's thread limit. A
+/// test cannot use the limit itself: it counts every thread of the user,
+/// and does not bind root.
+#[cfg(test)]
+pub(crate) mod refused {
+    use std::cell::Cell;
+
+    thread_local!(static NTH: Cell<Option<usize>> = const { Cell::new(None) });
+
+    /// Refuse the `nth` thread (from 0) this thread asks for from now on.
+    pub(crate) fn nth(nth: usize) {
+        NTH.set(Some(nth));
+    }
+
+    /// Whether a refusal is still to come.
+    pub(crate) fn pending() -> bool {
+        NTH.get().is_some()
+    }
+
+    pub(super) fn take() -> bool {
+        let left = NTH.get();
+        NTH.set(left.and_then(|n| n.checked_sub(1)));
+        left == Some(0)
     }
 }
 

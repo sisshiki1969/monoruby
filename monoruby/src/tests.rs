@@ -45,6 +45,49 @@ pub fn ensure_extension(name: &str) -> PathBuf {
     dir
 }
 
+/// Run the body of the `#[test]` that calls this in a process of its own.
+///
+/// `cargo test` runs all tests as threads of one process, so what belongs
+/// to the process leaks from one test into the others: a `Dir.chdir`
+/// moves every relative path, and the second `close(2)` of a number
+/// closes the descriptor another test has just been given (#2998). A test
+/// that does such a thing wraps its body in this. The test executable is
+/// started again for that one test; under nextest, which does so for
+/// every test, the body just runs.
+pub fn in_own_process<F: Fn()>(body: F) {
+    if std::env::var_os(OWN_PROCESS).is_some() || std::env::var_os("NEXTEST").is_some() {
+        body()
+    } else {
+        rerun_in_own_process(std::any::type_name::<F>())
+    }
+}
+
+/// Set in the process [`in_own_process`] starts.
+const OWN_PROCESS: &str = "MONORUBY_TEST_OWN_PROCESS";
+
+#[coverage(off)] // coverage is measured under nextest
+fn rerun_in_own_process(path: &str) {
+    // `monoruby::builtins::dir::tests::pwd::{{closure}}`: the name libtest
+    // knows the test by is what is between the crate and the closure.
+    let name = path
+        .split_once("::")
+        .and_then(|(_, rest)| rest.strip_suffix("::{{closure}}"))
+        .unwrap_or_else(|| panic!("{path} is not a closure in a test"));
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture"])
+        .env(OWN_PROCESS, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    eprintln!("{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    // A name that matches no test succeeds as well.
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{name} failed in its own process: {}",
+        out.status
+    );
+}
+
 pub fn run_test(code: &str) {
     let wrapped = format!(
         r##"

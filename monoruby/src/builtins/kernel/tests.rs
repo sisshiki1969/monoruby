@@ -5297,13 +5297,14 @@ fn backtrace_location_paths() {
 
 #[test]
 fn backtrace_location_files() {
-    // File-backed behaviors: `<top (required)>` labels, path kept
-    // as given (symlinks unresolved) with a canonical
-    // absolute_path that survives chdir/removal, and
-    // require_relative resolving from the real directory after a
-    // chdir.
-    run_test_once(
-        r##"
+    in_own_process(|| {
+        // File-backed behaviors: `<top (required)>` labels, path kept
+        // as given (symlinks unresolved) with a canonical
+        // absolute_path that survives chdir/removal, and
+        // require_relative resolving from the real directory after a
+        // chdir.
+        run_test_once(
+            r##"
             require 'tmpdir'
             dir = Dir.mktmpdir
             r = []
@@ -5336,7 +5337,8 @@ BTL_ABS = caller_locations(0)[0].absolute_path
             end
             r
             "##,
-    );
+        );
+    });
 }
 
 /// A polymorphic `is_a?` / `kind_of?` site whose admitted classes
