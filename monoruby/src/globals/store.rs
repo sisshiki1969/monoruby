@@ -207,9 +207,9 @@ pub struct Store {
     ///
     /// Every literal `Value` any bytecode holds, in one flat pool.
     ///
-    /// These exist only to keep the literals alive (nothing reads them —
-    /// the bytecode carries the `Value` in its operand), and they are
-    /// immortal once bytecodegen has emitted them. Pooling them here rather
+    /// These exist to keep the literals alive (only the heap walk of
+    /// `ObjectSpace` reads them, to leave them out — the bytecode carries
+    /// the `Value` in its operand), and they are immortal once bytecodegen has emitted them. Pooling them here rather
     /// than in a `Vec` per `ISeqInfo` is what makes the GC's cost
     /// proportional to the number of literals instead of the number of
     /// ISeqs: activerecord has 8.7k literals spread over 23k ISeqs, so the
@@ -578,6 +578,11 @@ impl Store {
     ///
     pub(crate) fn push_literal(&mut self, v: Value) {
         self.literals.push(v);
+    }
+
+    /// Every literal a bytecode holds, for the heap walk of `ObjectSpace`.
+    pub(crate) fn literals(&self) -> &[Value] {
+        &self.literals
     }
 
     pub(super) fn new() -> Self {

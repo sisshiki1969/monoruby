@@ -199,6 +199,7 @@ fn ensure_shared_root(parent: &mut Value) -> Option<(Value, *const Value)> {
     };
     let mut root = Value::array(ArrayInner::from(buf));
     root.set_frozen();
+    root.rvalue_mut().set_hidden_root(true);
     let (ptr, len) = {
         let root_inner = root.as_array_inner();
         (root_inner.as_ptr(), root_inner.len())

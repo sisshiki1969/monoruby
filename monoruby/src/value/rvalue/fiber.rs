@@ -169,6 +169,15 @@ impl FiberInner {
         Ok(())
     }
 
+    /// The table of the fiber-local variables, `None` for a thread's root
+    /// fiber: the thread keeps that one, and its executor may be gone.
+    pub(crate) fn locals(&self) -> Option<Value> {
+        match &self.handle {
+            FiberHandle::Owned(executor) => executor.fiber_locals(),
+            FiberHandle::Root(_) => None,
+        }
+    }
+
     pub(crate) fn executor(&self) -> &Executor {
         match &self.handle {
             FiberHandle::Owned(handle) => handle,
