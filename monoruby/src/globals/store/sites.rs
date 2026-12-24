@@ -124,20 +124,30 @@ impl Store {
     /// after the name are contiguous, and private targets are accessible.
     /// A trailing splat and a `&blk` of the `send` are the twin's too
     /// (the name is never the splat: [`CallSiteInfo::send_twin_shape`]).
+    ///
+    /// The twin of `send(name, ...)` is a forwarding site itself,
+    /// `target(...)`: the forwarded rest is its splat, and the `**kwrest`
+    /// of the `send` (a register outside the positionals, which the twin
+    /// shares) is its keyword window.
     fn new_send_twin(&mut self, callid: CallSiteId, name: IdentId) -> CallSiteId {
         let cs = &self[callid];
         let count = cs.pos_num - 1;
         let splat_pos = cs.splat_pos().iter().map(|p| p - 1).collect();
         let block_arg = cs.block_arg;
+        let (kw_pos, hash_splat_pos, kw_order) = if cs.forwarding {
+            (cs.kw_pos, cs.hash_splat_pos().to_vec(), cs.kw_order().to_vec())
+        } else {
+            (SlotId(0), vec![], vec![])
+        };
         self.new_callsite(
             Some(name),
             cs.bc_pos,
             count,
-            SlotId(0),
+            kw_pos,
             indexmap::IndexMap::default(),
             splat_pos,
-            vec![],
-            vec![],
+            hash_splat_pos,
+            kw_order,
             cs.block_fid,
             block_arg,
             if count == 0 {
@@ -147,7 +157,7 @@ impl Store {
             },
             cs.recv,
             cs.dst,
-            false,
+            cs.forwarding,
             true,
             false,
         )
@@ -197,7 +207,6 @@ impl Store {
         if cs.send_direct.is_none()
             && cs.send_twin_shape()
             && cs.block_fid.is_none()
-            && !cs.forwarding
             && cs.name.is_some_and(|id| {
                 id == IdentId::get_id("send") || id == IdentId::get_id("__send__")
             })
@@ -1143,12 +1152,21 @@ impl CallSiteInfo {
     /// through a twin site ([`CallSiteInfo::send_direct`],
     /// [`Store::note_symbol_send`]): the name in a register of its own,
     /// then plain positionals and at most one splat, the last
-    /// (`send(name, x, *rest)`), with or without a `&blk`. No keywords.
+    /// (`send(name, x, *rest)`), with or without a `&blk`. No keywords,
+    /// but for the ones a `send(name, x, ...)` passes on: there the
+    /// splat is the forwarded rest and the one keyword source the
+    /// forwarded `**kwrest`, and the twin forwards the same
+    /// ([`Store::new_send_twin`]).
     ///
     pub(crate) fn send_twin_shape(&self) -> bool {
-        !self.kw_may_exists()
+        let keywords = if self.forwarding {
+            self.kw_args().is_empty() && self.hash_splat_pos().len() == 1
+        } else {
+            !self.kw_may_exists()
+        };
+        keywords
             && match self.splat_pos() {
-                [] => self.pos_num >= 1,
+                [] => self.pos_num >= 1 && !self.forwarding,
                 [pos] => self.pos_num >= 2 && *pos == self.pos_num - 1,
                 _ => false,
             }

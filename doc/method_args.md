@@ -87,6 +87,8 @@ JIT の経路は「クラスが変換されない」という前提をコード�
 
 `send` / `__send__` の呼び出しは、名前より後ろが「通常の位置引数、そのあとに splat が高々 1 個（末尾）、ブロック引数があってもよい、キーワードなし」の形（`CallSiteInfo::send_twin_shape`）なら、JIT が呼び出し先そのものの呼び出しとしてコンパイルする。名前がリテラルの Symbol ならバイトコード生成時に、変数ならインタプリタがその呼び出しで見た名前ごとに、名前を除いた引数を持つ「双子」の呼び出しサイトを用意しておき（`CallSiteInfo::send_direct`、`Store::note_symbol_send`）、JIT は `send` が組み込みのままであることを確かめたうえで双子のほうをコンパイルする。双子は末尾 splat つきの普通の呼び出しサイトなので、Array は上の経路で機械語のまま束縛される。`def method_missing(name, *args, &blk) = @target.send(name, *args, &blk)` のような委譲がこの形になる。リテラルのブロックつき、キーワードつき、名前自体が splat に含まれる `send(*args)`、`public_send` は対象外で、組み込みの `send` を呼ぶ。
 
+`def m(name, ...) = @target.send(name, ...)` の `send`（`def m(name, *a, **k, &b) = @target.send(name, *a, **k, &b)` と書いた委譲も同じバイトコードになる）も対象で、双子は転送の呼び出し `target(...)` になる（`Store::new_send_twin`）。転送される rest が双子の splat、`send` が持つ `**kwrest` のレジスタ（位置引数の外にあり、双子と共有する）が双子のキーワード窓で、ブロックも同じものを渡す。束縛は上の転送の経路なので、キーワードが実際に渡された呼び出しは機械語側のガードからヘルパーに回る。名前が rest に含まれる `send(...)` は対象外。
+
 ## Callee側の処理
 
 ### prologue での処理 (InitMethod)
