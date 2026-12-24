@@ -103,6 +103,15 @@ impl Codegen {
         self.emit_handle_error(error);
     }
 
+    /// x86 twin: `set_method_missing_call`.
+    pub(crate) fn set_method_missing_call(&mut self, style: MethodMissingStyle) {
+        let word = MethodMissingCall::plain_word(style);
+        monoasm_arm64!(&mut self.jit,
+            mov x10, (word as u64);
+            str w10, [x19, #(EXECUTOR_METHOD_MISSING_CALL as u32)];
+        );
+    }
+
     ///
     /// The admission test of a generic send. x86 twin:
     /// `emit_guard_send_resolvable`, which carries the full note.

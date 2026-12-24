@@ -1415,6 +1415,18 @@ impl AsmIr {
         }
     }
 
+    ///
+    /// Before the call of *callsite*, when that is a `method_missing`
+    /// standing in for the method called (`CallSiteInfo::lead`): say how
+    /// the call is written, as `Executor::set_method_missing_call` does.
+    /// Such a site is compiled only where no refinement is in effect.
+    ///
+    pub(super) fn method_missing_call(&mut self, callsite: &CallSiteInfo) {
+        if let Some((_, style)) = callsite.lead {
+            self.inline(move |r#gen, _, _, _| r#gen.set_method_missing_call(style));
+        }
+    }
+
     pub(super) fn reg_add(&mut self, r: GP, i: i32) {
         self.push(AsmInst::RegAdd(r, i));
     }

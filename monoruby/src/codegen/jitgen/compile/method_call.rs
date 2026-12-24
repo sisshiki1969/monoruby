@@ -1203,25 +1203,26 @@ impl<'a> JitContext<'a> {
     #[cfg_attr(target_arch = "aarch64", allow(unused_variables))]
     ///
     /// Compile a call site whose method does not exist: the `method_missing`
-    /// dispatch, called the way the VM calls it.
+    /// dispatch.
     ///
-    /// Not a lowering of `method_missing` itself — the arguments it wants
-    /// are this call site's with the name prepended, which the compiled
-    /// argument marshalling has no shape for. What it removes is the
-    /// *deopt*: this used to be `CompileResult::Deopt`, so a compiled loop
-    /// left the JIT and re-entered it once per call — 49,901 side exits in
-    /// a 50,000-iteration loop, which made the JIT ~7x slower than
-    /// monoruby's own interpreter on `method_missing`-heavy code (an
-    /// earlier version was worse still: it asked for a recompile, which
-    /// re-read the null fid and asked again, never stabilizing). Calling
-    /// `runtime::invoke_method_missing` in place leaves the dispatch itself
-    /// exactly where it was and keeps the frame.
+    /// When `method_missing` is a method written in Ruby that takes the
+    /// call's arguments as they stand ([`Self::missing_twin_target`]), this
+    /// is an ordinary call of it, through the site's twin
+    /// `method_missing(:name, ...)` (`CallSiteInfo::missing_twin`), with all
+    /// an ordinary call gets: hint folding, frameless and framed
+    /// specialization, the rest `Array` handed over unbuilt, the name a
+    /// constant in the body. The nested call records `method_missing` as
+    /// what it resolved, next to the entry pushed here for the name that is
+    /// missing.
     ///
-    /// Two guards make it sound, and both are already the ones an ordinary
-    /// call emits: the class version (any definition retires the code) and
-    /// the receiver class (another class may well have the method). The
-    /// helper resolves `method_missing` itself, so nothing about *it* is
-    /// baked in here.
+    /// Otherwise the dispatch is called the way the VM calls it,
+    /// `runtime::invoke_method_missing`, in place: the frame is kept, where
+    /// a deopt would leave the JIT and re-enter it once per call. Two guards
+    /// make that sound, and both are already the ones an ordinary call
+    /// emits: the class version (any definition retires the code) and the
+    /// receiver class (another class may well have the method). The helper
+    /// resolves `method_missing` itself, so nothing about *it* is baked in
+    /// there.
     ///
     fn compile_method_missing(
         &mut self,
@@ -1231,7 +1232,7 @@ impl<'a> JitContext<'a> {
         callid: CallSiteId,
     ) -> JitResult<CompileResult> {
         let callsite = &self.store[callid];
-        let (recv, dst) = (callsite.recv, callsite.dst);
+        let (recv, dst, twin) = (callsite.recv, callsite.dst, callsite.missing_twin);
         // "No such method on this class" is a resolution like any other:
         // record it, so a definition of the name reaches this unit
         // (`Store::jit_method_changed`) and a salvage re-checks that it is
@@ -1245,6 +1246,27 @@ impl<'a> JitContext<'a> {
             visibility: None,
             caller: None,
         });
+
+        if let Some(twin) = twin
+            && let Some((func_id, visibility)) = self.missing_twin_target(recv_class, twin)
+        {
+            // The register the twin counts as its first argument is not
+            // its own: an elided object there is not handed over.
+            let not_ours = self.store[twin].args;
+            if state.virtual_at(not_ours).is_some() {
+                self.materialize_virtual(state, ir, not_ours);
+            }
+            return self.compile_method_call(
+                state,
+                ir,
+                recv_class,
+                None,
+                func_id,
+                visibility,
+                twin,
+                RecvMissMode::Plain,
+            );
+        }
 
         self.guard_class_version(state, ir, true);
         let deopt = ir.new_deopt(state);
@@ -1289,6 +1311,32 @@ impl<'a> JitContext<'a> {
         state.unset_const_version_guard();
         state.unset_side_effect_guard();
         Ok(CompileResult::Continue)
+    }
+
+    ///
+    /// The `method_missing` that answers the missing call *twin* stands for
+    /// (`CallSiteInfo::missing_twin`), when the call of it can be compiled
+    /// as an ordinary one: a method written in Ruby that binds the name and
+    /// the arguments with no help from the runtime. The default one only
+    /// raises, and is left to the runtime with the rest.
+    ///
+    fn missing_twin_target(
+        &self,
+        recv_class: CachedClass,
+        twin: CallSiteId,
+    ) -> Option<(FuncId, Visibility)> {
+        // The default `method_missing` would have to be told the
+        // refinements the name was looked up under.
+        if !self.refinements().is_empty() {
+            return None;
+        }
+        let (func_id, visibility) = self.jit_check_method(recv_class, IdentId::METHOD_MISSING)?;
+        let callee = &self.store[func_id];
+        (callee.is_iseq().is_some()
+            && callee.is_not_block()
+            && callee.req_num() >= 1
+            && self.store.is_simple_call(func_id, twin))
+        .then_some((func_id, visibility))
     }
 
     pub(super) fn compile_method_call(
@@ -2147,7 +2195,9 @@ impl<'a> JitContext<'a> {
                         // needs the plain shape: a `...` forward's
                         // positionals live in the caller's frame, not here.
                         ISeqHint::ArgReturn(n) if simple_fold && callsite.pos_num > n => {
-                            if let Some(dst) = dst {
+                            if let Some(v) = callsite.lead_at(callsite.args + n) {
+                                state.def_C(dst, v);
+                            } else if let Some(dst) = dst {
                                 // An elided argument is observed by the copy.
                                 if state.virtual_at(callsite.args + n).is_some() {
                                     self.materialize_virtual(state, ir, callsite.args + n);
@@ -2242,6 +2292,8 @@ impl<'a> JitContext<'a> {
                 // (`doc/escape_analysis.md`).
                 let specializable = self.store.is_simple_call(func_id, callid)
                     && (forwarding_callee
+                        // The name `method_missing` is given is a constant.
+                        || callsite.lead.is_some()
                         || self.store[func_id].is_rest()
                         || self.store[func_id].kw_rest().is_some()
                         || state.is_C_immediate(callsite.recv)
@@ -4137,7 +4189,7 @@ impl<'a> JitContext<'a> {
         let sources: Vec<(SlotId, FPReg)> = (0..cs.pos_num)
             .filter_map(|i| {
                 let slot = cs.args + i;
-                match state.mode(slot) {
+                match state.arg_mode(cs, slot) {
                     LinkMode::F(x) | LinkMode::Sf(x, SfGuarded::Float) => {
                         Some((SlotId(1 + i as u16), x))
                     }
@@ -4570,6 +4622,7 @@ impl AbstractState {
             call_site_pc: self.pc().as_ptr() as u64,
             window,
         });
+        ir.method_missing_call(&store[callid]);
         self.set_arguments(
             store,
             ir,
@@ -4779,6 +4832,7 @@ impl AbstractState {
             call_site_pc: self.pc().as_ptr() as u64,
             window: None,
         });
+        ir.method_missing_call(&store[callid]);
         self.set_arguments(
             store,
             ir,
@@ -5183,7 +5237,9 @@ impl AbstractState {
             };
             let mut direct_filled = vec![];
             for i in filled_req.clone() {
-                if let Some(reg) = hinted(args + i) {
+                if callsite.lead_at(args + i).is_none()
+                    && let Some(reg) = hinted(args + i)
+                {
                     let ofs = stack_offset - (LFP_ARG0 + (8 * i) as i32);
                     ir.reg2rsp_offset(reg, ofs);
                     direct_filled.push(i);
@@ -5216,7 +5272,7 @@ impl AbstractState {
                 // reasoning as the elided rest below, and just as cheap
                 // — an immediate store, no boxing call.
                 let ofs = stack_offset - (LFP_ARG0 + (8 * i) as i32);
-                self.fetch_arg_for_callee(ir, args + i, ofs);
+                self.fetch_arg_for_callee(ir, callsite, args + i, ofs);
             }
             if req != callee.req_num() {
                 for i in req..callee.req_num() {
@@ -5229,7 +5285,7 @@ impl AbstractState {
             for i in filled_opt {
                 let reg = args + req + (i - callee.req_num());
                 let ofs = stack_offset - (LFP_ARG0 + (8 * i) as i32);
-                self.fetch_arg_for_callee(ir, reg, ofs);
+                self.fetch_arg_for_callee(ir, callsite, reg, ofs);
             }
             if opt != callee.opt_num() {
                 for i in callee.req_num() + opt..callee.reqopt_num() {
@@ -5268,7 +5324,7 @@ impl AbstractState {
             for i in filled_post {
                 let reg = args + (pos_num - post) + (i - start);
                 let ofs = stack_offset - (LFP_ARG0 + (8 * i) as i32);
-                self.fetch_arg_for_callee(ir, reg, ofs);
+                self.fetch_arg_for_callee(ir, callsite, reg, ofs);
             }
             // The elided arguments are the callee's now: their element
             // slots stay spilled where they are for the call's duration

@@ -212,6 +212,8 @@ pub(crate) const EXECUTOR_PARENT_FIBER: i64 = std::mem::offset_of!(Executor, par
 pub(crate) const EXECUTOR_STACK_LIMIT: i64 = std::mem::offset_of!(Executor, stack_limit) as _;
 /// The pc of the binary operator whose generic helper is being called —
 /// see the `site_pc` field.
+pub(crate) const EXECUTOR_METHOD_MISSING_CALL: i64 =
+    std::mem::offset_of!(Executor, method_missing_call) as _;
 pub(crate) const EXECUTOR_SITE_PC: i64 = std::mem::offset_of!(Executor, site_pc) as _;
 /// The compiled frame inside a frameless runtime helper — see the
 /// `jit_helper_cfp` field.
@@ -226,9 +228,31 @@ pub(crate) const EXECUTOR_DEOPT_SITE: i64 = std::mem::offset_of!(Executor, deopt
 ///
 /// Bytecode interpreter.
 ///
-/// How a call that fell through to method_missing was spelled — see
-/// `Executor::method_missing_style`.
+/// What a method_missing dispatch says of the call that failed — see
+/// `Executor::method_missing_call`. One word, which compiled code writes
+/// with one store ([`Self::plain_word`]).
+///
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C, align(4))]
+pub(crate) struct MethodMissingCall {
+    style: MethodMissingStyle,
+    /// `Executor::method_missing_refinements` is this dispatch's.
+    refined: bool,
+}
+
+impl MethodMissingCall {
+    /// The 32-bit image (little-endian) of a call written as *style* that
+    /// consulted no refinement.
+    pub(crate) const fn plain_word(style: MethodMissingStyle) -> u32 {
+        style as u8 as u32
+    }
+}
+
+///
+/// How a call that fell through to method_missing was spelled — see
+/// `Executor::method_missing_call`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
 pub(crate) enum MethodMissingStyle {
     /// Ordinary call (`foo()`, `x.foo`).
     #[default]
@@ -497,17 +521,17 @@ pub struct Executor {
     /// call-status flags. Every method_missing dispatch site
     /// overwrites it, so it never carries stale state into a later
     /// dispatch.
-    method_missing_style: MethodMissingStyle,
+    method_missing_call: MethodMissingCall,
     /// The name of the failed call and the refinements it was looked up
-    /// under, kept with `method_missing_style` and consumed with it: the
+    /// under, valid while `method_missing_call` says so (`refined`): the
     /// default `method_missing` words a refused private / protected call
     /// by looking the name up again, which has to find the method the
     /// call found — one a refinement of that scope supplies too (#2907).
-    /// `None` for a call that consulted no refinement. The name is there
+    /// The name is there
     /// because a `method_missing` that answers leaves this unconsumed:
     /// a later `send(:method_missing, :other)` is then no call of that
     /// scope.
-    method_missing_refinements: Option<(IdentId, RefinementSetId)>,
+    method_missing_refinements: (IdentId, RefinementSetId),
     /// The name of the method currently being dispatched through an
     /// *invoker* (`send`, `Method#call`, a Rust-side `invoke_method_*`),
     /// i.e. a call that leaves no callsite PC in the callee's cont-frame
@@ -684,8 +708,8 @@ impl std::default::Default for Executor {
             const_missing_count: 0,
             hook_sites: Vec::new(),
             temp_stack: vec![],
-            method_missing_style: MethodMissingStyle::Plain,
-            method_missing_refinements: None,
+            method_missing_call: MethodMissingCall::default(),
+            method_missing_refinements: (IdentId::METHOD_MISSING, RefinementSetId::EMPTY),
             invoked_as: None,
             require_level: 0,
             top_wrapper: None,

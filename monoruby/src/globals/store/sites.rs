@@ -104,6 +104,8 @@ impl Store {
             no_expand: false,
             newarray_recv: false,
             block_form: None,
+            missing_twin: None,
+            lead: None,
             symbol_twins: Vec::new(),
             send_profile: false,
             send_twins: Vec::new(),
@@ -161,6 +163,57 @@ impl Store {
             true,
             false,
         )
+    }
+
+    ///
+    /// The call of *callid* was answered by `method_missing`: give the
+    /// site its twin, `method_missing(:name, ...)`, once.
+    ///
+    /// The name goes in front of arguments that are already in place, in
+    /// the registers `args ..`, and no register there is free: the one
+    /// before them is the receiver or one of the caller's locals. The twin
+    /// counts that register as its first argument all the same, so that
+    /// every other argument keeps its position and the arity is the real
+    /// one, and says in [`CallSiteInfo::lead`] what the first one is.
+    ///
+    /// Not for a site whose arguments are only counted at run time or that
+    /// passes keywords, nor for a `super`, which is missing under the name
+    /// of the running method.
+    ///
+    pub(crate) fn note_method_missing(&mut self, callid: CallSiteId) {
+        let cs = &self[callid];
+        let Some(name) = cs.name else { return };
+        let style = cs.method_missing_style();
+        if cs.missing_twin.is_some() || cs.forwarding || cs.has_splat() || cs.kw_may_exists() {
+            return;
+        }
+        let args = if cs.pos_num == 0 {
+            // Any register of the frame will do.
+            cs.recv
+        } else {
+            SlotId(cs.args.0 - 1)
+        };
+        let twin = self.new_callsite(
+            Some(IdentId::METHOD_MISSING),
+            cs.bc_pos,
+            cs.pos_num + 1,
+            SlotId(0),
+            indexmap::IndexMap::default(),
+            vec![],
+            vec![],
+            vec![],
+            cs.block_fid,
+            cs.block_arg,
+            args,
+            cs.recv,
+            cs.dst,
+            false,
+            // `method_missing` is private by convention.
+            true,
+            cs.vcall,
+        );
+        self.callsite_info[twin.0 as usize].lead = Some((name, style));
+        self.callsite_info[callid.0 as usize].missing_twin = Some(twin);
     }
 
     ///
@@ -922,6 +975,19 @@ pub struct CallSiteInfo {
     /// inline-cache entry then says what was really assumed: that the
     /// form's name resolves to the form.
     pub(crate) block_form: Option<CallSiteId>,
+    /// For a site whose method was found missing: an alternate call site
+    /// describing the call of `method_missing(:name, ...)` it amounts to —
+    /// see [`Store::note_method_missing`]. The JIT compiles it in place of
+    /// the runtime dispatch (`JitContext::compile_method_missing`); the VM
+    /// never executes it.
+    pub(crate) missing_twin: Option<CallSiteId>,
+    /// This site is the [`Self::missing_twin`] of a call of the method
+    /// named here: its first positional, register `args`, is that Symbol.
+    /// No register holds it. What `args` holds is the caller's own, and the
+    /// compiler takes the constant instead wherever it reads an argument
+    /// (`AbstractFrame::arg_mode`). With it goes how that call is written,
+    /// for the default `method_missing` should the program's one reach it.
+    pub(crate) lead: Option<(IdentId, MethodMissingStyle)>,
     /// For a `yield x` site: the call `x.sym` it amounts to for each
     /// `&:sym` block it has been reached with — see [`SymbolTwin`]. The
     /// one answered last comes first.
@@ -1138,6 +1204,32 @@ impl CallSiteInfo {
         } else {
             None
         }
+    }
+
+    ///
+    /// How this site's call is written, for the `method_missing` it falls
+    /// back to.
+    ///
+    pub(crate) fn method_missing_style(&self) -> MethodMissingStyle {
+        if self.name.is_none() {
+            MethodMissingStyle::Super
+        } else if self.vcall {
+            MethodMissingStyle::VCall
+        } else if self.is_func_call() {
+            MethodMissingStyle::FCall
+        } else {
+            MethodMissingStyle::Plain
+        }
+    }
+
+    ///
+    /// The constant this site passes in place of what register *slot*
+    /// holds ([`Self::lead`]).
+    ///
+    pub(crate) fn lead_at(&self, slot: SlotId) -> Option<Value> {
+        self.lead
+            .filter(|_| slot == self.args)
+            .map(|(name, _)| Value::symbol(name))
     }
 
     ///

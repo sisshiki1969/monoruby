@@ -1542,7 +1542,9 @@ impl AbstractState {
         };
         let mut direct_filled = vec![];
         for i in 0..req {
-            if let Some(reg) = hinted(args + i) {
+            if callsite.lead_at(args + i).is_none()
+                && let Some(reg) = hinted(args + i)
+            {
                 ir.push(AsmInst::RegToStack(reg, window(1 + i as i32)));
                 direct_filled.push(i);
             }
@@ -1561,7 +1563,7 @@ impl AbstractState {
             // its calls write their arguments from the state, and its
             // side exits hand the whole call back to this frame, whose
             // own state has the constant. Nothing is stored.
-            let constant = matches!(self.mode(args + i), LinkMode::C(_));
+            let constant = matches!(self.arg_mode(callsite, args + i), LinkMode::C(_));
             // An elided object (`doc/escape_analysis.md`) is the same: the
             // callee's entry state holds it over this frame's slots, and
             // its window slot is never read (the collector does not see

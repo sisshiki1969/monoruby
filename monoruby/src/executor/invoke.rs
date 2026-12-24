@@ -548,15 +548,7 @@ impl Executor {
     ) -> Option<Value> {
         // Extract all needed fields from callsite before we mutably borrow self/globals.
         let cs = &globals.store[callsite];
-        let style = if cs.name.is_none() {
-            MethodMissingStyle::Super
-        } else if cs.vcall {
-            MethodMissingStyle::VCall
-        } else if cs.is_func_call() {
-            MethodMissingStyle::FCall
-        } else {
-            MethodMissingStyle::Plain
-        };
+        let style = cs.method_missing_style();
         // The frame that wrote the call is the running one: this is
         // entered without a frame of its own.
         let set = self.site_refinements(globals);

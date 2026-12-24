@@ -89,6 +89,16 @@ JIT の経路は「クラスが変換されない」という前提をコード�
 
 `def m(name, ...) = @target.send(name, ...)` の `send`（`def m(name, *a, **k, &b) = @target.send(name, *a, **k, &b)` と書いた委譲も同じバイトコードになる）も対象で、双子は転送の呼び出し `target(...)` になる（`Store::new_send_twin`）。転送される rest が双子の splat、`send` が持つ `**kwrest` のレジスタ（位置引数の外にあり、双子と共有する）が双子のキーワード窓で、ブロックも同じものを渡す。束縛は上の転送の経路なので、キーワードが実際に渡された呼び出しは機械語側のガードからヘルパーに回る。名前が rest に含まれる `send(...)` は対象外。
 
+### `method_missing` で応答する呼び出し
+
+`o.foo(1)` の `foo` がレシーバのクラスに無く、Ruby で書かれた `method_missing` が応答する呼び出しは、JIT が `method_missing(:foo, 1)` の普通の呼び出しとしてコンパイルする（`JitContext::compile_method_missing`）。インタプリタがその呼び出しを `method_missing` に回したときに双子の呼び出しサイトを用意しておき（`CallSiteInfo::missing_twin`、`Store::note_method_missing`）、JIT は双子のほうをコンパイルする。インライン化、`*rest` の Array の省略、名前の定数畳み込み（本体の `@target.send(name, *args)` が `send` の双子に乗る）は、名前で呼んだときと同じように効く。
+
+双子の引数は先頭に名前が 1 個増えるが、引数のレジスタの手前に空きは無い（レシーバか呼び出し元のローカル変数が入っている）。そこで双子は手前のレジスタを「第 1 引数の位置」として数え、実際に渡す値は定数の Symbol だと `CallSiteInfo::lead` に書いておく。引数を束縛する側は、レジスタを読む前に `lead_at` を見て定数を渡す（`AbstractFrame::arg_mode`、`fetch_arg_for_callee`、`LinkMode::from_caller`、`fill_window`）。残りの引数の位置と引数の個数は、数え方を変えずにそのまま正しい。
+
+`method_missing` の本体が `super` で既定の `BasicObject#method_missing` に進むと、元の呼び出しの書き方（`foo`、`foo()`、`o.foo`）で例外のクラスとメッセージが変わる。インタプリタが `Executor::set_method_missing_call` で残すこの情報は、コンパイルした呼び出しでは 32 ビットの即値 1 個のストアになる（`AsmIr::method_missing_call`）。
+
+対象外は、splat・キーワード・転送のある呼び出し、`super`、リファインメントが有効な場所、`method_missing` が `define_method` やネイティブで定義されている場合、引数の個数が合わない場合。これらは今までどおりランタイム（`runtime::invoke_method_missing`）が応答する。
+
 ## Callee側の処理
 
 ### prologue での処理 (InitMethod)

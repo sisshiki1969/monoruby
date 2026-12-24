@@ -3025,6 +3025,10 @@ impl LinkMode {
                         virtuals: &mut Vec<(SlotId, VirtualSrc)>,
                         ranges: &mut Vec<(SlotId, IntRange)>,
                         arg| {
+            if let Some(v) = store[callid].lead_at(arg) {
+                slots.push(LinkMode::C(v));
+                return;
+            }
             match state.virtual_at(arg) {
                 Some(src) => {
                     let Some(base) = handover else {

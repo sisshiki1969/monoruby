@@ -2985,6 +2985,7 @@ pub(crate) extern "C" fn invoke_method_missing(
         }
     }
     vm.discard_error();
+    globals.store.note_method_missing(callsite);
     vm.invoke_method_missing(globals, receiver, lfp, callsite)
 }
 
