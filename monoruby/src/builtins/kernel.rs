@@ -500,6 +500,15 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     globals.define_builtin_func(kernel_class, "inspect", inspect, 0);
     globals.define_builtin(
         kernel_class,
+        builtin(
+            "instance_variables_to_inspect",
+            instance_variables_to_inspect,
+            0,
+        )
+        .private(),
+    );
+    globals.define_builtin(
+        kernel_class,
         builtin_sig("__inspect", DISPLAY_INSPECT_SIG).private(),
     );
     globals.define_builtin(
@@ -7904,11 +7913,11 @@ fn inspect(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
     if self_val.try_rvalue().is_none() {
         return Ok(any_to_s(globals, self_val));
     }
-    // CRuby consults the (private) `instance_variables_to_inspect`
-    // hook: an Array selects/orders the ivars to show, `nil` shows
-    // all, anything else is a TypeError.
+    // The (private) `instance_variables_to_inspect` hook, through
+    // `rb_check_funcall`: an Array selects the ivars to show, `nil`
+    // (`Kernel`'s own) shows all, anything else is a TypeError.
     let hook = IdentId::get_id("instance_variables_to_inspect");
-    let selection = vm.invoke_method_if_exists(globals, hook, self_val, &[], None, None)?;
+    let selection = crate::coerce::check_funcall(vm, globals, self_val, hook)?;
 
     let all_ivars = globals.store.get_ivars(self_val);
     let chosen: Vec<(IdentId, Value)> = match selection {
@@ -7973,6 +7982,21 @@ fn inspect(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
             recursive,
         )
     })
+}
+
+/// ### Kernel#instance_variables_to_inspect
+///
+/// - instance_variables_to_inspect -> nil
+///
+/// Private: the default of the hook [`inspect`] asks, "all of them".
+#[monoruby_builtin]
+fn instance_variables_to_inspect(
+    _: &mut Executor,
+    _: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    Ok(Value::nil())
 }
 
 /// `Kernel#p`'s rendering of one argument: `rb_inspect`
