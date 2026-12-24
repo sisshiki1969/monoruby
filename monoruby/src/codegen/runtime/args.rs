@@ -1155,7 +1155,7 @@ fn set_callee_frame_arguments(
     if globals[callee_fid].forbid_keyword()
         && any_keyword_passed(globals, callid, caller_lfp)?
     {
-        return Err(MonorubyErr::argumenterr("no keywords accepted"));
+        return Err(MonorubyErr::no_keywords_accepted());
     }
 
     let ex = if globals[callee_fid].no_keyword()
@@ -1277,7 +1277,7 @@ fn set_callee_frame_arguments(
         if !callee.forbid_keyword() || last.as_hashmap_inner().is_empty() {
             Ok(!callee.no_keyword())
         } else if callee.is_rest() {
-            Err(MonorubyErr::argumenterr("no keywords accepted"))
+            Err(MonorubyErr::no_keywords_accepted())
         } else {
             Ok(false)
         }
@@ -1778,7 +1778,7 @@ fn handle_keyword(
     // `**nil` accepts no keywords: any actual keyword raises.
     if globals[callee].forbid_keyword() {
         if any_keyword_passed(globals, caller, caller_lfp)? {
-            return Err(MonorubyErr::argumenterr("no keywords accepted"));
+            return Err(MonorubyErr::no_keywords_accepted());
         }
         // `**nil` still reserves a kwrest argument slot that nothing
         // else writes (it binds no local); store a real Value or the
@@ -2314,7 +2314,7 @@ fn invoker_arguments_inner(
 
     // `**nil` accepts no keywords: any remaining keyword raises.
     if info.forbid_keyword() && kw_arg.is_some() {
-        return Err(MonorubyErr::argumenterr("no keywords accepted"));
+        return Err(MonorubyErr::no_keywords_accepted());
     }
 
     let mut unknown = None;

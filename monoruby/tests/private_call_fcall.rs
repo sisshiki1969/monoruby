@@ -99,3 +99,31 @@ fn jit_and_special_receivers() {
         r####"[MM.new.t, MM.new.t2, (MM.new.zork8 rescue $!).private_call?]"####,
     ]);
 }
+
+/// `send` once it is compiled in line: a name the lookup does not find is
+/// still that of a function call, with and without a `method_missing`
+/// (#3023).
+#[test]
+fn compiled_send() {
+    run_test_with_prelude(
+        r####"
+        [Object.new, MMSuper.new].map do |o|
+          [
+            400.times.map { (via_sym(o) rescue $!).private_call? }.tally,
+            400.times.map { (via_str(o) rescue $!).private_call? }.tally,
+            400.times.map { (via_splat(o, [:zork11, 1]) rescue $!).private_call? }.tally,
+            400.times.map { (via_block(o) rescue $!).private_call? }.tally,
+            400.times.map { (via_public(o) rescue $!).private_call? }.tally,
+          ]
+        end
+        "####,
+        r####"
+        class MMSuper; def method_missing(n, *a) = super; end
+        def via_sym(o) = o.send(:zork11, 1)
+        def via_str(o) = o.__send__("zork11")
+        def via_splat(o, a) = o.send(*a)
+        def via_block(o) = o.send(:zork11) { }
+        def via_public(o) = o.public_send(:zork11)
+        "####,
+    );
+}

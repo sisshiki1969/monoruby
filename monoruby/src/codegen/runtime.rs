@@ -2834,9 +2834,7 @@ pub(super) extern "C" fn object_send_missing(
     }
     // Argument 0 is the name, which the caller resolved and handed over.
     let args = args.get(1..).unwrap_or_default().to_vec();
-    vm.invoke_method_inner(globals, name, receiver, &args, bh, None)
-        .map_err(|err| vm.set_error(err))
-        .ok()
+    vm.invoke_method_fcall(globals, name, receiver, &args, bh)
 }
 
 ///
@@ -4680,11 +4678,8 @@ pub(super) extern "C" fn to_a(
         // matching CRuby (`m(*o)` with `o.to_a == nil` -> `[o]`).
         Ok(None) => Some(Value::array1(src)),
         Ok(Some(ary)) if ary.is_nil() => Some(Value::array1(src)),
-        Ok(Some(_)) => {
-            let src_class = src.class().get_name(&globals.store);
-            vm.set_error(MonorubyErr::typeerr(format!(
-                "can't convert {src_class} into Array"
-            )));
+        Ok(Some(res)) => {
+            vm.set_error(MonorubyErr::cant_convert_error_to_a(globals, src, res));
             None
         }
         Err(err) => {

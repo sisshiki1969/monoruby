@@ -190,6 +190,8 @@ impl std::ops::DerefMut for MonorubyErr {
     }
 }
 
+const NO_KEYWORDS_ACCEPTED: &str = "no keywords accepted";
+
 /// What a [`MonorubyErr`] points to; its fields and methods are reached
 /// through the `MonorubyErr`.
 #[derive(Debug, Clone, PartialEq)]
@@ -670,7 +672,18 @@ impl MonorubyErr {
     /// block (`t.rb:1:in 'Object#m'`), a builtin as `<internal>`. A
     /// method made by `define_method` from a block is that block's frame
     /// (`t.rb:2:in 'block in <class:C>'`).
+    ///
+    /// The other errors of a call that did not get to its callee are the
+    /// caller's: a splatted object's `to_hash` that raised (the trace has
+    /// its frames then) or answered no Hash (a TypeError), and keywords
+    /// passed to a `**nil` callee, a plain `rb_raise` (#3024).
     pub(crate) fn push_callee_trace(&mut self, store: &Store, fid: FuncId) {
+        if !self.trace.is_empty()
+            || !matches!(self.kind, MonorubyErrKind::Arguments)
+            || self.message == NO_KEYWORDS_ACCEPTED
+        {
+            return;
+        }
         let fid = match &store[fid].kind {
             FuncKind::Proc(proc) => proc.func_id(),
             _ => fid,
@@ -1505,6 +1518,11 @@ impl MonorubyErr {
         ))
     }
 
+    /// Keywords passed to a method or block that takes `**nil`.
+    pub(crate) fn no_keywords_accepted() -> MonorubyErr {
+        Self::argumenterr(NO_KEYWORDS_ACCEPTED)
+    }
+
     pub(crate) fn divide_by_zero() -> MonorubyErr {
         MonorubyErr::new(MonorubyErrKind::DivideByZero, "divided by 0".to_string())
     }
@@ -1790,6 +1808,11 @@ impl MonorubyErr {
         let mut err = Self::encoding_subclass_error(store, "InvalidByteSequenceError", msg);
         err.payload = Some((detail, ENC_ERR_PAYLOAD));
         err
+    }
+
+    /// A `to_a` that answered neither an Array nor nil.
+    pub(crate) fn cant_convert_error_to_a(store: &Store, v: Value, result: Value) -> MonorubyErr {
+        Self::cant_convert_error(store, v, result, "Array", IdentId::TO_A)
     }
 
     pub fn cant_convert_error_ary(store: &Store, v: Value, result: Value) -> MonorubyErr {
