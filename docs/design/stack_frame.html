@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-be61c236.js";
+            window.path_to_searchindex_js = "../searchindex-cd375db0.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -295,7 +295,10 @@ not separate slots.</li>
 <li><strong>svar</strong> — frame-local special variables, the counterpart of CRuby’s
 <code>vm_svar</code>. <code>0</code> is the lazy-allocation sentinel (“nothing set in this scope
 yet”); otherwise a 2-element <code>Array</code> container <code>[$~, $_]</code>. Only a
-method-introducing frame owns one — blocks walk the outer chain to the LEP.</li>
+method-introducing frame owns one — blocks walk the outer chain to the LEP.
+The slot also has the frame’s <code>ScopeWord</code>, a Fixnum that says how the frame
+was entered and what its default visibility is (<code>doc/cref.md</code>): alone, or
+as the container’s third element.</li>
 <li><strong>block</strong> — the block passed to this call, if any.</li>
 <li><strong>self</strong> — the receiver, and register slot <code>%0</code>. Locals follow it
 contiguously, so <code>Lfp::register_ptr</code> addresses slot <code>i</code> as

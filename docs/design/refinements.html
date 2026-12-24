@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-be61c236.js";
+            window.path_to_searchindex_js = "../searchindex-cd375db0.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -265,6 +265,9 @@ end
 </span>// Executor
 lexical_class: Vec&lt;Vec&lt;Cref&gt;&gt;,
 <span class="boring">}</span></code></pre>
+<p>(As it was when this was written. The stack is gone since #2688: the default
+definee and the visibility are found from the frames, <code>doc/cref.md</code>. The
+refinements never used it.)</p>
 <p>This is <strong>one VM-wide stack</strong>, whose outer level is a <code>require</code> / <code>load</code>
 boundary, not a call frame. Method calls push nothing. In CRuby the CREF
 chain is per-frame, hung off the environment pointer, and <code>using</code>
@@ -723,10 +726,8 @@ while <code>def</code> snapshots. The cell must therefore be <em>mutable, owned 
 scope’s environment, and read through</em> — not a value copied into each
 closure. A static per-iseq field cannot express both halves.</p>
 <p>Runtime mutation of a CREF is not itself new to monoruby: bare <code>private</code> /
-<code>public</code> / <code>protected</code> already write <code>Cref::visibility</code> in place
-(<code>set_context_visibility</code>), <code>module_function</code> writes <code>Cref::module_function</code>
-(<code>set_module_function</code> / <code>clear_module_function</code>), and class bodies and
-evals push and pop entries (<code>push_class_context</code>, <code>push_eval_cref</code>). What
+<code>public</code> / <code>protected</code> and <code>module_function</code> already write the default
+visibility of the scope in place (<code>set_default_visibility</code>). What
 refinements add is that <strong>method resolution</strong> starts depending on that
 mutable state — and that the mutation must be visible to blocks already
 created and invisible to methods already defined.</p>
@@ -795,9 +796,8 @@ staleness above: a block that runs <code>using</code> and is executed more than 
 keeps the previous execution’s set as its base, which shows only when each
 execution activates a <em>different</em> refinement (<code>Module.new { using make_refinement }</code> in a loop). A class body does not have the problem:
 <code>enter_classdef</code> re-seeds its cell on every entry. (A) remains the faithful
-model if a per-frame cref is ever wanted for other reasons — <code>doc/cref.md</code>
-lists places where monoruby’s VM-wide <code>lexical_class</code> stack diverges from
-CRuby.</p>
+model if the set is ever wanted per frame, where the default definee and the
+visibility are (<code>doc/cref.md</code>).</p>
 
                     </main>
 
