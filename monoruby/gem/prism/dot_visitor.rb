@@ -1635,6 +1635,9 @@ module Prism
       table = Table.new("EmbeddedStatementsNode")
       id = node_id(node)
 
+      # flags
+      table.field("flags", embedded_statements_node_flags_inspect(node))
+
       # opening_loc
       table.field("opening_loc", location_inspect(node.opening_loc))
 
@@ -2767,6 +2770,9 @@ module Prism
       table = Table.new("InterpolatedSymbolNode")
       id = node_id(node)
 
+      # flags
+      table.field("flags", interpolated_symbol_node_flags_inspect(node))
+
       # opening_loc
       unless (opening_loc = node.opening_loc).nil?
         table.field("opening_loc", location_inspect(opening_loc))
@@ -2803,6 +2809,9 @@ module Prism
     def visit_interpolated_x_string_node(node) # :nodoc:
       table = Table.new("InterpolatedXStringNode")
       id = node_id(node)
+
+      # flags
+      table.field("flags", interpolated_x_string_node_flags_inspect(node))
 
       # opening_loc
       table.field("opening_loc", location_inspect(node.opening_loc))
@@ -4253,6 +4262,9 @@ module Prism
       table = Table.new("StatementsNode")
       id = node_id(node)
 
+      # flags
+      table.field("flags", statements_flags_inspect(node))
+
       # body
       if node.body.any?
         table.field("body", port: true)
@@ -4703,6 +4715,16 @@ module Prism
       flags.join(", ")
     end
 
+    # Inspect a node that has embedded_statements_node_flags flags to display the flags as a
+    # comma-separated list.
+    #
+    #: (EmbeddedStatementsNode node) -> String
+    def embedded_statements_node_flags_inspect(node) # :nodoc:
+      flags = [] #: Array[String]
+      flags << "literal_content" if node.literal_content?
+      flags.join(", ")
+    end
+
     # Inspect a node that has encoding_flags flags to display the flags as a
     # comma-separated list.
     #
@@ -4735,6 +4757,27 @@ module Prism
       flags = [] #: Array[String]
       flags << "frozen" if node.frozen?
       flags << "mutable" if node.mutable?
+      flags << "literal_content" if node.literal_content?
+      flags.join(", ")
+    end
+
+    # Inspect a node that has interpolated_symbol_node_flags flags to display the flags as a
+    # comma-separated list.
+    #
+    #: (InterpolatedSymbolNode node) -> String
+    def interpolated_symbol_node_flags_inspect(node) # :nodoc:
+      flags = [] #: Array[String]
+      flags << "contains_interpolation" if node.contains_interpolation?
+      flags.join(", ")
+    end
+
+    # Inspect a node that has interpolated_x_string_node_flags flags to display the flags as a
+    # comma-separated list.
+    #
+    #: (InterpolatedXStringNode node) -> String
+    def interpolated_x_string_node_flags_inspect(node) # :nodoc:
+      flags = [] #: Array[String]
+      flags << "literal_content" if node.literal_content?
       flags.join(", ")
     end
 
@@ -4745,6 +4788,7 @@ module Prism
     def keyword_hash_node_flags_inspect(node) # :nodoc:
       flags = [] #: Array[String]
       flags << "symbol_keys" if node.symbol_keys?
+      flags << "contains_only_splats" if node.contains_only_splats?
       flags.join(", ")
     end
 
@@ -4805,6 +4849,7 @@ module Prism
       flags << "forced_utf8_encoding" if node.forced_utf8_encoding?
       flags << "forced_binary_encoding" if node.forced_binary_encoding?
       flags << "forced_us_ascii_encoding" if node.forced_us_ascii_encoding?
+      flags << "contains_interpolation" if node.contains_interpolation?
       flags.join(", ")
     end
 
@@ -4817,6 +4862,17 @@ module Prism
       flags << "literal" if node.literal?
       flags << "experimental_everything" if node.experimental_everything?
       flags << "experimental_copy" if node.experimental_copy?
+      flags.join(", ")
+    end
+
+    # Inspect a node that has statements_flags flags to display the flags as a
+    # comma-separated list.
+    #
+    #: (StatementsNode node) -> String
+    def statements_flags_inspect(node) # :nodoc:
+      flags = [] #: Array[String]
+      flags << "contains_pre_execution" if node.contains_pre_execution?
+      flags << "leading_semicolon" if node.leading_semicolon?
       flags.join(", ")
     end
 

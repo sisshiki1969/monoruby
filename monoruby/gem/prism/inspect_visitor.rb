@@ -38,7 +38,7 @@ module Prism
 
     # The list of commands that we need to execute in order to compose the
     # final string.
-    #: stopdoc:
+    # :stopdoc:
     attr_reader :commands #: Array[[String | node | Replace, String]]
     # :startdoc:
 
@@ -240,7 +240,7 @@ module Prism
       commands << [inspect_node("BackReferenceReadNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["└── name: #{node.name.inspect}\n", indent]
+      commands << ["└── name: #{inspect_value(node.name)}\n", indent]
     end
 
     #: (BeginNode node) -> void
@@ -295,7 +295,7 @@ module Prism
       commands << [inspect_node("BlockLocalVariableNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ("repeated_parameter" if node.repeated_parameter?)].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["└── name: #{node.name.inspect}\n", indent]
+      commands << ["└── name: #{inspect_value(node.name)}\n", indent]
     end
 
     #: (BlockNode node) -> void
@@ -303,7 +303,7 @@ module Prism
       commands << [inspect_node("BlockNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── locals: #{node.locals.inspect}\n", indent]
+      commands << ["├── locals: #{inspect_value(node.locals)}\n", indent]
       if (parameters = node.parameters).nil?
         commands << ["├── parameters: ∅\n", indent]
       else
@@ -328,7 +328,7 @@ module Prism
       if (name = node.name).nil?
         commands << ["├── name: ∅\n", indent]
       else
-        commands << ["├── name: #{name.inspect}\n", indent]
+        commands << ["├── name: #{inspect_value(name)}\n", indent]
       end
       commands << ["├── name_loc: #{inspect_location(node.name_loc)}\n", indent]
       commands << ["└── operator_loc: #{inspect_location(node.operator_loc)}\n", indent]
@@ -385,8 +385,8 @@ module Prism
       end
       commands << ["├── call_operator_loc: #{inspect_location(node.call_operator_loc)}\n", indent]
       commands << ["├── message_loc: #{inspect_location(node.message_loc)}\n", indent]
-      commands << ["├── read_name: #{node.read_name.inspect}\n", indent]
-      commands << ["├── write_name: #{node.write_name.inspect}\n", indent]
+      commands << ["├── read_name: #{inspect_value(node.read_name)}\n", indent]
+      commands << ["├── write_name: #{inspect_value(node.write_name)}\n", indent]
       commands << ["├── operator_loc: #{inspect_location(node.operator_loc)}\n", indent]
       commands << ["└── value:\n", indent]
       commands << [node.value, "#{indent}    "]
@@ -404,7 +404,7 @@ module Prism
         commands << [receiver, "#{indent}│   "]
       end
       commands << ["├── call_operator_loc: #{inspect_location(node.call_operator_loc)}\n", indent]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["├── message_loc: #{inspect_location(node.message_loc)}\n", indent]
       commands << ["├── opening_loc: #{inspect_location(node.opening_loc)}\n", indent]
       if (arguments = node.arguments).nil?
@@ -436,9 +436,9 @@ module Prism
       end
       commands << ["├── call_operator_loc: #{inspect_location(node.call_operator_loc)}\n", indent]
       commands << ["├── message_loc: #{inspect_location(node.message_loc)}\n", indent]
-      commands << ["├── read_name: #{node.read_name.inspect}\n", indent]
-      commands << ["├── write_name: #{node.write_name.inspect}\n", indent]
-      commands << ["├── binary_operator: #{node.binary_operator.inspect}\n", indent]
+      commands << ["├── read_name: #{inspect_value(node.read_name)}\n", indent]
+      commands << ["├── write_name: #{inspect_value(node.write_name)}\n", indent]
+      commands << ["├── binary_operator: #{inspect_value(node.binary_operator)}\n", indent]
       commands << ["├── binary_operator_loc: #{inspect_location(node.binary_operator_loc)}\n", indent]
       commands << ["└── value:\n", indent]
       commands << [node.value, "#{indent}    "]
@@ -457,8 +457,8 @@ module Prism
       end
       commands << ["├── call_operator_loc: #{inspect_location(node.call_operator_loc)}\n", indent]
       commands << ["├── message_loc: #{inspect_location(node.message_loc)}\n", indent]
-      commands << ["├── read_name: #{node.read_name.inspect}\n", indent]
-      commands << ["├── write_name: #{node.write_name.inspect}\n", indent]
+      commands << ["├── read_name: #{inspect_value(node.read_name)}\n", indent]
+      commands << ["├── write_name: #{inspect_value(node.write_name)}\n", indent]
       commands << ["├── operator_loc: #{inspect_location(node.operator_loc)}\n", indent]
       commands << ["└── value:\n", indent]
       commands << [node.value, "#{indent}    "]
@@ -472,7 +472,7 @@ module Prism
       commands << ["├── receiver:\n", indent]
       commands << [node.receiver, "#{indent}│   "]
       commands << ["├── call_operator_loc: #{inspect_location(node.call_operator_loc)}\n", indent]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["└── message_loc: #{inspect_location(node.message_loc)}\n", indent]
     end
 
@@ -553,7 +553,7 @@ module Prism
       commands << [inspect_node("ClassNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── locals: #{node.locals.inspect}\n", indent]
+      commands << ["├── locals: #{inspect_value(node.locals)}\n", indent]
       commands << ["├── class_keyword_loc: #{inspect_location(node.class_keyword_loc)}\n", indent]
       commands << ["├── constant_path:\n", indent]
       commands << [node.constant_path, "#{indent}│   "]
@@ -571,7 +571,7 @@ module Prism
         commands << [body, "#{indent}│   "]
       end
       commands << ["├── end_keyword_loc: #{inspect_location(node.end_keyword_loc)}\n", indent]
-      commands << ["└── name: #{node.name.inspect}\n", indent]
+      commands << ["└── name: #{inspect_value(node.name)}\n", indent]
     end
 
     #: (ClassVariableAndWriteNode node) -> void
@@ -579,7 +579,7 @@ module Prism
       commands << [inspect_node("ClassVariableAndWriteNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["├── name_loc: #{inspect_location(node.name_loc)}\n", indent]
       commands << ["├── operator_loc: #{inspect_location(node.operator_loc)}\n", indent]
       commands << ["└── value:\n", indent]
@@ -591,12 +591,12 @@ module Prism
       commands << [inspect_node("ClassVariableOperatorWriteNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["├── name_loc: #{inspect_location(node.name_loc)}\n", indent]
       commands << ["├── binary_operator_loc: #{inspect_location(node.binary_operator_loc)}\n", indent]
       commands << ["├── value:\n", indent]
       commands << [node.value, "#{indent}│   "]
-      commands << ["└── binary_operator: #{node.binary_operator.inspect}\n", indent]
+      commands << ["└── binary_operator: #{inspect_value(node.binary_operator)}\n", indent]
     end
 
     #: (ClassVariableOrWriteNode node) -> void
@@ -604,7 +604,7 @@ module Prism
       commands << [inspect_node("ClassVariableOrWriteNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["├── name_loc: #{inspect_location(node.name_loc)}\n", indent]
       commands << ["├── operator_loc: #{inspect_location(node.operator_loc)}\n", indent]
       commands << ["└── value:\n", indent]
@@ -616,7 +616,7 @@ module Prism
       commands << [inspect_node("ClassVariableReadNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["└── name: #{node.name.inspect}\n", indent]
+      commands << ["└── name: #{inspect_value(node.name)}\n", indent]
     end
 
     #: (ClassVariableTargetNode node) -> void
@@ -624,7 +624,7 @@ module Prism
       commands << [inspect_node("ClassVariableTargetNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["└── name: #{node.name.inspect}\n", indent]
+      commands << ["└── name: #{inspect_value(node.name)}\n", indent]
     end
 
     #: (ClassVariableWriteNode node) -> void
@@ -632,7 +632,7 @@ module Prism
       commands << [inspect_node("ClassVariableWriteNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["├── name_loc: #{inspect_location(node.name_loc)}\n", indent]
       commands << ["├── value:\n", indent]
       commands << [node.value, "#{indent}│   "]
@@ -644,7 +644,7 @@ module Prism
       commands << [inspect_node("ConstantAndWriteNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["├── name_loc: #{inspect_location(node.name_loc)}\n", indent]
       commands << ["├── operator_loc: #{inspect_location(node.operator_loc)}\n", indent]
       commands << ["└── value:\n", indent]
@@ -656,12 +656,12 @@ module Prism
       commands << [inspect_node("ConstantOperatorWriteNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["├── name_loc: #{inspect_location(node.name_loc)}\n", indent]
       commands << ["├── binary_operator_loc: #{inspect_location(node.binary_operator_loc)}\n", indent]
       commands << ["├── value:\n", indent]
       commands << [node.value, "#{indent}│   "]
-      commands << ["└── binary_operator: #{node.binary_operator.inspect}\n", indent]
+      commands << ["└── binary_operator: #{inspect_value(node.binary_operator)}\n", indent]
     end
 
     #: (ConstantOrWriteNode node) -> void
@@ -669,7 +669,7 @@ module Prism
       commands << [inspect_node("ConstantOrWriteNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["├── name_loc: #{inspect_location(node.name_loc)}\n", indent]
       commands << ["├── operator_loc: #{inspect_location(node.operator_loc)}\n", indent]
       commands << ["└── value:\n", indent]
@@ -702,7 +702,7 @@ module Prism
       if (name = node.name).nil?
         commands << ["├── name: ∅\n", indent]
       else
-        commands << ["├── name: #{name.inspect}\n", indent]
+        commands << ["├── name: #{inspect_value(name)}\n", indent]
       end
       commands << ["├── delimiter_loc: #{inspect_location(node.delimiter_loc)}\n", indent]
       commands << ["└── name_loc: #{inspect_location(node.name_loc)}\n", indent]
@@ -718,7 +718,7 @@ module Prism
       commands << ["├── binary_operator_loc: #{inspect_location(node.binary_operator_loc)}\n", indent]
       commands << ["├── value:\n", indent]
       commands << [node.value, "#{indent}│   "]
-      commands << ["└── binary_operator: #{node.binary_operator.inspect}\n", indent]
+      commands << ["└── binary_operator: #{inspect_value(node.binary_operator)}\n", indent]
     end
 
     #: (ConstantPathOrWriteNode node) -> void
@@ -747,7 +747,7 @@ module Prism
       if (name = node.name).nil?
         commands << ["├── name: ∅\n", indent]
       else
-        commands << ["├── name: #{name.inspect}\n", indent]
+        commands << ["├── name: #{inspect_value(name)}\n", indent]
       end
       commands << ["├── delimiter_loc: #{inspect_location(node.delimiter_loc)}\n", indent]
       commands << ["└── name_loc: #{inspect_location(node.name_loc)}\n", indent]
@@ -770,7 +770,7 @@ module Prism
       commands << [inspect_node("ConstantReadNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["└── name: #{node.name.inspect}\n", indent]
+      commands << ["└── name: #{inspect_value(node.name)}\n", indent]
     end
 
     #: (ConstantTargetNode node) -> void
@@ -778,7 +778,7 @@ module Prism
       commands << [inspect_node("ConstantTargetNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["└── name: #{node.name.inspect}\n", indent]
+      commands << ["└── name: #{inspect_value(node.name)}\n", indent]
     end
 
     #: (ConstantWriteNode node) -> void
@@ -786,7 +786,7 @@ module Prism
       commands << [inspect_node("ConstantWriteNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["├── name_loc: #{inspect_location(node.name_loc)}\n", indent]
       commands << ["├── value:\n", indent]
       commands << [node.value, "#{indent}│   "]
@@ -798,7 +798,7 @@ module Prism
       commands << [inspect_node("DefNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["├── name_loc: #{inspect_location(node.name_loc)}\n", indent]
       if (receiver = node.receiver).nil?
         commands << ["├── receiver: ∅\n", indent]
@@ -818,7 +818,7 @@ module Prism
         commands << ["├── body:\n", indent]
         commands << [body, "#{indent}│   "]
       end
-      commands << ["├── locals: #{node.locals.inspect}\n", indent]
+      commands << ["├── locals: #{inspect_value(node.locals)}\n", indent]
       commands << ["├── def_keyword_loc: #{inspect_location(node.def_keyword_loc)}\n", indent]
       commands << ["├── operator_loc: #{inspect_location(node.operator_loc)}\n", indent]
       commands << ["├── lparen_loc: #{inspect_location(node.lparen_loc)}\n", indent]
@@ -857,7 +857,7 @@ module Prism
     #: (EmbeddedStatementsNode node) -> void
     def visit_embedded_statements_node(node) # :nodoc:
       commands << [inspect_node("EmbeddedStatementsNode", node), indent]
-      flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
+      flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ("literal_content" if node.literal_content?)].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
       commands << ["├── opening_loc: #{inspect_location(node.opening_loc)}\n", indent]
       if (statements = node.statements).nil?
@@ -1024,7 +1024,7 @@ module Prism
       commands << [inspect_node("GlobalVariableAndWriteNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["├── name_loc: #{inspect_location(node.name_loc)}\n", indent]
       commands << ["├── operator_loc: #{inspect_location(node.operator_loc)}\n", indent]
       commands << ["└── value:\n", indent]
@@ -1036,12 +1036,12 @@ module Prism
       commands << [inspect_node("GlobalVariableOperatorWriteNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["├── name_loc: #{inspect_location(node.name_loc)}\n", indent]
       commands << ["├── binary_operator_loc: #{inspect_location(node.binary_operator_loc)}\n", indent]
       commands << ["├── value:\n", indent]
       commands << [node.value, "#{indent}│   "]
-      commands << ["└── binary_operator: #{node.binary_operator.inspect}\n", indent]
+      commands << ["└── binary_operator: #{inspect_value(node.binary_operator)}\n", indent]
     end
 
     #: (GlobalVariableOrWriteNode node) -> void
@@ -1049,7 +1049,7 @@ module Prism
       commands << [inspect_node("GlobalVariableOrWriteNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["├── name_loc: #{inspect_location(node.name_loc)}\n", indent]
       commands << ["├── operator_loc: #{inspect_location(node.operator_loc)}\n", indent]
       commands << ["└── value:\n", indent]
@@ -1061,7 +1061,7 @@ module Prism
       commands << [inspect_node("GlobalVariableReadNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["└── name: #{node.name.inspect}\n", indent]
+      commands << ["└── name: #{inspect_value(node.name)}\n", indent]
     end
 
     #: (GlobalVariableTargetNode node) -> void
@@ -1069,7 +1069,7 @@ module Prism
       commands << [inspect_node("GlobalVariableTargetNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["└── name: #{node.name.inspect}\n", indent]
+      commands << ["└── name: #{inspect_value(node.name)}\n", indent]
     end
 
     #: (GlobalVariableWriteNode node) -> void
@@ -1077,7 +1077,7 @@ module Prism
       commands << [inspect_node("GlobalVariableWriteNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["├── name_loc: #{inspect_location(node.name_loc)}\n", indent]
       commands << ["├── value:\n", indent]
       commands << [node.value, "#{indent}│   "]
@@ -1255,7 +1255,7 @@ module Prism
         commands << ["├── block:\n", indent]
         commands << [block, "#{indent}│   "]
       end
-      commands << ["├── binary_operator: #{node.binary_operator.inspect}\n", indent]
+      commands << ["├── binary_operator: #{inspect_value(node.binary_operator)}\n", indent]
       commands << ["├── binary_operator_loc: #{inspect_location(node.binary_operator_loc)}\n", indent]
       commands << ["└── value:\n", indent]
       commands << [node.value, "#{indent}    "]
@@ -1320,7 +1320,7 @@ module Prism
       commands << [inspect_node("InstanceVariableAndWriteNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["├── name_loc: #{inspect_location(node.name_loc)}\n", indent]
       commands << ["├── operator_loc: #{inspect_location(node.operator_loc)}\n", indent]
       commands << ["└── value:\n", indent]
@@ -1332,12 +1332,12 @@ module Prism
       commands << [inspect_node("InstanceVariableOperatorWriteNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["├── name_loc: #{inspect_location(node.name_loc)}\n", indent]
       commands << ["├── binary_operator_loc: #{inspect_location(node.binary_operator_loc)}\n", indent]
       commands << ["├── value:\n", indent]
       commands << [node.value, "#{indent}│   "]
-      commands << ["└── binary_operator: #{node.binary_operator.inspect}\n", indent]
+      commands << ["└── binary_operator: #{inspect_value(node.binary_operator)}\n", indent]
     end
 
     #: (InstanceVariableOrWriteNode node) -> void
@@ -1345,7 +1345,7 @@ module Prism
       commands << [inspect_node("InstanceVariableOrWriteNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["├── name_loc: #{inspect_location(node.name_loc)}\n", indent]
       commands << ["├── operator_loc: #{inspect_location(node.operator_loc)}\n", indent]
       commands << ["└── value:\n", indent]
@@ -1357,7 +1357,7 @@ module Prism
       commands << [inspect_node("InstanceVariableReadNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["└── name: #{node.name.inspect}\n", indent]
+      commands << ["└── name: #{inspect_value(node.name)}\n", indent]
     end
 
     #: (InstanceVariableTargetNode node) -> void
@@ -1365,7 +1365,7 @@ module Prism
       commands << [inspect_node("InstanceVariableTargetNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["└── name: #{node.name.inspect}\n", indent]
+      commands << ["└── name: #{inspect_value(node.name)}\n", indent]
     end
 
     #: (InstanceVariableWriteNode node) -> void
@@ -1373,7 +1373,7 @@ module Prism
       commands << [inspect_node("InstanceVariableWriteNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["├── name_loc: #{inspect_location(node.name_loc)}\n", indent]
       commands << ["├── value:\n", indent]
       commands << [node.value, "#{indent}│   "]
@@ -1391,7 +1391,7 @@ module Prism
     #: (InterpolatedMatchLastLineNode node) -> void
     def visit_interpolated_match_last_line_node(node) # :nodoc:
       commands << [inspect_node("InterpolatedMatchLastLineNode", node), indent]
-      flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ("ignore_case" if node.ignore_case?), ("extended" if node.extended?), ("multi_line" if node.multi_line?), ("once" if node.once?), ("euc_jp" if node.euc_jp?), ("ascii_8bit" if node.ascii_8bit?), ("windows_31j" if node.windows_31j?), ("utf_8" if node.utf_8?), ("forced_utf8_encoding" if node.forced_utf8_encoding?), ("forced_binary_encoding" if node.forced_binary_encoding?), ("forced_us_ascii_encoding" if node.forced_us_ascii_encoding?)].compact
+      flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ("ignore_case" if node.ignore_case?), ("extended" if node.extended?), ("multi_line" if node.multi_line?), ("once" if node.once?), ("euc_jp" if node.euc_jp?), ("ascii_8bit" if node.ascii_8bit?), ("windows_31j" if node.windows_31j?), ("utf_8" if node.utf_8?), ("forced_utf8_encoding" if node.forced_utf8_encoding?), ("forced_binary_encoding" if node.forced_binary_encoding?), ("forced_us_ascii_encoding" if node.forced_us_ascii_encoding?), ("contains_interpolation" if node.contains_interpolation?)].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
       commands << ["├── opening_loc: #{inspect_location(node.opening_loc)}\n", indent]
       commands << ["├── parts: (length: #{(parts = node.parts).length})\n", indent]
@@ -1409,7 +1409,7 @@ module Prism
     #: (InterpolatedRegularExpressionNode node) -> void
     def visit_interpolated_regular_expression_node(node) # :nodoc:
       commands << [inspect_node("InterpolatedRegularExpressionNode", node), indent]
-      flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ("ignore_case" if node.ignore_case?), ("extended" if node.extended?), ("multi_line" if node.multi_line?), ("once" if node.once?), ("euc_jp" if node.euc_jp?), ("ascii_8bit" if node.ascii_8bit?), ("windows_31j" if node.windows_31j?), ("utf_8" if node.utf_8?), ("forced_utf8_encoding" if node.forced_utf8_encoding?), ("forced_binary_encoding" if node.forced_binary_encoding?), ("forced_us_ascii_encoding" if node.forced_us_ascii_encoding?)].compact
+      flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ("ignore_case" if node.ignore_case?), ("extended" if node.extended?), ("multi_line" if node.multi_line?), ("once" if node.once?), ("euc_jp" if node.euc_jp?), ("ascii_8bit" if node.ascii_8bit?), ("windows_31j" if node.windows_31j?), ("utf_8" if node.utf_8?), ("forced_utf8_encoding" if node.forced_utf8_encoding?), ("forced_binary_encoding" if node.forced_binary_encoding?), ("forced_us_ascii_encoding" if node.forced_us_ascii_encoding?), ("contains_interpolation" if node.contains_interpolation?)].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
       commands << ["├── opening_loc: #{inspect_location(node.opening_loc)}\n", indent]
       commands << ["├── parts: (length: #{(parts = node.parts).length})\n", indent]
@@ -1427,7 +1427,7 @@ module Prism
     #: (InterpolatedStringNode node) -> void
     def visit_interpolated_string_node(node) # :nodoc:
       commands << [inspect_node("InterpolatedStringNode", node), indent]
-      flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ("frozen" if node.frozen?), ("mutable" if node.mutable?)].compact
+      flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ("frozen" if node.frozen?), ("mutable" if node.mutable?), ("literal_content" if node.literal_content?)].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
       commands << ["├── opening_loc: #{inspect_location(node.opening_loc)}\n", indent]
       commands << ["├── parts: (length: #{(parts = node.parts).length})\n", indent]
@@ -1445,7 +1445,7 @@ module Prism
     #: (InterpolatedSymbolNode node) -> void
     def visit_interpolated_symbol_node(node) # :nodoc:
       commands << [inspect_node("InterpolatedSymbolNode", node), indent]
-      flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
+      flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ("contains_interpolation" if node.contains_interpolation?)].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
       commands << ["├── opening_loc: #{inspect_location(node.opening_loc)}\n", indent]
       commands << ["├── parts: (length: #{(parts = node.parts).length})\n", indent]
@@ -1463,7 +1463,7 @@ module Prism
     #: (InterpolatedXStringNode node) -> void
     def visit_interpolated_x_string_node(node) # :nodoc:
       commands << [inspect_node("InterpolatedXStringNode", node), indent]
-      flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
+      flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ("literal_content" if node.literal_content?)].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
       commands << ["├── opening_loc: #{inspect_location(node.opening_loc)}\n", indent]
       commands << ["├── parts: (length: #{(parts = node.parts).length})\n", indent]
@@ -1495,7 +1495,7 @@ module Prism
     #: (KeywordHashNode node) -> void
     def visit_keyword_hash_node(node) # :nodoc:
       commands << [inspect_node("KeywordHashNode", node), indent]
-      flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ("symbol_keys" if node.symbol_keys?)].compact
+      flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ("symbol_keys" if node.symbol_keys?), ("contains_only_splats" if node.contains_only_splats?)].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
       commands << ["└── elements: (length: #{(elements = node.elements).length})\n", indent]
       if elements.any?
@@ -1516,7 +1516,7 @@ module Prism
       if (name = node.name).nil?
         commands << ["├── name: ∅\n", indent]
       else
-        commands << ["├── name: #{name.inspect}\n", indent]
+        commands << ["├── name: #{inspect_value(name)}\n", indent]
       end
       commands << ["├── name_loc: #{inspect_location(node.name_loc)}\n", indent]
       commands << ["└── operator_loc: #{inspect_location(node.operator_loc)}\n", indent]
@@ -1527,7 +1527,7 @@ module Prism
       commands << [inspect_node("LambdaNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── locals: #{node.locals.inspect}\n", indent]
+      commands << ["├── locals: #{inspect_value(node.locals)}\n", indent]
       commands << ["├── operator_loc: #{inspect_location(node.operator_loc)}\n", indent]
       commands << ["├── opening_loc: #{inspect_location(node.opening_loc)}\n", indent]
       commands << ["├── closing_loc: #{inspect_location(node.closing_loc)}\n", indent]
@@ -1554,7 +1554,7 @@ module Prism
       commands << ["├── operator_loc: #{inspect_location(node.operator_loc)}\n", indent]
       commands << ["├── value:\n", indent]
       commands << [node.value, "#{indent}│   "]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["└── depth: #{node.depth.inspect}\n", indent]
     end
 
@@ -1567,8 +1567,8 @@ module Prism
       commands << ["├── binary_operator_loc: #{inspect_location(node.binary_operator_loc)}\n", indent]
       commands << ["├── value:\n", indent]
       commands << [node.value, "#{indent}│   "]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
-      commands << ["├── binary_operator: #{node.binary_operator.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
+      commands << ["├── binary_operator: #{inspect_value(node.binary_operator)}\n", indent]
       commands << ["└── depth: #{node.depth.inspect}\n", indent]
     end
 
@@ -1581,7 +1581,7 @@ module Prism
       commands << ["├── operator_loc: #{inspect_location(node.operator_loc)}\n", indent]
       commands << ["├── value:\n", indent]
       commands << [node.value, "#{indent}│   "]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["└── depth: #{node.depth.inspect}\n", indent]
     end
 
@@ -1590,7 +1590,7 @@ module Prism
       commands << [inspect_node("LocalVariableReadNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["└── depth: #{node.depth.inspect}\n", indent]
     end
 
@@ -1599,7 +1599,7 @@ module Prism
       commands << [inspect_node("LocalVariableTargetNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["└── depth: #{node.depth.inspect}\n", indent]
     end
 
@@ -1608,7 +1608,7 @@ module Prism
       commands << [inspect_node("LocalVariableWriteNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["├── depth: #{node.depth.inspect}\n", indent]
       commands << ["├── name_loc: #{inspect_location(node.name_loc)}\n", indent]
       commands << ["├── value:\n", indent]
@@ -1619,12 +1619,12 @@ module Prism
     #: (MatchLastLineNode node) -> void
     def visit_match_last_line_node(node) # :nodoc:
       commands << [inspect_node("MatchLastLineNode", node), indent]
-      flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ("ignore_case" if node.ignore_case?), ("extended" if node.extended?), ("multi_line" if node.multi_line?), ("once" if node.once?), ("euc_jp" if node.euc_jp?), ("ascii_8bit" if node.ascii_8bit?), ("windows_31j" if node.windows_31j?), ("utf_8" if node.utf_8?), ("forced_utf8_encoding" if node.forced_utf8_encoding?), ("forced_binary_encoding" if node.forced_binary_encoding?), ("forced_us_ascii_encoding" if node.forced_us_ascii_encoding?)].compact
+      flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ("ignore_case" if node.ignore_case?), ("extended" if node.extended?), ("multi_line" if node.multi_line?), ("once" if node.once?), ("euc_jp" if node.euc_jp?), ("ascii_8bit" if node.ascii_8bit?), ("windows_31j" if node.windows_31j?), ("utf_8" if node.utf_8?), ("forced_utf8_encoding" if node.forced_utf8_encoding?), ("forced_binary_encoding" if node.forced_binary_encoding?), ("forced_us_ascii_encoding" if node.forced_us_ascii_encoding?), ("contains_interpolation" if node.contains_interpolation?)].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
       commands << ["├── opening_loc: #{inspect_location(node.opening_loc)}\n", indent]
       commands << ["├── content_loc: #{inspect_location(node.content_loc)}\n", indent]
       commands << ["├── closing_loc: #{inspect_location(node.closing_loc)}\n", indent]
-      commands << ["└── unescaped: #{node.unescaped.inspect}\n", indent]
+      commands << ["└── unescaped: #{inspect_value(node.unescaped)}\n", indent]
     end
 
     #: (MatchPredicateNode node) -> void
@@ -1674,7 +1674,7 @@ module Prism
       commands << [inspect_node("ModuleNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── locals: #{node.locals.inspect}\n", indent]
+      commands << ["├── locals: #{inspect_value(node.locals)}\n", indent]
       commands << ["├── module_keyword_loc: #{inspect_location(node.module_keyword_loc)}\n", indent]
       commands << ["├── constant_path:\n", indent]
       commands << [node.constant_path, "#{indent}│   "]
@@ -1685,7 +1685,7 @@ module Prism
         commands << [body, "#{indent}│   "]
       end
       commands << ["├── end_keyword_loc: #{inspect_location(node.end_keyword_loc)}\n", indent]
-      commands << ["└── name: #{node.name.inspect}\n", indent]
+      commands << ["└── name: #{inspect_value(node.name)}\n", indent]
     end
 
     #: (MultiTargetNode node) -> void
@@ -1817,7 +1817,7 @@ module Prism
       commands << [inspect_node("OptionalKeywordParameterNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ("repeated_parameter" if node.repeated_parameter?)].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["├── name_loc: #{inspect_location(node.name_loc)}\n", indent]
       commands << ["└── value:\n", indent]
       commands << [node.value, "#{indent}    "]
@@ -1828,7 +1828,7 @@ module Prism
       commands << [inspect_node("OptionalParameterNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ("repeated_parameter" if node.repeated_parameter?)].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["├── name_loc: #{inspect_location(node.name_loc)}\n", indent]
       commands << ["├── operator_loc: #{inspect_location(node.operator_loc)}\n", indent]
       commands << ["└── value:\n", indent]
@@ -1982,7 +1982,7 @@ module Prism
       commands << [inspect_node("ProgramNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── locals: #{node.locals.inspect}\n", indent]
+      commands << ["├── locals: #{inspect_value(node.locals)}\n", indent]
       commands << ["└── statements:\n", indent]
       commands << [node.statements, "#{indent}    "]
     end
@@ -2026,12 +2026,12 @@ module Prism
     #: (RegularExpressionNode node) -> void
     def visit_regular_expression_node(node) # :nodoc:
       commands << [inspect_node("RegularExpressionNode", node), indent]
-      flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ("ignore_case" if node.ignore_case?), ("extended" if node.extended?), ("multi_line" if node.multi_line?), ("once" if node.once?), ("euc_jp" if node.euc_jp?), ("ascii_8bit" if node.ascii_8bit?), ("windows_31j" if node.windows_31j?), ("utf_8" if node.utf_8?), ("forced_utf8_encoding" if node.forced_utf8_encoding?), ("forced_binary_encoding" if node.forced_binary_encoding?), ("forced_us_ascii_encoding" if node.forced_us_ascii_encoding?)].compact
+      flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ("ignore_case" if node.ignore_case?), ("extended" if node.extended?), ("multi_line" if node.multi_line?), ("once" if node.once?), ("euc_jp" if node.euc_jp?), ("ascii_8bit" if node.ascii_8bit?), ("windows_31j" if node.windows_31j?), ("utf_8" if node.utf_8?), ("forced_utf8_encoding" if node.forced_utf8_encoding?), ("forced_binary_encoding" if node.forced_binary_encoding?), ("forced_us_ascii_encoding" if node.forced_us_ascii_encoding?), ("contains_interpolation" if node.contains_interpolation?)].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
       commands << ["├── opening_loc: #{inspect_location(node.opening_loc)}\n", indent]
       commands << ["├── content_loc: #{inspect_location(node.content_loc)}\n", indent]
       commands << ["├── closing_loc: #{inspect_location(node.closing_loc)}\n", indent]
-      commands << ["└── unescaped: #{node.unescaped.inspect}\n", indent]
+      commands << ["└── unescaped: #{inspect_value(node.unescaped)}\n", indent]
     end
 
     #: (RequiredKeywordParameterNode node) -> void
@@ -2039,7 +2039,7 @@ module Prism
       commands << [inspect_node("RequiredKeywordParameterNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ("repeated_parameter" if node.repeated_parameter?)].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── name: #{node.name.inspect}\n", indent]
+      commands << ["├── name: #{inspect_value(node.name)}\n", indent]
       commands << ["└── name_loc: #{inspect_location(node.name_loc)}\n", indent]
     end
 
@@ -2048,7 +2048,7 @@ module Prism
       commands << [inspect_node("RequiredParameterNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ("repeated_parameter" if node.repeated_parameter?)].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["└── name: #{node.name.inspect}\n", indent]
+      commands << ["└── name: #{inspect_value(node.name)}\n", indent]
     end
 
     #: (RescueModifierNode node) -> void
@@ -2108,7 +2108,7 @@ module Prism
       if (name = node.name).nil?
         commands << ["├── name: ∅\n", indent]
       else
-        commands << ["├── name: #{name.inspect}\n", indent]
+        commands << ["├── name: #{inspect_value(name)}\n", indent]
       end
       commands << ["├── name_loc: #{inspect_location(node.name_loc)}\n", indent]
       commands << ["└── operator_loc: #{inspect_location(node.operator_loc)}\n", indent]
@@ -2156,7 +2156,7 @@ module Prism
       commands << [inspect_node("SingletonClassNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["├── locals: #{node.locals.inspect}\n", indent]
+      commands << ["├── locals: #{inspect_value(node.locals)}\n", indent]
       commands << ["├── class_keyword_loc: #{inspect_location(node.class_keyword_loc)}\n", indent]
       commands << ["├── operator_loc: #{inspect_location(node.operator_loc)}\n", indent]
       commands << ["├── expression:\n", indent]
@@ -2182,7 +2182,7 @@ module Prism
       commands << [inspect_node("SourceFileNode", node), indent]
       flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ("forced_utf8_encoding" if node.forced_utf8_encoding?), ("forced_binary_encoding" if node.forced_binary_encoding?), ("frozen" if node.frozen?), ("mutable" if node.mutable?)].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
-      commands << ["└── filepath: #{node.filepath.inspect}\n", indent]
+      commands << ["└── filepath: #{inspect_value(node.filepath)}\n", indent]
     end
 
     #: (SourceLineNode node) -> void
@@ -2209,7 +2209,7 @@ module Prism
     #: (StatementsNode node) -> void
     def visit_statements_node(node) # :nodoc:
       commands << [inspect_node("StatementsNode", node), indent]
-      flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ].compact
+      flags = [("newline" if node.newline?), ("static_literal" if node.static_literal?), ("contains_pre_execution" if node.contains_pre_execution?), ("leading_semicolon" if node.leading_semicolon?)].compact
       commands << ["├── flags: #{flags.empty? ? "∅" : flags.join(", ")}\n", indent]
       commands << ["└── body: (length: #{(body = node.body).length})\n", indent]
       if body.any?
@@ -2230,7 +2230,7 @@ module Prism
       commands << ["├── opening_loc: #{inspect_location(node.opening_loc)}\n", indent]
       commands << ["├── content_loc: #{inspect_location(node.content_loc)}\n", indent]
       commands << ["├── closing_loc: #{inspect_location(node.closing_loc)}\n", indent]
-      commands << ["└── unescaped: #{node.unescaped.inspect}\n", indent]
+      commands << ["└── unescaped: #{inspect_value(node.unescaped)}\n", indent]
     end
 
     #: (SuperNode node) -> void
@@ -2263,7 +2263,7 @@ module Prism
       commands << ["├── opening_loc: #{inspect_location(node.opening_loc)}\n", indent]
       commands << ["├── content_loc: #{inspect_location(node.content_loc)}\n", indent]
       commands << ["├── closing_loc: #{inspect_location(node.closing_loc)}\n", indent]
-      commands << ["└── unescaped: #{node.unescaped.inspect}\n", indent]
+      commands << ["└── unescaped: #{inspect_value(node.unescaped)}\n", indent]
     end
 
     #: (TrueNode node) -> void
@@ -2382,7 +2382,7 @@ module Prism
       commands << ["├── opening_loc: #{inspect_location(node.opening_loc)}\n", indent]
       commands << ["├── content_loc: #{inspect_location(node.content_loc)}\n", indent]
       commands << ["├── closing_loc: #{inspect_location(node.closing_loc)}\n", indent]
-      commands << ["└── unescaped: #{node.unescaped.inspect}\n", indent]
+      commands << ["└── unescaped: #{inspect_value(node.unescaped)}\n", indent]
     end
 
     #: (YieldNode node) -> void
@@ -2403,6 +2403,23 @@ module Prism
 
     private
 
+    # Ruby can inspect values in the default external or internal encoding.
+    # Convert them to UTF-8 so they can be embedded in the tree.
+    #
+    #: (Object value) -> String
+    def inspect_value(value) # :nodoc:
+      inspected = value.inspect
+      return inspected if inspected.encoding == Encoding::UTF_8 || inspected.ascii_only?
+
+      escape = ->(char) { char.bytes.map { |byte| "\\x%02X" % byte }.join }
+      begin
+        inspected.encode(Encoding::UTF_8, fallback: escape)
+      rescue Encoding::ConverterNotFoundError
+        # Ruby has no UTF-8 converter for some source encodings, such as EUC-TW.
+        inspected.gsub(/[^[:ascii:]]/, &escape)
+      end
+    end
+
     # Compose a header for the given node.
     #
     #: (String name, node node) -> String
@@ -2416,7 +2433,7 @@ module Prism
     #: (Location? location) -> String
     def inspect_location(location) # :nodoc:
       if location
-        "(#{location.start_line},#{location.start_column})-(#{location.end_line},#{location.end_column}) = #{location.slice.inspect}"
+        "(#{location.start_line},#{location.start_column})-(#{location.end_line},#{location.end_column}) = #{inspect_value(location.slice)}"
       else
         "∅"
       end

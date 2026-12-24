@@ -146,13 +146,27 @@ srcs = ["a = 1; )", "x = \ny = (1 +", "def f\n  1 +\nend\nfoo(",
         "x" * 200 + " = )", "a = 1; \u3042\u3044 )) ;" + "y" * 150, "\t\tx = )",
         "1 +* 2 // x", "class A; def self; end", "$1 = 2; @1 = 3", "p(**)",
         "def f(a, a); end", "x = <<~EOS\n  abc\n", "case 1\nin [a, a]\nend",
-        "foo(&b, 1)", "a, b += 1", "%w[", "/(/", "?", "0b", "1.e", "p 08",
+        "foo(&b, 1)", "a, b += 1", "%w[", "?", "0b", "1.e", "p 08",
         "\xff = 1".b, "x = 'a\xffb' )".b, "break", "class A; return; end",
         "def f; A = 1; end", "retry", "def f; BEGIN { }; end",
-        # A regexp literal that does not compile is the compilation's
-        # error too, in a form of its own: no source is quoted.
-        "/[/", "/\\p{Foo}/", "x = 1\n/(?<a>x)\\k<b>/", "def f = /[/", "/\#{1}[/", "/[/o",
-        "/(?<n>a)(?<n>b)\\g<n>*)/"]
+        "/\\p{Foo}/", "/\#{1}[/"]
+# Prism 2.3 diagnoses some regexp errors during parsing that CRuby 4.0
+# leaves to the regexp compiler. Check the cause, path and backtrace on
+# both, allowing the parser to quote the source and add a caret.
+{
+  "/(/" => "end pattern with unmatched parenthesis",
+  "/[/" => "premature end of char-class",
+  "x = 1\n/(?<a>x)\\k<b>/" => "undefined name <b> reference",
+  "def f = /[/" => "premature end of char-class",
+  "/[/o" => "premature end of char-class",
+  "/(?<n>a)(?<n>b)\\g<n>*)/" => "unmatched close parenthesis",
+}.each do |src, cause|
+  eval(src, nil, "t.rb", 1)
+  raise "expected SyntaxError for #{src}"
+rescue SyntaxError => e
+  raise unless e.message.include?(cause)
+  p e.class, e.path, e.backtrace.first
+end
 srcs.each_with_index do |src, i|
   begin
     eval(src, nil, "t.rb", 1)
@@ -233,16 +247,28 @@ fn script_syntax_error_reports() {
     dir.write("re1.rb", "x = 1\ny = /[/\n");
     dir.write("re2.rb", "require \"./re1\"\n");
     dir.write("re3.rb", "def f = /(?<a>x)\\k<b>/\np :defined\nf\n");
+    // Prism 2.3 catches these before compilation, including under -c.
+    for (args, cause) in [
+        (&["re1.rb"][..], "premature end of char-class"),
+        (&["re2.rb"], "premature end of char-class"),
+        (&["re3.rb"], "undefined name <b> reference"),
+        (&["-e", "/[/"], "premature end of char-class"),
+        (&["-c", "re1.rb"], "premature end of char-class"),
+    ] {
+        let mut cmd = monoruby(SYNTAX_MONO);
+        cmd.args(args);
+        let out = cmd.current_dir(&dir.0).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("SyntaxError") && err.contains(cause), "{err}");
+    }
     for args in [
         &["m1.rb"][..],
         &["m2.rb"],
         &["euc.rb"],
         &["r1.rb"],
         &["ascii.rb"],
-        &["re1.rb"],
-        &["re2.rb"],
-        &["re3.rb"],
-        &["-e", "/[/"],
         &["-e", "a = ("],
         &["-e", "1 +\n2 +"],
         // The line a `-K` switch puts in front of the script is not
@@ -283,7 +309,6 @@ fn script_syntax_error_reports() {
     for (args, stdin) in [
         (&["-c", "m1.rb"][..], &b""[..]),
         (&["-c", "m2.rb"], b""),
-        (&["-c", "re1.rb"], b""),
         (&["-c", "-e", "1 +"], b""),
         (&["-c"], b"x = [1,\n"),
     ] {

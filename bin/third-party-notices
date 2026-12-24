@@ -52,8 +52,6 @@ FORKED_LOCAL_CRATES = %w[hashbrown].freeze
 # Crates with no license file of their own: a file in the repository with
 # the same project's license, or the generic text of the license they name.
 CRATE_FALLBACK = {
-  "ruby-prism" => ["monoruby/gem/prism/LICENSE.md"],
-  "ruby-prism-sys" => ["monoruby/gem/prism/LICENSE.md"],
   "fxhash" => ["LICENSE-APACHE"],
   "libffi" => ["LICENSE-APACHE"],
   "libffi-sys" => ["LICENSE-APACHE"],
@@ -138,7 +136,7 @@ def components
       files: %w[licenses/fpconv/LICENSE_1_0.txt],
     ),
     Component.new(
-      name: "prism 2.1.0",
+      name: "prism 2.3.0",
       license: "MIT",
       what: "The Ruby parser (libprism, through the ruby-prism crates) and the prism gem's " \
             "Ruby half (lib/prism*).",
