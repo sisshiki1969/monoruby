@@ -275,3 +275,113 @@ fn block_captured_by_method_missing_in_compiled_code() {
         "##,
     );
 }
+
+/// The arguments of the dispatch: more of them than the buffer on the
+/// stack holds, splats anywhere in the list, and a splat with keywords.
+#[test]
+fn any_number_of_arguments() {
+    run_test(
+        r##"
+        class MM
+          def method_missing(name, *args, **kw) = [name, args, kw]
+          def respond_to_missing?(*) = true
+        end
+        m = MM.new
+        e, one, many = [], [1], (1..12).to_a
+        res = []
+        i = 0
+        while i < 60
+          res << m.w(1, 2, 3, 4, 5, 6, 7)
+          res << m.w(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+          res << m.w(*e) << m.w(*one) << m.w(*many)
+          res << m.w(0, *many) << m.w(*many, 0) << m.w(*one, 0, *many)
+          res << m.w(0, *many, k: 1) << m.w(*one, **{ k: 2 })
+          res << m.w(*nil) << m.w(*(1..3))
+          i += 1
+        end
+        res.uniq
+        "##,
+    );
+}
+
+/// The backtrace of an exception out of `method_missing`: a method the
+/// program defined has its own line in it, however the call got there, and
+/// the default `BasicObject#method_missing` has none (#3014).
+#[test]
+fn backtrace_of_method_missing() {
+    run_test_with_prelude(
+        r##"
+        seen = []
+        25.times do
+          seen << at { Plain.new.foo } << at { undefined_name } << at { undefined_call(1) }
+          seen << at { Plain.new.send(:foo) } << at { Plain.new + 1 } << at { Plain.new[1] = 2 }
+          seen << at { Raises.new.foo } << at { Raises.new.send(:foo) }
+          seen << at { Raises.new.method_missing(:foo) }
+          seen << at { Raises.new + 1 } << at { -Raises.new } << at { Raises.new[1] }
+          seen << at { Raises.new[1] = 2 } << at { Raises.new.x = 2 }
+          seen << at { Supers.new.foo } << at { Supers.new.send(:foo) }
+          seen << at { Arity.new.foo(1) } << at { Arity.new.send(:foo, 1) }
+          seen << at { Block.new.foo } << at { Child.new.none } << at { Deep.new.foo }
+        end
+        seen.uniq
+        "##,
+        r##"
+        BASE = __LINE__
+        class Plain; end
+        class Raises
+          def method_missing(name, *args)
+            raise "from method_missing"
+          end
+        end
+        class Supers
+          def method_missing(name, *args)
+            super
+          end
+        end
+        class Arity
+          def method_missing(name) = 1
+        end
+        class Block
+          define_method(:method_missing) { |name, *args| raise "block" }
+        end
+        class Child < Raises
+          def none = super
+        end
+        class Deep
+          def method_missing(name, *args) = Raises.new.bar(1)
+        end
+        def at
+          yield
+        rescue StandardError => e
+          frames = e.backtrace.take_while { |l| !l.include?("#at'") }
+          # The calls are in the test's code, whose first line the two
+          # harness runs do not share.
+          [e.class, frames.map { |l| l =~ /:(\d+):in '(.*)'/ and $2.start_with?("block (") ? $2 : [$1.to_i - BASE, $2] }]
+        end
+        "##,
+    );
+}
+
+/// A class that has no `method_missing` at all reports that.
+#[test]
+fn method_missing_undefined() {
+    run_test_once(
+        r##"
+        class None < BasicObject
+          undef_method :method_missing
+        end
+        o = None.new
+        res = []
+        i = 0
+        while i < 200
+          begin
+            o.foo(1)
+          rescue NoMethodError => e
+            res << e.class << e.name
+          end
+          i += 1
+        end
+        res.uniq
+        "##,
+    );
+}

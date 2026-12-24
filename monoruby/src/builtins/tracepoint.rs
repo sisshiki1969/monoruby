@@ -1180,8 +1180,6 @@ pub(crate) fn raise(vm: &mut Executor, globals: &mut Globals, pc: Option<Bytecod
 fn raise_passes_through(globals: &Globals, func_id: FuncId) -> bool {
     kernel::is_transparent_native_frame(globals, func_id)
         || kernel::is_raise_like(globals, func_id)
-        // `rb_method_missing` pops its frame before it raises as well.
-        || globals.store[func_id].name() == Some(IdentId::METHOD_MISSING)
 }
 
 ///
