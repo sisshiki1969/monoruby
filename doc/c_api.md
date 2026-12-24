@@ -1788,7 +1788,12 @@ Ruby 側の下で Fiddle の上に載る）にも、ffi_c.so が C で定義し�
 ArgumentError。同じスペックで 1,388 例通過・82 例でプロセスが落ちる状態
 から 4,787 例通過・13 例になった（残りは構造体の配列フィールド、
 `StructLayout#members`、long double、`:buffer_out` の戻り値など、#2587
-と #2599）。`Fiddle::Function` には `to_i` / `name` / `abi` /
+と #2599）。その後、残りの大半も埋めた（#2952、#3046、#3036 で 5,013 例）。
+構造体・共用体の値渡し（`Struct.by_value`）は Fiddle の型の並びに
+`[サイズ, アラインメント, 要素の型...]` の配列を書けるようにして libffi の
+構造体型を作り、`:long_double` は 10 進の数字列で Rust 側とやりとりして
+Ruby 側で BigDecimal にする。通らないのは Ruby が作っていないスレッドからの
+コールバック（7 例）と `ObjectSpace.memsize_of`（10 例、#1951）。`Fiddle::Function` には `to_i` / `name` / `abi` /
 `need_gvl?` / `to_proc` と `name:` / `need_gvl:` キーワードを足した
 （#2598）。`gem_tests/tests/gems/ffi.rs` が CRuby の本物の ffi と比べる。
 

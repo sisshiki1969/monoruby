@@ -66,6 +66,9 @@ module FFI
   # `___read` / `___write` deal in the byte.
   TYPE_BOOL       = 11
 
+  # C's `long double`: the digits in a String, or a number to be stored.
+  TYPE_LONG_DOUBLE = 12
+
   # Added to the code of an integer wider than a byte, `___read` /
   # `___write` have its bytes in the order that is not the machine's.
   TYPE_SWAPPED    = 0x100
@@ -93,8 +96,14 @@ module FFI
   # The gem's lib/ffi/platform.rb will add/override additional constants.
   # =========================================================================
   module Platform
-    ADDRESS_SIZE    = 64
-    LONG_SIZE       = 64
+    # In bits. `long double` is x87's or IEEE's 128-bit format, and a
+    # `double` on Apple's aarch64.
+    long_double = RUBY_PLATFORM.match?(/\A(arm64|aarch64)-darwin/) ? 64 : 128
+    { INT8: 8, INT16: 16, INT32: 32, INT64: 64, LONG: 64, FLOAT: 32, DOUBLE: 64,
+      LONG_DOUBLE: long_double, ADDRESS: 64 }.each do |type, bits|
+      const_set(:"#{type}_SIZE", bits)
+      const_set(:"#{type}_ALIGN", bits)
+    end
     # The extension's Platform.c defines this on glibc (LIBC_SO from
     # <gnu/lib-names.h>), and the gem's platform.rb takes it for LIBC;
     # without it LIBC is "libc.so", a linker script dlopen refuses.
@@ -153,7 +162,8 @@ module FFI
 
       def initialize(name, size, alignment, type_code)
         @type_code = type_code
-        @__number = type_code != TYPE_VOIDP && type_code != TYPE_VOID && type_code != TYPE_BOOL
+        @__number = type_code != TYPE_VOIDP && type_code != TYPE_VOID &&
+                    type_code != TYPE_BOOL && type_code != TYPE_LONG_DOUBLE
         super(name, size, alignment)
       end
     end
@@ -181,9 +191,10 @@ module FFI
     LONG_LONG = INT64
     ULONG_LONG = UINT64
 
-    # long double – on x86-64 Linux, sizeof(long double) == 16 (80-bit extended, 16-byte aligned)
-    # We map it to TYPE_DOUBLE (precision loss) since Ruby Float is a C double.
-    LONGDOUBLE = Builtin.new('long_double', 16, 16, TYPE_DOUBLE)
+    # A BigDecimal in Ruby, whose digits travel to and from Fiddle as a
+    # String.
+    LONGDOUBLE = Builtin.new('long_double', Platform::LONG_DOUBLE_SIZE / 8,
+                             Platform::LONG_DOUBLE_ALIGN / 8, TYPE_LONG_DOUBLE)
 
     # Variadic marker – used by attach_function to detect varargs
     VARARGS = Builtin.new('varargs', 0, 1, TYPE_VOID)
@@ -229,19 +240,6 @@ module FFI
       end
     end
 
-    # Type::Struct – wraps an FFI::Struct subclass so it can appear as a field
-    # type in another struct's layout. Mirrors the C-extension class.
-    class Struct < Type
-      attr_reader :struct_class
-
-      def initialize(struct_class)
-        @struct_class = struct_class
-        super("struct(#{struct_class.name})",
-              struct_class.size,
-              struct_class.respond_to?(:alignment) ? struct_class.alignment : 8)
-      end
-    end
-
     # Map from ffi gem symbol names to Type objects
     NAMES = {
       void:       VOID,
@@ -273,13 +271,10 @@ module FFI
 
     # Resolve a type descriptor to an FFI::Type. Mirrors the lookup the
     # ffi gem's `find_field_type` does (struct.rb), so Symbol, Struct
-    # subclass, `Struct.by_value` (StructByValue), and `[type, count]`
-    # array literals all work.
+    # subclass, `Struct.by_value` (a Type), and `[type, count]` array
+    # literals all work.
     def self.find(type, type_map = nil)
       return type if type.is_a?(FFI::Type)
-      if type.is_a?(FFI::StructByValue)
-        return FFI::Type::Struct.new(type.struct_class)
-      end
       if type.is_a?(::Class) && type < FFI::Struct
         return FFI::Type::Struct.new(type)
       end
@@ -313,8 +308,38 @@ module FFI
     end
   end
 
+  # FFI::StructByValue – a struct that is no pointer to one: what
+  # `Struct.by_value` answers, for a parameter or a result of a function,
+  # and the type of a struct field inside another struct.
+  # `FFI::Type::Struct` is the same class, as in ffi_c.so.
+  class StructByValue < Type
+    attr_reader :struct_class, :layout
+
+    def initialize(struct_class)
+      layout = struct_class.instance_variable_get(:@layout)
+      unless layout.instance_of?(FFI::StructLayout)
+        raise TypeError, "wrong type in @layout ivar (expected FFI::StructLayout)"
+      end
+      @struct_class = struct_class
+      @layout       = layout
+      super("struct(#{struct_class.name})", layout.size, layout.alignment)
+    end
+
+    # What Fiddle takes for the struct in a signature.
+    def type_code
+      @layout.__type_code
+    end
+
+    # The struct whose bytes a call returned, or passed to a callback, in
+    # memory of its own.
+    def __from_bytes(bytes)
+      @struct_class.new(MemoryPointer.new(@size).put_bytes(0, bytes))
+    end
+  end
+
   class Type
-    Array = ::FFI::ArrayType
+    Array  = ::FFI::ArrayType
+    Struct = ::FFI::StructByValue
   end
 
   # =========================================================================
@@ -623,17 +648,27 @@ module FFI
     # (a name or an FFI::Type) that has accessors of its own.
     def get(type, offset)
       name = __accessor_name(type)
-      # ffi_c.so has no `get_bool`; only this method reads one.
-      return get_uint8(offset) != 0 if name == 'bool'
-      __send__(:"get_#{name}", offset)
+      case name
+      # ffi_c.so has no `get_bool` or `get_long_double`; only this method
+      # reads one.
+      when 'bool' then get_uint8(offset) != 0
+      when 'long_double'
+        address = @address + offset
+        __check_read(offset, FFI::Type::LONGDOUBLE.size)
+        FFI.__big_decimal(Fiddle.___read(address, TYPE_LONG_DOUBLE))
+      else __send__(:"get_#{name}", offset)
+      end
     end
 
     def put(type, offset, value)
       name = __accessor_name(type)
-      if name == 'bool'
-        put_uint8(offset, value ? 1 : 0)
-      else
-        __send__(:"put_#{name}", offset, value)
+      case name
+      when 'bool' then put_uint8(offset, value ? 1 : 0)
+      when 'long_double'
+        address = @address + offset
+        __check_write(offset, FFI::Type::LONGDOUBLE.size)
+        Fiddle.___write(address, TYPE_LONG_DOUBLE, FFI.__long_double(value))
+      else __send__(:"put_#{name}", offset, value)
       end
       nil
     end
@@ -642,7 +677,7 @@ module FFI
       found = type.is_a?(FFI::Type) ? type : FFI.__lookup_type(type)
       found = found.native_type if found.is_a?(FFI::Type::Mapped)
       unless found.is_a?(FFI::Type::Builtin) &&
-             (found.name == 'bool' || respond_to?(:"get_#{found.name}"))
+             (found.name == 'bool' || found.name == 'long_double' || respond_to?(:"get_#{found.name}"))
         raise ArgumentError, "unsupported type '#{type}'"
       end
       found.name
@@ -886,6 +921,40 @@ module FFI
     when Symbol then TypeDefs[type]
     when String then TypeDefs[type.to_sym]
     end
+  end
+
+  # What `type` is in a struct passed by value, for `Fiddle.___prepare` and
+  # its like: a type code, or `[size, alignment, element types...]`.
+  def self.__element_code(type)
+    type = type.native_type while type.is_a?(Type::Mapped)
+    return type.type_code unless type.is_a?(ArrayType)
+    [type.size, type.alignment, *::Array.new(type.length, __element_code(type.elem_type))]
+  end
+
+  # `value` for a C `long double`: a BigDecimal keeps the digits a Float has
+  # no room for.
+  def self.__long_double(value)
+    if defined?(::BigDecimal) && value.is_a?(::BigDecimal)
+      value.to_s("E")
+    elsif value.is_a?(::Numeric)
+      value.to_f
+    else
+      # As `NUM2DBL` refuses them.
+      case value
+      when nil, true, false
+        raise TypeError, "no implicit conversion to float from #{value.inspect}"
+      when ::String
+        raise TypeError, "no implicit conversion to float from string"
+      else
+        raise TypeError, "can't convert #{value.class} into Float"
+      end
+    end
+  end
+
+  # The digits of a C `long double` as a number.
+  def self.__big_decimal(digits)
+    require "bigdecimal" unless defined?(::BigDecimal)
+    BigDecimal(digits)
   end
 
   # The size of what a memory object is made for: a number of bytes, the
@@ -1280,10 +1349,10 @@ module FFI
         call
       elsif @return_type.equal?(FFI::Type::POINTER)
         "::FFI::Pointer.new(#{call})"
-      elsif @return_type.is_a?(FFI::Type::Builtin)
+      elsif @return_type.is_a?(FFI::Type::Builtin) && !@return_type.equal?(FFI::Type::LONGDOUBLE)
         call
       else
-        # An enum, a struct by reference, a callback, …
+        # An enum, a struct, a callback, a long double, …
         "#{fn_expr}.__convert_result(#{call})"
       end
     end
@@ -1332,6 +1401,11 @@ module FFI
           raise TypeError, "wrong argument type  (expected a boolean parameter)"
         end
         arg
+      elsif type.equal?(FFI::Type::LONGDOUBLE)
+        arg = @__enums.__map_symbol(arg) if @__enums && arg.is_a?(::Symbol)
+        FFI.__long_double(arg)
+      elsif type.is_a?(FFI::StructByValue)
+        struct_arg(type, arg)
       elsif arg.nil?
         0  # NULL pointer
       elsif type.equal?(FFI::Type::STRING)
@@ -1358,6 +1432,26 @@ module FFI
       else
         arg
       end
+    end
+
+    # The address of the struct `arg` stands for, which is copied from there:
+    # what a :pointer parameter takes, as in ffi_c.so, but with the size of
+    # the struct behind it.
+    def struct_arg(type, arg)
+      if arg.is_a?(String)
+        if arg.bytesize < type.size
+          raise ArgumentError, "String of #{arg.bytesize} bytes too small for #{type.struct_class}"
+        end
+        return arg
+      end
+      unless arg.is_a?(FFI::Struct) || arg.is_a?(FFI::AbstractMemory)
+        arg = arg.to_ptr if arg.respond_to?(:to_ptr)
+        unless arg.is_a?(FFI::AbstractMemory)
+          raise ArgumentError, ":pointer argument is not a valid pointer"
+        end
+      end
+      arg.__check_read(0, type.size)
+      arg.__address
     end
   end
 
@@ -1498,14 +1592,15 @@ module FFI
   def self.__callback_code(type)
     type = type.native_type if type.is_a?(Type::Mapped)
     code = type.respond_to?(:type_code) ? type.type_code : nil
-    unless code.is_a?(Integer)
+    unless code
       raise NotImplementedError,
         "monoruby's FFI cannot pass #{type.inspect} to or from a callback"
     end
     code
   end
 
-  # A raw C value (an Integer or a Float, as Fiddle reads it) as the Ruby
+  # A raw C value (an Integer, a Float, the digits of a long double or the
+  # bytes of a struct, as Fiddle reads it) as the Ruby
   # object ffi_c.so makes of it: for callback arguments and struct fields.
   def self.__from_native(type, raw)
     if type.is_a?(Type::Mapped)
@@ -1519,6 +1614,10 @@ module FFI
       raw && raw != 0
     elsif type.is_a?(FunctionType)
       raw == 0 ? nil : Function.__for(type, Pointer.new(raw))
+    elsif type.equal?(Type::LONGDOUBLE)
+      __big_decimal(raw)
+    elsif type.is_a?(StructByValue)
+      type.__from_bytes(raw)
     else
       raw
     end
@@ -1553,6 +1652,13 @@ module FFI
       else
         0
       end
+    elsif type.is_a?(StructByValue)
+      # The bytes; zeros for what is no struct.
+      return unless val.is_a?(Struct) && !val.null?
+      val.__check_read(0, type.size)
+      Fiddle.___read_bytes(val.__address, type.size)
+    elsif type.equal?(Type::LONGDOUBLE)
+      val.nil? ? 0 : __long_double(val)
     else
       # nil is 0 for a number, as for a pointer.
       val.nil? ? 0 : val
@@ -1623,6 +1729,8 @@ module FFI
           # A callable in a callback field: a closure kept on the callable,
           # as for a callback argument.
           value = value.nil? ? 0 : FFI.__callback_address(type, value)
+        elsif type.equal?(FFI::Type::LONGDOUBLE)
+          value = FFI.__long_double(value)
         elsif type.type_code == TYPE_VOIDP
           value = FFI.__pointer_value(value)
         end
@@ -1760,12 +1868,55 @@ module FFI
       @fields.dup
     end
 
-    # What the gem's builder calls on the layout of a Union. ffi_c.so
-    # rebuilds the libffi type there, for passing the union by value, which
-    # this stand-in does not do.
+    # What the gem's builder calls on the layout of a Union.
     def __union!
+      @__union = true
       self
     end
+
+    # The type of the struct for `Fiddle.___prepare` and its like, for
+    # passing it by value: `[size, alignment, element types...]`.
+    def __type_code
+      @__type_code ||= begin
+        codes = @fields.reject { |f| f.type.size == 0 }.map { |f| FFI.__element_code(f.type) }
+        codes = __union_codes(codes) if @__union
+        [@size, @alignment, *codes].freeze
+      end
+    end
+
+    # The fields of a union are all at offset 0, which libffi cannot be
+    # told. It is given a row of one type that fills the union instead, one
+    # that is passed in the registers the C compiler would choose
+    # (ffi_c.so's `__union!`): a floating-point one when all there is are
+    # floats, of the same type, or on x86-64 of any, and an integer else.
+    def __union_codes(codes)
+      leaves = __leaf_codes(codes).uniq
+      if leaves.all? { |code| FLOATS[code] } &&
+         (leaves.size == 1 || RUBY_PLATFORM.start_with?("x86_64"))
+        filler = leaves.size == 1 ? leaves[0] : FLOATS.key(@alignment)
+        size = FLOATS[filler]
+      else
+        filler = INTEGERS[@alignment]
+        size = @alignment
+      end
+      unless filler
+        raise RuntimeError, "cannot create libffi union representation for alignment #{@alignment}"
+      end
+      ::Array.new(@size / size, filler)
+    end
+    private :__union_codes
+
+    def __leaf_codes(codes)
+      codes.flat_map { |code| code.is_a?(::Array) ? __leaf_codes(code.drop(2)) : [code] }
+    end
+    private :__leaf_codes
+
+    # type code => size
+    FLOATS   = { TYPE_FLOAT => 4, TYPE_DOUBLE => 8,
+                 TYPE_LONG_DOUBLE => Type::LONGDOUBLE.size }.freeze
+    # size => type code
+    INTEGERS = { 1 => TYPE_CHAR, 2 => TYPE_SHORT, 4 => TYPE_INT, 8 => TYPE_LONG_LONG }.freeze
+    private_constant :FLOATS, :INTEGERS
   end
 
   # Whether an array of `elem` reads as a CharArray: ffi_c.so's test is the
@@ -2204,39 +2355,6 @@ module FFI
     end
   end
 
-  # =========================================================================
-  # FFI::StructByValue – pass-a-struct-by-value marker.
-  #
-  # The C extension uses this to wrap an FFI::Struct subclass when a function
-  # signature passes the struct by value. monoruby doesn't yet support
-  # passing structs by value to native code, so this is a stub that records
-  # the struct class and exposes the same `struct_class`/`size` accessors the
-  # gem's `Struct.val` / `Struct.by_value` callers expect.
-  # =========================================================================
-  class StructByValue
-    attr_reader :struct_class
-
-    def initialize(struct_class)
-      unless struct_class.is_a?(::Class) && struct_class < FFI::Struct
-        raise TypeError, 'wrong type (expected subclass of FFI::Struct)'
-      end
-      @struct_class = struct_class
-    end
-
-    def layout
-      @struct_class.layout
-    end
-
-    def size
-      @struct_class.size
-    end
-
-    def alignment
-      @struct_class.respond_to?(:alignment) ? @struct_class.alignment : 8
-    end
-    alias align alignment
-  end
-
   # The gem's `ffi/union.rb` gives a Union its builder, and the layout the
   # builder makes (every field at offset 0, `StructLayout#__union!`) is
   # all there is to one.
@@ -2356,41 +2474,4 @@ module FFI
   class Type
     Function = ::FFI::FunctionType
   end
-
-  # =========================================================================
-  # Patch the gem's Struct.find_field_type so it can convert a
-  # FFI::StructByValue (returned by `OtherStruct.by_value`) into an inline
-  # Type::Struct field. The C extension does this implicitly when building a
-  # layout; the gem's pure-Ruby `find_field_type` doesn't, since it expects
-  # the C extension to handle that case.
-  #
-  # Prepended onto Struct's singleton so it survives the gem re-opening
-  # `class Struct` later in the load (`require 'ffi/struct'`).
-  # =========================================================================
-  class Struct
-    module FindFieldTypePatch
-      def find_field_type(type, mod = enclosing_module)
-        if type.is_a?(FFI::StructByValue)
-          return FFI::Type::Struct.new(type.struct_class)
-        end
-        super
-      end
-    end
-    singleton_class.prepend(FindFieldTypePatch)
-  end
-
-  # Same idea for `FFI.find_type` (used by `Library#attach_function` to
-  # resolve parameter / return types). The gem's pure-Ruby implementation
-  # raises `TypeError: unable to resolve type` on a StructByValue, since
-  # passing structs by value is C-extension territory. monoruby doesn't
-  # support true by-value calls yet, so we conservatively fall back to
-  # passing the struct as a pointer — matching what the gem already does
-  # for a bare `Class < Struct`.
-  module FindTypePatch
-    def find_type(name, type_map = nil)
-      return FFI::Type::POINTER if name.is_a?(FFI::StructByValue)
-      super
-    end
-  end
-  singleton_class.prepend(FindTypePatch)
 end
