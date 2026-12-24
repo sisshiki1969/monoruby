@@ -1795,7 +1795,8 @@ ArgumentError。同じスペックで 1,388 例通過・82 例でプロセスが
 `[サイズ, アラインメント, 要素の型...]` の配列を書けるようにして libffi の
 構造体型を作り、`:long_double` は 10 進の数字列で Rust 側とやりとりして
 Ruby 側で BigDecimal にする。通らないのは Ruby が作っていないスレッドからの
-コールバック（7 例）と `ObjectSpace.memsize_of`（10 例、#1951）。`Fiddle::Function` には `to_i` / `name` / `abi` /
+コールバック（7 例）と `ObjectSpace.memsize_of`（10 例、#1951: スタブなので
+オブジェクトごとの大きさの違いが出ない）。`Fiddle::Function` には `to_i` / `name` / `abi` /
 `need_gvl?` / `to_proc` と `name:` / `need_gvl:` キーワードを足した
 （#2598）。`gem_tests/tests/gems/ffi.rs` が CRuby の本物の ffi と比べる。
 

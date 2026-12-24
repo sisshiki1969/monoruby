@@ -1870,6 +1870,53 @@ fn objspace_allocation_info_without_tracing() {
     );
 }
 
+#[test]
+fn objspace_stubs() {
+    // Stubs (#1951): what is compared is that each function is there, takes
+    // CRuby's arguments and answers with the same kind of value.
+    run_test_once(
+        r##"
+        require "objspace"
+        o = ObjectSpace
+        err = ->(&b) { b.call rescue [$!.class.to_s, $!.message] }
+        counts = %i[count_objects_size count_symbols count_nodes
+                    count_tdata_objects count_imemo_objects]
+        h = {}
+        [
+          [nil, true, 1, :a, 1.5].map { |v| o.memsize_of(v) },
+          [Object.new, "a", [], 2**64].map { |v| o.memsize_of(v) > 0 },
+          o.memsize_of_all.class, o.memsize_of_all(String).class, err.() { o.memsize_of_all(3) },
+          counts.map { |m| [o.send(m).class.to_s, o.send(m, h).equal?(h), err.() { o.send(m, 3) }] },
+          o.reachable_objects_from(1), o.reachable_objects_from("a").class,
+          o.reachable_objects_from_root.class,
+          o.internal_class_of("a"), err.() { o.internal_super_of(1) },
+          o.trace_object_allocations { 3 },
+          o.trace_object_allocations_start, o.trace_object_allocations_stop,
+          o.trace_object_allocations_clear,
+          %i[dump dump_all dump_shapes].map { |m| o.method(m).parameters },
+          (o.singleton_methods - Object.singleton_methods).grep(/\A[a-z]/).sort,
+        ]
+        "##,
+    );
+    run_test_no_result_check(
+        r##"
+        require "objspace"
+        raise unless ObjectSpace.internal_super_of(String) == Object
+        raise unless ObjectSpace.internal_super_of(Kernel).nil?
+        %i[dump_all dump_shapes].each do |m|
+          ObjectSpace.send(m)
+          raise "#{m} did not raise"
+        rescue NotImplementedError
+        end
+        begin
+          ObjectSpace.dump("a")
+          raise "dump did not raise"
+        rescue NotImplementedError
+        end
+        "##,
+    );
+}
+
 // --- :fiber_switch ---
 
 #[test]
