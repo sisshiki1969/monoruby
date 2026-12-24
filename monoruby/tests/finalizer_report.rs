@@ -84,12 +84,14 @@ fn the_finalizer_is_named_by_its_inspect() {
 }
 
 /// `exit`, an uncaught `throw` and a `break` are reported like any other
-/// exception, and the finalizers after them still run.
+/// exception, and the finalizers after them still run. The globals keep
+/// the objects until the process exits: with `gc-stress` a dropped one
+/// dies at the next line (#3065).
 #[test]
 fn exit_throw_and_break_are_reported() {
     let (out, err) = run(
-        r##"ObjectSpace.define_finalizer(Object.new, proc { exit 3 })
-           ObjectSpace.define_finalizer(Object.new, proc { puts "next" })"##,
+        r##"ObjectSpace.define_finalizer($a = Object.new, proc { exit 3 })
+           ObjectSpace.define_finalizer($b = Object.new, proc { puts "next" })"##,
     );
     assert_eq!(out, "next\n");
     assert_eq!(
@@ -178,13 +180,14 @@ fn the_report_goes_through_warning_warn_and_stderr() {
 
 /// A finalizer that runs when its object dies, in the middle of the
 /// program: the warning names the line the collection interrupted, and
-/// the backtrace goes on into that code.
+/// the backtrace goes on into that code. `$o` keeps the objects until
+/// line 3, whenever a collection runs before that (`gc-stress`, #3065).
 #[test]
 fn a_finalizer_run_by_a_collection_is_located() {
     let (out, err) = run(
-        r##"def f = ObjectSpace.define_finalizer(Object.new, proc { raise "mid" })
-           20.times { f }
-           GC.start; GC.start
+        r##"def f = ObjectSpace.define_finalizer($o.push(Object.new).last, proc { raise "mid" })
+           $o = []; 20.times { f }
+           $o = nil; GC.start; GC.start
            puts "after"
         "##,
     );
