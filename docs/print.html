@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-04e7ad5e.js";
+            window.path_to_searchindex_js = "searchindex-b766301f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -6725,6 +6725,19 @@ CRuby と同じ)。CRuby はオブジェクトの内部フィールドに持つ�
 </ul>
 <p>CRuby との違い: 死んだオブジェクトの中身とそこから辿れるものが、収集 1 回分(旧世代なら
 次のメジャーまで)長く残る。CRuby は中身をすぐ解放し、セルだけを保持する。</p>
+<h3 id="68-ヒープの集計objectspacecount_objects-builtinsobject_spacers"><a class="header" href="#68-ヒープの集計objectspacecount_objects-builtinsobject_spacers">6.8 ヒープの集計(<code>ObjectSpace.count_objects</code>, <code>builtins/object_space.rs</code>)</a></h3>
+<p><code>count_objects</code> と objspace の <code>count_tdata_objects</code> は、<code>each_object</code> と同じ走査
+(<code>Allocator::for_each_live</code>。先に残りのスイープを終わらせる)でセルを数える。普段の割り当てと
+GC には何も足していない。</p>
+<ul>
+<li>型の名前は CRuby のもの(<code>HeapTypes::of</code>)。<code>ObjTy</code> だけでは決まらないものが 2 つある。Set は
+<code>ObjTy::HASH</code> だが <code>T_DATA</code>、クラスが Ruby で書かれた <code>Thread::Mutex</code> や <code>Random</code> などの
+インスタンスは <code>ObjTy::OBJECT</code> だが <code>T_DATA</code> と数える(<code>DATA_CLASSES_IN_RUBY</code>)。</li>
+<li>退避したフレームは <code>T_IMEMO</code>(CRuby の imemo_env)。共有バッファの隠れた根は、CRuby と同じく
+<code>T_STRING</code> / <code>T_ARRAY</code> に入る。</li>
+<li>Symbol はすべて即値なので <code>T_SYMBOL</code> はなく、<code>count_symbols</code> では全部が static になる。</li>
+<li><code>TOTAL</code> は <code>GC.stat(:heap_available_slots)</code> と同じ、使用中のページのセル数。</li>
+</ul>
 <hr>
 <h2 id="7-書き込みバリア"><a class="header" href="#7-書き込みバリア">7. 書き込みバリア</a></h2>
 <p>world 停止型・非移動なので、必要なのは <strong>old→young 辺を remembered set に記録する
