@@ -5930,3 +5930,40 @@ fn text_and_binary_mode_given_twice() {
         "##,
     );
 }
+
+#[test]
+fn line_reads_after_ungetc_on_a_wide_stream() {
+    // The file itself is UTF-16; what `ungetc` pushes back is UTF-8 (#2999).
+    run_test_once(
+        r##"
+        require "tempfile"
+        res = []
+        Tempfile.create("ungetc_wide") do |t|
+          File.binwrite(t.path, "Rab\n\n\ncd\n\n\n".encode("UTF-16LE"))
+          [[], ["b"], [""], ["", 4], [nil], [nil, 2], [nil, 100], [4]].each do |args|
+            File.open(t.path, "rb:UTF-16LE:UTF-8") do |f|
+              f.ungetc("Z\nQ")
+              res << Array.new(4) { [f.gets(*args), f.lineno] }
+              f.ungetc("\n\n")
+              res << [f.gets(""), f.gets(nil), f.gets(nil), f.eof?]
+            end
+          end
+          File.binwrite(t.path, "")
+          File.open(t.path, "rb:UTF-16LE:UTF-8") do |f|
+            [[nil], [nil, 5], [], [""]].each { |args| f.ungetc("xy"); res << f.gets(*args) }
+          end
+        end
+        r, w = IO.pipe("UTF-16LE:UTF-8")
+        r.ungetc("pend")
+        th = Thread.new { begin; r.gets(nil); rescue => e; e.message; end }
+        Thread.pass until th.stop?
+        th.raise("stop")
+        res << th.value
+        w.write("ab".encode("UTF-16LE").b)
+        w.close
+        # The interrupted read keeps "pend" (CRuby loses it).
+        res << r.read.end_with?("ab")
+        res
+        "##,
+    );
+}
