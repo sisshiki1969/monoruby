@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-95303e88.js";
+            window.path_to_searchindex_js = "searchindex-8dfa54d3.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -9695,6 +9695,7 @@ move work off the callee’s entry rather than onto it.</p>
 <p>転送側の呼び出しがキーワードを自分で渡す場合（<code>def m(*a, k: 1) = super</code> の暗黙の <code>super</code> は <code>k:</code> を渡す）だけは転送用のヘルパー（<code>jit_forwarded_set_arguments</code>）が束縛する。<code>g(...)</code> が必ず持つ <code>**kwrest</code> のレジスタはこれに当たらない（機械語側のガードが nil かどうかを見る）ので、判定は「リテラルのキーワード引数があるか」（<code>kw_args()</code>）で行う。キーワード窓の大きさ（<code>kw_len()</code>）で判定すると、インライン化されない <code>g(...)</code> がすべてヘルパーに回る（#2853）。</p>
 <h3 id="sendname-args--sendname-args-blk"><a class="header" href="#sendname-args--sendname-args-blk"><code>send(:name, *args)</code> / <code>send(name, *args, &amp;blk)</code></a></h3>
 <p><code>send</code> / <code>__send__</code> の呼び出しは、名前より後ろが「通常の位置引数、そのあとに splat が高々 1 個（末尾）、ブロック引数があってもよい、キーワードなし」の形（<code>CallSiteInfo::send_twin_shape</code>）なら、JIT が呼び出し先そのものの呼び出しとしてコンパイルする。名前がリテラルの Symbol ならバイトコード生成時に、変数ならインタプリタがその呼び出しで見た名前ごとに、名前を除いた引数を持つ「双子」の呼び出しサイトを用意しておき（<code>CallSiteInfo::send_direct</code>、<code>Store::note_symbol_send</code>）、JIT は <code>send</code> が組み込みのままであることを確かめたうえで双子のほうをコンパイルする。双子は末尾 splat つきの普通の呼び出しサイトなので、Array は上の経路で機械語のまま束縛される。<code>def method_missing(name, *args, &amp;blk) = @target.send(name, *args, &amp;blk)</code> のような委譲がこの形になる。リテラルのブロックつき、キーワードつき、名前自体が splat に含まれる <code>send(*args)</code>、<code>public_send</code> は対象外で、組み込みの <code>send</code> を呼ぶ。</p>
+<p><code>def m(name, ...) = @target.send(name, ...)</code> の <code>send</code>（<code>def m(name, *a, **k, &amp;b) = @target.send(name, *a, **k, &amp;b)</code> と書いた委譲も同じバイトコードになる）も対象で、双子は転送の呼び出し <code>target(...)</code> になる（<code>Store::new_send_twin</code>）。転送される rest が双子の splat、<code>send</code> が持つ <code>**kwrest</code> のレジスタ（位置引数の外にあり、双子と共有する）が双子のキーワード窓で、ブロックも同じものを渡す。束縛は上の転送の経路なので、キーワードが実際に渡された呼び出しは機械語側のガードからヘルパーに回る。名前が rest に含まれる <code>send(...)</code> は対象外。</p>
 <h2 id="callee側の処理"><a class="header" href="#callee側の処理">Callee側の処理</a></h2>
 <h3 id="prologue-での処理-initmethod"><a class="header" href="#prologue-での処理-initmethod">prologue での処理 (InitMethod)</a></h3>
 <ul>
