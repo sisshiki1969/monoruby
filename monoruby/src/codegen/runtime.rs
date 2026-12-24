@@ -283,9 +283,46 @@ pub(super) extern "C" fn find_method(
 }
 
 ///
-/// Number of entries of a generic send's cache. A power of two: the
-/// receiver's class id is masked into an index.
-pub(crate) const GENERIC_SEND_WAYS: usize = 16;
+/// Number of entries of a generic send's cache. A power of two: the top
+/// bits of a product are the index ([`GenericSendCache::index`]).
+pub(crate) const GENERIC_SEND_WAYS: usize = 32;
+
+/// How far the product is shifted down to leave an index.
+pub(crate) const GENERIC_SEND_INDEX_SHIFT: u32 = u64::BITS - GENERIC_SEND_WAYS.ilog2();
+
+///
+/// The multipliers a [`GenericSendCache`] picks from: odd 32-bit constants
+/// of well-known hash functions, in the high half of the word so that the
+/// product with a 32-bit class id keeps its low 32 bits on top. Which ones
+/// they are does not matter, only that they scatter the ids differently.
+///
+const GENERIC_SEND_MULTIPLIERS: [u64; 16] = [
+    0x9E37_79B1 << 32,
+    0x85EB_CA77 << 32,
+    0xC2B2_AE3D << 32,
+    0x27D4_EB2F << 32,
+    0x1656_67B1 << 32,
+    0xD3A2_646D << 32,
+    0xFD70_46C5 << 32,
+    0xB55A_4F09 << 32,
+    0x7FEB_352D << 32,
+    0x846C_A68B << 32,
+    0xCC9E_2D51 << 32,
+    0x1B87_3593 << 32,
+    0xE654_6B65 << 32,
+    0x2545_F491 << 32,
+    0x5BD1_E995 << 32,
+    0x6C07_8965 << 32,
+];
+
+/// The most classes a multiplier is looked for: with more than this many
+/// in [`GENERIC_SEND_WAYS`] entries, hardly any keeps them all apart.
+const GENERIC_SEND_SPREAD_MAX: usize = 20;
+
+/// How many searches for a multiplier may fail before a table stops
+/// searching. A site with more classes than the table can hold displaces
+/// an entry on most executions, and must not pay for a search each time.
+const GENERIC_SEND_SPREAD_FAILURES: u32 = 4;
 
 ///
 /// One entry of a [`GenericSendCache`]: a receiver class (as the JIT's
@@ -305,8 +342,8 @@ pub(crate) struct GenericSendWay {
 
 ///
 /// The inline cache of a JIT generic send: a direct-mapped table of
-/// [`GENERIC_SEND_WAYS`] entries, indexed by the low bits of the receiver's
-/// class id. One per call site (`Store::generic_send_cache`), shared by
+/// [`GENERIC_SEND_WAYS`] entries, indexed by a hash of the receiver's class
+/// id. One per call site (`Store::generic_send_cache`), shared by
 /// every compilation of that site and heap-leaked, so its address can be
 /// baked into the code on both arches.
 ///
@@ -320,6 +357,15 @@ pub(crate) struct GenericSendWay {
 /// replaced, across ruby-bench), but the admission is per class, so a
 /// single entry was refilled by every change of class at 390 instructions
 /// a time.
+///
+/// The hash is a multiplication by a constant that belongs to the table,
+/// and changes when two of the site's classes turn out to share an entry
+/// ([`Self::enter`]). No fixed function of the id will do (#2997): a class
+/// is created together with its metaclass, so ordinary classes have ids 2
+/// apart, the built-in ones are numbered consecutively, and an application's
+/// are as far apart as its load order puts them. Whatever the function,
+/// some site has two hot classes that displace each other on every
+/// execution, which costs as much as having no cache.
 ///
 /// `hits` is the one count of a site's traffic the JIT has: the VM's
 /// polymorphic method cache counts misses. `JitContext::
@@ -337,7 +383,13 @@ pub(crate) struct GenericSendCache {
     /// table that frames of every class share. Only the former may hold a
     /// protected method.
     caller: u32,
-    _pad: [u32; 2],
+    /// One of [`GENERIC_SEND_MULTIPLIERS`]: see [`Self::index`]. Read by
+    /// the probe.
+    multiplier: u64,
+    /// Searches for another multiplier that found none
+    /// ([`GENERIC_SEND_SPREAD_FAILURES`]).
+    failures: u32,
+    _pad: u32,
     pub ways: [GenericSendWay; GENERIC_SEND_WAYS],
 }
 
@@ -346,14 +398,105 @@ impl GenericSendCache {
         Self {
             fid: 0,
             caller: caller.map_or(0, |class| class.u32()),
-            _pad: [0; 2],
+            multiplier: GENERIC_SEND_MULTIPLIERS[0],
+            failures: 0,
+            _pad: 0,
             ways: [GenericSendWay::default(); GENERIC_SEND_WAYS],
+        }
+    }
+
+    /// The entry of the class with id *class*. The compiled probe computes
+    /// the same (`emit_guard_send_resolvable` on both arches).
+    fn index(multiplier: u64, class: u32) -> usize {
+        ((class as u64).wrapping_mul(multiplier) >> GENERIC_SEND_INDEX_SHIFT) as usize
+    }
+
+    ///
+    /// Enter *fid* as the target of the class with id *class*, resolved
+    /// under the class version *version*.
+    ///
+    /// If that takes the entry of another class that is still valid, the
+    /// table first looks for a multiplier under which the two, and every
+    /// other valid entry, stay apart.
+    ///
+    fn enter(&mut self, class: u32, version: u32, fid: FuncId) {
+        let mut way = &mut self.ways[Self::index(self.multiplier, class)];
+        if way.class != 0
+            && way.class != class
+            && way.version == version
+            && self.failures < GENERIC_SEND_SPREAD_FAILURES
+        {
+            self.spread(class, version);
+            way = &mut self.ways[Self::index(self.multiplier, class)];
+        }
+        *way = GenericSendWay {
+            class,
+            version,
+            fid: fid.get(),
+            // This execution counts as one, like a hit of the probe. A
+            // class that displaced another starts over.
+            hits: if way.class == class {
+                way.hits.wrapping_add(1)
+            } else {
+                1
+            },
+        };
+    }
+
+    ///
+    /// Move to a multiplier that gives the class with id *newcomer* and
+    /// every class with an entry of *version* an entry of its own, or count
+    /// a failure and leave the table as it is.
+    ///
+    /// The entries move along with their hit counts. One of an older class
+    /// version has to be resolved again anyway, so it does not constrain
+    /// the choice: it moves too if its new place is free (its count is
+    /// still wanted), and is dropped if not.
+    ///
+    #[cold]
+    #[inline(never)]
+    fn spread(&mut self, newcomer: u32, version: u32) {
+        let old = self.ways;
+        let live = || {
+            old.iter()
+                .filter(move |way| way.class != 0 && way.version == version)
+        };
+        let multiplier = if live().count() < GENERIC_SEND_SPREAD_MAX {
+            GENERIC_SEND_MULTIPLIERS.into_iter().find(|&multiplier| {
+                let mut taken = 1u32 << Self::index(multiplier, newcomer);
+                live().all(|way| {
+                    let bit = 1u32 << Self::index(multiplier, way.class);
+                    let free = taken & bit == 0;
+                    taken |= bit;
+                    free
+                })
+            })
+        } else {
+            None
+        };
+        let Some(multiplier) = multiplier else {
+            self.failures += 1;
+            return;
+        };
+        self.multiplier = multiplier;
+        self.ways = [GenericSendWay::default(); GENERIC_SEND_WAYS];
+        for way in live() {
+            self.ways[Self::index(multiplier, way.class)] = *way;
+        }
+        let newcomer = Self::index(multiplier, newcomer);
+        for way in old {
+            let index = Self::index(multiplier, way.class);
+            if way.class != 0 && index != newcomer && self.ways[index].class == 0 {
+                self.ways[index] = way;
+            }
         }
     }
 }
 
 pub(crate) const GENERIC_SEND_CACHE_FID: i32 = std::mem::offset_of!(GenericSendCache, fid) as i32;
 pub(crate) const GENERIC_SEND_CACHE_WAYS: i32 = std::mem::offset_of!(GenericSendCache, ways) as i32;
+pub(crate) const GENERIC_SEND_CACHE_MULTIPLIER: i32 =
+    std::mem::offset_of!(GenericSendCache, multiplier) as i32;
 pub(crate) const GENERIC_SEND_WAY_SHIFT: u32 = std::mem::size_of::<GenericSendWay>().ilog2();
 pub(crate) const GENERIC_SEND_WAY_VERSION: i32 =
     std::mem::offset_of!(GenericSendWay, version) as i32;
@@ -361,6 +504,8 @@ pub(crate) const GENERIC_SEND_WAY_FID: i32 = std::mem::offset_of!(GenericSendWay
 pub(crate) const GENERIC_SEND_WAY_HITS: i32 = std::mem::offset_of!(GenericSendWay, hits) as i32;
 
 const _: () = assert!(GENERIC_SEND_WAYS.is_power_of_two());
+// `GenericSendCache::spread` keeps the taken entries in a `u32`.
+const _: () = assert!(GENERIC_SEND_WAYS <= u32::BITS as usize);
 const _: () = assert!(std::mem::size_of::<GenericSendWay>() == 16);
 
 ///
@@ -438,19 +583,7 @@ pub(crate) extern "C" fn jit_generic_send_check(
     // depends on the frame (tag 0: a `super`, a protected method in a
     // shared table), have no entry: they come back here each time.
     if tag == key.u32() || tag == BIGNUM_CLASS.u32() {
-        let way = &mut cache.ways[key.u32() as usize & (GENERIC_SEND_WAYS - 1)];
-        *way = GenericSendWay {
-            class: key.u32(),
-            version,
-            fid: fid.get(),
-            // This execution counts as one, like a hit of the probe. A
-            // class that displaced another starts over.
-            hits: if way.class == key.u32() {
-                way.hits.wrapping_add(1)
-            } else {
-                1
-            },
-        };
+        cache.enter(key.u32(), version, fid);
     }
     fid.get() as u64
 }
@@ -4738,7 +4871,7 @@ pub extern "C" fn _check_stack(vm: &mut Executor, globals: &mut Globals) -> bool
 
 #[cfg(test)]
 mod tests {
-    use super::format_i64;
+    use super::*;
 
     #[test]
     fn format_i64_matches_to_string() {
@@ -4758,5 +4891,80 @@ mod tests {
         ] {
             assert_eq!(format_i64(&mut buf, n), n.to_string().as_bytes(), "{n}");
         }
+    }
+
+    fn send_cache_entry(cache: &GenericSendCache, class: u32) -> Option<GenericSendWay> {
+        let way = cache.ways[GenericSendCache::index(cache.multiplier, class)];
+        (way.class == class).then_some(way)
+    }
+
+    /// Classes that share an entry under the first multiplier are moved
+    /// apart, wherever their ids are (#2997).
+    #[test]
+    fn generic_send_cache_spreads_its_classes() {
+        // Ordinary classes, 2 apart; the classes 64 apart of ruby-lsp;
+        // built-in classes, numbered consecutively, before ordinary ones.
+        let sixteen = |start: u32| (0..16).map(|i| start + i * 2).collect::<Vec<_>>();
+        let mut sets = vec![
+            vec![3551, 3615, 424, 1301],
+            vec![5, 6, 7, 8, 9, 10, 581, 583],
+        ];
+        sets.extend((0..64).map(|i| sixteen(500 + i)));
+        for classes in sets {
+            let mut cache = GenericSendCache::new(None);
+            for round in 1..=3 {
+                for &class in &classes {
+                    cache.enter(class, 1, FuncId::new(class + 1000));
+                    assert_eq!(send_cache_entry(&cache, class).unwrap().hits, round);
+                }
+            }
+            for &class in &classes {
+                let way = send_cache_entry(&cache, class).unwrap();
+                assert_eq!((way.version, way.fid), (1, class + 1000));
+            }
+            assert_eq!(cache.failures, 0);
+        }
+    }
+
+    /// More classes than can be kept apart: the table gives up searching,
+    /// and the last class entered always has its entry.
+    #[test]
+    fn generic_send_cache_gives_up_on_too_many_classes() {
+        let mut cache = GenericSendCache::new(None);
+        for _ in 0..3 {
+            for class in (600..700).step_by(2) {
+                cache.enter(class, 1, FuncId::new(class));
+                assert_eq!(send_cache_entry(&cache, class).unwrap().fid, class);
+            }
+        }
+        assert_eq!(cache.failures, GENERIC_SEND_SPREAD_FAILURES);
+        let multiplier = cache.multiplier;
+        for class in 1000..1100 {
+            cache.enter(class, 1, FuncId::new(class));
+        }
+        assert_eq!(cache.multiplier, multiplier);
+    }
+
+    /// Entries of an older class version do not stand in the way of a
+    /// multiplier, and take nobody's place in the new layout.
+    #[test]
+    fn generic_send_cache_spreads_among_stale_entries() {
+        let mut cache = GenericSendCache::new(None);
+        for class in (600..680).step_by(2) {
+            cache.enter(class, 1, FuncId::new(class));
+        }
+        cache.failures = 0;
+        let live: Vec<u32> = (700..732).step_by(2).collect();
+        for &class in &live {
+            cache.enter(class, 2, FuncId::new(class));
+        }
+        for &class in &live {
+            let way = send_cache_entry(&cache, class).unwrap();
+            assert_eq!((way.version, way.fid), (2, class));
+        }
+        for (i, way) in cache.ways.iter().enumerate() {
+            assert!(way.class == 0 || GenericSendCache::index(cache.multiplier, way.class) == i);
+        }
+        assert_eq!(cache.failures, 0);
     }
 }

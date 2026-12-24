@@ -1,7 +1,7 @@
 //! The cache of a JIT generic send — the residual arm of a call site with
 //! more receiver classes than its compiled dispatch covers — is a table of
-//! sixteen entries indexed by the receiver's class id
-//! (`runtime::GenericSendCache`), filled by
+//! thirty-two entries indexed by a hash of the receiver's class id, which
+//! changes when classes collide (`runtime::GenericSendCache`), filled by
 //! `runtime::jit_generic_send_check`, whose hit counts choose the members
 //! of the site's class-set guard at the next compile
 //! (`JitContext::pmc_same_target_classes`).
@@ -13,8 +13,8 @@
 extern crate monoruby;
 use monoruby::tests::*;
 
-/// Twenty classes: more than the table's sixteen entries, so some of them
-/// share an entry and displace each other. One target (`Kernel#nil?`,
+/// Thirty classes: they nearly fill the table, so some of them share an
+/// entry and displace each other. One target (`Kernel#nil?`,
 /// `Kernel#is_a?`, …) for every class but `nil`.
 #[test]
 fn one_builtin_target_for_many_classes() {
@@ -48,6 +48,31 @@ fn a_target_per_class() {
         while i < 4000
           o = objs[(i * 7) % 20]
           sum += o.id2 * 100 + o.tag
+          i += 1
+        end
+        sum
+        "##,
+    );
+}
+
+/// Many more classes than the table has entries, each with its own method:
+/// the search for a hash that keeps them apart fails, and entries are
+/// displaced on nearly every call. Later the site sees few of them again.
+#[test]
+fn more_classes_than_entries() {
+    run_test(
+        r##"
+        ks = 60.times.map { |n| Class.new.class_eval "def tag = #{n}; self" }
+        objs = ks.map(&:new)
+        def probe(o) = o.tag
+        sum = 0
+        i = 0
+        while i < 4000
+          sum += probe(objs[(i * 7) % 60]) * (i % 5)
+          i += 1
+        end
+        while i < 7000
+          sum += probe(objs[(i * 3) % 14 + 20]) * (i % 5)
           i += 1
         end
         sum
