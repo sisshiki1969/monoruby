@@ -344,9 +344,9 @@ where
     result
 }
 
-/// [`exec_recursive`] in two halves, for a walk that answers a
-/// [`Deep`](crate::machine_stack::Deep): `false` when *id* is being
-/// inspected already, else it is entered and [`leave_inspect`] is owed.
+/// [`exec_recursive`] in two halves, for a walk that is one level of a
+/// native recursion: `false` when *id* is being inspected already, else
+/// it is entered and [`leave_inspect`] is owed.
 #[inline]
 pub(crate) fn enter_inspect(id: u64) -> bool {
     INSPECT_RECURSION_GUARD.with(|guard| guard.borrow_mut().insert(id))

@@ -3046,15 +3046,14 @@ pub(crate) fn rb_inspect_in(
 ///
 /// A nested Array / Hash whose `inspect` is still the builtin is
 /// rendered from here (see [`Walker`]): one Rust call per nesting level,
-/// which is why this is inlined into the walk and passes its error
-/// boxed.
+/// which is why this is inlined into the walk.
 #[inline(always)]
 pub(crate) fn rb_inspect_deep(
     vm: &mut Executor,
     globals: &mut Globals,
     obj: Value,
     resenc: Encoding,
-) -> Deep<Value> {
+) -> Result<Value> {
     if let Some(rv) = obj.try_rvalue() {
         let walker = match rv.ty() {
             ObjTy::ARRAY => Some(Walker::ArrayInspect),
@@ -3066,7 +3065,7 @@ pub(crate) fn rb_inspect_deep(
                 .store
                 .is_walker(rv.class(), IdentId::INSPECT, walker)
         {
-            crate::machine_stack::check_deep()?;
+            crate::machine_stack::check()?;
             // A nested Array / Hash is reachable only through what holds
             // it, which an element's `inspect` may change: it is held
             // while it is rendered.
@@ -3090,16 +3089,16 @@ pub(crate) fn rb_inspect_deep(
     inspect_by_call(vm, globals, obj, resenc)
 }
 
-/// The call of [`rb_inspect_deep`], out of line: its `MonorubyErr` is in
-/// a frame that is gone before the walk goes on.
+/// The call of [`rb_inspect_deep`], out of line: its frame is gone before
+/// the walk goes on.
 #[inline(never)]
 fn inspect_by_call(
     vm: &mut Executor,
     globals: &mut Globals,
     obj: Value,
     resenc: Encoding,
-) -> Deep<Value> {
-    Ok(rb_inspect_in(vm, globals, obj, resenc)?)
+) -> Result<Value> {
+    rb_inspect_in(vm, globals, obj, resenc)
 }
 
 /// `obj.inspect`, as `rb_obj_as_string` turns its answer into a String.
@@ -3246,11 +3245,11 @@ impl InspectBuf {
     }
 
     /// [`append`](Self::append) of the String *piece* an element's
-    /// `inspect` answered, with its error boxed, out of line (for a walk
-    /// that is one level of a native recursion).
+    /// `inspect` answered, out of line (for a walk that is one level of
+    /// a native recursion).
     #[inline(never)]
-    pub(crate) fn append_deep(&mut self, store: &Store, piece: Value) -> Deep<()> {
-        Ok(self.append(store, piece.as_rstring_inner())?)
+    pub(crate) fn append_deep(&mut self, store: &Store, piece: Value) -> Result<()> {
+        self.append(store, piece.as_rstring_inner())
     }
 
     /// [`append_deep`](Self::append_deep) of the rendering that starts
@@ -3263,14 +3262,14 @@ impl InspectBuf {
         piece: Value,
         first: bool,
         sep: &str,
-    ) -> Deep<()> {
+    ) -> Result<()> {
         let piece = piece.as_rstring_inner();
         if first {
             self.copy_encoding(piece);
         } else {
             self.cat(sep);
         }
-        Ok(self.append(store, piece)?)
+        self.append(store, piece)
     }
 
     pub(crate) fn into_value(self) -> Value {

@@ -87,7 +87,6 @@ fn dump(
             &mut objects,
             level,
         )
-        .map_err(|err| *err)
     })?;
     match port {
         None => Ok(Value::bytes(buf)),
@@ -192,7 +191,7 @@ fn load(
     let objects = cursor.objects;
     vm.with_temp_scope(|vm| {
         vm.temp_push(objects.into());
-        cursor.read_value(vm, globals).map_err(|err| *err)
+        cursor.read_value(vm, globals)
     })
 }
 
@@ -281,34 +280,24 @@ fn marshal_submicro_nanos(v: Value) -> u32 {
     nsec
 }
 
-/// What the functions of the dumper answer. The error is boxed: a
-/// `MonorubyErr` is some two hundred bytes, and a `Result` of one is
-/// returned through a slot in the caller's frame, which the functions
-/// that recurse once per nesting level of the data would pay at every
-/// level (#2865). This one comes back in a register.
-type DumpResult<T = ()> = std::result::Result<T, Box<MonorubyErr>>;
-
-/// The same for the reader.
-type LoadResult<T> = std::result::Result<T, Box<MonorubyErr>>;
-
 #[cold]
 #[inline(never)]
-fn boxed_type_err(msg: impl ToString) -> Box<MonorubyErr> {
-    Box::new(MonorubyErr::typeerr(msg))
+fn cold_type_err(msg: impl ToString) -> MonorubyErr {
+    MonorubyErr::typeerr(msg)
 }
 
 /// A byte that starts no value.
 #[cold]
 #[inline(never)]
-fn bad_type_byte(tag: u8) -> Box<MonorubyErr> {
-    boxed_arg_err(format!("dump format error(0x{tag:x})"))
+fn bad_type_byte(tag: u8) -> MonorubyErr {
+    cold_arg_err(format!("dump format error(0x{tag:x})"))
 }
 
 /// A member of an `S` is not the one its class declares there.
 #[cold]
 #[inline(never)]
-fn struct_member_mismatch(class: IdentId, read: IdentId, declared: IdentId) -> Box<MonorubyErr> {
-    boxed_type_err(format!(
+fn struct_member_mismatch(class: IdentId, read: IdentId, declared: IdentId) -> MonorubyErr {
+    cold_type_err(format!(
         "struct {} not compatible (:{} for :{})",
         class.get_name(),
         read.get_name(),
@@ -318,22 +307,22 @@ fn struct_member_mismatch(class: IdentId, read: IdentId, declared: IdentId) -> B
 
 #[cold]
 #[inline(never)]
-fn boxed_arg_err(msg: impl ToString) -> Box<MonorubyErr> {
-    Box::new(MonorubyErr::argumenterr(msg))
+fn cold_arg_err(msg: impl ToString) -> MonorubyErr {
+    MonorubyErr::argumenterr(msg)
 }
 
 /// `Marshal.dump(obj, limit)` ran out of levels.
 #[cold]
 #[inline(never)]
-fn dump_depth_err() -> Box<MonorubyErr> {
-    Box::new(MonorubyErr::argumenterr("exceed depth limit"))
+fn dump_depth_err() -> MonorubyErr {
+    MonorubyErr::argumenterr("exceed depth limit")
 }
 
 /// The machine stack ran out (`machine_stack::check`).
 #[cold]
 #[inline(never)]
-fn boxed_stack_err() -> Box<MonorubyErr> {
-    Box::new(MonorubyErr::system_stack_error())
+fn cold_stack_err() -> MonorubyErr {
+    MonorubyErr::system_stack_error()
 }
 
 /// What `MarshalReader::read_object_head` read of an `o`.
@@ -427,9 +416,9 @@ impl<'a> MarshalReader<'a> {
         }
     }
 
-    fn read_byte(&mut self) -> LoadResult<u8> {
+    fn read_byte(&mut self) -> Result<u8> {
         if self.pos >= self.data.len() {
-            return Err(boxed_arg_err("marshal data too short"));
+            return Err(cold_arg_err("marshal data too short"));
         }
         let b = self.data[self.pos];
         self.pos += 1;
@@ -437,9 +426,9 @@ impl<'a> MarshalReader<'a> {
     }
 
     #[inline]
-    fn read_bytes(&mut self, n: usize) -> LoadResult<&'a [u8]> {
+    fn read_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
         if self.pos + n > self.data.len() {
-            return Err(boxed_arg_err("marshal data too short"));
+            return Err(cold_arg_err("marshal data too short"));
         }
         let slice = &self.data[self.pos..self.pos + n];
         self.pos += n;
@@ -455,7 +444,7 @@ impl<'a> MarshalReader<'a> {
     /// - 0x01..0x04 → positive multi-byte (1..4 LE bytes follow)
     /// - 0xfc..0xff → negative multi-byte (1..4 LE bytes follow, count = -n)
     #[inline]
-    fn read_fixnum(&mut self) -> LoadResult<i32> {
+    fn read_fixnum(&mut self) -> Result<i32> {
         let b = self.read_byte()? as i8;
         if b == 0 {
             return Ok(0);
@@ -496,7 +485,7 @@ impl<'a> MarshalReader<'a> {
 
     /// Read a symbol (type ':') and register it in the symbol table.
     #[inline(never)]
-    fn read_new_symbol(&mut self) -> LoadResult<IdentId> {
+    fn read_new_symbol(&mut self) -> Result<IdentId> {
         let len = self.read_fixnum()? as usize;
         let bytes = self.read_bytes(len)?.to_vec();
         // A plain ':' symbol with only ASCII bytes is a normal identifier;
@@ -515,17 +504,14 @@ impl<'a> MarshalReader<'a> {
     /// Read a symbol, handling `:` (new symbol), `;` (symbol reference),
     /// and `I:` (a new symbol carrying an encoding ivar, e.g. a non-ASCII
     /// instance-variable name).
-    fn read_symbol(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<IdentId> {
+    fn read_symbol(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<IdentId> {
         let tag = self.read_byte()?;
         match tag {
             b':' => self.read_new_symbol(),
             b';' => {
                 let idx = self.read_fixnum()? as usize;
                 self.symbols.get(idx).copied().ok_or_else(|| {
-                    boxed_arg_err(format!(
-                        "bad symbol reference in marshal data: {}",
-                        idx
-                    ))
+                    cold_arg_err(format!("bad symbol reference in marshal data: {}", idx))
                 })
             }
             b'I' => {
@@ -534,9 +520,9 @@ impl<'a> MarshalReader<'a> {
                 self.pos -= 1;
                 let v = self.read_value_inner(vm, globals)?;
                 v.try_symbol()
-                    .ok_or_else(|| boxed_arg_err("expected symbol in marshal data"))
+                    .ok_or_else(|| cold_arg_err("expected symbol in marshal data"))
             }
-            _ => Err(boxed_arg_err(format!(
+            _ => Err(cold_arg_err(format!(
                 "dump format error for symbol(0x{:x})",
                 tag
             ))),
@@ -544,10 +530,10 @@ impl<'a> MarshalReader<'a> {
     }
 
     /// Read and return the next marshalled value.
-    fn read_value(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
+    fn read_value(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
         // One level of this recursion per nesting level of the stream.
         if crate::machine_stack::room() == 0 {
-            return Err(boxed_stack_err());
+            return Err(cold_stack_err());
         }
         // A symbol back-reference is never re-visited by the load proc —
         // CRuby fires it only where a symbol is first defined. An object
@@ -600,7 +586,7 @@ impl<'a> MarshalReader<'a> {
         vm: &mut Executor,
         globals: &mut Globals,
         value: Value,
-    ) -> LoadResult<Value> {
+    ) -> Result<Value> {
         if let Some(proc) = self.proc {
             if !self.building.contains(&value.id()) {
                 let result = vm.invoke_proc(globals, &proc, &[value])?;
@@ -621,7 +607,7 @@ impl<'a> MarshalReader<'a> {
         Ok(value)
     }
 
-    fn read_value_inner(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
+    fn read_value_inner(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
         let tag = self.read_byte()?;
         // Only the object an `'e'` wrapper directly encloses sees its
         // modules; anything nested inside that object does not.
@@ -689,18 +675,18 @@ impl<'a> MarshalReader<'a> {
 
     /// `i`: an Integer of up to 31 bits.
     #[inline(never)]
-    fn read_small_integer(&mut self) -> LoadResult<Value> {
+    fn read_small_integer(&mut self) -> Result<Value> {
         let n = self.read_fixnum()?;
         Ok(Value::integer(n as i64))
     }
 
     /// `;`: a Symbol read before, by its index.
     #[inline(never)]
-    fn read_symbol_link(&mut self) -> LoadResult<Value> {
+    fn read_symbol_link(&mut self) -> Result<Value> {
         let idx = self.read_fixnum()? as usize;
         match self.symbols.get(idx) {
             Some(id) => Ok(Value::symbol(*id)),
-            None => Err(boxed_arg_err(format!(
+            None => Err(cold_arg_err(format!(
                 "bad symbol reference in marshal data: {}",
                 idx
             ))),
@@ -709,12 +695,12 @@ impl<'a> MarshalReader<'a> {
 
     /// `@`: an object read before, by its index.
     #[inline(never)]
-    fn read_object_link(&mut self) -> LoadResult<Value> {
+    fn read_object_link(&mut self) -> Result<Value> {
         let idx = self.read_fixnum()? as usize;
         self.last_link_slot = idx;
         match self.objects.get(idx) {
             Some(val) => Ok(*val),
-            None => Err(boxed_arg_err(format!(
+            None => Err(cold_arg_err(format!(
                 "bad object reference in marshal data: {}",
                 idx
             ))),
@@ -724,7 +710,7 @@ impl<'a> MarshalReader<'a> {
     /// Read a Bignum value.
     /// Format: sign_byte('+'/'-') + marshal_int(word_count) + LE 16-bit words
     #[inline(never)]
-    fn read_bignum(&mut self) -> LoadResult<Value> {
+    fn read_bignum(&mut self) -> Result<Value> {
         let sign_byte = self.read_byte()?;
         let word_count = self.read_fixnum()? as usize;
         let byte_count = word_count * 2;
@@ -743,7 +729,7 @@ impl<'a> MarshalReader<'a> {
     /// Read a Float value.
     /// Format: marshal_int(string_length) + string_bytes
     #[inline(never)]
-    fn read_float(&mut self) -> LoadResult<Value> {
+    fn read_float(&mut self) -> Result<Value> {
         let len = self.read_fixnum()? as usize;
         let bytes = self.read_bytes(len)?;
         // CRuby's float payload is a NUL-terminated decimal string; any
@@ -755,16 +741,16 @@ impl<'a> MarshalReader<'a> {
             None => bytes,
         };
         let s = std::str::from_utf8(text)
-            .map_err(|_| boxed_arg_err("invalid float encoding in marshal data"))?;
+            .map_err(|_| cold_arg_err("invalid float encoding in marshal data"))?;
         let f = match s {
             "inf" => f64::INFINITY,
             "-inf" => f64::NEG_INFINITY,
             "nan" => f64::NAN,
             "-0" => -0.0_f64,
             "0" => 0.0_f64,
-            _ => s.parse::<f64>().map_err(|_| {
-                boxed_arg_err(format!("invalid float value in marshal data: {}", s))
-            })?,
+            _ => s
+                .parse::<f64>()
+                .map_err(|_| cold_arg_err(format!("invalid float value in marshal data: {}", s)))?,
         };
         let val = Value::float(f);
         self.objects.push(val);
@@ -774,7 +760,7 @@ impl<'a> MarshalReader<'a> {
     /// Read a raw string (after the '"' tag has already been consumed).
     /// Format: marshal_int(length) + bytes
     #[inline(never)]
-    fn read_raw_string(&mut self, globals: &mut Globals, encoding: Encoding) -> LoadResult<Value> {
+    fn read_raw_string(&mut self, globals: &mut Globals, encoding: Encoding) -> Result<Value> {
         let len = self.read_fixnum()? as usize;
         let bytes = self.read_bytes(len)?;
         if self.freeze && !self.no_intern {
@@ -809,7 +795,7 @@ impl<'a> MarshalReader<'a> {
     ///
     /// The most common case is a UTF-8 string: I + " + data + 1 + :E + T
     #[inline(never)]
-    fn read_ivar_wrapped(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
+    fn read_ivar_wrapped(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
         let inner_tag = self.read_byte()?;
         match inner_tag {
             b'"' => {
@@ -878,7 +864,7 @@ impl<'a> MarshalReader<'a> {
                 if encoding != Encoding::Ascii8 {
                     let name = RStringInner::from_encoding(&bytes, encoding);
                     if !name.is_valid_encoding() {
-                        return Err(boxed_arg_err(format!(
+                        return Err(cold_arg_err(format!(
                             "invalid byte sequence in {}: \"{}\"",
                             encoding.name(),
                             name.inspect()
@@ -991,7 +977,7 @@ impl<'a> MarshalReader<'a> {
         &mut self,
         vm: &mut Executor,
         globals: &mut Globals,
-    ) -> LoadResult<Value> {
+    ) -> Result<Value> {
         let val = self.read_value_inner(vm, globals)?;
         let ivar_count = self.read_fixnum()? as usize;
         let mut set = vec![];
@@ -1020,7 +1006,7 @@ impl<'a> MarshalReader<'a> {
     /// Read an Array.
     /// Format: marshal_int(length) + elements
     #[inline(never)]
-    fn read_array(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
+    fn read_array(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
         let len = self.read_fixnum()? as usize;
         // Create the array up-front and register it so a self-reference
         // encountered while reading the elements links back to this very
@@ -1053,12 +1039,12 @@ impl<'a> MarshalReader<'a> {
     /// Read a Hash.
     /// Format: marshal_int(length) + (key + value) pairs, and — for the
     /// `'}'` (default-value) tag — a trailing default value.
-    fn read_hash(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
+    fn read_hash(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
         self.read_hash_inner(vm, globals, false)
     }
 
     /// Read a Hash carrying a default value (`'}'` tag).
-    fn read_hash_default(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
+    fn read_hash_default(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
         self.read_hash_inner(vm, globals, true)
     }
 
@@ -1068,7 +1054,7 @@ impl<'a> MarshalReader<'a> {
         vm: &mut Executor,
         globals: &mut Globals,
         has_default: bool,
-    ) -> LoadResult<Value> {
+    ) -> Result<Value> {
         let len = self.read_fixnum()? as usize;
         // Create the hash up-front and register it so a self-reference in
         // a key or value links back to this object (cyclic hashes).
@@ -1091,10 +1077,8 @@ impl<'a> MarshalReader<'a> {
     }
 
     // What `read_hash_inner` and the other readers that recurse call for
-    // an operation of the core, out of line: the `Result` of a
-    // `MonorubyErr` such an operation answers would otherwise take its
-    // two hundred bytes in the frame of every nesting level (see
-    // `LoadResult`).
+    // an operation of the core, out of line: inlined, its temporaries
+    // would be in the frame of every nesting level.
 
     #[inline(never)]
     fn new_hash() -> Value {
@@ -1106,8 +1090,8 @@ impl<'a> MarshalReader<'a> {
         mut map: Hashmap,
         vm: &mut Executor,
         globals: &mut Globals,
-    ) -> LoadResult<()> {
-        Ok(map.compare_by_identity(vm, globals)?)
+    ) -> Result<()> {
+        map.compare_by_identity(vm, globals)
     }
 
     #[inline(never)]
@@ -1117,8 +1101,8 @@ impl<'a> MarshalReader<'a> {
         val: Value,
         vm: &mut Executor,
         globals: &mut Globals,
-    ) -> LoadResult<()> {
-        Ok(map.aset(key, val, vm, globals)?)
+    ) -> Result<()> {
+        map.aset(key, val, vm, globals)
     }
 
     #[inline(never)]
@@ -1127,13 +1111,13 @@ impl<'a> MarshalReader<'a> {
         default: Value,
         vm: &mut Executor,
         globals: &mut Globals,
-    ) -> LoadResult<()> {
-        Ok(map.set_defalut_value(default, vm, globals)?)
+    ) -> Result<()> {
+        map.set_defalut_value(default, vm, globals)
     }
 
     #[inline(never)]
-    fn set_ivar(globals: &mut Globals, obj: Value, name: IdentId, val: Value) -> LoadResult<()> {
-        Ok(globals.set_ivar(obj, name, val)?)
+    fn set_ivar(globals: &mut Globals, obj: Value, name: IdentId, val: Value) -> Result<()> {
+        globals.set_ivar(obj, name, val)
     }
 
     /// Read a user-defined object ('o' tag).
@@ -1147,7 +1131,7 @@ impl<'a> MarshalReader<'a> {
     /// have the locals, and this frame is paid once per nesting level
     /// of the data.
     #[inline(never)]
-    fn read_user_object(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
+    fn read_user_object(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
         let head = self.read_object_head(vm, globals)?;
         // Read instance variables.
         let mut ivars: Vec<(IdentId, Value)> = Vec::with_capacity(head.ivar_count);
@@ -1162,11 +1146,7 @@ impl<'a> MarshalReader<'a> {
     /// The class of an `o` and its instance, still empty, in its slot of
     /// the link table.
     #[inline(never)]
-    fn read_object_head(
-        &mut self,
-        vm: &mut Executor,
-        globals: &mut Globals,
-    ) -> LoadResult<ObjectHead> {
+    fn read_object_head(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<ObjectHead> {
         let class_sym = self.read_symbol(vm, globals)?;
         let ivar_count = self.read_fixnum()? as usize;
         // Reserve an object slot
@@ -1219,7 +1199,7 @@ impl<'a> MarshalReader<'a> {
         globals: &mut Globals,
         head: &ObjectHead,
         ivars: Vec<(IdentId, Value)>,
-    ) -> LoadResult<Value> {
+    ) -> Result<Value> {
         let &ObjectHead {
             obj_idx,
             class_sym,
@@ -1391,7 +1371,7 @@ impl<'a> MarshalReader<'a> {
             set.set_defalut_value(Value::nil(), vm, globals)?;
             obj
         } else if native_class {
-            return Err(boxed_arg_err(format!(
+            return Err(cold_arg_err(format!(
                 "can't load instance of {} from generic marshal object",
                 class_name
             )));
@@ -1433,7 +1413,7 @@ impl<'a> MarshalReader<'a> {
     /// next dispatch because `read_value` reinterpreted the length
     /// byte as a tag.
     #[inline(never)]
-    fn read_user_marshal(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
+    fn read_user_marshal(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
         let class_sym = self.read_symbol(vm, globals)?;
         let len = self.read_fixnum()? as usize;
         let bytes = self.read_bytes(len)?.to_vec();
@@ -1452,7 +1432,7 @@ impl<'a> MarshalReader<'a> {
         class_sym: IdentId,
         bytes: &[u8],
         encoding: Encoding,
-    ) -> LoadResult<Value> {
+    ) -> Result<Value> {
         // Hand the payload string to `_load` in its recorded encoding.
         let payload = Value::string_from_inner(RStringInner::from_encoding(bytes, encoding));
         let class_name = class_sym.get_name();
@@ -1474,9 +1454,8 @@ impl<'a> MarshalReader<'a> {
         if module.id() == super::encoding::encoding_class(globals)
             && let Some(name) = result.is_str()
         {
-            result = super::encoding::find_encoding_object(globals, name).ok_or_else(|| {
-                boxed_arg_err(format!("unknown encoding name - {}", name))
-            })?;
+            result = super::encoding::find_encoding_object(globals, name)
+                .ok_or_else(|| cold_arg_err(format!("unknown encoding name - {}", name)))?;
         }
         // Register the reconstructed object so later `'@'` links resolve.
         self.user_protocol_slots.insert(self.objects.len());
@@ -1493,7 +1472,7 @@ impl<'a> MarshalReader<'a> {
         &mut self,
         vm: &mut Executor,
         globals: &mut Globals,
-    ) -> LoadResult<(Encoding, Vec<(IdentId, Value)>)> {
+    ) -> Result<(Encoding, Vec<(IdentId, Value)>)> {
         let ivar_count = self.read_fixnum()? as usize;
         let mut encoding = Encoding::Ascii8;
         let mut user_ivars = Vec::new();
@@ -1547,7 +1526,7 @@ impl<'a> MarshalReader<'a> {
         vm: &mut Executor,
         globals: &mut Globals,
         extended: bool,
-    ) -> LoadResult<Value> {
+    ) -> Result<Value> {
         let class_sym = self.read_symbol(vm, globals)?;
         let class_name = class_sym.get_name();
         let module = resolve_class(vm, globals, &class_name)?;
@@ -1560,9 +1539,9 @@ impl<'a> MarshalReader<'a> {
             self.user_protocol_slots.insert(idx);
             self.objects.push(Value::nil()); // reserve the link slot
             let value = self.read_value(vm, globals)?;
-            let parts = value.try_array_ty().ok_or_else(|| {
-                boxed_arg_err(format!("dump format error for {}", class_name))
-            })?;
+            let parts = value
+                .try_array_ty()
+                .ok_or_else(|| cold_arg_err(format!("dump format error for {}", class_name)))?;
             let ctor = IdentId::get_id(&class_name);
             let args: Vec<Value> = parts.iter().copied().collect();
             let recv = globals.main_object;
@@ -1599,7 +1578,7 @@ impl<'a> MarshalReader<'a> {
     /// drives `instance._load_data(value)`. The class must define
     /// `_load_data`; otherwise CRuby raises `TypeError`.
     #[inline(never)]
-    fn read_data(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
+    fn read_data(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
         let class_sym = self.read_symbol(vm, globals)?;
         let value = self.read_value(vm, globals)?;
         let class_name = class_sym.get_name();
@@ -1611,7 +1590,7 @@ impl<'a> MarshalReader<'a> {
             .check_method_for_class(module.id(), load_data_id)
             .is_none()
         {
-            return Err(boxed_type_err(format!(
+            return Err(cold_type_err(format!(
                 "class {} needs to have instance method `_load_data'",
                 class_name
             )));
@@ -1630,7 +1609,7 @@ impl<'a> MarshalReader<'a> {
     /// produced by an instance of a subclass; on load we reconstruct
     /// the inner natively and then swap its class to the named subclass.
     #[inline(never)]
-    fn read_user_class(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
+    fn read_user_class(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
         let class_sym = self.read_symbol(vm, globals)?;
         // Read the base value without freezing it (under `freeze: true`)
         // so its class can still be swapped; the outer `read_value`
@@ -1677,7 +1656,7 @@ impl<'a> MarshalReader<'a> {
         // A Set shares a Hash's storage here but is no Hash: CRuby's
         // `T_SET` never matches a `T_HASH` payload.
         if !swappable || class_ty != payload_ty || module_inherits(module, SET_CLASS) {
-            return Err(boxed_arg_err("dump format error (user class)"));
+            return Err(cold_arg_err("dump format error (user class)"));
         }
         inner.change_class(module.id());
         Ok(inner)
@@ -1692,7 +1671,7 @@ impl<'a> MarshalReader<'a> {
     /// happen to use the same values for the first three, so the
     /// CRuby byte can be passed through verbatim.
     #[inline(never)]
-    fn read_regexp(&mut self) -> LoadResult<Value> {
+    fn read_regexp(&mut self) -> Result<Value> {
         let len = self.read_fixnum()? as usize;
         let bytes = self.read_bytes(len)?.to_vec();
         let opt_byte = self.read_byte()? as u32;
@@ -1712,7 +1691,7 @@ impl<'a> MarshalReader<'a> {
     /// through the standard dispatch so the module is added to the
     /// inner's singleton-class ancestor chain.
     #[inline(never)]
-    fn read_extended(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
+    fn read_extended(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
         let module_sym = self.read_symbol(vm, globals)?;
         let module_name = module_sym.get_name();
         let module = resolve_class_path(vm, globals, &module_name)?;
@@ -1722,7 +1701,7 @@ impl<'a> MarshalReader<'a> {
             let inner = self.read_value_inner(vm, globals)?;
             let class = inner.real_class(&globals.store);
             if class.id() != module.id() {
-                return Err(boxed_arg_err(format!(
+                return Err(cold_arg_err(format!(
                     "prepended class {} differs from class {}",
                     module_name,
                     class.id().get_name(&globals.store)
@@ -1758,7 +1737,7 @@ impl<'a> MarshalReader<'a> {
         globals: &mut Globals,
         obj: Value,
         base: usize,
-    ) -> LoadResult<()> {
+    ) -> Result<()> {
         // Drive Kernel#extend so the singleton-class plumbing matches a
         // hand-coded `obj.extend(Mod)` exactly (Module#extended hook,
         // ancestor placement, etc.).
@@ -1785,7 +1764,7 @@ impl<'a> MarshalReader<'a> {
     /// which stays on the machine stack while the members are read, is
     /// small (see `read_user_object`).
     #[inline(never)]
-    fn read_struct(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
+    fn read_struct(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
         let head = self.read_struct_head(vm, globals)?;
         let mut instance = head.instance;
         for i in 0..head.member_count {
@@ -1817,11 +1796,7 @@ impl<'a> MarshalReader<'a> {
     /// The class of an `S`, checked against the member count, and its
     /// instance in its slot of the link table.
     #[inline(never)]
-    fn read_struct_head(
-        &mut self,
-        vm: &mut Executor,
-        globals: &mut Globals,
-    ) -> LoadResult<StructHead> {
+    fn read_struct_head(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<StructHead> {
         let class_sym = self.read_symbol(vm, globals)?;
         let member_count = self.read_fixnum()? as usize;
         // Reserve the object slot up front so any backrefs from member
@@ -1839,18 +1814,18 @@ impl<'a> MarshalReader<'a> {
         // `Struct#get_members` lookup. Absence ⇒ not a Struct.
         // `rb_obj_alloc` comes first: a class with no allocator says so.
         if globals.store[module.id()].alloc_func().is_none() {
-            return Err(boxed_type_err(format!(
+            return Err(cold_type_err(format!(
                 "allocator undefined for {class_name}"
             )));
         }
         let members = lookup_struct_members(globals, module)
-            .ok_or_else(|| boxed_type_err(format!("class {} not a struct", class_name)))?;
+            .ok_or_else(|| cold_type_err(format!("class {} not a struct", class_name)))?;
 
         // CRuby's struct loader enforces that the marshalled member
         // names exactly match the class's declared members (same
         // order, same symbols). Mismatch → TypeError.
         if members.len() != member_count {
-            return Err(boxed_type_err(format!(
+            return Err(cold_type_err(format!(
                 "struct {} not compatible (struct size differs)",
                 class_name
             )));
@@ -1872,12 +1847,12 @@ impl<'a> MarshalReader<'a> {
 
     /// Read a 'c' (TYPE_CLASS) or 'm' (TYPE_MODULE) payload: a
     /// length-prefixed UTF-8 name string.
-    fn read_class_or_module_name(&mut self) -> LoadResult<String> {
+    fn read_class_or_module_name(&mut self) -> Result<String> {
         let len = self.read_fixnum()? as usize;
         let bytes = self.read_bytes(len)?;
         std::str::from_utf8(bytes)
             .map(|s| s.to_string())
-            .map_err(|_| boxed_arg_err("invalid class/module name in marshal data"))
+            .map_err(|_| cold_arg_err("invalid class/module name in marshal data"))
     }
 
     /// Read a 'c' (TYPE_CLASS) reference. The payload names a class
@@ -1886,14 +1861,11 @@ impl<'a> MarshalReader<'a> {
     /// branch (`ArgumentError` on missing constant, `TypeError` if
     /// the resolved constant is a Module).
     #[inline(never)]
-    fn read_class_ref(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
+    fn read_class_ref(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
         let name = self.read_class_or_module_name()?;
         let module = resolve_class_path(vm, globals, &name)?;
         if module.as_val().ty() == Some(ObjTy::MODULE) {
-            return Err(boxed_arg_err(format!(
-                "{} does not refer to class",
-                name
-            )));
+            return Err(cold_arg_err(format!("{} does not refer to class", name)));
         }
         let val = module.as_val();
         self.objects.push(val);
@@ -1903,14 +1875,11 @@ impl<'a> MarshalReader<'a> {
     /// Read a 'm' (TYPE_MODULE) reference — mirror of `read_class_ref`
     /// but rejects Class with `TypeError`.
     #[inline(never)]
-    fn read_module_ref(&mut self, vm: &mut Executor, globals: &mut Globals) -> LoadResult<Value> {
+    fn read_module_ref(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
         let name = self.read_class_or_module_name()?;
         let module = resolve_class_path(vm, globals, &name)?;
         if module.as_val().ty() != Some(ObjTy::MODULE) {
-            return Err(boxed_arg_err(format!(
-                "{} does not refer to module",
-                name
-            )));
+            return Err(cold_arg_err(format!("{} does not refer to module", name)));
         }
         let val = module.as_val();
         self.objects.push(val);
@@ -1924,7 +1893,7 @@ impl<'a> MarshalReader<'a> {
         &mut self,
         vm: &mut Executor,
         globals: &mut Globals,
-    ) -> LoadResult<Value> {
+    ) -> Result<Value> {
         let name = self.read_class_or_module_name()?;
         let module = resolve_class_path(vm, globals, &name)?;
         let val = module.as_val();
@@ -2660,7 +2629,7 @@ fn marshal_write_ivar_block(
     symbols: &mut Vec<IdentId>,
     objects: &mut DumpLinks,
     limit: i32,
-) -> DumpResult {
+) -> Result<()> {
     marshal_write_fixnum(buf, ivars.len() as i32);
     for (name, val) in ivars {
         marshal_write_symbol(buf, *name, symbols);
@@ -2696,12 +2665,12 @@ fn marshal_extended_modules(globals: &Globals, obj: Value) -> Vec<ClassId> {
 /// whose module methods live on an iclass, not the singleton class) is
 /// fine and dumps normally. Returns a `TypeError` matching CRuby's
 /// `"singleton can't be dumped"` when the object cannot be dumped.
-fn marshal_check_singleton(globals: &Globals, obj: Value) -> DumpResult {
+fn marshal_check_singleton(globals: &Globals, obj: Value) -> Result<()> {
     if let Some(singleton) = globals.store.has_singleton(obj) {
         let has_methods = !globals.store.get_method_names(singleton.id()).is_empty();
         let has_ivars = !globals.get_ivars(singleton.as_val()).is_empty();
         if has_methods || has_ivars {
-            return Err(boxed_type_err("singleton can't be dumped"));
+            return Err(cold_type_err("singleton can't be dumped"));
         }
     }
     Ok(())
@@ -2719,11 +2688,11 @@ fn marshal_write_extended_and_class(
     obj: Value,
     base_class: ClassId,
     symbols: &mut Vec<IdentId>,
-) -> DumpResult {
+) -> Result<()> {
     for m in marshal_extended_modules(globals, obj) {
         let name = globals.get_class_name(m);
         if name.starts_with("#<") {
-            return Err(boxed_type_err(format!(
+            return Err(cold_type_err(format!(
                 "can't dump anonymous class {}",
                 name
             )));
@@ -2735,7 +2704,7 @@ fn marshal_write_extended_and_class(
     if real != base_class {
         let name = globals.get_class_name(real);
         if name.starts_with("#<") {
-            return Err(boxed_type_err(format!(
+            return Err(cold_type_err(format!(
                 "can't dump anonymous class {}",
                 name
             )));
@@ -2761,11 +2730,11 @@ fn marshal_dump_set(
     symbols: &mut Vec<IdentId>,
     objects: &mut DumpLinks,
     limit: i32,
-) -> DumpResult {
+) -> Result<()> {
     marshal_check_singleton(globals, obj)?;
     let class_name = obj.get_real_class_name(&globals.store);
     if class_name.starts_with("#<") {
-        return Err(boxed_type_err(format!(
+        return Err(cold_type_err(format!(
             "can't dump anonymous class {class_name}"
         )));
     }
@@ -2783,9 +2752,7 @@ fn marshal_dump_set(
     for m in marshal_extended_modules(globals, obj) {
         let name = globals.get_class_name(m);
         if name.starts_with("#<") {
-            return Err(boxed_type_err(format!(
-                "can't dump anonymous class {name}"
-            )));
+            return Err(cold_type_err(format!("can't dump anonymous class {name}")));
         }
         buf.push(b'e');
         marshal_write_symbol(buf, IdentId::get_id(&name), symbols);
@@ -2898,7 +2865,7 @@ fn marshal_try_user_protocol(
     symbols: &mut Vec<IdentId>,
     objects: &mut DumpLinks,
     limit: i32,
-) -> DumpResult<bool> {
+) -> Result<bool> {
     let marshal_dump_id = IdentId::get_id("marshal_dump");
     let dump_id = IdentId::get_id("_dump");
     if globals.check_method(obj, marshal_dump_id).is_some() {
@@ -2907,7 +2874,7 @@ fn marshal_try_user_protocol(
         // `#class`, not `#<Class:#<…>>`.
         let class_name = obj.get_real_class_name(&globals.store);
         if class_name.starts_with("#<") {
-            return Err(boxed_type_err(format!(
+            return Err(cold_type_err(format!(
                 "can't dump anonymous class {}",
                 class_name
             )));
@@ -2925,7 +2892,7 @@ fn marshal_try_user_protocol(
     if globals.check_method(obj, dump_id).is_some() {
         let class_name = obj.get_real_class_name(&globals.store);
         if class_name.starts_with("#<") {
-            return Err(boxed_type_err(format!(
+            return Err(cold_type_err(format!(
                 "can't dump anonymous class {}",
                 class_name
             )));
@@ -3081,7 +3048,7 @@ fn marshal_dump_value(
     symbols: &mut Vec<IdentId>,
     objects: &mut DumpLinks,
     limit: i32,
-) -> DumpResult {
+) -> Result<()> {
     // `Marshal.dump(obj, limit)`: CRuby checks the remaining depth for
     // *every* object, immediates included, before writing anything, and
     // spends one level per nesting step. A negative limit (the default)
@@ -3093,7 +3060,7 @@ fn marshal_dump_value(
     // One level of this recursion per nesting level of the data, with no
     // Ruby frame in between to run into the stack limit.
     if crate::machine_stack::room() == 0 {
-        return Err(boxed_stack_err());
+        return Err(cold_stack_err());
     }
     match obj.unpack() {
         RV::Nil => {
@@ -3141,7 +3108,7 @@ fn marshal_dump_value(
             }
             // What is held for the object (see `marshal_hold_while_written`)
             // is let go once it is written.
-            return vm.with_temp_scope(|vm| -> DumpResult {
+            return vm.with_temp_scope(|vm| -> Result<()> {
                 marshal_hold_while_written(vm, obj);
                 // User-defined serialization protocols ('U'/'u') take
                 // precedence over the built-in container/object encodings.
@@ -3193,13 +3160,11 @@ fn marshal_dump_value(
 /// are not T_DATA in CRuby: no `_dump_data` could help them.
 #[cold]
 #[inline(never)]
-fn marshal_no_dump_data(globals: &Globals, obj: Value) -> Box<MonorubyErr> {
+fn marshal_no_dump_data(globals: &Globals, obj: Value) -> MonorubyErr {
     let class_name = obj.get_real_class_name(&globals.store);
     match obj.ty() {
-        Some(ObjTy::IO | ObjTy::MATCHDATA) => boxed_type_err(format!("can't dump {class_name}")),
-        _ => boxed_type_err(format!(
-            "no _dump_data is defined for class {class_name}"
-        )),
+        Some(ObjTy::IO | ObjTy::MATCHDATA) => cold_type_err(format!("can't dump {class_name}")),
+        _ => cold_type_err(format!("no _dump_data is defined for class {class_name}")),
     }
 }
 
@@ -3258,13 +3223,13 @@ fn marshal_dump_string(
     symbols: &mut Vec<IdentId>,
     objects: &mut DumpLinks,
     limit: i32,
-) -> DumpResult {
+) -> Result<()> {
     let s = obj.as_rstring_inner();
     let bytes = s.as_bytes().to_vec();
     let enc = s.encoding();
     // The link table holds the String from here on; what is held
     // for its ivars is let go once they are written.
-    vm.with_temp_scope(|vm| -> DumpResult {
+    vm.with_temp_scope(|vm| -> Result<()> {
         let ivars = marshal_ivars(vm, globals, obj);
         // A binary string needs no encoding ivar; any other
         // encoding does. User ivars share the same `I` block.
@@ -3320,7 +3285,7 @@ fn marshal_dump_container(
     symbols: &mut Vec<IdentId>,
     objects: &mut DumpLinks,
     limit: i32,
-) -> DumpResult {
+) -> Result<()> {
     let mut body = ContainerBody {
         vals: Snapshot::Pushed(Vec::new()),
         default: None,
@@ -3353,7 +3318,7 @@ fn marshal_array_head(
     globals: &mut Globals,
     symbols: &mut Vec<IdentId>,
     body: &mut ContainerBody,
-) -> DumpResult {
+) -> Result<()> {
     // Snapshot the elements so re-entrant user code
     // invoked while dumping can't invalidate the
     // borrow into the live array. That code may
@@ -3376,7 +3341,7 @@ fn marshal_dump_class(
     obj: Value,
     globals: &mut Globals,
     symbols: &mut Vec<IdentId>,
-) -> DumpResult {
+) -> Result<()> {
     // Class ⇒ 'c', Module ⇒ 'm', payload is the
     // qualified name as a length-prefixed string.
     // CRuby raises TypeError on anonymous classes;
@@ -3386,7 +3351,7 @@ fn marshal_dump_class(
     let class_id = obj.as_class_id();
     let class_name = globals.get_class_name(class_id);
     if class_name.starts_with("#<") {
-        return Err(boxed_type_err(format!(
+        return Err(cold_type_err(format!(
             "can't dump anonymous {} {}",
             if is_module { "module" } else { "class" },
             class_name
@@ -3422,14 +3387,14 @@ fn marshal_dump_range(
     symbols: &mut Vec<IdentId>,
     objects: &mut DumpLinks,
     limit: i32,
-) -> DumpResult {
+) -> Result<()> {
     // Serialize Range as a generic 'o' object with the
     // three ivars CRuby uses, in CRuby's order:
     // :excl, :begin, :end. An anonymous Range subclass
     // cannot be dumped.
     let range_class = obj.get_real_class_name(&globals.store);
     if range_class.starts_with("#<") {
-        return Err(boxed_type_err(format!(
+        return Err(cold_type_err(format!(
             "can't dump anonymous class {}",
             range_class
         )));
@@ -3460,7 +3425,7 @@ fn marshal_hash_head(
     globals: &mut Globals,
     symbols: &mut Vec<IdentId>,
     body: &mut ContainerBody,
-) -> DumpResult {
+) -> Result<()> {
     // Snapshot the pairs (each key followed by its
     // value) to avoid holding a borrow into the live
     // hash across re-entrant user code.
@@ -3486,9 +3451,7 @@ fn marshal_hash_head(
     // A default *proc* has no wire form — CRuby's
     // `w_object` refuses the hash outright.
     if has_proc {
-        return Err(boxed_type_err(
-            "can't dump hash with default proc",
-        ));
+        return Err(cold_type_err("can't dump hash with default proc"));
     }
     // User code run while dumping may remove the
     // pairs from the live hash: they are held.
@@ -3537,7 +3500,7 @@ fn marshal_dump_object(
     symbols: &mut Vec<IdentId>,
     objects: &mut DumpLinks,
     limit: i32,
-) -> DumpResult {
+) -> Result<()> {
     let ivars = marshal_object_head(buf, obj, vm, globals, symbols)?;
     for (name, val) in ivars {
         marshal_write_symbol(buf, name, symbols);
@@ -3555,7 +3518,7 @@ fn marshal_object_head(
     vm: &mut Executor,
     globals: &mut Globals,
     symbols: &mut Vec<IdentId>,
-) -> DumpResult<Vec<(IdentId, Value)>> {
+) -> Result<Vec<(IdentId, Value)>> {
     // User-defined object with instance variables: 'o'
     // tag. The class is carried by the tag's symbol
     // (real class, skipping the singleton), and any
@@ -3570,9 +3533,7 @@ fn marshal_object_head(
         .get_ivar(obj, IdentId::get_id("/__env"))
         .is_some()
     {
-        return Err(boxed_type_err(
-            "no _dump_data is defined for class Object",
-        ));
+        return Err(cold_type_err("no _dump_data is defined for class Object"));
     }
     marshal_check_singleton(globals, obj)?;
     let class_name = obj.get_real_class_name(&globals.store);
@@ -3581,12 +3542,12 @@ fn marshal_object_head(
     // state is in hidden slots here, and there is
     // nothing to write.
     if has_no_dump_data(&globals.store, obj) {
-        return Err(boxed_type_err(format!(
+        return Err(cold_type_err(format!(
             "no _dump_data is defined for class {class_name}"
         )));
     }
     if class_name.starts_with("#<") {
-        return Err(boxed_type_err(format!(
+        return Err(cold_type_err(format!(
             "can't dump anonymous class {}",
             class_name
         )));
@@ -3611,7 +3572,7 @@ fn marshal_object_head(
     for m in marshal_extended_modules(globals, obj) {
         let name = globals.get_class_name(m);
         if name.starts_with("#<") {
-            return Err(boxed_type_err(format!(
+            return Err(cold_type_err(format!(
                 "can't dump anonymous class {}",
                 name
             )));
@@ -3636,7 +3597,7 @@ fn marshal_dump_struct(
     symbols: &mut Vec<IdentId>,
     objects: &mut DumpLinks,
     limit: i32,
-) -> DumpResult {
+) -> Result<()> {
     let (names, ivars) = marshal_struct_head(buf, obj, vm, globals, symbols)?;
     let inner = obj.as_struct();
     for (i, sym) in names.into_iter().enumerate() {
@@ -3659,7 +3620,7 @@ fn marshal_struct_head(
     vm: &mut Executor,
     globals: &mut Globals,
     symbols: &mut Vec<IdentId>,
-) -> DumpResult<(Vec<IdentId>, Vec<(IdentId, Value)>)> {
+) -> Result<(Vec<IdentId>, Vec<(IdentId, Value)>)> {
     // Struct subclass instance: 'S' tag, wrapped in 'I'
     // when it carries user ivars and preceded by 'e'
     // wrappers for any extended modules.
@@ -3672,7 +3633,7 @@ fn marshal_struct_head(
     // as `#<Class:0x...>`, which is not a valid
     // constant path.
     if class_name.starts_with("#<") {
-        return Err(boxed_type_err(format!(
+        return Err(cold_type_err(format!(
             "can't dump anonymous class {class_name}"
         )));
     }
@@ -3693,7 +3654,7 @@ fn marshal_struct_head(
     for m in marshal_extended_modules(globals, obj) {
         let name = globals.get_class_name(m);
         if name.starts_with("#<") {
-            return Err(boxed_type_err(format!(
+            return Err(cold_type_err(format!(
                 "can't dump anonymous class {}",
                 name
             )));
@@ -3724,7 +3685,7 @@ fn marshal_dump_regexp(
     symbols: &mut Vec<IdentId>,
     objects: &mut DumpLinks,
     limit: i32,
-) -> DumpResult {
+) -> Result<()> {
     // Regexp: 'I' + optional 'e'/'C' wrappers + '/' +
     // int(len) + source + option byte, then an ivar
     // block carrying the encoding ivar plus any user
@@ -3779,14 +3740,14 @@ fn marshal_dump_exception(
     symbols: &mut Vec<IdentId>,
     objects: &mut DumpLinks,
     limit: i32,
-) -> DumpResult {
+) -> Result<()> {
     // Exception: generic 'o' object whose first two
     // ivars are the special `:mesg` (message, or nil
     // when it was never given) and `:bt` (backtrace,
     // nil unless set), followed by any user ivars.
     let class_name = obj.get_real_class_name(&globals.store);
     if class_name.starts_with("#<") {
-        return Err(boxed_type_err(format!(
+        return Err(cold_type_err(format!(
             "can't dump anonymous class {}",
             class_name
         )));

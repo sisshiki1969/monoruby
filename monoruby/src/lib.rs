@@ -62,7 +62,6 @@ mod gvl;
 mod id_table;
 mod ivar_ty;
 mod machine_stack;
-pub(crate) use machine_stack::Deep;
 mod native_pool;
 mod native_thread;
 pub mod parser;

@@ -846,7 +846,7 @@ impl Executor {
     ///
     /// A nested Array / Hash whose `==` is still the builtin is walked
     /// from here (see [`Walker`]): one Rust call per nesting level, which
-    /// is why this is inlined into the walk and passes its error boxed.
+    /// is why this is inlined into the walk.
     ///
     #[inline(always)]
     pub(crate) fn eq_element(
@@ -854,7 +854,7 @@ impl Executor {
         globals: &mut Globals,
         lhs: Value,
         rhs: Value,
-    ) -> Deep<bool> {
+    ) -> Result<bool> {
         if let Some(l) = lhs.try_rvalue()
             && let Some(r) = rhs.try_rvalue()
         {
@@ -866,7 +866,7 @@ impl Executor {
             if let Some(walker) = walker
                 && globals.store.eq_is_walker(l.class(), walker)
             {
-                crate::machine_stack::check_deep()?;
+                crate::machine_stack::check()?;
                 // A nested Array / Hash is reachable only through what
                 // holds it, which an element's `==` may change: the two
                 // are held while they are compared.
@@ -888,11 +888,11 @@ impl Executor {
         self.eq_values_deep(globals, lhs, rhs)
     }
 
-    /// [`Self::eq_values_bool`] with its error boxed, out of line: the
-    /// frame that holds the `MonorubyErr` is gone before the walk goes on.
+    /// [`Self::eq_values_bool`] out of line: its frame is gone before the
+    /// walk goes on.
     #[inline(never)]
-    fn eq_values_deep(&mut self, globals: &mut Globals, lhs: Value, rhs: Value) -> Deep<bool> {
-        Ok(self.eq_values_bool(globals, lhs, rhs)?)
+    fn eq_values_deep(&mut self, globals: &mut Globals, lhs: Value, rhs: Value) -> Result<bool> {
+        self.eq_values_bool(globals, lhs, rhs)
     }
 
     ///

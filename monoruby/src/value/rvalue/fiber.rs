@@ -728,8 +728,7 @@ impl Fiber {
         globals: &mut Globals,
         res: Option<Value>,
     ) -> Result<Value> {
-        // The untraced path hands the result straight on: a `Result`
-        // with a `MonorubyErr` in it is some 200 bytes to move.
+        // The untraced path hands the result straight on.
         if globals.trace.events & crate::builtins::tracepoint::event::FIBER_SWITCH == 0 {
             return self.switched_back(vm, res);
         }

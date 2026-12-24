@@ -2252,3 +2252,44 @@ fn marshal_load_holds_proc_answers_out_of_ruby_reach() {
             "##,
     );
 }
+
+/// Data that ends in the middle of a value (at a tag byte, inside a
+/// counted payload), and a tag that cannot start a Symbol where one is
+/// due.
+#[test]
+fn marshal_load_cut_and_mistagged_data() {
+    run_test_once(
+        r##"
+            ["[", "[\x07i\x06", "\"\x0aab", "o0\x00"].map do |s|
+              Marshal.load("\x04\x08".b + s.b)
+            rescue ArgumentError => e
+              [e.class, e.message]
+            end
+            "##,
+    );
+}
+
+/// An object whose class has no name, or that was extended with a Module
+/// that has none, cannot be dumped, whatever its type.
+#[test]
+fn marshal_dump_anonymous_class_or_module() {
+    run_test_once(
+        r##"
+            m = Module.new
+            MdAnonStruct = Struct.new(:a)
+            [
+              "a".dup.extend(m),
+              [].extend(m),
+              Object.new.extend(m),
+              Set[1].extend(m),
+              MdAnonStruct.new(1).extend(m),
+              Class.new { def marshal_dump = 1 }.new,
+              Class.new { def _dump(_) = "" }.new,
+            ].map do |x|
+              Marshal.dump(x)
+            rescue TypeError => e
+              [e.class, e.message.sub(/0x\h+/, "0x")]
+            end
+            "##,
+    );
+}
