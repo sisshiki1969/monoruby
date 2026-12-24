@@ -1172,3 +1172,36 @@ fn ffi_function_objects() {
         "#,
     );
 }
+
+// A `:string` parameter: nil is the NULL pointer whichever way the
+// function is called, and nothing but a String is one.
+#[test]
+fn ffi_string_parameters() {
+    run_test_once(
+        r#"
+        require "rubygems"
+        require "ffi"
+        module FfiStubStringParam
+          extend FFI::Library
+          ffi_lib FFI::Library::LIBC
+          attach_function :strlen, [:string], :long
+          attach_function :setlocale, [:int, :string], :string
+          attach_function :snprintf, [:pointer, :size_t, :string, :varargs], :int
+        end
+        lib = FfiStubStringParam
+        err = ->(&b) { begin; b.call; rescue Exception => e; [e.class, e.message]; end }
+        str = Object.new
+        def str.to_str = "xy"
+        ptr = FFI::MemoryPointer.from_string("abcd")
+        r = [ptr, 5, 0, :a, str, "a\0b"].map { |x| err.() { lib.strlen(x) } }
+        r << lib.setlocale(0, nil).class
+        [[:string, "a"], [:string, str], [:string, 0]].each do |args|
+          buf = FFI::MemoryPointer.new(:char, 64)
+          r << err.() { lib.snprintf(buf, 64, "<%s>", *args) } << buf.read_string
+        end
+        f = FFI::Function.new(:int, [:string]) { |s| r << s; 1 }
+        r << f.call(nil) << f.call("z")
+        r
+        "#,
+    );
+}

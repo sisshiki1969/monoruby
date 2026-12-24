@@ -1299,7 +1299,7 @@ module FFI
       if type.is_a?(FFI::Type::Mapped)
         slow
       elsif type.equal?(FFI::Type::STRING)
-        "(#{p}.is_a?(::String) ? #{p} : #{p}.nil? ? 0 : #{slow})"
+        "(#{p}.is_a?(::String) || #{p}.nil? ? #{p} : #{slow})"
       elsif type.equal?(FFI::Type::POINTER)
         # No Numeric shortcut: an Integer is no pointer (`convert_arg`).
         "(#{p}.is_a?(::FFI::Pointer) ? #{p}.address : #{p}.nil? ? 0 : #{slow})"
@@ -1333,7 +1333,8 @@ module FFI
         end
         arg
       elsif arg.nil?
-        0  # NULL pointer
+        # The NULL pointer; a String parameter's code takes no Integer.
+        type.equal?(FFI::Type::STRING) ? nil : 0
       elsif type.equal?(FFI::Type::STRING)
         # Pass Ruby String as raw char* pointer
         unless arg.is_a?(String) || arg.respond_to?(:to_str)

@@ -34,8 +34,8 @@ const TYPE_LONG_LONG:  i64 =  6;
 const TYPE_ULONG_LONG: i64 = -6;
 const TYPE_FLOAT:      i64 =  7;
 const TYPE_DOUBLE:     i64 =  8;
-// An argument only: a pointer to a C string, as TYPE_VOIDP, for which a
-// String with a NUL in it is refused.
+// A pointer to a C string, as TYPE_VOIDP: as an argument, a String with a NUL
+// in it is refused; as a result, it is read back as a String (nil for NULL).
 const TYPE_CONST_STRING: i64 = 10;
 // C's `bool`: one byte holding 0 or 1. As an argument or a result of a call
 // it is true / false (any object is taken by its truth, as CRuby's Fiddle
@@ -107,7 +107,7 @@ fn type_code_to_ret_ffi_type(ty: i64) -> Result<Type> {
     // hit the LONG/ULONG arms automatically without separate constants.
     match ty {
         TYPE_VOID => Ok(Type::void()),
-        TYPE_VOIDP => Ok(Type::pointer()),
+        TYPE_VOIDP | TYPE_CONST_STRING => Ok(Type::pointer()),
         TYPE_CHAR => Ok(Type::i8()),
         TYPE_UCHAR | TYPE_BOOL => Ok(Type::u8()),
         TYPE_SHORT => Ok(Type::i16()),
@@ -155,6 +155,9 @@ fn integer_arg_to_i64(globals: &Globals, val: Value) -> Result<i64> {
 /// — this is required for callers like `glGenTextures(1, buf)` and
 /// `memcpy(buf, src, n)` that fill `buf` in place.
 ///
+/// For `TYPE_CONST_STRING`, the String a `to_str` answers is pushed on the temp
+/// stack: the caller opens a temp scope around the conversion and the call.
+///
 /// `mut val` is taken by value (Value is Copy) so we can freely take an
 /// `&mut` to its underlying RValue without disturbing the caller.
 fn value_to_carg(
@@ -180,16 +183,21 @@ fn value_to_carg(
         TYPE_ULONG_LONG => Ok(CArg::U64(
             val.num2cint(vm, globals, CInt::ULongLong)? as u64
         )),
-        TYPE_CONST_STRING
-            if val
-                .is_rstring_inner()
-                .is_some_and(|s| s.as_bytes().contains(&0)) =>
-        {
-            // C would see a shorter string than the caller passed
-            // (CRuby's `StringValueCStr`).
-            Err(MonorubyErr::argumenterr("string contains null byte"))
+        TYPE_CONST_STRING if val.is_nil() => Ok(CArg::U64(0)),
+        TYPE_CONST_STRING => {
+            // As CRuby's `StringValueCStr`: what is not a String is asked for
+            // one, and C must not see a shorter string than the caller passed.
+            if val.is_rstring_inner().is_none() {
+                val = val.coerce_to_rstring(vm, globals)?.into();
+                vm.temp_push(val);
+            }
+            let inner = val.as_rstring_inner_mut();
+            if inner.as_bytes().contains(&0) {
+                return Err(MonorubyErr::argumenterr("string contains null byte"));
+            }
+            Ok(CArg::U64(inner.nul_terminated_buf_ptr() as u64))
         }
-        TYPE_VOIDP | TYPE_CONST_STRING => {
+        TYPE_VOIDP => {
             // Accept: nil → NULL, Integer → address, String → raw bytes ptr
             match val.unpack() {
                 RV::Fixnum(i) => Ok(CArg::U64(i as u64)),
@@ -254,6 +262,7 @@ fn fiddle_call_inner(
     args: &[Value],
     arg_type_codes: &[i64],
     ret_type_code: i64,
+    fixed_args: Option<usize>,
 ) -> Result<Value> {
     if args.len() != arg_type_codes.len() {
         return Err(MonorubyErr::argumenterr(format!(
@@ -274,7 +283,20 @@ fn fiddle_call_inner(
     let ffi_arg_types: Vec<Type> = c_args.iter().map(|ca| ca.to_ffi_type()).collect();
 
     let ffi_ret_type = type_code_to_ret_ffi_type(ret_type_code)?;
-    let cif = Cif::new(ffi_arg_types.into_iter(), ffi_ret_type);
+    let cif = match fixed_args {
+        None => Cif::new(ffi_arg_types.into_iter(), ffi_ret_type),
+        // libffi refuses the types C promotes in this place (`char`, `float`).
+        Some(n) => Cif::try_new_variadic(ffi_arg_types.into_iter(), n, ffi_ret_type)
+            .map_err(|e| {
+                // The number is libffi's `ffi_status`.
+                let status = match e {
+                    libffi::low::Error::ArgType => 3,
+                    libffi::low::Error::Abi => 2,
+                    _ => 1,
+                };
+                MonorubyErr::runtimeerr(format!("error creating CIF {status}"))
+            })?,
+    };
 
     // Create Arg raw pointers into c_args.
     // SAFETY: c_args is not moved or dropped until after cif.call() returns.
@@ -322,7 +344,7 @@ unsafe fn call_raw(cif: &Cif, func: CodePtr, ffi_args: &[Arg], ret_type_code: i6
         TYPE_INT => (unsafe { cif.call::<i32>(func, &ffi_args) }) as i64,
         TYPE_UINT => (unsafe { cif.call::<u32>(func, &ffi_args) }) as i64,
         TYPE_LONG | TYPE_LONG_LONG => unsafe { cif.call::<i64>(func, &ffi_args) },
-        TYPE_VOIDP | TYPE_ULONG | TYPE_ULONG_LONG => {
+        TYPE_VOIDP | TYPE_CONST_STRING | TYPE_ULONG | TYPE_ULONG_LONG => {
             unsafe { cif.call::<u64>(func, &ffi_args) as i64 }
         }
         // Widened to f64 here so the bit pattern is the one `Value::float`
@@ -343,10 +365,10 @@ unsafe fn call_raw(cif: &Cif, func: CodePtr, ffi_args: &[Arg], ret_type_code: i6
 /// `ret_as_string` reads a pointer return back as a String; see the field of
 /// the same name on [`PreparedFn`].
 ///
-/// SAFETY: with `ret_as_string`, `bits` must be a pointer that is either NULL
+/// SAFETY: with `ret_as_string` or `TYPE_CONST_STRING`, `bits` must be a pointer that is either NULL
 /// or a live NUL-terminated C string.
 unsafe fn bits_to_value(bits: i64, ret_type_code: i64, ret_as_string: bool) -> Value {
-    if ret_as_string {
+    if ret_as_string || ret_type_code == TYPE_CONST_STRING {
         return unsafe { cstr_to_value(bits as u64) };
     }
     match ret_type_code {
@@ -601,6 +623,11 @@ fn fiddle_invoke(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
+    vm.with_temp_scope(|vm| invoke_prepared(vm, globals, lfp))
+}
+
+#[inline(always)]
+fn invoke_prepared(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<Value> {
     let id = lfp.arg(0).expect_integer(globals)?;
     // SAFETY: `id` is the address of a leaked PreparedFn handed out by
     // `___prepare`, so the record is live for the rest of the process. The
@@ -664,13 +691,15 @@ fn fiddle_invoke(
     Ok(result)
 }
 
-/// ### Fiddle.___call(ptr, args, arg_types, ret_type) -> Object
+/// ### Fiddle.___call(ptr, args, arg_types, ret_type, fixed = nil) -> Object
 ///
 /// Low-level foreign-function call using libffi.
 /// - ptr       : Integer  – function address from dlsym
 /// - args      : Array    – Ruby argument values
 /// - arg_types : Array    – Fiddle type-code integers for each argument
 /// - ret_type  : Integer  – Fiddle type-code for the return value
+/// - fixed     : Integer  – for a variadic function, how many of the arguments
+///   are its fixed ones: some ABIs (arm64 macOS) pass the others differently
 ///
 /// Builds the CIF on every call. Prefer `___prepare` + `___invoke` on a hot
 /// path; this entry point remains for call sites whose signature is not known
@@ -685,11 +714,16 @@ fn fiddle_call(
     arg1: Value,
     arg2: Value,
     arg3: Value,
+    fixed: Option<Value>,
 ) -> Result<Value> {
     let ptr = arg0.expect_integer(globals)? as usize;
     let args_ary = arg1.expect_array_ty(globals)?;
     let types_ary = arg2.expect_array_ty(globals)?;
     let ret_type = arg3.expect_integer(globals)?;
+    let fixed = match fixed {
+        Some(n) => Some(n.expect_integer(globals)? as usize),
+        None => None,
+    };
 
     let args: Vec<Value> = args_ary.iter().copied().collect();
     let arg_types: Vec<i64> = types_ary
@@ -697,7 +731,9 @@ fn fiddle_call(
         .map(|v| v.expect_integer(globals))
         .collect::<Result<_>>()?;
 
-    fiddle_call_inner(vm, globals, ptr, &args, &arg_types, ret_type)
+    vm.with_temp_scope(|vm| {
+        fiddle_call_inner(vm, globals, ptr, &args, &arg_types, ret_type, fixed)
+    })
 }
 
 /// What `___read` / `___write` add to the type code of an integer wider than
