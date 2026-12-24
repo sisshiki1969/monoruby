@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-8dfa54d3.js";
+            window.path_to_searchindex_js = "../searchindex-27f41f85.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -572,8 +572,10 @@ GVL を手放して実行する(§12.7)。</li>
 <h3 id="81-タイマ"><a class="header" href="#81-タイマ">8.1 タイマ</a></h3>
 <ul>
 <li><strong>10 ms tick</strong>(<code>TICK</code>)の専用タイマ OS スレッド。<strong>生存スレッドが 2 本以上ある間だけ</strong>
-走る(<code>on_thread_count(live)</code> が <code>live &gt;= 2</code> で起動、<code>live &lt; 2</code> で停止)。単独スレッドの
-プログラムはタイマを 1 本も生やさずコストゼロ。</li>
+走る(<code>Thread.new</code> が <code>ensure_timer</code> で起動し、<code>on_thread_count(live)</code> が <code>live &lt; 2</code> で
+停止する)。単独スレッドのプログラムはタイマを 1 本も生やさずコストゼロ。</li>
+<li><code>Thread.new</code> はタイマを新しいスレッドより<strong>先に</strong>起動する。スレッド数の上限でどちらかが
+作れなければ、何も動き出していないうちに <code>ThreadError</code> を上げられる(#2968)。</li>
 <li><code>MONORUBY_NO_PREEMPT</code> / <code>MONORUBY_PREEMPT_STRESS</code> が設定されているとタイマは起動しない。</li>
 <li>毎 tick、<code>flag_addr</code> の mutex を取ってから poll ワードの PREEMPT レーンを <code>fetch_or</code>。
 <code>Codegen::drop</code>(<code>codegen_dropped</code>)が同じ mutex 下で <code>flag_addr</code> を 0 に落とすので、
