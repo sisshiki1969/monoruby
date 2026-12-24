@@ -278,8 +278,8 @@ impl Executor {
                     RefinementSetId::EMPTY
                 };
                 self.set_method_missing_call(missing, method, set);
-                match self.find_method(globals, receiver, IdentId::METHOD_MISSING, true) {
-                    Ok(mm_func_id) => {
+                match Self::method_missing_func(globals, receiver) {
+                    Some(mm_func_id) => {
                         // On the stack for the usual few arguments: this is
                         // Rails' config access path (17 a request on
                         // railsbench), and the Vec was one of its mallocs.
@@ -290,7 +290,7 @@ impl Executor {
                         return self
                             .invoke_func(globals, mm_func_id, receiver, &mm_args, bh, kw_args);
                     }
-                    Err(_) => {
+                    None => {
                         self.set_error(original_err);
                         return None;
                     }
@@ -486,8 +486,8 @@ impl Executor {
         set: RefinementSetId,
     ) -> Result<Value> {
         self.set_method_missing_call(style, method, set);
-        match self.find_method(globals, receiver, IdentId::METHOD_MISSING, true) {
-            Ok(mm_func_id) => {
+        match Self::method_missing_func(globals, receiver) {
+            Some(mm_func_id) => {
                 // On the stack for the usual few arguments: this is
                 // Rails' config access path (17 a request on
                 // railsbench), and the Vec was one of its mallocs.
@@ -505,7 +505,7 @@ impl Executor {
                     kw_args,
                 )
             }
-            Err(_) => Err(original_err),
+            None => Err(original_err),
         }
     }
 
@@ -569,14 +569,26 @@ impl Executor {
             let func_id = self.method_func_id();
             globals.store[func_id].name().unwrap()
         };
-        let (args, kw) =
-            match self.callsite_args(globals, lfp, callsite, Some(Value::symbol(method_name))) {
-                Ok(args) => args,
+        // Without keywords the arguments are read here, on the stack for
+        // the usual few: no Ruby code runs, and no allocation is made.
+        let lead = Value::symbol(method_name);
+        let mut args: smallvec::SmallVec<[Value; 8]> = smallvec::SmallVec::new();
+        let mut kw = None;
+        if cs.kw_len() == 0 {
+            args.push(lead);
+            cs.extend_positionals(lfp, &mut args);
+        } else {
+            match self.callsite_args(globals, lfp, callsite, Some(lead)) {
+                Ok((a, k)) => {
+                    args.extend_from_slice(&a);
+                    kw = k;
+                }
                 Err(err) => {
                     self.set_error(err);
                     return None;
                 }
-            };
+            }
+        }
         // method_missing should always be callable regardless of visibility.
         // In Ruby, method_missing is conventionally private, but the VM must
         // still dispatch to it when a method is not found.
@@ -588,22 +600,28 @@ impl Executor {
         // pre-adjustment, block_arg in the method_missing body would try to
         // walk too many frames and panic.
         let bh = bh.map(|bh| bh.undelegate());
-        // Building the arguments may have run Ruby code (a splat's
-        // `to_a`), and a failed call in there leaves its own style.
+        // Building the arguments may have run Ruby code (a `**hash`'s
+        // `to_hash`), and a failed call in there leaves its own style.
         self.set_method_missing_call(style, method_name, set);
-        let res = self.invoke_method(
-            globals,
-            IdentId::METHOD_MISSING,
-            true,
-            receiver,
-            &args,
-            bh,
-            kw,
-        );
-        if res.is_none() {
-            self.pop_error_trace();
-        }
-        res
+        // A receiver without any (`undef_method :method_missing`) gets what
+        // the default one answers.
+        let func_id = Self::method_missing_func(globals, receiver)
+            .or(globals.store.method_missing_fid())
+            .unwrap();
+        self.invoke_func(globals, func_id, receiver, &args, bh, kw)
+    }
+
+    ///
+    /// The `method_missing` a failed call on `receiver` falls back to,
+    /// whatever its visibility (it is private by convention) and with no
+    /// refinement, as `rb_funcall` finds it. `None` when it has been
+    /// undefined.
+    ///
+    fn method_missing_func(globals: &Globals, receiver: Value) -> Option<FuncId> {
+        globals
+            .store
+            .check_method_for_class(receiver.class(), IdentId::METHOD_MISSING)?
+            .func_id()
     }
 
     ///
@@ -621,28 +639,12 @@ impl Executor {
         lead: Option<Value>,
     ) -> Result<(Vec<Value>, Option<Hashmap>)> {
         let cs = &globals.store[callsite];
-        let cs_args = cs.args;
-        let cs_pos_num = cs.pos_num;
         let cs_kw_pos = cs.kw_pos;
         let cs_kw_len = cs.kw_len();
-        // `lead` (method_missing's method name) goes first; reserving room
-        // for it and the positionals up front makes this one allocation in
-        // the common no-splat case.
-        let mut args = Vec::with_capacity(lead.is_some() as usize + cs_pos_num);
+        // `lead` (method_missing's method name) goes first.
+        let mut args = smallvec::SmallVec::new();
         args.extend(lead);
-        // Splat arguments: positions listed in splat_pos hold Array values
-        // that are flattened into the argument list.
-        let splat_pos = cs.splat_pos();
-        for i in 0..cs_pos_num {
-            let v = lfp.register(cs_args + i).unwrap();
-            if splat_pos.contains(&i)
-                && let Some(ary) = v.try_array_ty()
-            {
-                args.extend_from_slice(&ary);
-            } else {
-                args.push(v);
-            }
-        }
+        cs.extend_positionals(lfp, &mut args);
         // The keyword window register by register, in source order — the
         // shape the rebuilt keyword Hash has to be filled in (#1407) —
         // and the registers a statically folded duplicate drops.
@@ -701,7 +703,7 @@ impl Executor {
             })?;
             Some(hash)
         };
-        Ok((args, kw))
+        Ok((args.into_vec(), kw))
     }
 
     /// Whether a refinement of `to_s` is in effect at the current frame.

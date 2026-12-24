@@ -1141,6 +1141,25 @@ impl CallSiteInfo {
     }
 
     ///
+    /// Append the positional arguments this site holds in `lfp` to `args`,
+    /// every splat expanded. The operand of a splat is an Array by now;
+    /// anything else is passed as it is.
+    ///
+    pub(crate) fn extend_positionals(&self, lfp: Lfp, args: &mut smallvec::SmallVec<[Value; 8]>) {
+        let splat_pos = self.splat_pos();
+        for i in 0..self.pos_num {
+            let v = lfp.register(self.args + i).unwrap();
+            if splat_pos.contains(&i)
+                && let Some(ary) = v.try_array_ty()
+            {
+                args.extend_from_slice(&ary);
+            } else {
+                args.push(v);
+            }
+        }
+    }
+
+    ///
     /// This call site has no keyword arguments, no splat arguments, no hash splat arguments, and no block argument.
     ///
     pub fn is_simple(&self) -> bool {
