@@ -728,10 +728,7 @@ fn instance_exec(
     // The keywords go to the block as keywords, for its own parameters
     // to take or to fold into a trailing Hash (#2873).
     let kw = proc::passed_keywords(kw);
-    vm.push_instance_eval_context(self_val);
-    let res = vm.invoke_block_with_self(globals, &data, self_val, args, kw);
-    vm.pop_class_context();
-    res
+    vm.invoke_block_with_self(globals, &data, self_val, ScopeWord::INSTANCE_EVAL, args, kw)
 }
 
 /// ### BasicObject#instance_eval
@@ -749,10 +746,7 @@ fn instance_eval(
     #[rest] rest: Array,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
-    vm.push_instance_eval_context(self_val);
-    let res = instance_eval_inner(vm, globals, rest.as_val(), lfp.block(), self_val, pc);
-    vm.pop_class_context();
-    res
+    instance_eval_inner(vm, globals, rest.as_val(), lfp.block(), self_val, pc)
 }
 
 fn instance_eval_inner(
@@ -770,7 +764,14 @@ fn instance_eval_inner(
             return Err(MonorubyErr::wrong_number_of_arg(0, argc));
         }
         let data = vm.get_block_data(globals, bh)?;
-        vm.invoke_block_with_self(globals, &data, self_val, &[self_val], None)
+        vm.invoke_block_with_self(
+            globals,
+            &data,
+            self_val,
+            ScopeWord::INSTANCE_EVAL,
+            &[self_val],
+            None,
+        )
     } else if argc >= 1 && argc <= 3 {
         let expr = crate::builtins::eval_source_bytes(vm, globals, args[0])?;
         let cfp = vm.cfp();
@@ -826,7 +827,7 @@ fn instance_eval_inner(
             super::tracepoint::script_compiled(vm, globals, script, Some(fid))?;
         }
         let proc = ProcData::new(outer_cfp.lfp(), fid);
-        vm.invoke_block_with_self(globals, &proc, self_val, &[], None)
+        vm.invoke_block_with_self(globals, &proc, self_val, ScopeWord::INSTANCE_EVAL, &[], None)
     } else {
         Err(MonorubyErr::wrong_number_of_arg_range(argc, 1..=3))
     }

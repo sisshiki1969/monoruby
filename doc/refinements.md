@@ -116,6 +116,10 @@ There is no "reflection is exempt" shortcut to lean on.
 lexical_class: Vec<Vec<Cref>>,
 ```
 
+(As it was when this was written. The stack is gone since #2688: the default
+definee and the visibility are found from the frames, `doc/cref.md`. The
+refinements never used it.)
+
 This is **one VM-wide stack**, whose outer level is a `require` / `load`
 boundary, not a call frame. Method calls push nothing. In CRuby the CREF
 chain is per-frame, hung off the environment pointer, and `using`
@@ -638,10 +642,8 @@ scope's environment, and read through* — not a value copied into each
 closure. A static per-iseq field cannot express both halves.
 
 Runtime mutation of a CREF is not itself new to monoruby: bare `private` /
-`public` / `protected` already write `Cref::visibility` in place
-(`set_context_visibility`), `module_function` writes `Cref::module_function`
-(`set_module_function` / `clear_module_function`), and class bodies and
-evals push and pop entries (`push_class_context`, `push_eval_cref`). What
+`public` / `protected` and `module_function` already write the default
+visibility of the scope in place (`set_default_visibility`). What
 refinements add is that **method resolution** starts depending on that
 mutable state — and that the mutation must be visible to blocks already
 created and invisible to methods already defined.
@@ -720,6 +722,5 @@ keeps the previous execution's set as its base, which shows only when each
 execution activates a *different* refinement (`Module.new { using
 make_refinement }` in a loop). A class body does not have the problem:
 `enter_classdef` re-seeds its cell on every entry. (A) remains the faithful
-model if a per-frame cref is ever wanted for other reasons — `doc/cref.md`
-lists places where monoruby's VM-wide `lexical_class` stack diverges from
-CRuby.
+model if the set is ever wanted per frame, where the default definee and the
+visibility are (`doc/cref.md`).

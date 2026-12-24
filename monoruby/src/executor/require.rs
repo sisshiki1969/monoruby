@@ -653,15 +653,6 @@ impl Executor {
         #[cfg(feature = "dump-require")]
         eprintln!("{} > {:?}", "  ".repeat(_level), path);
 
-        self.enter_class_context();
-        if let Some(wrap) = wrap {
-            // Wrapped load: the runtime cref makes the wrap module the
-            // definee for top-level `def`s, with *private* default
-            // visibility (matching top-level defs on Object — CRuby's
-            // load-wrap defs become private instance methods of the
-            // module).
-            self.push_wrap_class_context(wrap.id());
-        }
         let saved_wrapper = std::mem::replace(&mut self.top_wrapper, wrap);
         let (path_encoding, realpath_encoding) =
             encodings.unwrap_or((crate::value::Encoding::UTF8, crate::value::Encoding::UTF8));
@@ -673,7 +664,6 @@ impl Executor {
         let res = self.exec_script_with_wrap(globals, file_body, path, wrap);
         crate::parser::set_loading_file(None);
         self.top_wrapper = saved_wrapper;
-        self.exit_class_context();
 
         #[cfg(feature = "dump-require")]
         eprintln!("{} < {:?}", "  ".repeat(_level), path);

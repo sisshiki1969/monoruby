@@ -42,9 +42,6 @@ pub struct ProcInner {
     func_id: FuncId,
     self_value: Value,
     pc: BytecodePtr,
-    /// The cref the block was made under, which `Proc#binding` hands
-    /// on (#2436); not recorded for an internal proc.
-    cref: PackedCref,
 }
 
 const _: () = assert!(std::mem::size_of::<ProcInner>() <= 48);
@@ -55,9 +52,6 @@ impl alloc::GC<RValue> for ProcInner {
             outer_lfp.mark(alloc);
         }
         self.self_value.mark(alloc);
-        if let Some(receiver) = self.cref.receiver() {
-            receiver.mark(alloc);
-        }
     }
 }
 
@@ -73,19 +67,7 @@ impl ProcInner {
             func_id,
             self_value,
             pc,
-            cref: PackedCref::NOT_RECORDED,
         }
-    }
-
-    /// The cref the block was made under (`None` when not recorded).
-    pub(crate) fn cref(&self) -> Option<Option<Cref>> {
-        self.cref.unpack()
-    }
-
-    /// Record the cref the block is made under. Only on a Proc just
-    /// made (young), so no write barrier is needed for its receiver.
-    pub(crate) fn set_cref(&mut self, cref: Option<Cref>) {
-        self.cref = PackedCref::pack(Some(cref));
     }
 
     pub fn func_id(&self) -> FuncId {

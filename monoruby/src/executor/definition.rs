@@ -658,73 +658,6 @@ impl Executor {
         }
     }
 
-    /// Whether the current execution point sits directly inside a
-    /// *method* body (walking out of def-transparent eval frames), so
-    /// a `def` here is a nested definition.
-    pub(super) fn def_in_method_body(&self, globals: &Globals) -> bool {
-        let mut fid = self.cfp().lfp().func_id();
-        // A `def` in eval'd source behaves as if written at the
-        // eval site, so walk out of def-transparent eval frames
-        // (receiver-anchored `class_eval` / `instance_eval`
-        // string bodies are not transparent — see
-        // `ISeqInfo::is_eval`).
-        while let Some(iseq) = globals.store[fid].is_iseq()
-            && globals.store[iseq].is_eval
-            && let Some(outer) = globals.store[iseq].outer
-        {
-            fid = globals.store[outer].func_id();
-        }
-        // A `define_method` body is a block-style func promoted to a
-        // method (its static Meta carries the proc-method bit): a `def`
-        // inside it is a nested definition too.
-        globals.store[fid].is_method() || globals.store[fid].meta().is_proc_method()
-    }
-
-    /// The definee a plain `def` at the current execution point
-    /// targets — CRuby's cref class. Inside a method body, this is the
-    /// cref captured when that method was installed
-    /// (`ISeqInfo::nested_definee`); elsewhere it is the runtime class
-    /// context (class/module body, `class_eval` / `instance_eval`
-    /// receiver, or Object at the top level).
-    pub(crate) fn plain_def_definee(&mut self, globals: &mut Globals) -> Result<ClassId> {
-        let cref = self.get_class_context();
-        // A `def` executed directly inside a *method* body is a nested
-        // definition: its definee is the cref captured at the enclosing
-        // method's definition (not the runtime cref, which may be a
-        // caller's `instance_eval` / `class_eval` context leaking in
-        // through the shared cref stack). A `def` in any other frame
-        // (class/module body, `class_eval` / `instance_eval` block, or
-        // the top level) uses the runtime cref.
-        let in_method_body = self.def_in_method_body(globals);
-        Ok(if in_method_body {
-            let method_fid = self.method_func_id();
-            if let Some(iseq) = globals.store[method_fid].is_iseq()
-                && let Some(cref_class) = globals.store[iseq].nested_definee
-            {
-                cref_class
-            } else {
-                // No captured cref (a body installed outside the normal
-                // def paths, e.g. an UnboundMethod re-bound elsewhere):
-                // approximate with the owner class, falling back to the
-                // lexical class — and never a singleton owner, since a
-                // `def expr.m` body's cref is its surrounding scope.
-                match globals.store[method_fid].owner_class().last() {
-                    Some(&owner) if globals.store[owner].get_module().is_singleton().is_none() => {
-                        owner
-                    }
-                    _ => self.lexical_context_class_id(globals),
-                }
-            }
-        } else {
-            match cref.context {
-                DefinitionContext::Class(class_id) => class_id,
-                DefinitionContext::Receiver(receiver) => {
-                    globals.store.get_singleton(receiver)?.id()
-                }
-            }
-        })
-    }
-
     pub(crate) fn define_method(
         &mut self,
         globals: &mut Globals,
@@ -759,13 +692,12 @@ impl Executor {
         if let Some(iseq) = globals.store[func].is_iseq() {
             globals.store[iseq].refinements = Some(refinements);
         }
-        let cref = self.get_class_context();
-        let in_method_body = self.def_in_method_body(globals);
-        let class_id = self.plain_def_definee(globals)?;
+        let scope = self.current_def_scope(globals);
+        let class_id = scope.context.definee(globals)?;
         // The freshly installed method captures this cref: a nested
         // `def` in its body lands in the same class.
         if let Some(iseq) = globals.store[func].is_iseq() {
-            globals.store[iseq].nested_definee = Some(class_id);
+            globals.store[iseq].set_nested_definee(class_id);
         }
         // Defining a method modifies the target class/module; a frozen one
         // raises FrozenError, about the attached object for a singleton
@@ -773,22 +705,13 @@ impl Executor {
         // An object frozen after its singleton class was made froze that
         // class with it (`Object#freeze`), so one check covers both.
         globals.store.class_modify_check(class_id)?;
-        if cref.module_function {
+        if scope.module_function {
             self.add_method(globals, class_id, name, func, Visibility::Private)?;
             globals.store.coverage.method_defined(func, class_id, name);
-            self.add_singleton_method(globals, class_id, name, func, cref.visibility)?;
+            self.add_singleton_method(globals, class_id, name, func, Visibility::Public)?;
             let singleton = globals.store.get_metaclass(class_id).id();
             globals.store.coverage.method_defined(func, singleton, name);
         } else {
-            // A nested `def` inside a method body resets the visibility to
-            // public (CRuby resets the def-visibility scope on method
-            // entry); every other frame keeps the current default (a
-            // class-body toggle, or the top-level `private` default).
-            let default_visibility = if in_method_body {
-                Visibility::Public
-            } else {
-                cref.visibility
-            };
             // Object-lifecycle hooks (`initialize`, `initialize_copy`, …)
             // and `respond_to_missing?` are always private when defined,
             // regardless of the current default visibility (CRuby's
@@ -796,7 +719,7 @@ impl Executor {
             let visibility = if crate::globals::method::is_always_private_method(name) {
                 Visibility::Private
             } else {
-                default_visibility
+                scope.visibility
             };
             self.add_method(globals, class_id, name, func, visibility)?;
             globals.store.coverage.method_defined(func, class_id, name);
@@ -931,7 +854,7 @@ impl Executor {
                     // class of its own consumes its own mark first and
                     // does not steal this one.
                     self.pending_const_loc = Some((parent, name));
-                    return self.finish_class_def(globals, new_class);
+                    return Ok(new_class.as_val());
                 };
                 (new_module, true)
             }
@@ -942,7 +865,6 @@ impl Executor {
             self.invoke_const_added(globals, parent_val, name, site)?;
             self.pending_const_loc = Some((parent, name));
         }
-        self.push_class_context(self_val.id());
         Ok(self_val.as_val())
     }
 
@@ -957,10 +879,5 @@ impl Executor {
         if let Some((parent, name)) = self.pending_const_loc.take() {
             globals.store[parent].record_constant_location(name, file, line);
         }
-    }
-
-    pub(super) fn finish_class_def(&mut self, _globals: &mut Globals, new_class: Module) -> Result<Value> {
-        self.push_class_context(new_class.id());
-        Ok(new_class.as_val())
     }
 }

@@ -419,9 +419,9 @@ impl Lfp {
         // Mark the LFP_SVAR slot if this frame owns one (LEP-style
         // frames lazily allocate a container `Value` here on first
         // `$~ = ...`; zero is the "unset" sentinel). Block-style
-        // frames keep zero — they read/write `$~` through their
-        // outer-chain LEP, which the recursive `outer.mark` below
-        // reaches separately.
+        // frames have zero or a `ScopeWord`, a Fixnum — they read/write
+        // `$~` through their outer-chain LEP, which the recursive
+        // `outer.mark` below reaches separately.
         if let Some(v) = self.svar_slot() {
             v.mark(alloc);
         }
@@ -545,12 +545,13 @@ impl Lfp {
     ///
     /// Read this frame's `LFP_SVAR` slot **without** walking the
     /// outer chain. Returns `None` when the slot still carries the
-    /// zero sentinel (no container allocated yet).
+    /// zero sentinel.
     ///
-    /// Only the LEP's slot ever holds a meaningful value — block-
-    /// style frames keep zero here and resolve `$~` through
-    /// `Lfp::svar` / `Lfp::set_svar`. Use this raw accessor only for
-    /// the GC mark walker and for the LEP itself.
+    /// The slot has the `$~` / `$_` container, which only a LEP owns
+    /// (block-style frames resolve `$~` through `Lfp::svar`), or the
+    /// frame's [`ScopeWord`], a Fixnum, or both, the word as the
+    /// container's third element. Use this raw accessor only for the GC
+    /// mark walker and for the accessors below.
     fn svar_slot(self) -> Option<Value> {
         let raw = unsafe { *(self.sub(LFP_SVAR as _) as *const u64) };
         if raw == 0 {
@@ -568,7 +569,29 @@ impl Lfp {
     /// frame's `LFP_SVAR` slot (no outer-chain walk). The caller
     /// (`Executor::current_lep`) has already resolved the LEP.
     pub(crate) fn set_svar_slot_value(self, val: Value) {
+        if let Some(word) = self.scope_word() {
+            val.as_array().push(word.as_value());
+        }
         self.set_svar_slot(val);
+    }
+
+    /// The [`ScopeWord`] of this very frame, if it has one.
+    pub(crate) fn scope_word(self) -> Option<ScopeWord> {
+        let slot = self.svar_slot()?;
+        let word = match slot.try_array_ty() {
+            Some(container) => *container.get(SVAR_SCOPE)?,
+            None => slot,
+        };
+        ScopeWord::from_value(word)
+    }
+
+    pub(crate) fn set_scope_word(self, word: ScopeWord) {
+        let word = word.as_value();
+        match self.svar_slot().and_then(|v| v.try_array_ty()) {
+            Some(mut container) if container.len() > SVAR_SCOPE => container[SVAR_SCOPE] = word,
+            Some(mut container) => container.push(word),
+            None => self.set_svar_slot(word),
+        }
     }
 
     ///
@@ -583,7 +606,7 @@ impl Lfp {
     /// frames must first be skipped via the dynamic CFP chain — see
     /// `Executor::current_lep`, which is the canonical entry point.
     pub(crate) fn svar(self) -> Option<Value> {
-        self.mfp().svar_slot()
+        self.mfp().svar_slot().filter(|v| v.try_fixnum().is_none())
     }
 
     ///

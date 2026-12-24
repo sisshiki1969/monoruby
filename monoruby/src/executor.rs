@@ -1,7 +1,7 @@
 use super::*;
 
 mod block;
-mod class_context;
+pub(crate) mod class_context;
 mod constants;
 mod definition;
 mod error;
@@ -15,6 +15,7 @@ mod require;
 mod script;
 mod svar;
 mod warning;
+pub(crate) use class_context::{DefinitionContext, ScopeWord};
 pub use codegen::*;
 pub use frame::*;
 pub use op::*;
@@ -201,6 +202,9 @@ const SVAR_BACKREF: usize = 0;
 /// Index of `$_` (the last line read by `gets` / `readline`) inside
 /// the `LFP_SVAR` container Array.
 const SVAR_LASTLINE: usize = 1;
+/// Index of the frame's `ScopeWord` inside the `LFP_SVAR` container
+/// Array, for a frame that has both (the Array ends before it otherwise).
+const SVAR_SCOPE: usize = 2;
 
 pub(crate) const EXECUTOR_CFP: i64 = std::mem::offset_of!(Executor, cfp) as _;
 pub(crate) const EXECUTOR_RSP_SAVE: i64 = std::mem::offset_of!(Executor, rsp_save) as _;
@@ -215,6 +219,7 @@ pub(crate) const EXECUTOR_STACK_LIMIT: i64 = std::mem::offset_of!(Executor, stac
 pub(crate) const EXECUTOR_METHOD_MISSING_CALL: i64 =
     std::mem::offset_of!(Executor, method_missing_call) as _;
 pub(crate) const EXECUTOR_SITE_PC: i64 = std::mem::offset_of!(Executor, site_pc) as _;
+pub(crate) const EXECUTOR_BLOCK_SCOPE: i64 = std::mem::offset_of!(Executor, block_scope) as _;
 /// The compiled frame inside a frameless runtime helper — see the
 /// `jit_helper_cfp` field.
 pub(crate) const EXECUTOR_JIT_HELPER_CFP: i64 = std::mem::offset_of!(Executor, jit_helper_cfp) as _;
@@ -378,13 +383,10 @@ pub struct Executor {
     /// return address) reports an unknown site rather than a stale one.
     #[cfg(feature = "deopt")]
     deopt_site: u32,
-    /// lexical class stack.
-    lexical_class: Vec<Vec<Cref>>,
-    /// Default method visibility for the top level (and any context
-    /// whose lexical-class frame carries no `Cref`), toggled by a
-    /// bare `private` / `public` / `protected`. CRuby's top-level
-    /// default is `private`.
-    toplevel_visibility: Visibility,
+    /// The definition scope (`ScopeWord`, as its Value) that the
+    /// with-self block invoker gives the frame it builds: an argument of
+    /// that invoker, set by `invoke_block_with_self` for each call.
+    block_scope: Value,
     /// The origin of the match being saved, held here only while the
     /// `save_capture_*` call that received it allocates the
     /// `MatchData`: a Regexp built for the call (`"a".match("b")`) has
@@ -673,7 +675,7 @@ pub struct Executor {
     /// last: what `runtime::exit_classdef` needs of the body
     /// `enter_classdef` entered, for `:end`. `None` for a body that
     /// raises no event (`class << obj`).
-    pub(crate) classdef_bodies: Vec<Option<FuncId>>,
+    pub(crate) classdef_bodies: Vec<Option<(FuncId, Module)>>,
 }
 
 impl std::default::Default for Executor {
@@ -692,8 +694,7 @@ impl std::default::Default for Executor {
             deopt_cause_bits: 0,
             #[cfg(feature = "deopt")]
             deopt_site: u32::MAX,
-            lexical_class: vec![vec![]],
-            toplevel_visibility: Visibility::Private,
+            block_scope: ScopeWord::CLASS_EVAL.as_value(),
             sp_match_regex: None,
             sp_match_haystack: None,
             root_lep: None,
@@ -750,17 +751,6 @@ impl alloc::GC<RValue> for Executor {
         while let Some(inner_cfp) = cfp {
             inner_cfp.lfp().mark_running(alloc);
             cfp = inner_cfp.prev();
-        }
-        // `instance_eval` / `instance_exec` install a
-        // `DefinitionContext::Receiver(Value)` entry on the lexical
-        // class stack so subsequent `def` defines a singleton method
-        // on that receiver. The Value lives only here until the eval
-        // returns — without marking it, a GC during the eval body can
-        // free it.
-        for crefs in &self.lexical_class {
-            for cref in crefs {
-                cref.mark(alloc);
-            }
         }
         // Pending error: `MonorubyErrKind` variants carry packed Values
         // (`NotMethod`, `Key`) or full `(Value, Lfp)` for non-local
@@ -1381,143 +1371,6 @@ pub(crate) fn check_constant_visibility(
         ));
     }
     Ok(())
-}
-
-/// The default definee context for `def`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum DefinitionContext {
-    /// A normal class/module context. `def` defines a method on this class.
-    Class(ClassId),
-    /// An `instance_eval`/`instance_exec` context. `def` defines a singleton method
-    /// on this receiver. The singleton class is created lazily at `def` time.
-    Receiver(Value),
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Cref {
-    pub(crate) context: DefinitionContext,
-    pub(crate) module_function: bool,
-    pub(crate) visibility: Visibility,
-    /// True when this cref was introduced by a `class`/`module`
-    /// keyword (or `Kernel#load(path, true)` wrap) — i.e. when it
-    /// represents a real lexical scope, not just a runtime override
-    /// for `def`'s default definee. `class_eval` / `module_eval` /
-    /// `class_exec` / `instance_eval` / `instance_exec` push with
-    /// `is_lexical = false`.
-    pub(crate) is_lexical: bool,
-}
-
-/// A cref as an object with no room for a whole [`Cref`] keeps it
-/// (`ProcInner`): `Option<Option<Cref>>` in 16 bytes — `None` when none
-/// was recorded, `Some(None)` for a frame without a cref.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PackedCref {
-    receiver: Option<Value>,
-    class: Option<ClassId>,
-    /// 0: not recorded, 1: no cref, 2: a class, 3: a receiver.
-    tag: u8,
-    module_function: bool,
-    visibility: u8,
-    is_lexical: bool,
-}
-
-impl PackedCref {
-    pub(crate) const NOT_RECORDED: Self = Self {
-        receiver: None,
-        class: None,
-        tag: 0,
-        module_function: false,
-        visibility: 0,
-        is_lexical: false,
-    };
-
-    pub(crate) fn pack(cref: Option<Option<Cref>>) -> Self {
-        let Some(cref) = cref else {
-            return Self::NOT_RECORDED;
-        };
-        let Some(cref) = cref else {
-            return Self {
-                tag: 1,
-                ..Self::NOT_RECORDED
-            };
-        };
-        let (tag, class, receiver) = match cref.context {
-            DefinitionContext::Class(class) => (2, Some(class), None),
-            DefinitionContext::Receiver(receiver) => (3, None, Some(receiver)),
-        };
-        Self {
-            receiver,
-            class,
-            tag,
-            module_function: cref.module_function,
-            visibility: cref.visibility as u8,
-            is_lexical: cref.is_lexical,
-        }
-    }
-
-    pub(crate) fn unpack(self) -> Option<Option<Cref>> {
-        let context = match self.tag {
-            0 => return None,
-            1 => return Some(None),
-            2 => DefinitionContext::Class(self.class.unwrap()),
-            _ => DefinitionContext::Receiver(self.receiver.unwrap()),
-        };
-        let visibility = match self.visibility {
-            0 => Visibility::Public,
-            1 => Visibility::Protected,
-            2 => Visibility::Private,
-            _ => Visibility::Undefined,
-        };
-        Some(Some(Cref {
-            context,
-            module_function: self.module_function,
-            visibility,
-            is_lexical: self.is_lexical,
-        }))
-    }
-
-    /// The receiver an `instance_eval` cref holds, for the GC.
-    pub(crate) fn receiver(&self) -> Option<Value> {
-        self.receiver
-    }
-}
-
-/// A cref marks the receiver an `instance_eval` one holds.
-impl alloc::GC<RValue> for Cref {
-    fn mark(&self, alloc: &mut alloc::Allocator<RValue>) {
-        if let DefinitionContext::Receiver(v) = self.context {
-            v.mark(alloc);
-        }
-    }
-}
-
-impl Cref {
-    fn new(class_id: ClassId, module_function: bool, visibility: Visibility) -> Self {
-        Self {
-            context: DefinitionContext::Class(class_id),
-            module_function,
-            visibility,
-            is_lexical: true,
-        }
-    }
-
-    fn new_runtime(class_id: ClassId, visibility: Visibility) -> Self {
-        Self {
-            context: DefinitionContext::Class(class_id),
-            module_function: false,
-            visibility,
-            is_lexical: false,
-        }
-    }
-
-    fn new_instance_eval(receiver: Value, visibility: Visibility) -> Self {
-        Self {
-            context: DefinitionContext::Receiver(receiver),
-            module_function: false,
-            visibility,
-            is_lexical: false,
-        }
-    }
 }
 
 #[derive(Debug, PartialEq)]

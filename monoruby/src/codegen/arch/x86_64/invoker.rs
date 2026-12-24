@@ -132,6 +132,11 @@ impl JitModule {
         }
         self.invoker_prologue(&error_exit);
         self.invoker_frame_setup(true, true);
+        monoasm! { &mut self.jit,
+            // The definition scope of the frame (`ScopeWord`).
+            movq rax, [rbx + (EXECUTOR_BLOCK_SCOPE)];
+            movq [rsp - (RSP_LOCAL_FRAME + LFP_SVAR)], rax;
+        }
         self.invoker_args_setup(&error_exit, true);
         self.call_invoker();
         self.invoker_epilogue(&error_exit);

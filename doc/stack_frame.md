@@ -123,6 +123,9 @@ the saved `rbp` into the two words below it.
   `vm_svar`. `0` is the lazy-allocation sentinel ("nothing set in this scope
   yet"); otherwise a 2-element `Array` container `[$~, $_]`. Only a
   method-introducing frame owns one — blocks walk the outer chain to the LEP.
+  The slot also has the frame's `ScopeWord`, a Fixnum that says how the frame
+  was entered and what its default visibility is (`doc/cref.md`): alone, or
+  as the container's third element.
 - **block** — the block passed to this call, if any.
 - **self** — the receiver, and register slot `%0`. Locals follow it
   contiguously, so `Lfp::register_ptr` addresses slot `i` as

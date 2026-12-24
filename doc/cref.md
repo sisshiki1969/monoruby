@@ -15,8 +15,8 @@ needed by Ruby semantics that aren't local-variable lookup:
 
 This document describes how CRuby implements CREF and how monoruby's
 implementation differs. Read it together with
-`monoruby/src/executor.rs` (`Cref`, `lexical_class`,
-`push_class_context`, …) and CRuby's `vm.c` / `vm_insnhelper.c` /
+`monoruby/src/executor/class_context.rs` (`ScopeWord`,
+`Executor::def_scope`, …) and CRuby's `vm.c` / `vm_insnhelper.c` /
 `eval_intern.h` (`rb_cref_t`, `vm_cref_push`, …).
 
 ---
@@ -147,8 +147,7 @@ Each CREF carries its own `refinements` hash (lazily shared with
 parent CREFs via `CREF_FL_OMOD_SHARED`). `using Foo` populates the
 *current* CREF's hash; the lookup walks the chain.
 
-monoruby implements refinements without a `refinements` field on `Cref`:
-the activated set is an interned id in a cell of the body's own iseq
+monoruby keeps refinements apart from the rest of the cref: the activated set is an interned id in a cell of the body's own iseq
 (`ISeqInfo::refinements`), seeded from the enclosing scope and updated by
 `using`. See `doc/refinements.md` §6.3 and §7.
 
@@ -156,101 +155,113 @@ the activated set is an interned id in a cell of the body's own iseq
 
 ## monoruby
 
-### Layout
+There is no cref object. What CRuby keeps in one is split by what it
+depends on:
 
-`Cref` lives in `monoruby/src/executor.rs`:
-
-```rust
-struct Cref {
-    pub(crate) context: DefinitionContext,
-    pub(crate) module_function: bool,
-    pub(crate) visibility: Visibility,
-    pub(crate) is_lexical: bool,
-}
-
-enum DefinitionContext {
-    Class(ClassId),     // normal class/module body, class_eval, class_exec
-    Receiver(Value),    // instance_eval / instance_exec — singleton lazily on def
-}
-```
-
-| Field | CRuby analog |
+| Part of the cref | Where monoruby has it |
 |---|---|
-| `context: Class(id)` | `klass_or_self` with `CREF_FL_SINGLETON = 0` |
-| `context: Receiver(v)` | `klass_or_self = v` with `CREF_FL_SINGLETON = 1` |
-| `module_function` | `scope_visi.module_func` |
-| `visibility` | `scope_visi.method_visi` |
-| `is_lexical` | **inverse** of `CREF_FL_PUSHED_BY_EVAL` (true when the entry IS a lexical scope) |
-| (no field) | `refinements` — kept on the iseq instead (`ISeqInfo::refinements`) |
-| (no field) | `flags / OMOD_SHARED` |
+| constant scopes (`Module.nesting`, `Foo`, `X = 1`) | the iseq: `ISeqInfo::lexical_context` |
+| refinements | the iseq: `ISeqInfo::refinements` |
+| default definee, default visibility, `module_function` | the **frame**: found by `Executor::def_scope` |
 
-### Storage
+### The definition scope of a frame
 
-```rust
-// Executor::lexical_class
-lexical_class: Vec<Vec<Cref>>,
-```
+`Executor::def_scope(lfp)` (`executor/class_context.rs`) answers with the
+definee, the default visibility, the `module_function` flag, and the frame
+whose toggles these are. It walks from the frame outward through the frames
+it is *written* in (`Lfp::outer`), never through its callers. So a proc
+defines where it was made, whoever calls it and when, as CRuby's does by
+capturing the environment that has the cref (#2688).
 
-Two-level structure:
+Most of the answer is in the frames themselves:
 
-- **Outer Vec**: one entry per `require` / `load` boundary
-  (`enter_class_context` pushes; `exit_class_context` pops). This
-  isolates the requirer's lexical scope from the loaded file.
-- **Inner Vec**: the CREF chain for the current require-frame, oldest
-  at the bottom, innermost at the top.
-
-In CRuby the chain is per-iseq-frame and stored on the env; in monoruby
-it's a single VM-wide stack maintained by the executor.
-
-### Lifecycle
-
-| Event | Helper | Resulting Cref |
+| Frame | Definee | Default visibility |
 |---|---|---|
-| Toplevel script start | `Default` for `Executor` initializes `lexical_class = vec![vec![]]` | empty inner vec — `context_class_id()` falls back to `OBJECT_CLASS` |
-| `require` / `load` | `enter_class_context` | new empty inner Vec |
-| `Kernel#load(path, true)` | `enter_class_context` then `push_wrap_class_context(wrap)` | inner Vec is `[wrap-cref(lexical=true)]`, with *private* default visibility |
-| `class Foo … end` / `module Foo … end` keyword (`define_class` success) | `push_class_context(class_id)` | `Cref::new(Foo, false, Public)` with `is_lexical=true` |
-| `class << obj … end` (singleton class def, `runtime::define_singleton_class`) | `push_class_context(singleton_class_id)` | same — `is_lexical=true` |
-| `Module#class_eval { … }`, `module_eval { … }`, `class_exec`, `module_exec` | `push_runtime_class_context(module.id())` | `Cref::new_runtime(module, Public)` with `is_lexical=false`, `module_function=false` |
-| `Module#class_eval(string)`, `module_eval(string)` | `push_runtime_class_context` (note: differs from CRuby — see below) | same as block form |
-| `BasicObject#instance_eval { … }`, `instance_exec` | `push_instance_eval_context(self_val)` | `Cref::new_instance_eval(self_val, Public)` — `Receiver` mode, `is_lexical=false` |
-| `Kernel#eval(string)` no-binding | `push_eval_cref` (duplicates current top) | a copy of the current innermost Cref; toggles inside the eval don't leak |
-| `Kernel#eval(string, binding)`, `Binding#eval` | `with_binding_cref` | a new inner Vec holding the cref the Binding captured (`current_cref`), so a `def` or a toggle acts on the Binding's scope |
+| block | that of its `outer` | that of its `outer` |
+| block of `class_eval`, `class_exec`, `Class.new`, `refine`, …; body of `class_eval "…"` | its `self` | public |
+| block of `instance_eval`, `instance_exec`; body of `instance_eval "…"` | the singleton class of its `self`, made when something is defined | public |
+| body of `eval "…"` without a Binding | that of its `outer` | starts as that of its `outer`, its own from there on |
+| body of `eval "…", binding` | that of its `outer`, the Binding's frame | the same, shared |
+| class body | its `self` | public |
+| method | the definee its own `def` had (below) | public, no toggle |
+| toplevel | Object, or the module of `load(path, true)` | private |
 
-### Visibility / module_function
+A `define_method`'d body is a block here: a `def` in it goes where the
+block was written, not to the class the method is on.
 
-`set_module_function`, `clear_module_function`, `set_context_visibility`
-all mutate the **innermost** entry of the current require-frame:
+### `ScopeWord`
 
-```rust
-self.lexical_class.last_mut().unwrap().last_mut().unwrap().module_function = …
+What the code of a frame does not tell is how the frame was entered, and
+which of `private` / `module_function` ran in it. That is the `ScopeWord`:
+the kind (`SelfClass`, `SelfSingleton`, `Inherit`), the visibility and the
+`module_function` flag, encoded as a Fixnum in the frame's `LFP_SVAR` slot.
+
+- The class is not in it: in every frame entered by the eval family it is
+  the frame's `self`. Being a Fixnum, the word needs no GC marking and no
+  write barrier.
+- It is written by the block invoker for a given `self`
+  (`block_with_self`), the one way into a block for the eval family:
+  `Executor::invoke_block_with_self` takes it as an argument and hands it
+  to the invoker in `Executor::block_scope`. Every other frame starts with
+  the slot at zero, "no word".
+- A `private` in a frame without a word (a class body, a toplevel) writes
+  one of kind `Inherit`.
+- The slot's other use is the `$~` / `$_` container Array of a frame that
+  is its own svar scope (`doc/stack_frame.md`). A frame with both keeps the
+  word as the container's third element. `Lfp::scope_word` and
+  `Lfp::set_scope_word` read and write either form.
+- It is copied with the frame when a closure captures it, so a toggle made
+  after the block returned (`q = -> { private }`) still acts on the scope,
+  and everything that shares the scope sees it.
+
+### Methods
+
+The frame of a method has no `outer`. Where a `def` in its body goes is
+known when the method is defined: `ISeqInfo::nested_definee`. One `def` may
+run for several classes:
+
+```ruby
+a, b = 2.times.map { Class.new { def outer; def inner; end; end } }
+a.new.outer   # defines a#inner
 ```
 
-`Module#public` / `private` / `protected` (no args) call both
-`set_context_visibility(visi)` and `clear_module_function()` — matching
-CRuby's `vm_cref_set_visibility(visi, FALSE)`.
+The iseq is shared, so it lists every definee it was given, and
+`method_definee` takes the one that the receiver has the method from. With
+one definee, the usual case, there is nothing to choose.
 
-### "Lexical" vs "definee" — the `is_lexical` distinction
+### Toggles
 
-Two queries take the cref:
+`set_default_visibility` implements a bare `public` / `private` /
+`protected` / `module_function`: it sets both the visibility and the
+`module_function` flag, as `vm_cref_set_visibility` does, in the frame that
+`def_scope` names.
 
-1. **`context_class_id()`**: the *innermost* Cref's class. Used for
-   `def`'s default definee. Walks neither `is_lexical` nor
-   require-frames. Direct equivalent of CRuby's
-   `vm_get_cbase(ep) → CREF_CLASS_FOR_DEFINITION`.
+Called in a method, a toggle warns as in CRuby and finds no toggle in the
+method's own scope. CRuby's method body shares the cref of the class body it
+was written in, so
 
-2. **`lexical_context_class_id(globals)`**: the *innermost lexical*
-   class. Walks only the current require-frame top-down and stops at the
-   first `is_lexical=false` entry: what is beneath it belongs to the
-   caller. With no lexical entry above that point it falls back to the
-   iseq's captured `lexical_context.last()` (or `OBJECT_CLASS`). Used for
-   the parent of `module Foo; end` / `class Foo; end`. (`Module.nesting`
-   does not use it: `current_class_nesting` reads the iseq's
-   `lexical_context`.) Equivalent to CRuby's
-   "`while CREF_PUSHED_BY_EVAL: next`" walk in `vm_get_ev_const`.
+```ruby
+class C
+  def self.hide = private
+  hide
+  def foo; end    # private
+end
+```
 
-The split exists so `class_exec` / `module_eval` / `instance_exec`
-push only a method-definee override:
+works there. Here, the frames of the callers are searched for the one that
+defines into the same class.
+
+Builtins that act on their caller's scope (`private`, `attr_*`,
+`define_method`, `autoload`) find the caller with `def_scope_caller`, which
+passes over the methods of `builtins/*.rb` as well as the native ones:
+`%w[a b].each(&method(:attr_reader))` is called by the class body.
+
+### Constant scopes
+
+`ISeqInfo::lexical_context` is the list of the classes a body is written
+in, stamped by `enter_classdef` (`codegen/runtime.rs`) when a `class` /
+`module` body is entered. It has no entry for the eval family's blocks, so
+CRuby's "`while CREF_PUSHED_BY_EVAL: next`" has no counterpart:
 
 ```ruby
 class A; end
@@ -261,40 +272,11 @@ A.class_exec do
 end
 ```
 
-### iseq-captured lexical context
-
-Each `ISeqInfo` also stores `lexical_context: Vec<ClassId>` —
-populated by `enter_classdef` (`codegen/runtime.rs`) when entering
-a `class`/`module` keyword body. This is the *static* / parse-time
-analog of CRuby attaching the cref to the iseq's environment.
-
-`Executor::definition_func_id` chooses between the current frame's
-iseq lexical_context and the enclosing method's, used by:
-
-- unqualified `X = 1` (`set_constant`): the lexical scope's class is
-  the assignment target.
-- `lexical_context_class_id`'s fallback when no lexical Cref is on
-  the runtime stack (e.g. inside a block whose surrounding eval push
-  was non-lexical).
-
-### `Kernel#eval` cref isolation (PR #444)
-
-`Kernel#eval(string)` without a binding calls
-`Executor::push_eval_cref()` which duplicates the current innermost
-Cref onto the same require-frame. Mutations from the eval'd source
-(`module_function`, `private`, …) hit the duplicate, and
-`pop_eval_cref()` discards it on return. Mirrors CRuby's
-`vm_cref_dup(orig_cref)` in `eval_string_with_cref`.
-
-### GC
-
-`Executor`'s `mark` impl (`executor.rs`) walks all frames and
-marks `DefinitionContext::Receiver(v)` entries — `instance_eval`'s
-receiver only lives on the cref stack while the eval body runs, and
-`receiver.class()` may be a singleton class held alive only through
-this entry. Class IDs (`Class` variant) are interned in the
-`ClassInfoTable` and reachable via `Globals`'s root, so they don't
-need explicit marking here.
+`Executor::definition_func_id` chooses between the `lexical_context` of the
+current frame's iseq and the enclosing method's (a string eval body has its
+own). `lexical_context_class_id`, the parent for `module Foo; end`, takes it
+from there, except directly in a class body, where it is the frame's
+`self`: the iseq has the class of the body's last execution.
 
 ---
 
@@ -302,25 +284,27 @@ need explicit marking here.
 
 | Concept | CRuby | monoruby |
 |---|---|---|
-| Type | `rb_cref_t` heap imemo | `Cref` plain `Copy` struct (16 bytes) |
-| Linkage | linked list via `next` | Vec inside Vec; index = depth |
-| Per-frame storage | yes — `ep[CREF_SLOT]` | no — shared `Executor::lexical_class` |
-| Real-vs-runtime split | `CREF_FL_PUSHED_BY_EVAL` flag | `Cref::is_lexical` (inverse polarity) |
-| Receiver-mode (`instance_eval`) | `CREF_FL_SINGLETON` + `klass_or_self = receiver` | `DefinitionContext::Receiver(value)` |
-| `def` definee | `CREF_CLASS_FOR_DEFINITION` (auto-promotes to singleton when flag set) | `context_class_id()` (handles both variants) |
-| Constant chain | walks `cref.next`, skipping `PUSHED_BY_EVAL` | `lexical_context_class_id` walks current frame skipping `!is_lexical`, falls back to iseq's static `lexical_context` |
-| Toggle reset (`public` clears `module_function`) | `vm_cref_set_visibility(visi, FALSE)` | `set_context_visibility(visi)` + `clear_module_function()` |
-| Eval cref dup | `vm_cref_dup` (deep, dup refinements) | `push_eval_cref` (shallow Copy of innermost Cref) |
+| Type | `rb_cref_t` heap imemo | `ScopeWord`, a Fixnum, for what the frame does not tell |
+| Linkage | linked list via `next` | `Lfp::outer`, the frames themselves |
+| Per-frame storage | yes — `ep[CREF_SLOT]` | yes — the `LFP_SVAR` slot |
+| `class_eval` vs. a class body | `CREF_FL_PUSHED_BY_EVAL` flag | only the class body is in `lexical_context` |
+| Receiver-mode (`instance_eval`) | `CREF_FL_SINGLETON` + `klass_or_self = receiver` | `ScopeKind::SelfSingleton`, the receiver being `self` |
+| `def` definee | `CREF_CLASS_FOR_DEFINITION` (auto-promotes to singleton when flag set) | `def_scope(..).context.definee(..)` |
+| Constant chain | walks `cref.next`, skipping `PUSHED_BY_EVAL` | the iseq's static `lexical_context` |
+| Method body | the method entry's cref | `ISeqInfo::nested_definee` |
+| Eval cref dup | `vm_cref_dup` | a word of kind `Inherit` with the caller's toggles |
 | Refinements | first-class field on `rb_cref_t` | interned set id on the iseq (`ISeqInfo::refinements`) |
-| `Kernel#load(path, true)` wrap | extra cref above toplevel | extra `push_wrap_class_context(wrap)` after `enter_class_context` |
-| Require boundary | implicit (each script gets its own toplevel CREF chain) | explicit outer Vec (`enter_class_context`/`exit_class_context`) |
+| `Kernel#load(path, true)` wrap | extra cref above toplevel | the toplevel iseq's `lexical_context` is `[wrap]` |
 
 ---
 
-## Known gaps in monoruby's CREF
+## Known gaps
 
-- **`pushed_by_eval` propagation through `define_method` proc body.**
-  When a `proc` is wrapped into a method via `define_method`, the
-  proc's outer cref isn't faithfully reproduced on the wrapper's
-  iseq. Currently observable as ~3 failures in `define_method`'s
-  "nested method in default definee" / "lambda for break" specs.
+- A toggle called in a method reaches a class body only while that body is
+  running, and the one that is found is the nearest caller that defines into
+  the class. CRuby writes to the cref of the very class body the method was
+  written in, which later procs of that body still see.
+- When one `def self.foo` or `def obj.foo` ran for several scopes, the
+  definee of a `def` in its body is told from the receiver only if the
+  receiver is one of the scopes' classes (or inherits from one); otherwise
+  it is the last one.

@@ -1065,7 +1065,8 @@ pub(super) extern "C" fn enter_classdef<'a>(
     // `:class`. The body's frame does not exist yet: the event is raised
     // on its behalf, and an exception from a hook leaves the definition
     // as one from the body would (`exit_classdef` still runs).
-    vm.classdef_bodies.push(traced.then_some(func_id));
+    vm.classdef_bodies
+        .push(traced.then_some((func_id, self_value)));
     if traced
         && globals.trace.events & tracepoint::event::CLASS != 0
         && let Err(err) = tracepoint::class_begin(vm, globals, func_id, self_value.as_val())
@@ -1090,9 +1091,9 @@ pub(super) extern "C" fn exit_classdef(
     let body = vm.classdef_bodies.pop().flatten();
     let mut result = result;
     if globals.trace.events & tracepoint::event::END != 0
-        && let Some(body) = body
+        && let Some((body, class)) = body
     {
-        let class = globals.store.get_module(vm.context_class_id()).as_val();
+        let class = class.as_val();
         match result {
             Some(val) => {
                 let temp = vm.temp_len();
@@ -1113,7 +1114,6 @@ pub(super) extern "C" fn exit_classdef(
             }
         }
     }
-    vm.pop_class_context();
     result
 }
 
@@ -3895,7 +3895,6 @@ pub(super) extern "C" fn define_singleton_class(
             return None;
         }
     };
-    vm.push_class_context(self_val.as_class_id());
     Some(self_val)
 }
 
@@ -3965,7 +3964,7 @@ pub(super) extern "C" fn singleton_define_method(
         // targets the scope this definition appears in (CRuby:
         // `def T.m; def nested; end; end` in class C defines C#nested).
         if let Ok(cref_class) = vm.plain_def_definee(globals) {
-            globals.store[iseq].nested_definee = Some(cref_class);
+            globals.store[iseq].set_nested_definee(cref_class);
         }
     }
     // `def obj.foo` on a frozen object raises FrozenError — except for the
@@ -4014,16 +4013,9 @@ pub(super) extern "C" fn undef_method(
     globals: &mut Globals,
     method: IdentId,
 ) -> Option<Value> {
-    // Prefer the runtime class context (`class` body / `class_eval` /
-    // `module_eval` push it) so `klass.class_eval { undef foo }` targets
-    // `klass` rather than the block's captured lexical class (Object at
-    // top level). When no runtime context is active — e.g. `undef` in a
-    // plain method body (`def self.x; undef foo; end`) where the method
-    // frame is empty — fall back to the iseq's lexical class, matching
-    // CRuby's `cref->klass`.
-    let class_id = match vm.definee_class_id_opt(globals) {
-        Ok(Some(class_id)) => class_id,
-        Ok(None) => vm.cfp().lfp().func_id().lexical_class(globals),
+    // The class a `def` here would define into (CRuby's `cref->klass`).
+    let class_id = match vm.plain_def_definee(globals) {
+        Ok(class_id) => class_id,
         Err(err) => {
             vm.set_error(err);
             return None;
@@ -4068,19 +4060,11 @@ pub(super) extern "C" fn alias_method(
             return None;
         }
     };
-    // Target the *runtime* class context (`module_eval` /
-    // `class_eval` push it onto a stack) rather than the iseq's
-    // *lexical* class — the iseq is captured at compile time, so a
-    // block created at top level and run inside
-    // `Module.new do … end` still has Object as its lexical class.
-    // `alias` should target the module that's currently being
-    // defined, matching CRuby's `cref->klass`. An `instance_eval`
-    // receiver context resolves to the receiver's singleton class,
-    // which raises `TypeError` for an immediate (`1.instance_eval {
-    // alias … }`), matching `def`.
-    let class_id = match vm.definee_class_id_opt(globals) {
-        Ok(Some(class_id)) => class_id,
-        Ok(None) => OBJECT_CLASS,
+    // The class a `def` here would define into (CRuby's `cref->klass`):
+    // the singleton class in an `instance_eval` block, a TypeError for a
+    // receiver that cannot have one (`1.instance_eval { alias … }`).
+    let class_id = match vm.plain_def_definee(globals) {
+        Ok(class_id) => class_id,
         Err(err) => {
             vm.set_error(err);
             return None;

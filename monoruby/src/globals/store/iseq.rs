@@ -348,7 +348,12 @@ pub struct ISeqInfo {
     /// scope; a `def` inside `instance_eval` captures the receiver's
     /// singleton class. `None` until the iseq is installed.
     ///
-    pub(crate) nested_definee: Option<ClassId>,
+    nested_definee: Option<ClassId>,
+    ///
+    /// What `nested_definee` was before, for a `def` that ran under
+    /// more than one class.
+    ///
+    former_nested_definees: Vec<ClassId>,
     ///
     /// Where a `rescue` clause of this body has matched, for
     /// TracePoint's `:rescue`: the instruction the clause goes on with
@@ -514,6 +519,36 @@ impl alloc::GC<RValue> for ISeqInfo {
 
 impl ISeqInfo {
     ///
+    /// The definee of a plain `def` in the body of this method, as the
+    /// last `def` of the method captured it.
+    ///
+    pub(crate) fn nested_definee(&self) -> Option<ClassId> {
+        self.nested_definee
+    }
+
+    ///
+    /// Has every `def` of this method captured the same definee?
+    ///
+    pub(crate) fn nested_definee_is_unique(&self) -> bool {
+        self.former_nested_definees.is_empty()
+    }
+
+    ///
+    /// Did a `def` of this method capture *class_id* as the definee?
+    ///
+    pub(crate) fn was_defined_under(&self, class_id: ClassId) -> bool {
+        self.nested_definee == Some(class_id) || self.former_nested_definees.contains(&class_id)
+    }
+
+    pub(crate) fn set_nested_definee(&mut self, class_id: ClassId) {
+        if let Some(former) = self.nested_definee.replace(class_id)
+            && former != class_id
+        {
+            self.former_nested_definees.push(former);
+        }
+    }
+
+    ///
     /// Replace the lexical module stack. A class-variable access reads its
     /// starting class off this stack, and its site cache trusts the class
     /// it resolved to (`Executor::find_class_variable_cached`), so a stack
@@ -548,6 +583,7 @@ impl ISeqInfo {
             other: self.exception_map.capacity() * size_of::<ExceptionMapEntry>()
                 + self.replay_spans.capacity() * size_of::<(std::ops::Range<BcIndex>, Vec<u32>)>()
                 + self.lexical_context.capacity() * size_of::<ClassId>()
+                + self.former_nested_definees.capacity() * size_of::<ClassId>()
                 + self.jit.class_profile.capacity() * size_of::<(ClassId, u32)>()
                 + self.jit.bop_deps.capacity() * size_of::<(ClassId, IdentId)>()
                 + self.args.args_names.capacity() * size_of::<Option<IdentId>>()
@@ -592,6 +628,7 @@ impl ISeqInfo {
             hint: ISeqHint::Normal,
             uses_block: false,
             nested_definee: None,
+            former_nested_definees: vec![],
             rescue_sites: Vec::new(),
             detached: Vec::new(),
             covers: 0,

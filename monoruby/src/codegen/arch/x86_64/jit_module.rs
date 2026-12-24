@@ -693,10 +693,9 @@ impl JitModule {
         monoasm! { &mut self.jit,
             // set outer
             movq [rsp - (RSP_LOCAL_FRAME + LFP_OUTER)], rax;
-            // SVAR is unused by block frames (they walk the outer
-            // chain to the LEP for `$~`); zero it so any stray reader
-            // sees a clean "absent" sentinel and so the GC doesn't
-            // follow uninitialised stack memory.
+            // Block frames walk the outer chain to the LEP for `$~`;
+            // their SVAR slot has a `ScopeWord` or, as here, zero for
+            // none.
             movq [rsp - (RSP_LOCAL_FRAME + LFP_SVAR)], 0;
         };
     }

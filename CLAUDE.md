@@ -59,13 +59,13 @@ monoruby/                   # Workspace root
 │   │   │   ├── expression.rs
 │   │   │   ├── statement.rs
 │   │   │   └── method_call/
-│   │   ├── executor.rs     # Executor struct, init, GC roots, BlockHandler, Cref
+│   │   ├── executor.rs     # Executor struct, init, GC roots, BlockHandler
 │   │   ├── executor/       # Bytecode interpreter (VM): `impl Executor` by subject
 │   │   │   ├── frame.rs    # Stack/control frame layout
 │   │   │   ├── op/         # Operator dispatch
 │   │   │   ├── inline.rs   # Inline method dispatch table
 │   │   │   ├── constants.rs # Constant and class-variable lookup
-│   │   │   ├── script.rs, require.rs, warning.rs, class_context.rs (cref stack),
+│   │   │   ├── script.rs, require.rs, warning.rs, class_context.rs (def scope),
 │   │   │   │   error.rs, fiber.rs, definition.rs (def / alias / class /
 │   │   │   │   refinements), invoke.rs (method and block calls), block.rs
 │   │   │   │   (procs, bindings, enumerators), svar.rs ($~ / $_)
@@ -419,7 +419,8 @@ Stack frame offsets (from `executor.rs`). Local-frame slots are addressed at
 
 `LFP_SVAR` holds the frame-local `$~` / `$_` container (`0` = not yet
 allocated); only a method-introducing frame owns one, blocks walk the outer
-chain to the LEP. See `doc/stack_frame.md` for the full picture.
+chain to the LEP. The slot also has the frame's `ScopeWord` (a Fixnum), what
+is needed to tell where a `def` in it goes (`doc/cref.md`). See `doc/stack_frame.md` for the full picture.
 
 Global registers (x86-64; the aarch64 backend uses an equivalent fixed
 register assignment in `codegen/arch/aarch64/`):

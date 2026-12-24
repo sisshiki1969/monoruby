@@ -3489,7 +3489,6 @@ pub(crate) fn cell_decode<'a>(
         Ok(())
     });
     let mut out = String::with_capacity(bytes.len());
-    let mut had_invalid = false;
     let mut unmapped: Option<Vec<u8>> = None;
     let mut unmapped_at: Option<usize> = None;
     let mut invalid_at: Option<usize> = None;
@@ -3521,7 +3520,6 @@ pub(crate) fn cell_decode<'a>(
                             // undefined conversion.
                             if cell == [0x80] && enc.name() == "CP949" {
                                 out.push('\u{FFFD}');
-                                //had_invalid = true;
                                 invalid_at.get_or_insert(p);
                                 p += n;
                                 continue;
@@ -3551,7 +3549,6 @@ pub(crate) fn cell_decode<'a>(
             // One replacement character per ill-formed piece, which is
             // how `encoding_rs` groups them too.
             out.push('\u{FFFD}');
-            had_invalid = true;
             invalid_at.get_or_insert(start);
             continue;
         }
@@ -3607,7 +3604,7 @@ pub(crate) fn cell_decode<'a>(
     flush!();
     JpDecoded {
         text: std::borrow::Cow::Owned(out),
-        had_invalid,
+        had_invalid: invalid_at.is_some(),
         unmapped,
         unmapped_at,
         invalid_at,

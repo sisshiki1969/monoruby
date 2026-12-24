@@ -4362,48 +4362,14 @@ fn autoload_query(
     super::module::autoload_query_on(globals, module, name, inherit)
 }
 
-/// The caller's cbase for `Kernel#autoload` / `#autoload?`, mirroring
-/// `Executor::plain_def_definee`'s discrimination: a call from inside
-/// a *method* body uses the cref captured when that method's `def`
-/// executed (`nested_definee` — a method defined in a `Class.new`
-/// block reports the anonymous class, one written in a module reports
-/// that module), NOT the runtime cref, which may be a caller's
-/// `instance_eval` context leaking in through the shared stack (mspec
-/// runs every example under `instance_exec`). Any other caller (top
-/// level, class body, eval/instance_eval block) uses the runtime class
-/// context. Blocks resolve through their enclosing method
-/// (`outermost`).
+/// The caller's cbase for `Kernel#autoload` / `#autoload?`: the class a
+/// `def` there would define into (`Executor::def_scope`).
 fn kernel_cbase(vm: &Executor, globals: &Globals) -> ClassId {
-    if let Some(caller) = vm.cfp().prev() {
-        let caller_lfp = caller.lfp();
-        let outer_lfp = caller_lfp.outermost().0;
-        let fid = outer_lfp.func_id();
-        let info = &globals.store[fid];
-        if (info.is_method() || info.meta().is_proc_method())
-            && let Some(iseq) = info.is_iseq()
-        {
-            let info = &globals.store[iseq];
-            if let Some(c) = info.nested_definee {
-                return c;
-            }
-            return info.lexical_context.last().copied().unwrap_or(OBJECT_CLASS);
-        }
-        // Block or top-level caller. A block invoked through the
-        // eval family has its `self` rebound away from its write
-        // site's — only then does the runtime cref apply; a plain
-        // `Proc#call` keeps the write-site cref (a lambda defined at
-        // the top level registers on Object no matter who calls it).
-        if caller_lfp.self_val().id() == outer_lfp.self_val().id()
-            && let Some(iseq) = info.is_iseq()
-        {
-            return globals.store[iseq]
-                .lexical_context
-                .last()
-                .copied()
-                .unwrap_or(OBJECT_CLASS);
-        }
+    let caller = vm.def_scope_caller(globals);
+    match vm.def_scope(globals, caller.lfp()).context {
+        DefinitionContext::Class(class_id) => class_id,
+        DefinitionContext::Receiver(receiver) => receiver.class(),
     }
-    vm.context_class_id()
 }
 
 ///
@@ -4477,10 +4443,7 @@ fn eval(
         if let Some(script) = script {
             tracepoint::script_compiled(vm, globals, script, binding.func_id())?;
         }
-        let cref = binding.cref;
-        vm.with_binding_cref(cref, |vm| {
-            vm.invoke_binding(globals, binding.binding().unwrap())
-        })
+        vm.invoke_binding(globals, binding.binding().unwrap())
     } else {
         crate::codegen::runtime::convert_frame_for_capture(vm, cfp, outer_cfp)?;
         let script = tracepoint::eval_script(globals, arg0, &expr);
@@ -4492,17 +4455,14 @@ fn eval(
             tracepoint::script_compiled(vm, globals, script, Some(fid))?;
         }
         let proc = ProcData::new(outer_cfp.lfp(), fid);
-        // Isolate the eval's cref so toggles like `module_function`,
-        // `private`, … set inside the eval'd source don't leak to
-        // the surrounding class/module body. Mirrors CRuby's
-        // `rb_vm_cref_dup_without_refinements`.
-        let pushed = vm.push_eval_cref();
+        // The eval body gets toggles of its own, so that a `private` or
+        // `module_function` in it does not leak to the surrounding
+        // class/module body.
+        let scope = ScopeWord::eval_in(&vm.def_scope(globals, outer_cfp.lfp()));
         // `self` inside the eval is the *receiver* of the eval call — for
         // the ordinary private spelling that is the caller's self, but
         // `Kernel.eval("self")` evaluates with self == Kernel (CRuby).
-        let res = vm.invoke_block_with_self(globals, &proc, lfp.self_val(), &[], None);
-        vm.pop_eval_cref(pushed);
-        res
+        vm.invoke_block_with_self(globals, &proc, lfp.self_val(), scope, &[], None)
     }
 }
 
@@ -7605,21 +7565,6 @@ fn define_singleton_method(
             globals.store[block_fid].set_owner_class(class_id);
         }
         globals.store[block_fid].set_proc_method();
-        // The body's cref is the scope the block was *written* in (its
-        // lexical class), not the receiver's singleton: a nested `def`
-        // inside it lands there. See `ISeqInfo::nested_definee`.
-        if let Some(iseq) = globals.store[block_fid].is_iseq() {
-            // Block iseqs carry no lexical_context of their own; the
-            // write-site scope is the mother iseq's (main, a class
-            // body, or an enclosing method).
-            let mother = globals.store[iseq].mother().0;
-            let cref_class = globals.store[mother]
-                .lexical_context
-                .last()
-                .copied()
-                .unwrap_or(OBJECT_CLASS);
-            globals.store[iseq].nested_definee = Some(cref_class);
-        }
     }
     Ok(Value::symbol(name))
 }

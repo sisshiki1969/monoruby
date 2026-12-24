@@ -659,9 +659,7 @@ fn binding_(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
     }
     let outer_lfp = proc.outer_lfp();
     let pc = proc.source();
-    let mut binding = Binding::from_outer(outer_lfp.unwrap(), pc);
-    binding.cref = proc.cref();
-    Ok(binding.as_val())
+    Ok(Binding::from_outer(outer_lfp.unwrap(), pc).as_val())
 }
 
 /// ### Proc#lambda?

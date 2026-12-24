@@ -353,6 +353,13 @@ impl JitModule {
             );
         }
         self.a64_block_frame_setup(with_self);
+        if with_self {
+            monoasm_arm64!(&mut self.jit,
+                // The definition scope of the frame (`ScopeWord`).
+                ldr x10, [x(EXEC.0), #(EXECUTOR_BLOCK_SCOPE as u32)];
+                stur x10, [sp, #(-((RSP_LOCAL_FRAME + LFP_SVAR) as i32))];
+            );
+        }
         monoasm_arm64!(&mut self.jit,
             mov x7, x6;  // shared arg setup expects kw in x7
         );
