@@ -77,70 +77,112 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         object_space,
-        builtin_sig("__id2ref_immediate", ID2REF_IMMEDIATE_SIG).module_function(),
+        builtin_sig("__id2ref", ID2REF_SIG).module_function(),
+    );
+    globals.define_builtin(
+        object_space,
+        builtin_sig("__address", ADDRESS_SIG).module_function(),
     );
 }
 
 ///
-/// Internal: the immediate `ObjectSpace._id2ref` resolves an id to.
+/// Internal: the object `ObjectSpace._id2ref` resolves an id to.
 ///
 /// The `#object_id` of an immediate is its own bit pattern (see
-/// `Value::object_id`), so such an id needs decoding rather than a heap search,
-/// as CRuby's `id2ref` decodes a special constant. Answers `[value]`
-/// for an immediate, nil when the id would be a heap object's (a cell
-/// address, low three bits clear), and raises CRuby's RangeError for a
-/// pattern that is no immediate's. *id* is already an Integer.
+/// `Globals::object_id`), so such an id needs decoding rather than a
+/// lookup, as CRuby's `id2ref` decodes a special constant. Any other id
+/// is a heap object's, and is looked for among those that were issued.
+/// Raises CRuby's RangeErrors for an id that is nobody's. *id* is already
+/// an Integer.
 ///
 #[monoruby_builtin]
-fn id2ref_immediate(
+fn id2ref(
     _vm: &mut Executor,
     globals: &mut Globals,
     _: Lfp,
     _: BytecodePtr,
     id: Value,
 ) -> Result<Value> {
-    let not_an_id = || {
+    let err = |globals: &Globals, what: &str| {
         Err(MonorubyErr::rangeerr(format!(
-            "{} is not an id value",
+            "{} {what}",
             id.debug(&globals.store)
         )))
     };
     // CRuby's `NUM2PTR`: an Integer that fits a pointer, negative ones
     // as their two's complement.
-    let bits = match id.unpack() {
-        RV::Fixnum(i) => i as u64,
-        RV::BigInt(b) => match b.to_u64().or_else(|| b.to_i64().map(|i| i as u64)) {
-            Some(bits) => bits,
-            None => return not_an_id(),
-        },
-        _ => return not_an_id(),
+    let (bits, negative) = match id.unpack() {
+        RV::Fixnum(i) => (Some(i as u64), i < 0),
+        RV::BigInt(b) => (
+            b.to_u64().or_else(|| b.to_i64().map(|i| i as u64)),
+            b.sign() == num::bigint::Sign::Minus,
+        ),
+        _ => (None, false),
     };
-    // `true` and `false` answer CRuby's ids, not their own words
-    // (`Value::object_id`).
-    for b in [true, false] {
-        if bits == Value::bool(b).object_id() {
-            return Ok(Value::array1(Value::bool(b)));
+    if bits.is_none()
+        && negative
+        && let RV::BigInt(b) = id.unpack()
+        && b.bits() <= 64
+    {
+        return Err(MonorubyErr::rangeerr(
+            "bignum out of range of unsigned long",
+        ));
+    }
+    if let Some(bits) = bits {
+        // `true` and `false` answer CRuby's ids, not their own words.
+        for b in [true, false] {
+            if bits == globals.object_id(Value::bool(b)) {
+                return Ok(Value::bool(b));
+            }
+        }
+        let is_immediate = bits & 0b1 == 1 // Fixnum
+            || bits & 0b11 == 0b10 // Flonum
+            || bits == NIL_VALUE;
+        if is_immediate {
+            return Ok(Value::from_u64(bits));
+        }
+        if bits & 0xff == TAG_SYMBOL {
+            let valid = bits & 0xffff_ff00 == 0 && IdentId::exists((bits >> 32) as u32);
+            if valid {
+                return Ok(Value::from_u64(bits));
+            }
+            return Err(MonorubyErr::rangeerr(format!(
+                "{bits:#018x} is not a symbol id value"
+            )));
+        }
+        if bits & 0b111 != 0 {
+            return err(globals, "is not an id value");
+        }
+        if let Some(obj) = globals.object_of_id(bits) {
+            return Ok(obj);
         }
     }
-    if bits & 0b111 == 0 {
-        return Ok(Value::nil());
-    }
-    let is_immediate = bits & 0b1 == 1 // Fixnum
-        || bits & 0b11 == 0b10 // Flonum
-        || bits == NIL_VALUE;
-    if is_immediate {
-        return Ok(Value::array1(Value::from_u64(bits)));
-    }
-    if bits & 0xff == TAG_SYMBOL {
-        let valid = bits & 0xffff_ff00 == 0 && IdentId::exists((bits >> 32) as u32);
-        if valid {
-            return Ok(Value::array1(Value::from_u64(bits)));
-        }
-        return Err(MonorubyErr::rangeerr(format!(
-            "{bits:#018x} is not a symbol id value"
-        )));
-    }
-    not_an_id()
+    // CRuby's `object_id_to_ref` compares the Integer itself with the next
+    // id, so a negative one is "recycled" too.
+    let issued = negative || bits.is_some_and(|bits| bits < globals.next_object_id());
+    err(
+        globals,
+        if issued {
+            "is a recycled object"
+        } else {
+            "is not an id value"
+        },
+    )
+}
+
+///
+/// Internal: the address of an object's cell, for the `inspect`s that show
+/// it (`Thread#to_s`). The `object_id` is not it.
+///
+#[monoruby_builtin]
+fn address(
+    _vm: &mut Executor,
+    _globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    obj: Value,
+) -> Result<Value> {
+    Ok(Value::integer(obj.id() as i64))
 }
 
 ///

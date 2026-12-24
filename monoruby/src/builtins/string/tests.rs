@@ -6887,9 +6887,7 @@ fn uminus_deduplicates_through_the_frozen_pool() {
         r#"b = -"\xff".b; [b.frozen?, b.encoding.to_s, b.bytes]"#,
         // A frozen, bare receiver not pooled yet is pooled itself, not
         // copied (`rb_fstring` registers it), and equal strings then
-        // resolve to it. Each run needs a name never pooled before; an
-        // `object_id` is not one, since a dead object's id is reused
-        // (at once, under gc-stress).
+        // resolve to it. Each run needs a name never pooled before.
         r#"k = "pool-self-#{$uminus_seq = ($uminus_seq || 0) + 1}"; a = k.dup.freeze; [(-a).equal?(a), (-a.dup).equal?(a), (-k.dup).equal?(a)]"#,
         r#"k = "mut-#{$uminus_seq = ($uminus_seq || 0) + 1}"; f = k.dup; g = -f; f << "!"; [g == k, f == k + "!", g.frozen?, f.frozen?, (-k.dup).equal?(g)]"#,
         r#"k = "enc-#{$uminus_seq = ($uminus_seq || 0) + 1}"; x = k.dup.force_encoding("ASCII-8BIT").freeze; y = k.dup.freeze; [(-x).equal?(x), (-y).equal?(y), (-x).equal?(-y)]"#,

@@ -116,8 +116,8 @@ pub(crate) fn num_eq(lhs: Value, rhs: Value) -> Option<bool> {
 //
 
 /// `#object_id` / `#__id__` of *v*, for the JIT's inline form.
-pub extern "C" fn object_id_value(v: Value) -> Value {
-    Value::integer(v.object_id() as i64)
+pub extern "C" fn object_id_value(v: Value, globals: &mut Globals) -> Value {
+    Value::integer(globals.object_id(v) as i64)
 }
 
 ///
@@ -1595,7 +1595,7 @@ impl Executor {
                 for callable in &callables {
                     self.temp_push(*callable);
                 }
-                let arg = Value::integer(obj.id() as i64);
+                let arg = Value::integer(globals.object_id(obj) as i64);
                 for callable in callables {
                     if let Err(err) =
                         self.invoke_method_inner(globals, call, callable, &[arg], None, None)
@@ -1642,9 +1642,9 @@ impl Executor {
         self.temp_push(errinfo);
         let call = IdentId::get_id("call");
         let mut ran = 0;
-        while let Some((id, callables)) = globals.finalizers.start_next() {
+        while let Some((obj, callables)) = globals.finalizers.start_next() {
             ran += 1;
-            let arg = Value::integer(id as i64);
+            let arg = Value::integer(globals.object_id(obj) as i64);
             for callable in callables {
                 if let Err(err) =
                     self.invoke_method_inner(globals, call, callable, &[arg], None, None)

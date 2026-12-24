@@ -186,8 +186,8 @@ impl Codegen {
         );
     }
 
-    /// Inlined `BasicObject#object_id`: `object_id_value(self)`. The receiver
-    /// is in Rdi (x4); move it to the C ABI arg0 (x0) and call.
+    /// Inlined `BasicObject#object_id`: `object_id_value(self, globals)`. The
+    /// receiver is in Rdi (x4); move it to the C ABI arg0 (x0) and call.
     /// Result Value lands in Rax (x0). The FP pool is saved by the surrounding
     /// AsmIr fpr_save/fpr_restore; here we only preserve LR around the `blr`.
     pub(crate) fn emit_object_id(&mut self) {
@@ -195,9 +195,10 @@ impl Codegen {
         let f = crate::executor::op::object_id_value as *const () as u64;
         monoasm_arm64!(&mut self.jit,
             mov x0, x(rdi);       // self -> arg0
+            mov x1, x20;          // globals (GLOBALS) -> arg1
             mov x9, (f);
             str x30, [sp, #-16]!; // save LR
-            blr x9;               // x0 = object_id_value(self)
+            blr x9;               // x0 = object_id_value(self, globals)
             ldr x30, [sp], #16;
         );
     }

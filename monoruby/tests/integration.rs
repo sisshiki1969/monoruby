@@ -273,6 +273,7 @@ mod num_coerce_cmpint_float_ties_set_marshal;
 mod numbered_param;
 mod numeric_compare_matrix;
 mod numeric_step_keywords;
+mod object_id_unique;
 mod opt_case_huge_unit;
 mod outer_float_write_through;
 mod outgoing_block_reach;

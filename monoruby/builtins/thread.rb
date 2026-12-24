@@ -137,7 +137,7 @@ class Thread
   # the status word matter.
   def to_s
     st = __status_detail
-    s = +"#<#{self.class}:#{format('0x%016x', object_id << 1)}"
+    s = +"#<#{self.class}:#{format('0x%016x', ObjectSpace.__address(self) << 1)}"
     name = self.name
     loc = __spawn_location
     s << "@#{name}" if name

@@ -136,17 +136,10 @@ module ObjectSpace
   # which is off unless `-W:deprecated` (or `-w`) turns it on.
   #
   # The id of an immediate is its own bit pattern and decodes back to
-  # it (`__id2ref_immediate`). Any other id is a heap object's, found
-  # by `each_object(Object)` rather than the bare form, since a
-  # BasicObject has no `#object_id` to compare.
+  # it. Any other id is looked for among the ones `#object_id` has issued.
   def self._id2ref(id)
     warn "ObjectSpace._id2ref is deprecated", uplevel: 1, category: :deprecated
-    id = __to_int(id)
-    if (imm = __id2ref_immediate(id))
-      return imm[0]
-    end
-    each_object(Object) { |o| return o if o.object_id == id }
-    raise RangeError, "#{id} is not an id value"
+    __id2ref(__to_int(id))
   end
 
   def self.count_objects(result_hash = {})

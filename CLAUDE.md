@@ -1385,8 +1385,10 @@ the prism version in `bin/third-party-notices` and run the script.
    `ObjectSpace.define_finalizer` uses the same window: the table
    (`globals::FinalizerTable`) holds its objects weakly, an entry whose
    object was not marked is noted there, and the object is then marked
-   again and kept through that one collection — `object_id` is the
-   address, and its finalizer is handed that id. The finalizers run at
+   again and kept through that one collection, since its finalizer is
+   handed its `object_id`, which is looked up then. An `object_id` is a
+   number issued by the first call, not the address
+   (`globals::ObjectIdTable`, `doc/gc.md` §6.7). The finalizers run at
    the safepoint that ran the collection (`execute_gc` →
    `Executor::run_pending_finalizers`), never inside it, and the next
    collection frees the object. A test's finalizer must not be a Proc
