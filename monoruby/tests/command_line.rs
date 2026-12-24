@@ -714,6 +714,7 @@ fn stdin_line_in_pieces() {
             "-e",
             "Thread.new { loop { sleep 0.001 } }; p gets, $stdin.gets, $stdin.getc, $stdin.read",
         ])
+        .env("LC_ALL", "C.UTF-8")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

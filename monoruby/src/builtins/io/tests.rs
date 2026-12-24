@@ -6177,3 +6177,82 @@ fn gets_from_a_slow_pipe() {
         "##,
     );
 }
+
+/// Lines read with a separator, a limit or in paragraph mode come off the
+/// read buffer in bulk: a separator, a character and a `"\r\n"` that lie
+/// across the end of the 8 KiB buffer are still one (#3045).
+#[test]
+fn gets_across_the_read_buffer() {
+    run_test_once(
+        r##"
+        path = "/tmp/monoruby_gets_bulk_#{$$}"
+        text = "a!\r\n\u3042!!x\n\n\n\u3044\r\r\nb!\n!\n\u3046\r\n\r\nc"
+        res = []
+        ["UTF-8", "EUC-JP", "UTF-16LE", "UTF-16BE", "GB18030"].each do |ext|
+          unit = ext.start_with?("UTF-16") ? 2 : 1
+          (0..24).step(3) do |k|
+            File.binwrite(path, ("z" * ((8192 - k) / unit) + text).encode(ext))
+            modes = ["rb:#{ext}:#{ext == "UTF-8" ? "UTF-16BE" : "UTF-8"}"]
+            modes << "rb:#{ext}" << "rt:#{ext}" if unit == 1
+            modes.each do |mode|
+              enc = mode[/[^:]+\z/]
+              ["!\r\n", "!!", "\n!", "\u3042", "\r", "", nil].each do |sep|
+                sep = sep.encode(enc) unless sep.nil? || sep.empty?
+                [nil, 5, 8192].each do |limit|
+                  sum = 0
+                  File.open(path, mode) do |f|
+                    n = 0
+                    while line = f.gets(*[sep, limit].first(limit ? 2 : 1))
+                      n += 1
+                      line.b.each_byte { |b| sum = (sum * 31 + b + n) % 1_000_003 } if line.bytesize < 100
+                      sum = (sum * 31 + line.bytesize) % 1_000_003
+                    end
+                    sum = (sum * 31 + f.lineno) % 1_000_003
+                  end
+                  res << sum
+                end
+              end
+            end
+          end
+        end
+        File.delete(path)
+        res
+        "##,
+    );
+}
+
+/// As [`gets_from_a_slow_pipe`], for a separator, a limit and paragraph
+/// mode, with the newline conversion and characters `ungetc` left (#3045).
+#[test]
+fn gets_with_arguments_from_a_slow_pipe() {
+    run_test_once(
+        r##"
+        text = "\n\nab\u3042\r\n\r\n\n\n\u3044!!c\r"
+        res = []
+        [["UTF-8"], ["EUC-JP"], ["EUC-JP", "UTF-8"], ["UTF-8", { universal_newline: true }], ["UTF-16LE", "UTF-8"]].each do |encs|
+          read = encs.grep(String).last
+          [["!!"], ["\u3042\r\n"], [""], ["!!", 3], ["", 4], [nil, 5]].each do |sep, *limit|
+            sep = sep.encode(read) unless sep.nil? || sep.empty?
+            [false, true].each do |unget|
+              r, w = IO.pipe
+              w.binmode
+              r.binmode if encs[0] == "UTF-16LE"
+              opts = encs.grep(Hash).first || {}
+              r.set_encoding(*encs.grep(String), **opts)
+              r.ungetc("\r!\r".encode(read)) if unget
+              data = text.encode(encs[0]).b
+              th = Thread.new { data.each_char { |c| w.write c; w.flush; sleep 0.0003 }; w.close }
+              a = []
+              while line = r.gets(sep, *limit)
+                a << line.b
+              end
+              res << [encs.size, sep.to_s.b, limit, unget, a]
+              th.join
+              r.close
+            end
+          end
+        end
+        res
+        "##,
+    );
+}
