@@ -60,15 +60,16 @@ fn prism_versioned_queries_and_options() {
         r << Prism::StringQuery.new("foo").local?(version: "current")
         r << Prism::StringQuery.keyword?("end", version: "4.0")
         r << Prism::StringQuery.constant?("foo", version: "latest")
+        r << %w[3.3 3.4 4.1].map { |v| Prism::StringQuery.method_name?("foo?", version: v) }
         r << (begin; Prism::StringQuery.local?("x", version: "9.9"); rescue ArgumentError => e; e.message; end)
         r << Prism.parse('"x"', frozen_string_literal: false).value.statements.body.first.mutable?
         r << Prism.parse('"x"', frozen_string_literal: true).value.statements.body.first.frozen?
-        expected = [true, true, false, "invalid version: 9.9", true, true]
+        expected = [true, true, false, [true, true, true], "invalid version: 9.9", true, true]
         raise "got #{r.inspect}" unless r == expected
         r.size
         "##,
     );
-    assert_eq!(v.try_fixnum(), Some(6));
+    assert_eq!(v.try_fixnum(), Some(7));
 }
 
 #[test]
@@ -84,15 +85,16 @@ fn prism_native_half_rejects_bad_arguments() {
         r << (begin; Prism.__serialize(9, "1", ""); rescue ArgumentError => e; e.message; end)
         r << (begin; Prism.__string_query(9, "x", "UTF-8"); rescue ArgumentError => e; e.message; end)
         r << (begin; Prism.__string_query(0, "x", "UTF\0-8"); rescue ArgumentError => e; e.message; end)
+        r << (begin; Prism.__string_query(0, "x", "UTF-8", 99); rescue ArgumentError => e; e.message; end)
         r << (Prism.__version == Prism::VERSION)
         r << Prism.__parse_success?("1", "") << Prism.__parse_success?("def", "")
         r << Prism.__serialize(3, "# c\n", "").encoding.to_s
-        expected = ["unknown serializer 9", "unknown query 9", "encoding name contains a NUL", true, true, false, "ASCII-8BIT"]
+        expected = ["unknown serializer 9", "unknown query 9", "encoding name contains a NUL", "invalid version: 99", true, true, false, "ASCII-8BIT"]
         raise "got #{r.inspect}" unless r == expected
         r.size
         "##,
     );
-    assert_eq!(v.try_fixnum(), Some(7));
+    assert_eq!(v.try_fixnum(), Some(8));
 }
 
 #[test]
@@ -215,6 +217,23 @@ fn ast_option_dumps_prisms_tree_and_its_errors() {
         "{err}"
     );
     assert!(err.contains("ProgramNode"), "{err}");
+}
+
+#[test]
+fn ast_option_stops_at_prisms_depth_limit() {
+    // The recovery tree is as deep as the limit: it is not printed, and
+    // neither are the errors that follow the one about the depth (#2867).
+    let params = format!("{}a{}", "(".repeat(30_000), ")".repeat(30_000));
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_monoruby"))
+        .args(["--disable=gems", "--ast", "-e"])
+        .arg(format!("def f({params}); end"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", out.status);
+    let err = String::from_utf8_lossy(&out.stderr);
+    let last = err.lines().last().unwrap_or_default();
+    assert!(last.ends_with(": nesting too deep"), "{last}");
+    assert!(!err.contains("ProgramNode"));
 }
 
 /// #2867. Run in a child so a native stack overflow fails just this test.
