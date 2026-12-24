@@ -760,7 +760,7 @@ fn attr(
     #[rest] args: Array,
 ) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
-    let visi = scope_visibility_for(vm, globals, class_id);
+    let visi = scope_defaults_for(vm, globals, class_id).0;
     let mut ary = Array::new_empty();
     // Root the fresh result Array: the warning and the
     // `#to_str`/`#to_sym` coercions below re-enter Ruby while it lives
@@ -830,7 +830,7 @@ fn attr_accessor(
     #[rest] rest: Array,
 ) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
-    let visi = scope_visibility_for(vm, globals, class_id);
+    let visi = scope_defaults_for(vm, globals, class_id).0;
     // The result array is a bare heap object held only by this native
     // frame, but define_attr_* runs the Ruby `method_added` hook, whose
     // poll points can GC — root the array on the temp stack for the
@@ -863,7 +863,7 @@ fn attr_reader(
     #[rest] rest: Array,
 ) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
-    let visi = scope_visibility_for(vm, globals, class_id);
+    let visi = scope_defaults_for(vm, globals, class_id).0;
     // See attr_accessor: the result array must be temp-rooted across the
     // method_added hook.
     vm.with_temp_scope(|vm| {
@@ -892,7 +892,7 @@ fn attr_writer(
     #[rest] rest: Array,
 ) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
-    let visi = scope_visibility_for(vm, globals, class_id);
+    let visi = scope_defaults_for(vm, globals, class_id).0;
     // See attr_accessor: the result array must be temp-rooted across the
     // method_added hook.
     vm.with_temp_scope(|vm| {
@@ -1418,15 +1418,19 @@ fn class_eval(
             super::tracepoint::script_compiled(vm, globals, script, Some(fid))?;
         }
         let proc = ProcData::new(outer_cfp.lfp(), fid);
-        // class_eval "..." string form: runtime-only push, just like
-        // the block form. The compiled eval body itself receives the
-        // module as its lexical context via `compile_script_eval`'s
-        // 4th argument, so `module Foo; end` / `X = ...` inside the
-        // string still see `module` as the lexical owner.
-        vm.push_runtime_class_context(module.id());
-        let res = vm.invoke_block_with_self(globals, &proc, module.get(), &[], None);
-        vm.pop_class_context();
-        res
+        // A `def` in the string lands on the module, as in the block
+        // form. The compiled eval body itself receives the module as its
+        // lexical context via `compile_script_eval`'s 4th argument, so
+        // `module Foo; end` / `X = ...` inside the string see `module` as
+        // the lexical owner too.
+        vm.invoke_block_with_self(
+            globals,
+            &proc,
+            module.get(),
+            ScopeWord::CLASS_EVAL,
+            &[],
+            None,
+        )
     } else {
         Err(MonorubyErr::wrong_number_of_arg_range(0, 1..=3))
     }
@@ -1460,13 +1464,16 @@ fn class_exec(
     // As `instance_exec`: the block's parameters decide what becomes of
     // the keywords (#2873).
     let kw = proc::passed_keywords(kw);
-    // class_exec(&block) is a runtime-only push: `def` inside lands
-    // on the receiver, but `module Foo; end` / `X = ...` use the
-    // block's captured lexical scope (matches CRuby).
-    vm.push_runtime_class_context(module.id());
-    let res = vm.invoke_block_with_self(globals, &data, module.get(), args, kw);
-    vm.pop_class_context();
-    res
+    // `def` inside lands on the receiver, but `module Foo; end` /
+    // `X = ...` use the block's captured lexical scope (matches CRuby).
+    vm.invoke_block_with_self(
+        globals,
+        &data,
+        module.get(),
+        ScopeWord::CLASS_EVAL,
+        args,
+        kw,
+    )
 }
 
 ///
@@ -2678,7 +2685,7 @@ pub(super) fn define_method_in(
     // module-level singleton method, exactly like a `def` in the
     // same scope. Cross-class `klass.send(:define_method, ...)`
     // never enters module-function mode (the toggle is per-cref).
-    if !toplevel && vm.context_class_id() == class_id && vm.is_module_function() {
+    if !toplevel && scope_defaults_for(vm, globals, class_id).1 {
         vm.add_method_with_original(
             globals,
             class_id,
@@ -2729,23 +2736,6 @@ pub(super) fn define_method_in(
         // once JIT compilation kicks in (manifested as
         // `undefined method '/main'` from `super`).
         globals.store[block_fid].set_proc_method();
-        // The installed body's cref is the scope the block/proc was
-        // *written* in (its lexical class) — a nested `def` inside it
-        // lands there, not on the define target (CRuby: a Proc created
-        // in class T and installed on class C still defines nested
-        // methods in T). See `ISeqInfo::nested_definee`.
-        if let Some(iseq) = globals.store[block_fid].is_iseq() {
-            // Block iseqs carry no lexical_context of their own; the
-            // write-site scope is the mother iseq's (main, a class
-            // body, or an enclosing method).
-            let mother = globals.store[iseq].mother().0;
-            let cref_class = globals.store[mother]
-                .lexical_context
-                .last()
-                .copied()
-                .unwrap_or(OBJECT_CLASS);
-            globals.store[iseq].nested_definee = Some(cref_class);
-        }
     }
     Ok(Value::symbol(name))
 }
@@ -2817,38 +2807,31 @@ fn attr_name_id(
 }
 
 /// The default visibility of the scope calling a builtin that defines
-/// methods on `target` (`attr_*`, `define_method`), as far as it
-/// applies to `target` — CRuby's `rb_vm_cref_in_context(klass, klass)`
-/// followed by `vm_scope_visibility_get`.
+/// methods on `target` (`attr_*`, `define_method`) and whether
+/// `module_function` is on there, as far as they apply to `target` —
+/// CRuby's `rb_vm_cref_in_context(klass, klass)` followed by
+/// `vm_scope_visibility_get`.
 ///
 /// The calling scope's `private` / `protected` counts only when that
 /// scope is defining methods for `target` itself: the nearest Ruby
-/// frame's `self` is `target`, its cref class is `target`, and the
-/// frame carries a cref of its own, which a method body does not (its
-/// default is always public). So `Foo.send(:attr_accessor, :x)` from
-/// the top level (whose default is private), from a method called
-/// there, or from another class's body after `private` defines public
-/// accessors, and so does a class method that calls `attr_accessor`
-/// after the class body said `private`.
-fn scope_visibility_for(vm: &Executor, globals: &Globals, target: ClassId) -> Visibility {
-    let Some(caller) = vm.cfp().prev() else {
-        return Visibility::Public;
-    };
-    let lfp = caller.nearest_ruby_frame().lfp();
-    if lfp.self_val().is_class_or_module().map(|m| m.id()) != Some(target) {
-        return Visibility::Public;
+/// frame's `self` is `target`, a `def` there would go to `target`, and
+/// the scope has toggles, which a method body does not (its default is
+/// always public). So `Foo.send(:attr_accessor, :x)` from the top level
+/// (whose default is private), from a method called there, or from
+/// another class's body after `private` defines public accessors, and so
+/// does a class method that calls `attr_accessor` after the class body
+/// said `private`.
+fn scope_defaults_for(vm: &Executor, globals: &Globals, target: ClassId) -> (Visibility, bool) {
+    let lfp = vm.def_scope_caller(globals).lfp();
+    if lfp.self_val().is_class_or_module().map(|m| m.id()) == Some(target) {
+        let scope = vm.def_scope(globals, lfp);
+        if let DefinitionContext::Class(class_id) = scope.context
+            && class_id == target
+        {
+            return (scope.visibility, scope.module_function);
+        }
     }
-    // A method body itself (a block in one may still be run by
-    // `class_eval`, which brings its own cref).
-    let info = &globals.store[lfp.func_id()];
-    if info.is_method() || info.meta().is_proc_method() {
-        return Visibility::Public;
-    }
-    if vm.context_class_id() == target {
-        vm.context_visibility()
-    } else {
-        Visibility::Public
-    }
+    (Visibility::Public, false)
 }
 
 /// Compute the visibility for a `define_method` call.
@@ -2856,7 +2839,7 @@ fn scope_visibility_for(vm: &Executor, globals: &Globals, target: ClassId) -> Vi
 /// `:initialize` (and the other "special private" names) is forced
 /// private to match `def initialize`. Otherwise the calling scope's
 /// default visibility applies when it applies to the receiver
-/// ([`scope_visibility_for`]): cross-class
+/// ([`scope_defaults_for`]): cross-class
 /// `klass.send(:define_method, ...)` always installs a public method,
 /// regardless of any `private`/`protected` in the calling scope.
 fn define_method_visibility(
@@ -2868,7 +2851,7 @@ fn define_method_visibility(
     if is_special_private_method_name(name) {
         return Visibility::Private;
     }
-    scope_visibility_for(vm, globals, target)
+    scope_defaults_for(vm, globals, target).0
 }
 
 /// Names that CRuby always installs as private even when called from a
@@ -4443,9 +4426,8 @@ fn refine(
     // for the duration; the enclosing body is unaffected once it is put
     // back.
     let saved = vm.begin_refine_block(globals, refined, refinement.id());
-    vm.push_runtime_class_context(refinement.id());
-    let res = vm.invoke_block_with_self(globals, &data, module_val, &[], None);
-    vm.pop_class_context();
+    let res =
+        vm.invoke_block_with_self(globals, &data, module_val, ScopeWord::CLASS_EVAL, &[], None);
     vm.end_refine_block(globals, saved);
     res?;
     // Every refinement defined in one module is visible from every other
@@ -4715,7 +4697,7 @@ fn module_function(
     let arg0 = rest.as_val();
     let args = arg0.as_array();
     if args.is_empty() {
-        vm.set_module_function();
+        vm.set_default_visibility(globals, Visibility::Private, true)?;
         return Ok(Value::nil());
     }
     let class_id = lfp.self_val().as_class_id();
@@ -4815,13 +4797,10 @@ pub(super) fn change_visi(
     visi: Visibility,
 ) -> Result<Value> {
     if arg.len() == 0 {
-        vm.set_context_visibility(visi);
         // CRuby's `public`/`protected`/`private` (no arguments) also
         // turns off the `module_function` toggle, so subsequent `def`s
-        // become regular instance methods again. Without this clear,
-        // `m { module_function; def t1; end; public; def t3; end }`
-        // would still install `t3` as a module function.
-        vm.clear_module_function();
+        // become regular instance methods again.
+        vm.set_default_visibility(globals, visi, false)?;
         return Ok(Value::nil());
     }
     // At top level `self` is the `main` object (an Object instance, not

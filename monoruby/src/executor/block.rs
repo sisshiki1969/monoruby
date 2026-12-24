@@ -152,11 +152,7 @@ impl Executor {
             let outer = outer.move_frame_to_heap();
             self.rekey_promoted_deferrals();
             self.materialize_escaped_block_handlers(globals, outer, pc);
-            let mut proc = Proc::from_outer(outer, fid, pc);
-            // The block's cref, as near as it can be told: the one the
-            // block is materialized under (`Proc#binding`, #2436).
-            proc.set_cref(self.current_cref());
-            return Ok(proc);
+            return Ok(Proc::from_outer(outer, fid, pc));
         }
         // `to_proc` fallback (Method#to_proc, user classes with #to_proc,
         // ...).
@@ -363,9 +359,7 @@ impl Executor {
         let outer_lfp = self.cfp().lfp().move_frame_to_heap();
         self.rekey_promoted_deferrals();
         self.materialize_escaped_block_handlers(globals, outer_lfp, pc);
-        let mut proc = Proc::from_outer(outer_lfp, func_id, pc);
-        proc.set_cref(self.current_cref());
-        proc
+        Proc::from_outer(outer_lfp, func_id, pc)
     }
 
     /// A caller-relative (fixnum-encoded) block handler stored in a
@@ -413,8 +407,7 @@ impl Executor {
         // "eval with binding requires a Ruby method context" and
         // `Binding#local_variables` aborted the process on `as_iseq`.
         let lfp = self.cfp().prev().unwrap().nearest_ruby_frame().lfp();
-        let mut binding = Binding::from_outer(lfp, pc);
-        binding.cref = Some(self.current_cref());
+        let binding = Binding::from_outer(lfp, pc);
         self.rekey_promoted_deferrals();
         // A Binding outlives the frames it captured, and so do the block
         // handlers in them: `def m(&b) = binding` leaves `b`'s slot empty

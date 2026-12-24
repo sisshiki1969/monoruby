@@ -138,10 +138,7 @@ fn eval(
     if let Some(script) = script {
         super::tracepoint::script_compiled(vm, globals, script, binding.func_id())?;
     }
-    let cref = binding.cref;
-    vm.with_binding_cref(cref, |vm| {
-        vm.invoke_binding(globals, binding.binding().unwrap())
-    })
+    vm.invoke_binding(globals, binding.binding().unwrap())
 }
 
 #[monoruby_builtin]

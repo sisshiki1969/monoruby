@@ -563,8 +563,6 @@ Root::mark → Globals::mark     (globals.rs)
 - `temp_stack` の全 Value(ビルトインが GC を跨いで生かしたい一時値の退避先)。
 - `cfp` 連鎖の各 `lfp()`(= すべての生きたスタックフレームのローカル変数・レシーバ等。
   `Lfp::mark_running` なので一時レジスタも含む。§10)。
-- `lexical_class` 上の `DefinitionContext::Receiver(Value)`
-  (`instance_eval`/`instance_exec` 中のレシーバ)。
 - 保留例外 `exception`(`MonorubyErr` は packed Value を持つ;`MonorubyErr::mark`)。
 - マッチ処理の一時退避 `sp_match_regex` / `sp_match_haystack`。
 - `deferred_unwind`(ensure で中断した `MethodReturn`/`Throw` が握る Value と Lfp)。

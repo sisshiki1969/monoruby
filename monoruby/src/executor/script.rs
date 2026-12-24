@@ -36,9 +36,7 @@ impl Executor {
                 Lfp::heap_frame(globals.main_object, globals.store[fid].meta())
             });
         self.rekey_promoted_deferrals();
-        let mut binding = Value::new_binding(lfp, None);
-        // The top level's cref: none, wherever it is evaluated.
-        binding.as_binding_inner_mut().cref = Some(None);
+        let binding = Value::new_binding(lfp, None);
         globals.set_constant(OBJECT_CLASS, toplevel_binding_id(), binding);
         binding
     }

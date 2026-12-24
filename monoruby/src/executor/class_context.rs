@@ -1,256 +1,358 @@
 //!
-//! The class context (cref) stack: the lexical class, its
-//! visibility and `module_function` state.
+//! Where a `def` goes: the default definee, the default visibility and the
+//! `module_function` state of the code that is running (CRuby's cref, less
+//! the constant scopes, which are `ISeqInfo::lexical_context`).
+//!
+//! All of it hangs on frames, as CRuby's cref hangs on the environment: the
+//! scope of a point in the program is found from the frame it runs in,
+//! outward through the frames it is *written* in (`Lfp::outer`), and never
+//! depends on who called it (#2688). See `doc/cref.md`.
 //!
 
 use super::*;
 
+/// What a frame's [`ScopeWord`] says about the default definee.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(u8)]
+enum ScopeKind {
+    /// Nothing: it is the one of the enclosing frame (or, for a class body
+    /// or a toplevel, the frame's own). The word is there for the
+    /// visibility: a `private` was called in the frame, or it is the body
+    /// of an `eval`, which has toggles of its own.
+    Inherit = 0,
+    /// The class or module that is the frame's `self` (`class_eval` and
+    /// its kin).
+    SelfClass = 1,
+    /// The singleton class of the frame's `self` (`instance_eval`).
+    SelfSingleton = 2,
+}
+
+/// The part of a frame's definition scope that its code does not tell: how
+/// the frame was entered, and the default visibility as the last `private`
+/// / `module_function` left it. Kept as a Fixnum in the `LFP_SVAR` slot,
+/// next to the `$~` / `$_` container when the frame has both
+/// ([`Lfp::scope_word`]), so it lives as long as the frame does and moves
+/// to the heap with it. The class is not in it: a frame entered by
+/// `class_eval` or `instance_eval` has it as its `self`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScopeWord {
+    kind: ScopeKind,
+    visibility: Visibility,
+    module_function: bool,
+}
+
+impl ScopeWord {
+    /// The block of `class_eval`, `class_exec`, `Class.new`, `refine`, …
+    pub(crate) const CLASS_EVAL: Self = Self {
+        kind: ScopeKind::SelfClass,
+        visibility: Visibility::Public,
+        module_function: false,
+    };
+
+    /// The block of `instance_eval` and `instance_exec`.
+    pub(crate) const INSTANCE_EVAL: Self = Self {
+        kind: ScopeKind::SelfSingleton,
+        visibility: Visibility::Public,
+        module_function: false,
+    };
+
+    /// The body of an `eval` without a Binding called in *scope*: a
+    /// `private` or `module_function` in it ends with it, as CRuby's
+    /// `vm_cref_dup` has it.
+    pub(crate) fn eval_in(scope: &DefScope) -> Self {
+        Self {
+            kind: ScopeKind::Inherit,
+            visibility: scope.visibility,
+            module_function: scope.module_function,
+        }
+    }
+
+    pub(crate) fn as_value(self) -> Value {
+        Value::integer(
+            self.kind as i64 | (self.visibility as i64) << 2 | (self.module_function as i64) << 4,
+        )
+    }
+
+    pub(crate) fn from_value(v: Value) -> Option<Self> {
+        let bits = v.try_fixnum()?;
+        Some(Self {
+            kind: match bits & 0b11 {
+                0 => ScopeKind::Inherit,
+                1 => ScopeKind::SelfClass,
+                _ => ScopeKind::SelfSingleton,
+            },
+            visibility: match (bits >> 2) & 0b11 {
+                0 => Visibility::Public,
+                1 => Visibility::Protected,
+                2 => Visibility::Private,
+                _ => Visibility::Undefined,
+            },
+            module_function: bits & 0b1_0000 != 0,
+        })
+    }
+}
+
+/// The class a `def` defines into.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DefinitionContext {
+    Class(ClassId),
+    /// The singleton class of this object, which is made only when
+    /// something is defined.
+    Receiver(Value),
+}
+
+impl DefinitionContext {
+    /// The class to define into. A TypeError for a receiver that cannot
+    /// have a singleton class (`1.instance_eval { def foo; end }`).
+    pub(crate) fn definee(self, globals: &mut Globals) -> Result<ClassId> {
+        match self {
+            Self::Class(class_id) => Ok(class_id),
+            Self::Receiver(receiver) => Ok(globals.store.get_singleton(receiver)?.id()),
+        }
+    }
+}
+
+/// The definition scope of a frame, see [`Executor::def_scope`].
+pub(crate) struct DefScope {
+    pub(crate) context: DefinitionContext,
+    pub(crate) visibility: Visibility,
+    pub(crate) module_function: bool,
+    /// The frame a bare `private` acts on; `None` in a method body, which
+    /// has no toggle of its own.
+    home: Option<Lfp>,
+}
+
 impl Executor {
-    pub(crate) fn enter_class_context(&mut self) {
-        self.lexical_class.push(vec![]);
-    }
-
-    pub(crate) fn exit_class_context(&mut self) {
-        self.lexical_class.pop();
-    }
-
-    pub(crate) fn push_class_context(&mut self, class_id: ClassId) {
-        self.lexical_class
-            .last_mut()
-            .unwrap()
-            .push(Cref::new(class_id, false, Visibility::Public));
-    }
-
-    /// Like [`Self::push_class_context`], but with *private* default
-    /// visibility: the cref for a wrapped load (`Kernel#load(path,
-    /// wrap)`), whose top-level `def`s become private instance methods
-    /// of the wrap module — the same default a top-level `def` gets on
-    /// `Object`.
     /// The wrap module of the wrapped `load` whose top level is running.
     pub(crate) fn top_wrapper(&self) -> Option<Module> {
         self.top_wrapper
     }
 
-    pub(crate) fn push_wrap_class_context(&mut self, class_id: ClassId) {
-        self.lexical_class.last_mut().unwrap().push(Cref::new(
-            class_id,
-            false,
-            Visibility::Private,
-        ));
-    }
-
-    /// Runtime-only push used by `class_eval` / `module_eval` /
-    /// `class_exec` (block forms). The pushed cref drives `def`'s
-    /// default definee but is **not** a real lexical scope, so
-    /// `module Foo; end` / `X = ...` inside the block fall through
-    /// to the iseq's captured lexical context.
-    pub(crate) fn push_runtime_class_context(&mut self, class_id: ClassId) {
-        self.lexical_class
-            .last_mut()
-            .unwrap()
-            .push(Cref::new_runtime(class_id, Visibility::Public));
-    }
-
-    pub(crate) fn push_instance_eval_context(&mut self, receiver: Value) {
-        self.lexical_class
-            .last_mut()
-            .unwrap()
-            .push(Cref::new_instance_eval(receiver, Visibility::Public));
-    }
-
-    /// Push a duplicate of the current top cref. Used by `Kernel#eval`
-    /// (no-binding form) so that flag mutations inside the eval'd
-    /// code (`module_function`, `private`, …) stay scoped to the
-    /// eval body and don't leak to the surrounding module/class.
-    /// CRuby's `rb_vm_cref_dup_without_refinements` does the same.
-    /// Returns `true` when a cref was actually pushed; the matching
-    /// `pop_eval_cref(true)` then balances it. At the top level —
-    /// where `lexical_class.last()` is an empty frame — there's no
-    /// cref to dup so we return `false` and the pop is a no-op.
-    pub(crate) fn push_eval_cref(&mut self) -> bool {
-        if let Some(crefs) = self.lexical_class.last_mut()
-            && let Some(top) = crefs.last().copied()
-        {
-            crefs.push(top);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// The cref of the current execution point, which a `Binding` made
-    /// here carries (CRuby's binding keeps its frame's cref): `None` when
-    /// the frame has none (the top level, a method body).
-    pub(crate) fn current_cref(&self) -> Option<Cref> {
-        self.lexical_class
-            .last()
-            .and_then(|crefs| crefs.last())
-            .copied()
-    }
-
-    /// Run *f* — the body of an `eval` with a Binding — under the cref
-    /// the Binding captured, in a cref frame of its own, so that a `def`,
-    /// a constant or a visibility toggle there acts on the Binding's
-    /// scope and not on the caller's (#2429): `binding` taken in an
-    /// `instance_eval` block defines singleton methods of its receiver,
-    /// `TOPLEVEL_BINDING` on Object wherever it is evaluated. A Binding
-    /// that captured no cref (`Proc#binding`, …) runs under the
-    /// caller's, as before.
-    pub(crate) fn with_binding_cref<R>(
-        &mut self,
-        cref: Option<Option<Cref>>,
-        f: impl FnOnce(&mut Self) -> R,
-    ) -> R {
-        let Some(cref) = cref else {
-            return f(self);
-        };
-        self.lexical_class.push(cref.into_iter().collect());
-        let res = f(self);
-        self.lexical_class.pop();
-        res
-    }
-
-    /// Pop the cref pushed by `push_eval_cref`. Pass through the
-    /// boolean returned by the matching push so a top-level eval
-    /// (no top cref to dup) skips the pop too.
-    pub(crate) fn pop_eval_cref(&mut self, was_pushed: bool) {
-        if was_pushed && let Some(crefs) = self.lexical_class.last_mut() {
-            crefs.pop();
-        }
-    }
-
-    pub(crate) fn pop_class_context(&mut self) {
-        self.lexical_class.last_mut().unwrap().pop();
-    }
-
-    pub(crate) fn set_module_function(&mut self) {
-        self.lexical_class
-            .last_mut()
-            .unwrap()
-            .last_mut()
-            .unwrap()
-            .module_function = true;
-    }
-
-    /// Clear the `module_function` toggle on the innermost cref.
-    /// Called by `public` / `protected` / `private` (no arguments)
-    /// so the toggle behaves as a state machine — turning off
-    /// module-function mode and restoring regular `def` semantics
-    /// for subsequent definitions.
-    pub(crate) fn clear_module_function(&mut self) {
-        if let Some(crefs) = self.lexical_class.last_mut()
-            && let Some(cref) = crefs.last_mut()
-        {
-            cref.module_function = false;
-        }
-    }
-
-    /// True when the innermost cref has `module_function` toggled on.
-    /// Read by `Module#define_method` so block / Method / UnboundMethod
-    /// definitions installed inside a `module_function` body get the
-    /// same dual-installation (private instance + module singleton)
-    /// that a `def` would receive.
-    pub(crate) fn is_module_function(&self) -> bool {
-        self.lexical_class
-            .last()
-            .and_then(|crefs| crefs.last())
-            .is_some_and(|cref| cref.module_function)
-    }
-
-    pub(super) fn get_class_context(&self) -> Cref {
-        self.lexical_class
-            .last()
-            .unwrap()
-            .last()
-            .cloned()
-            .unwrap_or_else(|| Cref::new(OBJECT_CLASS, false, self.toplevel_visibility))
-    }
-
-    pub fn context_class_id(&self) -> ClassId {
-        self.class_context_id_opt().unwrap_or(OBJECT_CLASS)
-    }
-
-    /// The class of the innermost runtime cref in the current frame,
-    /// or `None` when no runtime class context is active (a plain
-    /// method body or the top level). `undef` / `alias` use this to
-    /// prefer the `class_eval` / `class`-body definee while still
-    /// falling back to the iseq's captured lexical class.
-    pub fn class_context_id_opt(&self) -> Option<ClassId> {
-        self.lexical_class
-            .last()
-            .unwrap()
-            .last()
-            .map(|cref| match cref.context {
-                DefinitionContext::Class(class_id) => class_id,
-                DefinitionContext::Receiver(val) => val.class(),
-            })
-    }
-
     ///
-    /// The class that `alias` / `undef` target from the innermost runtime
-    /// cref, resolving an `instance_eval` receiver context to the receiver's
-    /// *singleton* class. That resolution raises `TypeError` for an immediate
-    /// value (Integer / Symbol / …) which cannot own a singleton class —
-    /// `1.instance_eval { alias :foo :to_s }` must raise, mirroring `def`.
-    /// Returns `Ok(None)` when no runtime cref is active so the caller applies
-    /// its own lexical-class fallback.
+    /// The definition scope of the Ruby frame *lfp*.
     ///
-    /// Unlike [`Self::class_context_id_opt`] — which reports a receiver
-    /// context as `val.class()`, the receiver's ordinary class — this is the
-    /// definition definee and so must not silently target the ordinary class.
+    /// Walks from the frame outward through the scopes it is written in,
+    /// to the first one entered by `class_eval` or `instance_eval`
+    /// (whoever calls the block later, and from wherever), else to the
+    /// method, class body or toplevel at the end.
     ///
-    pub(crate) fn definee_class_id_opt(&self, globals: &mut Globals) -> Result<Option<ClassId>> {
-        match self.lexical_class.last().unwrap().last().copied() {
-            Some(cref) => match cref.context {
-                DefinitionContext::Class(class_id) => Ok(Some(class_id)),
-                DefinitionContext::Receiver(receiver) => {
-                    Ok(Some(globals.store.get_singleton(receiver)?.id()))
-                }
-            },
-            None => Ok(None),
-        }
-    }
-
-    /// Lexical parent for `module Foo; end` / `class Foo; end` /
-    /// `X = ...`. Walks the runtime cref stack (top-down) and returns
-    /// the first entry tagged as a lexical push — i.e. one introduced
-    /// by the `class`/`module` keyword or a `Kernel#load` wrap, but
-    /// **not** one introduced by `class_exec` / `module_eval` /
-    /// `instance_exec` (those push only to drive `def`'s default
-    /// definee). If no lexical entry is on the stack, falls back to
-    /// the current iseq's captured lexical context — the block-form
-    /// case where the runtime push doesn't reflect a lexical change.
-    pub(crate) fn lexical_context_class_id(&self, globals: &Globals) -> ClassId {
-        // Walk only the *current* require/load frame (`lexical_class`
-        // is a `Vec<Vec<Cref>>`; each outer entry is one require
-        // boundary, each inner one a class/module/eval push). We must
-        // not descend into the enclosing require's frame because that
-        // would leak the requirer's lexical scope into the loaded
-        // file.
-        //
-        // The walk stops at the first *runtime* (non-lexical) cref — a
-        // `class_eval` / `class_exec` / `instance_eval` block push.
-        // Entries beneath it belong to the *caller's* execution (e.g.
-        // the `class Base` body that a Concern's `included do ... end`
-        // block runs under via `base.class_eval(&block)`), and a block
-        // boundary must not leak them into the block's definitions:
-        // `module Foo; end` there defines under the block's *def-site*
-        // lexical scope (CRuby's cref chain), which the fall-through
-        // below computes from the executing iseq. (A runtime cref that
-        // is itself the innermost entry never wins here by design —
-        // only `def` retargets to it.)
-        if let Some(crefs) = self.lexical_class.last() {
-            for cref in crefs.iter().rev() {
-                if !cref.is_lexical {
-                    break;
-                }
-                if let DefinitionContext::Class(class_id) = cref.context {
-                    return class_id;
+    pub(crate) fn def_scope(&self, globals: &Globals, lfp: Lfp) -> DefScope {
+        let mut lfp = lfp;
+        // The innermost frame with a word has the visibility.
+        let mut toggle: Option<(Lfp, ScopeWord)> = None;
+        let (context, default) = loop {
+            // SAFETY: a frame that is running, or one that a running or a
+            // heap frame is written in: on the stack only while it runs.
+            lfp = unsafe { lfp.promoted() }.unwrap_or(lfp);
+            if let Some(word) = lfp.scope_word() {
+                toggle.get_or_insert((lfp, word));
+                match word.kind {
+                    ScopeKind::SelfClass => {
+                        let class_id = lfp.self_val().as_class_id();
+                        break (DefinitionContext::Class(class_id), Some(word.visibility));
+                    }
+                    ScopeKind::SelfSingleton => {
+                        break (
+                            DefinitionContext::Receiver(lfp.self_val()),
+                            Some(word.visibility),
+                        );
+                    }
+                    ScopeKind::Inherit => {}
                 }
             }
+            if let Some(outer) = lfp.outer() {
+                lfp = outer;
+                continue;
+            }
+            let fid = lfp.func_id();
+            let info = &globals.store[fid];
+            break if info.is_classdef() {
+                (
+                    DefinitionContext::Class(lfp.self_val().as_class_id()),
+                    Some(Visibility::Public),
+                )
+            } else if info.is_method() {
+                (
+                    DefinitionContext::Class(Self::method_definee(globals, lfp)),
+                    None,
+                )
+            } else if info.is_iseq().is_some() {
+                // The toplevel: Object, or the module of a wrapped `load`.
+                (
+                    DefinitionContext::Class(fid.lexical_class(&globals.store)),
+                    Some(Visibility::Private),
+                )
+            } else {
+                (DefinitionContext::Class(OBJECT_CLASS), None)
+            };
+        };
+        match toggle {
+            Some((home, word)) => DefScope {
+                context,
+                visibility: word.visibility,
+                module_function: word.module_function,
+                home: Some(home),
+            },
+            None => DefScope {
+                context,
+                visibility: default.unwrap_or(Visibility::Public),
+                module_function: false,
+                home: default.is_some().then_some(lfp),
+            },
         }
-        self.definition_func_id(globals)
-            .lexical_class(&globals.store)
+    }
+
+    /// The definee of a plain `def` in the body of the method whose frame
+    /// is *lfp*: the one the method itself was defined under
+    /// (`ISeqInfo::nested_definee`).
+    fn method_definee(globals: &Globals, lfp: Lfp) -> ClassId {
+        let fid = lfp.func_id();
+        let store = &globals.store;
+        if let Some(iseq) = store[fid].is_iseq()
+            && let Some(latest) = store[iseq].nested_definee()
+        {
+            if store[iseq].nested_definee_is_unique() {
+                return latest;
+            }
+            // One `def` that ran under several scopes (in the block of a
+            // `Class.new` that runs again and again): the class the
+            // receiver has the method from says which one this is. For a
+            // `def self.foo` that is the class whose singleton owns it.
+            let mut module = Some(store[lfp.self_val().class()].get_module());
+            while let Some(m) = module {
+                if store.class_owns_func(m.id(), fid) {
+                    if store[iseq].was_defined_under(m.id()) {
+                        return m.id();
+                    }
+                    if let Some(attached) = m.is_singleton().and_then(|v| v.is_class_or_module())
+                        && store[iseq].was_defined_under(attached.id())
+                    {
+                        return attached.id();
+                    }
+                    break;
+                }
+                module = m.superclass();
+            }
+            return latest;
+        }
+        // No captured scope (a body installed outside the normal def
+        // paths): approximate with the owner class, falling back to the
+        // lexical class — and never a singleton owner, since a `def
+        // expr.m` body's scope is its surrounding one.
+        match store[fid].owner_class().last() {
+            Some(&owner) if store[owner].get_module().is_singleton().is_none() => owner,
+            _ => fid.lexical_class(store),
+        }
+    }
+
+    /// The definition scope of the code that is running: the nearest Ruby
+    /// frame's.
+    pub(crate) fn current_def_scope(&self, globals: &Globals) -> DefScope {
+        self.def_scope(globals, self.cfp().nearest_ruby_frame().lfp())
+    }
+
+    /// The Ruby frame that called the running builtin, for one that acts
+    /// on its caller's definition scope (`private`, `attr_reader`, …).
+    ///
+    /// The methods of `builtins/*.rb` are passed over as the native ones
+    /// are, being C functions in CRuby: `[:a].each(&method(:attr_reader))`
+    /// is called by the class body, not by `Array#each`.
+    pub(crate) fn def_scope_caller(&self, globals: &Globals) -> Cfp {
+        let mut cfp = Some(self.cfp());
+        while let Some(frame) = cfp {
+            let lfp = frame.lfp();
+            let meta = lfp.meta();
+            if !meta.is_native()
+                && !(meta.is_internal_builtin()
+                    && globals.store[lfp.outermost().0.func_id()].is_method())
+            {
+                return frame;
+            }
+            cfp = frame.prev();
+        }
+        self.cfp().nearest_ruby_frame()
+    }
+
+    /// The class a plain `def`, `undef` or `alias` at the current
+    /// execution point acts on.
+    pub(crate) fn plain_def_definee(&self, globals: &mut Globals) -> Result<ClassId> {
+        self.current_def_scope(globals).context.definee(globals)
+    }
+
+    ///
+    /// Set the default visibility of the current scope: a bare `private`
+    /// / `public` / `protected`, or `module_function`, which makes the
+    /// instance method private and copies it to the module.
+    ///
+    /// Called in a method, it acts on the class body the method was
+    /// defined in while that is still running (`class C; def self.hide =
+    /// private; hide; def foo; end; end`: the two share one cref in
+    /// CRuby), and on nothing otherwise. A warning says so, as in CRuby.
+    ///
+    pub(crate) fn set_default_visibility(
+        &mut self,
+        globals: &mut Globals,
+        visibility: Visibility,
+        module_function: bool,
+    ) -> Result<()> {
+        let caller = self.def_scope_caller(globals).lfp().func_id();
+        if globals.store[caller].is_method() {
+            let name = match visibility {
+                _ if module_function => "module_function",
+                Visibility::Private => "private",
+                Visibility::Protected => "protected",
+                _ => "public",
+            };
+            self.ruby_warn_caller(
+                globals,
+                &format!(
+                    "warning: calling {name} without arguments inside a method may not have the intended effect"
+                ),
+            )?;
+        }
+        let mut cfp = self.def_scope_caller(globals);
+        let scope = self.def_scope(globals, cfp.lfp());
+        let home = match (scope.home, scope.context) {
+            (Some(home), _) => home,
+            (None, DefinitionContext::Class(class_id)) => loop {
+                let Some(prev) = cfp.prev() else {
+                    return Ok(());
+                };
+                cfp = prev;
+                if cfp.lfp().meta().is_native() {
+                    continue;
+                }
+                let scope = self.def_scope(globals, cfp.lfp());
+                if let Some(home) = scope.home
+                    && let DefinitionContext::Class(id) = scope.context
+                    && id == class_id
+                {
+                    break home;
+                }
+            },
+            (None, DefinitionContext::Receiver(_)) => return Ok(()),
+        };
+        let kind = home.scope_word().map_or(ScopeKind::Inherit, |w| w.kind);
+        home.set_scope_word(ScopeWord {
+            kind,
+            visibility,
+            module_function,
+        });
+        Ok(())
+    }
+
+    /// Lexical parent for `module Foo; end` / `class Foo; end`: the scope
+    /// the running code was *written* in. `class_eval` and its kin change
+    /// where a `def` goes, not this.
+    pub(crate) fn lexical_context_class_id(&self, globals: &Globals) -> ClassId {
+        let func_id = self.definition_func_id(globals);
+        let (outermost, _) = self.cfp().lfp().outermost();
+        // A class body's iseq has the class of its last execution, the
+        // frame the one of this execution.
+        if outermost.func_id() == func_id && globals.store[func_id].is_classdef() {
+            return outermost.self_val().as_class_id();
+        }
+        func_id.lexical_class(&globals.store)
     }
 
     /// Returns the lexical class nesting captured where the currently
@@ -291,26 +393,5 @@ impl Executor {
             *top = receiver.class();
         }
         nesting
-    }
-
-    pub(crate) fn context_visibility(&self) -> Visibility {
-        self.lexical_class
-            .last()
-            .unwrap()
-            .last()
-            .map(|cref| cref.visibility)
-            .unwrap_or(self.toplevel_visibility)
-    }
-
-    /// Set the current default method visibility (bare `private` /
-    /// `public` / `protected`). When the current lexical-class frame
-    /// carries no `Cref` (top level, or a method body whose frame is
-    /// empty) there is nothing to write to, so the toggle is recorded
-    /// in `toplevel_visibility` instead of panicking.
-    pub(crate) fn set_context_visibility(&mut self, visi: Visibility) {
-        match self.lexical_class.last_mut().and_then(|f| f.last_mut()) {
-            Some(cref) => cref.visibility = visi,
-            None => self.toplevel_visibility = visi,
-        }
     }
 }

@@ -1151,14 +1151,18 @@ impl Executor {
     // after all arguments are homed into rooted slots, which is why it
     // is safe where a caller-side poll is not.
 
+    /// Run a block with *self_val* as its `self` and *scope* as the
+    /// definition scope of its frame.
     pub(crate) fn invoke_block_with_self(
         &mut self,
         globals: &mut Globals,
         data: &ProcData,
         self_val: Value,
+        scope: ScopeWord,
         args: &[Value],
         kw: Option<Hashmap>,
     ) -> Result<Value> {
+        self.block_scope = scope.as_value();
         let mark = self.jit_helper_cfp;
         let res = (globals.invokers.block_with_self)(
             self,
@@ -1180,13 +1184,16 @@ impl Executor {
         bh: BlockHandler,
     ) -> Result<Value> {
         let data = self.get_block_data(globals, bh)?;
-        // module_eval { ... }: runtime-only push so that an enclosed
-        // `def` lands on the receiver, but `module Foo; end` /
-        // `X = ...` use the block's captured lexical scope.
-        self.push_runtime_class_context(module.id());
-        let res = self.invoke_block_with_self(globals, &data, module.get(), &[module.get()], None);
-        self.pop_class_context();
-        res
+        // A `def` in the block lands on the module, but `module Foo; end`
+        // / `X = ...` use the block's captured lexical scope.
+        self.invoke_block_with_self(
+            globals,
+            &data,
+            module.get(),
+            ScopeWord::CLASS_EVAL,
+            &[module.get()],
+            None,
+        )
     }
 
     #[inline]
