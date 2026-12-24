@@ -234,7 +234,6 @@ fn fiddle_closures() {
 // module (ffi 1.16+: `FFI::Library#freeze` makes what it holds shareable)
 // must leave the invoker callable.
 #[test]
-#[cfg(target_os = "linux")]
 fn ffi_variadic_functions() {
     run_test(
         r#"
@@ -259,6 +258,8 @@ fn ffi_variadic_functions() {
         r << FfiStubVar.snprintf(b, 64, "plain") << b.read_string
         r << FfiStubVar.sprintf(b, "%ld|%lu|%p", :long, -(1 << 40), :ulong, 1 << 63, :pointer, nil) << b.read_string
         r << FfiStubVar.snprintf(b, 4, "%s", :string, "truncated") << b.read_string
+        r << FfiStubVar.snprintf(b, 64, "%d %d %d %d %d %d %.1f", *[:int, 1, :char, 2, :short, 3].*(2), :float, 0.5) << b.read_string
+        r << begin; FfiStubVar.snprintf(b, 64, "%d", :bool, true); rescue => e; [e.class, e.message]; end
         r << frozen.snprintf(b, 64, "%d %s", :int, 9, :string, "frozen") << b.read_string
         r << frozen.frozen? << FfiStubVar.attached_functions.keys.sort
         begin
@@ -1306,6 +1307,39 @@ fn ffi_long_double() {
         # The harness cannot compare BigDecimals.
         digits = ->(x) { x.is_a?(Array) ? x.map(&digits) : x.is_a?(BigDecimal) ? x.to_s : x }
         digits.(r)
+        "#,
+    );
+}
+
+// A `:string` parameter: nil is the NULL pointer whichever way the
+// function is called, and nothing but a String is one.
+#[test]
+fn ffi_string_parameters() {
+    run_test_once(
+        r#"
+        require "rubygems"
+        require "ffi"
+        module FfiStubStringParam
+          extend FFI::Library
+          ffi_lib FFI::Library::LIBC
+          attach_function :strlen, [:string], :long
+          attach_function :setlocale, [:int, :string], :string
+          attach_function :snprintf, [:pointer, :size_t, :string, :varargs], :int
+        end
+        lib = FfiStubStringParam
+        err = ->(&b) { begin; b.call; rescue Exception => e; [e.class, e.message]; end }
+        str = Object.new
+        def str.to_str = "xy"
+        ptr = FFI::MemoryPointer.from_string("abcd")
+        r = [ptr, 5, 0, :a, str, "a\0b"].map { |x| err.() { lib.strlen(x) } }
+        r << lib.setlocale(0, nil).class
+        [[:string, "a"], [:string, str], [:string, 0]].each do |args|
+          buf = FFI::MemoryPointer.new(:char, 64)
+          r << err.() { lib.snprintf(buf, 64, "<%s>", *args) } << buf.read_string
+        end
+        f = FFI::Function.new(:int, [:string]) { |s| r << s; 1 }
+        r << f.call(nil) << f.call("z")
+        r
         "#,
     );
 }

@@ -142,6 +142,7 @@ mod fcntl_lock;
 mod fiber_scheduler_close;
 mod fiber_scheduler_io;
 mod fiddle_int64;
+mod fiddle_types;
 mod fiddle_virtual_library;
 mod finalizer_report;
 mod finalizers;

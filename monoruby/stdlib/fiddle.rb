@@ -51,6 +51,23 @@ module Fiddle
     SIZE_T     = ULONG
     SSIZE_T    = LONG
 
+    # The fixed-width types, by the names C gives them.
+    INT8_T     = CHAR
+    INT16_T    = SHORT
+    INT32_T    = INT
+    INT64_T    = LONG
+    UINT8_T    = -INT8_T
+    UINT16_T   = -INT16_T
+    UINT32_T   = -INT32_T
+    UINT64_T   = -INT64_T
+
+    # The last of a function's argument types: a type and a value for each
+    # further argument follow in the call.
+    VARIADIC   = 9
+
+    # `const char *`: a String (or nil) both ways.
+    CONST_STRING = 10
+
     # C's bool, one byte: true / false as an argument and a result.
     BOOL       = 11
   end
@@ -67,8 +84,24 @@ module Fiddle
 
   # ---------------------------------------------------------------------------
   # ALIGN_* — C type alignments for x86-64 Linux. fiddle/pack.rb relies on
-  # them. SIZEOF_* counterparts come from src/builtins/fiddle.rs.
+  # them. SIZEOF_* counterparts come from src/builtins/fiddle.rs, those of the
+  # types that are another name for one of them from here.
   # ---------------------------------------------------------------------------
+  SIZEOF_UCHAR        = SIZEOF_CHAR
+  SIZEOF_USHORT       = SIZEOF_SHORT
+  SIZEOF_UINT         = SIZEOF_INT
+  SIZEOF_ULONG        = SIZEOF_LONG
+  SIZEOF_ULONG_LONG   = SIZEOF_LONG_LONG
+  SIZEOF_INT8_T       = 1
+  SIZEOF_INT16_T      = 2
+  SIZEOF_INT32_T      = 4
+  SIZEOF_INT64_T      = 8
+  SIZEOF_UINT8_T      = 1
+  SIZEOF_UINT16_T     = 2
+  SIZEOF_UINT32_T     = 4
+  SIZEOF_UINT64_T     = 8
+  SIZEOF_CONST_STRING = SIZEOF_VOIDP
+
   ALIGN_VOIDP         = 8
   ALIGN_CHAR          = 1
   ALIGN_SHORT         = 2
@@ -78,6 +111,10 @@ module Fiddle
   ALIGN_FLOAT         = 4
   ALIGN_DOUBLE        = 8
   ALIGN_BOOL          = 1
+  ALIGN_INT8_T        = 1
+  ALIGN_INT16_T       = 2
+  ALIGN_INT32_T       = 4
+  ALIGN_INT64_T       = 8
   ALIGN_INTPTR_T      = 8
   ALIGN_UINTPTR_T     = 8
   ALIGN_PTRDIFF_T     = 8
@@ -366,6 +403,7 @@ module Fiddle
 
   # Defined once, after Pointer class — no re-assignment warning.
   Pointer::NULL = Pointer.new(0)
+  NULL = Pointer::NULL
 
   # ---------------------------------------------------------------------------
   # Fiddle::CParser – stub for compatibility
@@ -434,6 +472,10 @@ module Fiddle
   # Defined once, after Handle class — no re-assignment warning.
   Handle::DEFAULT = Handle.new(nil)
 
+  RTLD_LAZY   = Handle::RTLD_LAZY
+  RTLD_NOW    = Handle::RTLD_NOW
+  RTLD_GLOBAL = Handle::RTLD_GLOBAL
+
   # ---------------------------------------------------------------------------
   # Fiddle::Function – callable wrapper around a C function pointer
   # ---------------------------------------------------------------------------
@@ -450,11 +492,20 @@ module Fiddle
       @ptr            = ptr.respond_to?(:to_i) ? ptr.to_i : Integer(ptr)
       @argument_types = args_type.map { |t| resolve_type(t) }
       @return_type    = resolve_type(ret_type)
+      if (variadic = @argument_types.index(Fiddle::Types::VARIADIC))
+        if variadic != @argument_types.size - 1
+          raise ArgumentError,
+            "Fiddle::TYPE_VARIADIC must be the last argument type: #{args_type}"
+        end
+        @argument_types.pop
+      end
+      check_type(@return_type)
+      @argument_types.each { |t| check_type(t) }
       # The signature is fixed, so build the libffi CIF once instead of on
       # every call. `___prepare` raises for a signature `___invoke` cannot
       # serve (too many arguments, an unsupported type code); those keep
       # using the general `___call` path.
-      if @ptr != 0
+      if @ptr != 0 && !variadic
         begin
           @prepared = Fiddle.___prepare(@ptr, @argument_types, @return_type)
         rescue ArgumentError, RuntimeError
@@ -462,21 +513,25 @@ module Fiddle
         end
       end
       # Set last: `call` reads the instance variables above on every call,
-      # and these three would push them out of the object's inline slots.
+      # and these would push them out of the object's inline slots.
       @abi            = abi
       @name           = name
       # Every call holds the GVL here (which is what lets a callback run
       # on the calling thread); the flag is only kept.
       @need_gvl       = need_gvl
+      @is_variadic    = variadic ? true : false
     end
 
     def call(*args)
       if args.length != @argument_types.length
+        return call_variadic(args) if @is_variadic
         raise ArgumentError,
           "wrong number of arguments (given #{args.length}, expected #{@argument_types.length})"
       end
       ret = if @prepared
         Fiddle.___invoke(@prepared, *args)
+      elsif @is_variadic
+        return call_variadic(args)
       else
         Fiddle.___call(@ptr, args, @argument_types, @return_type)
       end
@@ -505,6 +560,34 @@ module Fiddle
     end
 
     private
+
+    # The fixed arguments, then a type and a value for each further one.
+    def call_variadic(args)
+      fixed = @argument_types.length
+      if args.length < fixed
+        raise ArgumentError, "wrong number of arguments (given #{args.length}, expected #{fixed}+)"
+      end
+      if (args.length - fixed).odd?
+        raise ArgumentError, "variadic arguments must be type and value pairs: #{args}"
+      end
+      values = args.first(fixed)
+      types = @argument_types.dup
+      args.drop(fixed).each_slice(2) do |type, value|
+        types << check_type(resolve_type(type))
+        values << value
+      end
+      ret = Fiddle.___call(@ptr, values, types, @return_type, fixed)
+      @return_type == Fiddle::Types::VOIDP ? Fiddle::Pointer.new(ret) : ret
+    end
+
+    # The codes a value can have: all but TYPE_VARIADIC, which has its place.
+    VALUE_TYPES = (Types.constants.map { |name| Types.const_get(name) } - [Types::VARIADIC]).uniq.freeze
+    private_constant :VALUE_TYPES
+
+    def check_type(type)
+      raise RuntimeError, "unknown type #{type}" unless VALUE_TYPES.include?(type)
+      type
+    end
 
     # Accept both Integer type codes and symbols/strings like :int, :void, etc.
     def resolve_type(t)
@@ -544,7 +627,13 @@ module Fiddle
       float32:     Fiddle::Types::FLOAT,
       double:      Fiddle::Types::DOUBLE,
       float64:     Fiddle::Types::DOUBLE,
+      int8_t:      Fiddle::Types::INT8_T,
+      int16_t:     Fiddle::Types::INT16_T,
+      int32_t:     Fiddle::Types::INT32_T,
+      int64_t:     Fiddle::Types::INT64_T,
       bool:        Fiddle::Types::BOOL,
+      const_string: Fiddle::Types::CONST_STRING,
+      variadic:    Fiddle::Types::VARIADIC,
       string:      Fiddle::Types::VOIDP,   # char* treated as pointer
       size_t:      Fiddle::Types::SIZE_T,
       ssize_t:     Fiddle::Types::SSIZE_T,
@@ -580,7 +669,9 @@ module Fiddle
         raise ArgumentError, "void is not a valid argument type" unless @args == [Types::VOID]
         @args = []
       end
-      @__handle = Fiddle.___closure_new(@args, @ctype, method(:__dispatch))
+      # A C string crosses as its address; `__dispatch` converts.
+      codes = [@ctype, *@args].map { |t| t == Types::CONST_STRING ? Types::VOIDP : t }
+      @__handle = Fiddle.___closure_new(codes.drop(1), codes[0], method(:__dispatch))
       @__addr = Fiddle.___closure_addr(@__handle)
     end
 
@@ -644,12 +735,15 @@ module Fiddle
       argv = raw.each_with_index.map do |v, i|
         case @args[i]
         when Types::VOIDP then Pointer.new(v)
+        when Types::CONST_STRING then Fiddle.___read_string(v)
         else v
         end
       end
       ret = call(*argv)
       case @ctype
       when Types::VOIDP then ret.nil? ? 0 : (ret.is_a?(Integer) ? ret : ret.to_i)
+      # As in CRuby, the callback has to keep the String alive for C.
+      when Types::CONST_STRING then Fiddle.___str_addr(ret)
       else ret
       end
     end

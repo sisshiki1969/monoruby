@@ -1138,13 +1138,15 @@ module FFI
       __setup!(FFI::FunctionType.new(return_type, param_types, options), address_or_proc)
     end
 
-    # The Function of the type `type` for an address or a callable.
-    def self.__for(type, address_or_proc)
-      allocate.__setup!(type, address_or_proc)
+    # The Function of the type `type` for an address or a callable; `fixed`
+    # says how many of the parameters of a variadic function are its own.
+    def self.__for(type, address_or_proc, fixed = nil)
+      allocate.__setup!(type, address_or_proc, fixed)
     end
 
-    def __setup!(type, address_or_proc)
+    def __setup!(type, address_or_proc, fixed = nil)
       @__function_type = type
+      @__fixed     = fixed
       @return_type = type.return_type
       @param_types = type.param_types
       @__enums     = type.__enums
@@ -1187,7 +1189,7 @@ module FFI
           # microseconds per call, so it is the binding's decision, never a
           # default.
           flags |= PREPARE_BLOCKING if type.__blocking
-          @prepared = Fiddle.___prepare(addr, @type_codes, @ret_code, flags)
+          @prepared = Fiddle.___prepare(addr, @type_codes, @ret_code, flags, fixed)
         rescue ArgumentError, RuntimeError
           # The `___call` fallback hands back the raw pointer, so the
           # string conversion goes back to `convert_result`.
@@ -1218,7 +1220,7 @@ module FFI
       result = if @prepared
         Fiddle.___invoke(@prepared, *converted_args)
       else
-        Fiddle.___call(@address, converted_args, @type_codes, @ret_code)
+        Fiddle.___call(@address, converted_args, @type_codes, @ret_code, @__fixed)
       end
       # A prepared `:string` call has already produced the String (or nil).
       return result if @returns_string
@@ -1368,7 +1370,7 @@ module FFI
       if type.is_a?(FFI::Type::Mapped)
         slow
       elsif type.equal?(FFI::Type::STRING)
-        "(#{p}.is_a?(::String) ? #{p} : #{p}.nil? ? 0 : #{slow})"
+        "(#{p}.is_a?(::String) || #{p}.nil? ? #{p} : #{slow})"
       elsif type.equal?(FFI::Type::POINTER)
         # No Numeric shortcut: an Integer is no pointer (`convert_arg`).
         "(#{p}.is_a?(::FFI::Pointer) ? #{p}.address : #{p}.nil? ? 0 : #{slow})"
@@ -1407,7 +1409,8 @@ module FFI
       elsif type.is_a?(FFI::StructByValue)
         struct_arg(type, arg)
       elsif arg.nil?
-        0  # NULL pointer
+        # The NULL pointer; a String parameter's code takes no Integer.
+        type.equal?(FFI::Type::STRING) ? nil : 0
       elsif type.equal?(FFI::Type::STRING)
         # Pass Ruby String as raw char* pointer
         unless arg.is_a?(String) || arg.respond_to?(:to_str)
@@ -1499,7 +1502,11 @@ module FFI
           else type
           end
         end
-        Function.new(@return_type, types, @function, @options)
+        # The one type narrower than an int that is not promoted.
+        if types.drop(@fixed.size).any? { |t| t.equal?(FFI::Type::BOOL) }
+          raise ArgumentError, "Unknown FFI error"
+        end
+        Function.__for(FFI::FunctionType.new(@return_type, types, @options), @function, @fixed.size)
       end)
       invoker.call(*param_values, &block)
     end
