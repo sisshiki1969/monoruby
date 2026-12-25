@@ -268,11 +268,18 @@ pub fn run_unop_tests(op: &[&str], rhs: &[&str]) {
 }
 
 pub fn run_test_with_prelude(code: &str, prelude: &str) {
+    run_test_with_prelude_rounds(code, prelude, 100);
+}
+
+/// [`run_test_with_prelude`] running `code` `rounds` times after the first:
+/// for code that is a long table of calls in itself, which under `gc-stress`
+/// takes many seconds a round and has run every site warm after a few.
+pub fn run_test_with_prelude_rounds(code: &str, prelude: &str, rounds: usize) {
     let wrapped = format!(
         r##"
       {prelude}
       res = ({code})
-      for __i in 0..100 do
+      for __i in 1..{rounds} do
           res2 = ({code})
           __assert(res, res2)
       end

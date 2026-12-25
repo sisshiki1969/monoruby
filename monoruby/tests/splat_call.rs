@@ -126,13 +126,22 @@ fn hot(code: &str) {
     run_test_with_prelude("t", &format!("{PRELUDE}\ndef t\n{code}\nend"));
 }
 
+/// [`hot`] for a table that calls each of its sites with every operand, some
+/// twenty times a round: a few rounds have them all compiled. Under
+/// `gc-stress` a round takes seconds, and a hundred of the largest table
+/// more than the 20 minutes a test may take there (#3075).
+fn table(code: &str) {
+    let rounds = if cfg!(feature = "gc-stress") { 4 } else { 100 };
+    run_test_with_prelude_rounds("t", &format!("{PRELUDE}\ndef t\n{code}\nend"), rounds);
+}
+
 fn once(code: &str) {
     run_test_once(&format!("{PRELUDE}\n{code}"));
 }
 
 #[test]
 fn lone_splat_every_callee_shape() {
-    hot(r##"
+    table(r##"
         NAMES.map do |n|
           m = method(:"s_#{n}")
           [n, sig((OPS + FLAGGED).map { |v| try { m.call(v) } })]
@@ -142,7 +151,7 @@ fn lone_splat_every_callee_shape() {
 
 #[test]
 fn leading_argument_and_splat_every_callee_shape() {
-    hot(r##"
+    table(r##"
         NAMES.map do |n|
           m = method(:"l_#{n}")
           [n, sig((OPS + FLAGGED).map { |v| try { m.call(v) } })]
@@ -152,7 +161,7 @@ fn leading_argument_and_splat_every_callee_shape() {
 
 #[test]
 fn splat_and_block_every_callee_shape() {
-    hot(r##"
+    table(r##"
         NAMES.map do |n|
           m = method(:"b_#{n}")
           [n, sig((OPS + FLAGGED).map { |v| try { m.call(v) } })]
@@ -189,7 +198,7 @@ fn lone_splat_spelled_out() {
 
 #[test]
 fn forwarding_every_callee_shape() {
-    hot(r##"
+    table(r##"
         NAMES.map do |n|
           %w(f g).map do |k|
             m = method(:"#{k}_#{n}")
@@ -210,7 +219,7 @@ fn forwarding_every_callee_shape() {
 /// fill the super method's parameters (#2817).
 #[test]
 fn implicit_super_every_callee_shape() {
-    hot(r##"
+    table(r##"
         names = NAMES - %i(ar dm dm2)
         [
           names.map { |n| [n, sig(ARGS.map { |v| try { SUB.send(n, *v) } })] },
@@ -321,7 +330,7 @@ fn rest_array_is_fresh_at_every_call() {
 /// CRuby counts its arguments in its own way (#2988).
 #[test]
 fn splat_and_hash_splat_every_callee_shape() {
-    hot(r##"
+    table(r##"
         NAMES.map do |n|
           next n if n == :ar
           m, l, b = method(:"h_#{n}"), method(:"hl_#{n}"), method(:"hb_#{n}")
@@ -341,7 +350,7 @@ fn splat_and_hash_splat_every_callee_shape() {
 /// without keywords, with some, and with a flagged Hash at the end.
 #[test]
 fn delegator_that_reads_its_rest() {
-    hot(r##"
+    table(r##"
         NAMES.map do |n|
           next n if n == :ar
           m = method(:"d_#{n}")

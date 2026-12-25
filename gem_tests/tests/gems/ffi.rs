@@ -634,9 +634,12 @@ fn ffi_struct_layout_api() {
         l[:in].put(s.pointer, x)
         r << l[:in].get(s.pointer).class << s[:in][:a] << err.() { l[:in].put(s.pointer, 5) }
         r << l[:fn].get(s.pointer).class << l[:fn].get(s.pointer).address
-        l[:fn].put(s.pointer, proc { |i| i + 1 })
+        # (The closure C calls lives as long as the proc.)
+        inc = proc { |i| i + 1 }
+        l[:fn].put(s.pointer, inc)
         r << l[:fn].get(s.pointer).call(2) << s[:fn].call(5)
-        s[:fn] = proc { |i| i * 3 }
+        triple = proc { |i| i * 3 }
+        s[:fn] = triple
         r << s[:fn].call(5)
         s[:fn] = nil
         r << s[:fn].address
@@ -1226,7 +1229,9 @@ fn ffi_function_objects() {
         [one, two, one].each { |t| fn.new(t.return_type, t.param_types) { |g| g.call(3) }.call(pr) }
         r << pr.instance_variables << pr.instance_variable_get(:@__ffi_callback__).class << pr.instance_variable_get(:@__ffi_callback_table__).size
         # A callback that returns a callback: a proc, a Method, nil.
-        maker = fn.new(fa, [:int]) { |i| [proc { |x| x * 2 }, 5.method(:+), nil][i] }
+        # They are held here: the closure C calls lives as long as they do.
+        made = [proc { |x| x * 2 }, 5.method(:+), nil]
+        maker = fn.new(fa, [:int]) { |i| made[i] }
         r << maker.call(0).call(21) << maker.call(1).call(21) << maker.call(2)
         ft = FFI::FunctionType.new(:int, [:long, :pointer])
         r << ft.return_type.equal?(FFI::Type::INT) << ft.param_types.map { |t| t.equal?(FFI::Type::LONG) }
