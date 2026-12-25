@@ -1,4 +1,5 @@
-//! `ObjectSpace.count_objects` and objspace's counts and sizes. The numbers
+//! `ObjectSpace.count_objects` and objspace's counts, sizes and
+//! references. The numbers
 //! are of monoruby's own heap, so what is compared with CRuby is what they
 //! grow by when a program makes some objects of a kind, and that the size
 //! of an object covers what is in it.
@@ -289,6 +290,171 @@ fn memsize_of_less_common_states() {
         waiting.kill.join
         [pipe, reader, utf16, writer].each(&:close)
         res
+        "##,
+    );
+}
+
+/// What an object refers to directly: its class and its contents, each
+/// once; nil for an immediate, nothing for a number.
+#[test]
+fn reachable_objects_from() {
+    run_test_once(
+        r##"
+        require "objspace"
+        class RofHolder
+          def initialize; @a = "iv"; @b = [1]; end
+        end
+        rof_struct = Struct.new(:a, :b)
+        o = ObjectSpace
+        names = ->(v) do
+          o.reachable_objects_from(v)&.map do |x|
+            case x
+            when o::InternalObjectWrapper then x.type.to_s
+            when Module, String, Integer then x.inspect
+            else x.class.to_s
+            end
+          end&.sort
+        end
+        x = "q"
+        [
+          nil, true, 42, :a, 1.5, 1e300 * 1.5, 2**70, Object.new, RofHolder.new, "abc",
+          ["a", "b", 1, nil, ["c"]], [x, x], { "k" => "v", 1 => 2 }, Hash.new { "d" },
+          ("a".."b"), Complex(1.5, 2), Set["a"], /a/.match("cat"), RuntimeError.new("m"),
+          ["q"].each, Mutex.new, Time.now, o::WeakMap.new.tap { _1["a"] = 1 },
+        ].map(&names) + [
+          o.reachable_objects_from(rof_struct.new("x", 1)) == [rof_struct, "x"],
+          o.reachable_objects_from(x)[0].equal?(String),
+          o.reachable_objects_from([x])[1].equal?(x),
+          names.(proc {}).include?("T_IMEMO"),
+        ]
+        "##,
+    );
+}
+
+/// The references of a class are also what its tables hold.
+#[test]
+fn reachable_objects_from_class() {
+    run_test_once(
+        r##"
+        require "objspace"
+        class RofBase; end
+        class RofClass < RofBase
+          CONST = "cst"
+          include Comparable
+        end
+        o = ObjectSpace
+        meta = RofBase.singleton_class
+        single = Object.new
+        def single.z; end
+        res = [
+          o.reachable_objects_from(RofBase).values_at(0).include?(meta),
+          o.reachable_objects_from(RofBase).include?(Object),
+        ]
+        refs = o.reachable_objects_from(RofClass)
+        res += [
+          ["cst", RofBase].map { |v| refs.include?(v) },
+          o.reachable_objects_from(single) == [single.singleton_class],
+          o.reachable_objects_from(single.singleton_class).include?(single),
+          o.reachable_objects_from(Class.new(RofClass)).include?(RofClass),
+          o.reachable_objects_from(Module.new { const_set(:XX, "x") }).include?("x"),
+        ]
+        # The module of an `include`, through the iclass between them.
+        deep = refs.grep(o::InternalObjectWrapper).flat_map { |w| o.reachable_objects_from(w) || [] }
+        res << (refs + deep).include?(Comparable)
+        body = proc {}
+        by_proc = Class.new { define_method(:m, &body) }
+        all = o.reachable_objects_from(by_proc)
+        all += all.grep(o::InternalObjectWrapper).flat_map { |w| o.reachable_objects_from(w) || [] }
+        res << all.any?(Proc)
+        res
+        "##,
+    );
+}
+
+/// What is not a program's to touch comes in a wrapper, whose references
+/// can be asked for in turn.
+#[test]
+fn reachable_objects_internal() {
+    run_test_once(
+        r##"
+        require "objspace"
+        o = ObjectSpace
+        q = Queue.new
+        q << "in the queue"
+        w = o.reachable_objects_from(q).find { |v| o::InternalObjectWrapper === v }
+        [
+          w.type, w.inspect.sub(/0x\h{16}/, "XX"), w.internal_object_id.class,
+          w.internal_object_id == o.reachable_objects_from(q).grep(w.class)[0].internal_object_id,
+          o.reachable_objects_from(w).include?("in the queue"),
+          w.class.instance_methods(false).sort, w.class.superclass,
+          (w.class.new rescue [$!.class, $!.message]),
+          (w.class.allocate rescue [$!.class, $!.message]),
+          o.reachable_objects_from(("a".."z").to_a[5..]).include?("f"),
+          (o.reachable_objects_from rescue $!.class),
+        ]
+        "##,
+    );
+    // The variables a block closes over, through its frame; the buffer that
+    // substrings share; the class that `extend` shares.
+    run_test_no_result_check(
+        r##"
+        require "objspace"
+        o = ObjectSpace
+        type_of = ->(v, type) { o.reachable_objects_from(v).find { |x| o::InternalObjectWrapper === x && x.type == type } }
+        captured = "captured variable"
+        frame = type_of.(proc { captured }, :T_IMEMO)
+        raise "frame" unless o.reachable_objects_from(frame).any? { |v| captured.equal?(v) }
+        s = "z" * 2000
+        root = type_of.(s[1000..], :T_STRING) or raise "root"
+        raise "root refers" unless o.reachable_objects_from(root) == []
+        raise "extend" unless o.reachable_objects_from(Object.new.extend(Comparable))[0]
+        begin
+          ObjectSpace.__internal_object_info(1)
+          raise "immediate"
+        rescue ArgumentError
+        end
+        "##,
+    );
+}
+
+/// The roots, by kind; looking at them, or at the references of every
+/// object, leaves the collector as it was.
+#[test]
+fn reachable_objects_from_root() {
+    run_test_once(
+        r##"
+        require "objspace"
+        $rof_global = "in a global"
+        class RofRoot; end
+        roots = ObjectSpace.reachable_objects_from_root
+        [
+          roots.class, roots.compare_by_identity?,
+          %w[vm global_tbl machine_context].map { |k| roots.any? { |name, v| name == k && v.is_a?(Array) } },
+          roots.find { |name, _| name == "global_tbl" }[1].any? { |v| $rof_global.equal?(v) },
+          (ObjectSpace.reachable_objects_from_root(1) rescue $!.class),
+        ]
+        "##,
+    );
+    run_test_no_result_check(
+        r##"
+        require "objspace"
+        require "stringio"
+        o = ObjectSpace
+        kept = StringIO.new("kept string")
+        weak = o::WeakMap.new
+        make = -> { 200.times { |i| weak["dead #{i}"] = i } }
+        3.times do
+          make.()
+          n = 0
+          o.each_object { |v| n += o.reachable_objects_from(v)&.size || 0 }
+          raise "no references" if n < 1000
+          o.reachable_objects_from_root
+          GC.start(full_mark: false)
+          GC.start
+          raise "kept" unless kept.string == "kept string"
+          raise "collected #{weak.size}" if weak.size > 50
+        end
+        raise "stringio" unless o.reachable_objects_from(kept).any? { |v| kept.string.equal?(v) }
         "##,
     );
 }

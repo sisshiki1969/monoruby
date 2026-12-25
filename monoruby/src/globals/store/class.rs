@@ -723,6 +723,11 @@ fn mark_and_test_old(alloc: &mut alloc::Allocator<RValue>, v: Value, all_old: &m
 }
 
 impl ClassInfo {
+    /// The functions of the methods defined in the class itself.
+    pub(crate) fn own_func_ids(&self) -> impl Iterator<Item = FuncId> + '_ {
+        self.methods.values().filter_map(|entry| entry.func_id)
+    }
+
     /// The bytes of the class's entry in the class table, and of the tables
     /// it owns: names, methods, constants, class and instance variables.
     pub(crate) fn memsize(&self) -> usize {

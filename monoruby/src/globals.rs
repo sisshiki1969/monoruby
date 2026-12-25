@@ -1033,12 +1033,7 @@ impl alloc::GC<RValue> for Globals {
         self.store.mark(alloc);
         self.ext.mark(alloc);
         self.trace.mark(alloc);
-        self.gvars.mark_values(|v| v.mark(alloc));
-        self.special_gvars.mark(|v| v.mark(alloc));
-        self.gvar_traces
-            .values()
-            .flatten()
-            .for_each(|v| v.mark(alloc));
+        self.mark_gvars(alloc);
         for v in &self.root_fiber_objs {
             v.mark(alloc);
         }
@@ -1081,6 +1076,17 @@ impl alloc::GC<RValue> for Globals {
 }
 
 impl Globals {
+    /// Mark what the global variables hold.
+    pub(crate) fn mark_gvars(&self, alloc: &mut alloc::Allocator<RValue>) {
+        use alloc::GC;
+        self.gvars.mark_values(|v| v.mark(alloc));
+        self.special_gvars.mark(|v| v.mark(alloc));
+        self.gvar_traces
+            .values()
+            .flatten()
+            .for_each(|v| v.mark(alloc));
+    }
+
     /// Record the arity of the user block driving the current
     /// `Enumerator#each`, so a predicate-consuming method invoked
     /// through its no-block enumerator (which only sees the yielder

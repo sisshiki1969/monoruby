@@ -1044,6 +1044,9 @@ pub struct Allocator<T: GCBox> {
     /// is the only phase that has to test `old_bits` before ageing a
     /// freshly marked cell.
     major_mark: bool,
+    /// No mark bit is set and the sweep is finished
+    /// ([`Allocator::collect_marked`]); the next collection ends it.
+    marks_clear: bool,
     /// Objects promoted to the old generation this cycle (aged and
     /// promoted as `drain_mark_queue` scanned them). `remember_promoted`
     /// classifies them once marking is complete, when every promotion of
@@ -1500,6 +1503,7 @@ impl<T: GCBox> Allocator<T> {
             old_major_threshold: OLD_OBJECT_FLOOR,
             promoting: false,
             major_mark: false,
+            marks_clear: false,
             promoted: Vec::new(),
             mark_queue: VecDeque::new(),
             mark_scanning: None,
@@ -2043,6 +2047,7 @@ impl<T: GCBox> Allocator<T> {
         let had_garbage = self.garbage_pending();
         // The mark below resets the mark bits the pending sweep reads.
         self.finish_sweep();
+        self.marks_clear = false;
         // Neither `GC.start`, nor the arena filling up, nor a stress mode
         // asked for this collection, so malloc did — and the previous
         // collection's garbage was still holding buffers it had found
@@ -2391,6 +2396,47 @@ impl<T: GCBox> Allocator<T> {
     ///
     pub(crate) fn scan_resurrected(&mut self) {
         self.drain_mark_queue();
+    }
+
+    ///
+    /// The objects that `visit` marks, each once and in the order it marks
+    /// them, without marking them: what one object, or one table of the
+    /// roots, refers to (`ObjectSpace.reachable_objects_from`).
+    ///
+    /// `visit` runs the code of the mark phase, so nothing has to list the
+    /// references of each type a second time; the queue is taken before
+    /// anything is scanned. The mark bits serve the pending sweep and the
+    /// next collection sets them anew, so with the sweep finished they are
+    /// free: they are cleared for the first call after a collection, and
+    /// each call takes back the ones it set.
+    ///
+    pub(crate) fn collect_marked(
+        &mut self,
+        visit: impl FnOnce(&mut Self),
+    ) -> Vec<std::ptr::NonNull<T>> {
+        debug_assert!(self.mark_queue.is_empty());
+        self.finish_sweep();
+        let live_count = self.mark_counter;
+        if !self.marks_clear {
+            self.clear_mark();
+            self.marks_clear = true;
+        }
+        // Every table is to be looked at, also those a minor collection
+        // may skip (`is_full_mark`).
+        let major_mark = std::mem::replace(&mut self.major_mark, true);
+        visit(self);
+        self.major_mark = major_mark;
+        let found: Vec<_> = self.mark_queue.drain(..).collect();
+        for ptr in &found {
+            let page_ptr = self.get_page(ptr.as_ptr());
+            // SAFETY: `mark` put a cell of one of our pages here.
+            unsafe {
+                let index = (*page_ptr).get_index(ptr.as_ptr());
+                (*page_ptr).mark_bits[index / 64] &= !(1 << (index % 64));
+            }
+        }
+        self.mark_counter = live_count;
+        found
     }
 
     ///

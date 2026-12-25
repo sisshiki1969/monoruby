@@ -443,6 +443,19 @@ impl alloc::GC<RValue> for Store {
 }
 
 impl Store {
+    /// Mark the Procs that are bodies of methods of the class itself
+    /// (`define_method` with a block).
+    pub(crate) fn mark_method_bodies(
+        &self,
+        class_id: ClassId,
+        alloc: &mut alloc::Allocator<RValue>,
+    ) {
+        use alloc::GC;
+        for func_id in self[class_id].own_func_ids() {
+            self[func_id].mark(alloc);
+        }
+    }
+
     /// `"file:line"` of the instruction at `pc`: looked for in the iseq
     /// `cfp` runs, then (a JIT-inlined callee's instruction runs in its
     /// caller's frame) among every iseq.

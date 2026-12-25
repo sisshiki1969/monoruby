@@ -523,6 +523,27 @@ objspace の `memsize_of` / `memsize_of_all` / `count_objects_size` が答える
   §3.33)。拡張のコードを呼ぶので、ヒープの走査中ではなく走査の後に聞く。
 - セルが 40 バイト刻みの CRuby とは、値そのものは一致しない。
 
+### 6.10 参照(`ObjectSpace.reachable_objects_from`, `Allocator::collect_marked`)
+
+objspace の `reachable_objects_from` は、そのオブジェクトから直接たどれるオブジェクトを
+答える。参照の一覧を型ごとに書く代わりに、マークフェーズのコードをそのまま使う。
+
+- `Allocator::collect_marked(visit)` は sweep を終わらせ、`visit`(ふつうは
+  `mark_children` 1 回)を走らせて、**マークキューに積まれたものを走査せずに取り出す**。
+  マークビットがあるので 1 つのオブジェクトは 1 度しか出ない。
+- マークビットは「保留中の sweep」と「次の GC」のためのもので、sweep が終われば空いている。
+  GC の後の最初の呼び出しだけが全ページのビットを消し(`marks_clear`)、以後は自分が立てた
+  ビットだけを戻すので、全オブジェクトについて呼んでも O(参照の数) で済む。
+- GC の辺に加えて、`references_of` がクラス(先頭)と、`Store` にあるクラスの持ち物
+  (定数、クラス変数、`define_method` のブロック)を足す。Integer と Float は CRuby と同じく
+  何も答えない。
+- プログラムに渡さないもの(フレーム、共有バッファの隠れた根、iclass、Queue の中の配列など。
+  `each_object` が隠すものと同じ判定、`is_internal` / `internal_state`)は
+  `ObjectSpace::InternalObjectWrapper` に包む。包んだものを渡せば、その先もたどれる。
+- `reachable_objects_from_root` は `Root` のマークを種類ごとに分けて走らせる(`"vm"`、
+  `"global_tbl"`、`"machine_context"`)。Symbol はヒープのオブジェクトではないので、CRuby の
+  `"global_symbols"` はない。
+
 ---
 
 ## 7. 書き込みバリア

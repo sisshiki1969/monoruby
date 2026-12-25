@@ -9,7 +9,8 @@
 # cannot be built on the C API layer, and the host CRuby's objspace.so
 # found on `$LOAD_PATH` is rightly refused.
 #
-# The sizes (`memsize_of`, `memsize_of_all`, `count_objects_size`),
+# The sizes (`memsize_of`, `memsize_of_all`, `count_objects_size`), the
+# references (`reachable_objects_from`, `reachable_objects_from_root`),
 # `count_symbols` and `count_tdata_objects` are real. Every other function
 # is still a stub (#1951): it takes the arguments CRuby's takes and answers
 # with a value of the same kind, but counts and records nothing.
@@ -19,12 +20,34 @@
 # - The allocation-site queries answer nil, as CRuby's do for an object
 #   allocated while `trace_object_allocations` is off, and the tracer
 #   itself only runs its block.
-# - `count_nodes` and `count_imemo_objects` count nothing, and the
-#   references of an object are an empty Array.
+# - `count_nodes` and `count_imemo_objects` count nothing.
 # - `dump`, `dump_all` and `dump_shapes` raise NotImplementedError: a heap
 #   dump with nothing in it would only mislead whoever reads the file.
 
 module ObjectSpace
+  # Stands for an object that is not a program's to touch, wherever a
+  # reference leads to one: a captured frame, an iclass, the root of a
+  # shared buffer, the Array inside a Thread::Queue. What it refers to can
+  # be asked for as for any other object.
+  class InternalObjectWrapper
+    def self.allocate
+      raise TypeError, "allocator undefined for #{self}"
+    end
+
+    def self.new(*) = allocate
+
+    # The type of the object, as a Symbol like :T_IMEMO.
+    def type = ObjectSpace.__internal_object_info(self)[0]
+
+    # The `object_id` of the object.
+    def internal_object_id = ObjectSpace.__internal_object_info(self)[2]
+
+    def inspect
+      type, address, _ = ObjectSpace.__internal_object_info(self)
+      format("#<InternalObject:0x%016x %s>", address, type)
+    end
+  end
+
   module_function
 
   # The file *obj* was allocated in, recorded by the allocation tracer.
@@ -82,9 +105,21 @@ module ObjectSpace
   def count_nodes(result = {}) = __store_counts(result, [])
   def count_imemo_objects(result = {}) = __store_counts(result, [])
 
-  # nil for an immediate, as in CRuby.
-  def reachable_objects_from(obj) = memsize_of(obj) == 0 ? nil : []
-  def reachable_objects_from_root = {}
+  # The objects *obj* refers to directly, its class among them, or nil for
+  # an immediate.
+  def reachable_objects_from(obj)
+    __reachable_objects_from(obj, InternalObjectWrapper)
+  end
+
+  # What the interpreter itself refers to, by the kind of root: the VM's
+  # tables, the global variables, the stacks.
+  def reachable_objects_from_root
+    result = {}.compare_by_identity
+    __reachable_objects_from_root(InternalObjectWrapper).each_slice(2) do |name, objects|
+      result[name] = objects
+    end
+    result
+  end
 
   def internal_class_of(obj) = ::Kernel.instance_method(:class).bind_call(obj)
 

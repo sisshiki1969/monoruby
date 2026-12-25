@@ -102,6 +102,23 @@ pub(super) fn init(globals: &mut Globals) {
         object_space,
         builtin_sig("__store_counts", STORE_COUNTS_SIG).module_function(),
     );
+    // objspace's references.
+    globals.define_builtin(
+        object_space,
+        builtin_sig("__reachable_objects_from", REACHABLE_OBJECTS_FROM_SIG).module_function(),
+    );
+    globals.define_builtin(
+        object_space,
+        builtin_sig(
+            "__reachable_objects_from_root",
+            REACHABLE_OBJECTS_FROM_ROOT_SIG,
+        )
+        .module_function(),
+    );
+    globals.define_builtin(
+        object_space,
+        builtin_sig("__internal_object_info", INTERNAL_OBJECT_INFO_SIG).module_function(),
+    );
     // objspace's sizes.
     globals.define_builtin(
         object_space,
@@ -241,27 +258,10 @@ fn live_objects(
         Some(v) => Some(v.expect_class_or_module(&globals.store)?.id()),
         None => None,
     };
-    // The Arrays that are the state of a built-in class written in Ruby
-    // (`Thread::Queue`, `ConditionVariable`, …; `doc/hidden_ivars.md`), C
-    // structs in CRuby. Named one by one: what other hidden variables hold
-    // is as often the program's, like the receiver of a KeyError. The
-    // tables of fiber-local variables join them in the walk.
-    let state = ["/__items", "/__waiters"].map(IdentId::get_id);
+    // What the walk hides as the state of a built-in class, and the
+    // templates of literals.
     let mut internal: HashSet<u64> = HashSet::default();
-    // The template an Array or a Hash literal is copied from at every
-    // evaluation: a change to it would change the literal.
-    let mut templates: Vec<Value> = globals.store.literals().to_vec();
-    while let Some(v) = templates.pop() {
-        if v.is_frozen() {
-            continue;
-        }
-        if let Some(ary) = v.try_array_ty() {
-            templates.extend(ary.iter().copied());
-        } else if v.try_hash_ty().is_none() {
-            continue;
-        }
-        internal.insert(v.id());
-    }
+    literal_templates(&globals.store, &mut internal);
     let gc_was_on = Globals::gc_enable(false);
     let mut found: Vec<Value> = vec![];
     crate::alloc::ALLOC.with(|alloc| {
@@ -284,49 +284,14 @@ fn live_objects(
             // halves are pinned by `each_object_cannot_reach_an_
             // uncaptured_frame`.
             //
-            // Nor is the hidden root of a shared buffer an object that a
-            // program made.
-            if rv.ty() == ObjTy::FRAME || rv.is_hidden_root() {
+            // The rest of what is no object of the program's is told by
+            // `is_internal`.
+            if is_internal(rv) {
                 return;
             }
-            let mut v = Value::from_rvalue_ref(rv);
-            match rv.ty() {
-                ObjTy::OBJECT => {
-                    for &name in &state {
-                        internal.extend(rv.get_ivar(&globals.store, name).map(|v| v.id()));
-                    }
-                }
-                ObjTy::THREAD => internal.extend(v.as_thread_inner().root_locals.map(|v| v.id())),
-                ObjTy::FIBER => internal.extend(v.as_fiber_inner().locals().map(|v| v.id())),
-                _ => {}
-            }
-            // A MatchData that a `gsub` walk would write its next match
-            // into is handed out here like any other object: it stops
-            // being the walk's.
-            if rv.ty() == ObjTy::MATCHDATA {
-                v.as_match_data_mut().set_walk_owned(false);
-            }
-            if let Some(module) = v.is_class_or_module() {
-                // An iclass is the proxy a module becomes when it is
-                // included; it is not a Ruby object and CRuby skips it.
-                // Nor a class shared by `extend`ed objects, which stands
-                // in for singleton classes CRuby would have made.
-                if module.is_iclass() || module.is_extension() {
-                    return;
-                }
-                // Nor is a *hidden metaclass* — the singleton class of a
-                // singleton class, which exists only to carry the chain.
-                // CRuby tells them apart by what the singleton is
-                // attached to, and skips the ones attached to another
-                // singleton.
-                if let Some(attached) = module.is_singleton()
-                    && attached
-                        .is_class_or_module()
-                        .is_some_and(|a| a.is_singleton().is_some())
-                {
-                    return;
-                }
-            }
+            let v = Value::from_rvalue_ref(rv);
+            internal_state(&globals.store, rv, &mut internal);
+            handed_out(v);
             if let Some(class) = class
                 && !v.is_kind_of(&globals.store, class)
             {
@@ -342,6 +307,228 @@ fn live_objects(
     let result = Value::array_from_vec(found);
     Globals::gc_enable(gc_was_on);
     Ok(result)
+}
+
+/// Whether an object is the interpreter's own and never handed to a
+/// program, CRuby's `rb_objspace_internal_object_p`.
+fn is_internal(rv: &RValue) -> bool {
+    // A frame, or the hidden root of a shared buffer.
+    if rv.ty() == ObjTy::FRAME || rv.is_hidden_root() {
+        return true;
+    }
+    let Some(module) = Value::from_rvalue_ref(rv).is_class_or_module() else {
+        return false;
+    };
+    // An iclass is the proxy a module becomes when it is included; it is
+    // not a Ruby object and CRuby skips it. Nor a class shared by
+    // `extend`ed objects, which stands in for singleton classes CRuby would
+    // have made. Nor is a *hidden metaclass* — the singleton class of a
+    // singleton class, which exists only to carry the chain. CRuby tells
+    // them apart by what the singleton is attached to, and skips the ones
+    // attached to another singleton.
+    module.is_iclass()
+        || module.is_extension()
+        || module.is_singleton().is_some_and(|attached| {
+            attached
+                .is_class_or_module()
+                .is_some_and(|a| a.is_singleton().is_some())
+        })
+}
+
+/// Add the objects that are the state of the built-in object *rv* to
+/// *internal*: the Arrays of a class written in Ruby (`Thread::Queue`,
+/// `ConditionVariable`, …; `doc/hidden_ivars.md`), C structs in CRuby, and
+/// the tables of fiber-local variables. Named one by one: what other hidden
+/// variables hold is as often the program's, like the receiver of a
+/// KeyError.
+fn internal_state(store: &Store, rv: &RValue, internal: &mut HashSet<u64>) {
+    static STATE: std::sync::LazyLock<[IdentId; 2]> =
+        std::sync::LazyLock::new(|| ["/__items", "/__waiters"].map(IdentId::get_id));
+    let v = Value::from_rvalue_ref(rv);
+    match rv.ty() {
+        ObjTy::OBJECT => {
+            for &name in STATE.iter() {
+                internal.extend(rv.get_ivar(store, name).map(|v| v.id()));
+            }
+        }
+        ObjTy::THREAD => internal.extend(v.as_thread_inner().root_locals.map(|v| v.id())),
+        ObjTy::FIBER => internal.extend(v.as_fiber_inner().locals().map(|v| v.id())),
+        _ => {}
+    }
+}
+
+/// Add the templates an Array or a Hash literal is copied from at every
+/// evaluation to *internal*: a change to one would change the literal.
+fn literal_templates(store: &Store, internal: &mut HashSet<u64>) {
+    let mut templates: Vec<Value> = store.literals().to_vec();
+    while let Some(v) = templates.pop() {
+        if v.is_frozen() {
+            continue;
+        }
+        if let Some(ary) = v.try_array_ty() {
+            templates.extend(ary.iter().copied());
+        } else if v.try_hash_ty().is_none() {
+            continue;
+        }
+        internal.insert(v.id());
+    }
+}
+
+/// To be called with an object found on the heap before a program gets it:
+/// a MatchData that a `gsub` walk would write its next match into stops
+/// being the walk's, like one the program got from the block.
+fn handed_out(mut v: Value) {
+    if v.ty() == Some(ObjTy::MATCHDATA) {
+        v.as_match_data_mut().set_walk_owned(false);
+    }
+}
+
+/// The objects *rv* refers to directly, its class first, each once. Besides
+/// what the collector marks through it, that is what it keeps outside of
+/// itself: the constants, class variables and method bodies of a class.
+///
+/// An Integer or a Float has none, not even its class, as in CRuby.
+fn references_of(store: &Store, rv: &RValue) -> Vec<std::ptr::NonNull<RValue>> {
+    use crate::alloc::GC;
+    use crate::alloc::GCBox;
+    let v = Value::from_rvalue_ref(rv);
+    crate::alloc::ALLOC.with(|alloc| {
+        let mut found = alloc.borrow_mut().collect_marked(|alloc| {
+            match rv.ty() {
+                ObjTy::BIGNUM | ObjTy::FLOAT => return,
+                // These have no class to speak of.
+                ObjTy::FRAME => {}
+                _ if rv.is_hidden_root() => {}
+                _ => match v.is_class_or_module() {
+                    Some(module) if module.is_iclass() => {
+                        store[module.id()].get_module().mark(alloc)
+                    }
+                    _ => store[rv.class()].get_module().mark(alloc),
+                },
+            }
+            rv.mark_children(alloc);
+            if let Some(module) = v.is_class_or_module()
+                && !module.is_iclass()
+            {
+                store[module.id()].mark(alloc);
+                store.mark_method_bodies(module.id(), alloc);
+            }
+        });
+        found.retain(|ptr| !std::ptr::eq(ptr.as_ptr(), rv));
+        found
+    })
+}
+
+/// The hidden variable of an `InternalObjectWrapper`: what it wraps.
+fn wrapped_name() -> IdentId {
+    IdentId::get_id("/__object")
+}
+
+/// The object a program names by *obj*: what it wraps if it is an
+/// `InternalObjectWrapper`, whose class is *wrapper*.
+fn unwrap_internal(store: &Store, obj: Value, wrapper: ClassId) -> Value {
+    if obj.class() == wrapper {
+        obj.rvalue().get_ivar(store, wrapped_name()).unwrap_or(obj)
+    } else {
+        obj
+    }
+}
+
+/// An Array of *found* for a program: an object of the interpreter's own,
+/// or one of *internal*, is in an `InternalObjectWrapper`, whose class is
+/// *wrapper*. Nothing collects on the way: only a safepoint does.
+fn hand_out(
+    globals: &mut Globals,
+    found: Vec<std::ptr::NonNull<RValue>>,
+    internal: &HashSet<u64>,
+    wrapper: ClassId,
+) -> Result<Value> {
+    let mut res = Vec::with_capacity(found.len());
+    for ptr in found {
+        // SAFETY: a live cell the mark functions just reached.
+        let rv = unsafe { ptr.as_ref() };
+        let v = Value::from_rvalue_ref(rv);
+        if is_internal(rv) || internal.contains(&v.id()) {
+            let obj = Value::object(wrapper);
+            globals.store.set_ivar(obj, wrapped_name(), v)?;
+            res.push(obj);
+        } else {
+            handed_out(v);
+            res.push(v);
+        }
+    }
+    Ok(Value::array_from_vec(res))
+}
+
+///
+/// Internal: `ObjectSpace.reachable_objects_from`. *wrapper* is the class
+/// `InternalObjectWrapper`.
+///
+#[monoruby_builtin]
+fn reachable_objects_from(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    obj: Value,
+    wrapper: Value,
+) -> Result<Value> {
+    if obj.is_packed_value() {
+        return Ok(Value::nil());
+    }
+    let wrapper = wrapper.as_class_id();
+    let obj = unwrap_internal(&globals.store, obj, wrapper);
+    let mut internal = HashSet::default();
+    internal_state(&globals.store, obj.rvalue(), &mut internal);
+    let found = references_of(&globals.store, obj.rvalue());
+    hand_out(globals, found, &internal, wrapper)
+}
+
+///
+/// Internal: `ObjectSpace.reachable_objects_from_root` as `[name, objects,
+/// …]`.
+///
+#[monoruby_builtin]
+fn reachable_objects_from_root(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    wrapper: Value,
+) -> Result<Value> {
+    let wrapper = wrapper.as_class_id();
+    let mut internal = HashSet::default();
+    literal_templates(&globals.store, &mut internal);
+    let mut res = vec![];
+    for (name, found) in crate::executor::root_references(globals, vm) {
+        res.push(Value::string_from_str(name));
+        res.push(hand_out(globals, found, &internal, wrapper)?);
+    }
+    Ok(Value::array_from_vec(res))
+}
+
+///
+/// Internal: the type, address and `object_id` of what the
+/// `InternalObjectWrapper` *obj* wraps.
+///
+#[monoruby_builtin]
+fn internal_object_info(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    obj: Value,
+) -> Result<Value> {
+    if obj.is_packed_value() {
+        return Err(MonorubyErr::argumenterr("not an internal object"));
+    }
+    let inner = unwrap_internal(&globals.store, obj, obj.class());
+    let ty = HeapTypes::new(&globals.store).of(&globals.store, inner.rvalue());
+    Ok(Value::array_from_vec(vec![
+        Value::symbol_from_str(HEAP_TYPE_NAMES[ty as usize]),
+        Value::integer(inner.id() as i64),
+        Value::integer(globals.object_id(inner) as i64),
+    ]))
 }
 
 /// CRuby's `ruby_value_type` of a heap object, as `count_objects` names

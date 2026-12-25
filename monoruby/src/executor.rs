@@ -1583,9 +1583,42 @@ struct Root<'a, 'b> {
     executor: &'b Executor,
 }
 
+/// What the roots refer to directly, by the kind of root in CRuby's names:
+/// the interpreter's tables, the global variables, and the stacks of the
+/// threads (`ObjectSpace.reachable_objects_from_root`).
+pub(crate) fn root_references(
+    globals: &Globals,
+    executor: &Executor,
+) -> [(&'static str, Vec<std::ptr::NonNull<RValue>>); 3] {
+    use alloc::GC;
+    let root = Root { globals, executor };
+    alloc::ALLOC.with(|alloc| {
+        let mut alloc = alloc.borrow_mut();
+        [
+            ("vm", alloc.collect_marked(|alloc| globals.mark(alloc))),
+            (
+                "global_tbl",
+                alloc.collect_marked(|alloc| globals.mark_gvars(alloc)),
+            ),
+            (
+                "machine_context",
+                alloc.collect_marked(|alloc| root.mark_contexts(alloc)),
+            ),
+        ]
+    })
+}
+
 impl<'a, 'b> alloc::GC<RValue> for Root<'a, 'b> {
     fn mark(&self, alloc: &mut alloc::Allocator<RValue>) {
         self.globals.mark(alloc);
+        self.mark_contexts(alloc);
+    }
+}
+
+impl<'a, 'b> Root<'a, 'b> {
+    /// The execution contexts: the stacks of the threads and fibers.
+    fn mark_contexts(&self, alloc: &mut alloc::Allocator<RValue>) {
+        use alloc::GC;
         self.executor.mark(alloc);
         // A GC triggered while a *fiber* runs must also reach the values
         // held only by its thread's suspended root executor — the root's
