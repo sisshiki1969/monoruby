@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-6e779ade.js";
+            window.path_to_searchindex_js = "searchindex-ab3e6f5b.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -10817,6 +10817,12 @@ one. The chain is a property of the receiver class.</p>
 relative to a cref, and <code>super</code> inside a refined method means “the method
 this refinement shadows”. Neither is expressible in a position-in-the-real-
 chain model; <code>super</code> from a refinement needs its own resolution rule.</p>
+<blockquote>
+<p><strong>Implemented</strong> (#3111): a position is now a module of the chain <em>and</em>,
+for a refined method, the refinement (<code>SuperPosition</code>), and the search
+takes the set of the code the <code>super</code> is written in. See
+<code>doc/super_resolution.md</code> §5.1.</p>
+</blockquote>
 <hr>
 <h2 id="6-an-implementation-strategy-that-keeps-the-performance"><a class="header" href="#6-an-implementation-strategy-that-keeps-the-performance">6. An implementation strategy that keeps the performance</a></h2>
 <p>The naive framing of §3 — “every cache key has to grow a cref” — is what
@@ -10991,7 +10997,8 @@ operator names only; §6.10 is the rule as it stands, for every name.</p>
 shadows”. Record <code>refined_class: Option&lt;ClassId&gt;</code> on the refinement
 module and special-case <code>find_super</code> when the running body belongs to
 one, instead of trying to express it as a position in the real ancestor
-chain (§3.7).</li>
+chain (§3.7).
+<strong>Done</strong> in #3111, for <code>super</code> that reaches a refinement as well.</li>
 <li><strong>Reflection</strong> (<code>send</code>, <code>respond_to?</code>, <code>Object#method</code>) resolves with the
 <em>caller’s</em> set: the same <code>nearest_ruby_frame</code> walk the eval builtins now
 use, then that frame’s set id. Only reached with the gate on. (Called by
@@ -11469,7 +11476,7 @@ source never mentions the constant — yields the empty binding.</p>
 <code>invoke_method_object_func</code>(<code>Executor::invoked_func</code>)</li>
 <li><code>monoruby/src/value/rvalue/method.rs</code> — <code>MethodPlace</code></li>
 <li><code>monoruby/src/builtins/method.rs</code> — <code>resolve_super_entry</code>(<code>super_method</code>)</li>
-<li><code>monoruby/src/globals/store/class.rs</code> — <code>body_entry</code> /
+<li><code>monoruby/src/globals/store/class.rs</code> — <code>SuperPosition</code> / <code>body_entry</code> /
 <code>find_method_position</code> / <code>method_position_at</code> / <code>first_method_position</code> /
 <code>super_method_from</code> / <code>super_method_entry</code> /
 <code>walk_super_positions</code> / <code>super_occurrences</code> / <code>check_super</code> /
@@ -11764,11 +11771,42 @@ VM がキャッシュを温めない(タグ 0)ため再コンパイルが収束�
 </ul>
 <p><code>defined?(super)</code> (<code>defined_super</code>) も同じ <code>super_target</code> を使い、実行時
 セマンティクスと一致させている。</p>
+<h3 id="51-refinement3111"><a class="header" href="#51-refinement3111">5.1 refinement(#3111)</a></h3>
+<p><code>super</code> もメソッド呼び出しと同じく、<strong><code>super</code> が書かれたスコープ</strong>で有効な
+refinement を見る。検索は <code>search_method_from</code> に refinement の集合を渡すだけで、
+各位置の直前でその位置のクラスの refinement を調べる。集合は VM では
+<code>Executor::site_refinements</code>、JIT では <code>JitStackFrame::refinements</code> で、
+JIT のものは <code>InlineCacheEntry::refinements</code> に記録され、クラスバージョンの
+修復時に同じ集合で再確認される。集合はサイトごとに決まるので、インライン
+キャッシュの条件(§5 の <code>cacheable</code>)は変わらない。</p>
+<p>refinement のメソッドの中の <code>super</code> は「その refinement が隠したメソッド」を
+指す。チェーン上の位置は <code>SuperPosition</code>(モジュールと、そこを refine する
+refinement)で表し、検索は次のモジュールではなく<strong>同じモジュール</strong>から始める
+(<code>SuperPosition::search_start</code>)。その位置の refinement のうち、自分とそれより
+先に調べられるものは飛ばす。</p>
+<ul>
+<li>クラス本体が prepend を持つ場合、チェーンにはそのクラスが 2 回現れる
+(先頭と origin)。refinement は先頭の直前だけにある
+(<code>takes_refinements</code>)。prepend されたモジュールの <code>super</code> が refinement に
+戻ることはない。</li>
+<li>本体が refinement にあるかどうかは、FuncId の owner に refinement が
+含まれるかで分かる(<code>is_in_refinement</code>)。refinement を使わないプログラムでは
+<code>RefinementTable::is_active</code> の 1 回の検査で終わる。</li>
+<li><code>defined?(super)</code> は、refinement だけが定義するメソッドを数えない(CRuby と
+同じ)。</li>
+<li>C 拡張の <code>rb_call_super</code> は refinement を見ない。</li>
+</ul>
+<p>CRuby と意図的に変えた点が 2 つある。どちらも CRuby が位置を失う場合である。</p>
+<ul>
+<li><strong>モジュールの refinement</strong>: refine されたモジュールのメソッドを refinement の
+<code>super</code> から呼ぶと、CRuby ではその中の <code>super</code> が「スーパーメソッドなし」に
+なる。monoruby はレシーバのチェーンの続きを検索する。</li>
+<li><strong><code>super_method</code></strong>: refinement のメソッドの <code>super_method</code> は、CRuby では
+自分自身を返し続ける。monoruby は隠されたメソッドを返す。</li>
+</ul>
 <hr>
 <h2 id="6-既知の限界"><a class="header" href="#6-既知の限界">6. 既知の限界</a></h2>
 <ul>
-<li><strong>refinement</strong>: <code>using</code> が有効なスコープに書かれた <code>super</code> は、
-スーパークラスを refine したメソッドを見ない(CRuby は見る)。</li>
 <li><strong>可視性シャドウの staleness</strong>: <code>public :derp</code> はシャドウエントリに
 継承先の FuncId をコピーするため、その後に継承元が再定義されると
 シャドウが旧本体をディスパッチする(CRuby の ZSUPER エントリは委譲なので

@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-6e779ade.js";
+            window.path_to_searchindex_js = "../searchindex-ab3e6f5b.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -432,6 +432,12 @@ one. The chain is a property of the receiver class.</p>
 relative to a cref, and <code>super</code> inside a refined method means “the method
 this refinement shadows”. Neither is expressible in a position-in-the-real-
 chain model; <code>super</code> from a refinement needs its own resolution rule.</p>
+<blockquote>
+<p><strong>Implemented</strong> (#3111): a position is now a module of the chain <em>and</em>,
+for a refined method, the refinement (<code>SuperPosition</code>), and the search
+takes the set of the code the <code>super</code> is written in. See
+<code>doc/super_resolution.md</code> §5.1.</p>
+</blockquote>
 <hr>
 <h2 id="6-an-implementation-strategy-that-keeps-the-performance"><a class="header" href="#6-an-implementation-strategy-that-keeps-the-performance">6. An implementation strategy that keeps the performance</a></h2>
 <p>The naive framing of §3 — “every cache key has to grow a cref” — is what
@@ -606,7 +612,8 @@ operator names only; §6.10 is the rule as it stands, for every name.</p>
 shadows”. Record <code>refined_class: Option&lt;ClassId&gt;</code> on the refinement
 module and special-case <code>find_super</code> when the running body belongs to
 one, instead of trying to express it as a position in the real ancestor
-chain (§3.7).</li>
+chain (§3.7).
+<strong>Done</strong> in #3111, for <code>super</code> that reaches a refinement as well.</li>
 <li><strong>Reflection</strong> (<code>send</code>, <code>respond_to?</code>, <code>Object#method</code>) resolves with the
 <em>caller’s</em> set: the same <code>nearest_ruby_frame</code> walk the eval builtins now
 use, then that frame’s set id. Only reached with the gate on. (Called by
