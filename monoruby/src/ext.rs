@@ -3287,9 +3287,6 @@ unsafe extern "C" fn mr_foreign_return(
 
 /// See [`MrApi::foreign_block`].
 unsafe extern "C" fn mr_foreign_block() -> MrValue {
-    if crate::vm::vm_try().is_none() {
-        return MR_UNDEF;
-    }
     let Some(target) = crate::builtins::fiddle::extension_target() else {
         return MR_UNDEF;
     };
@@ -3328,9 +3325,6 @@ unsafe extern "C" fn mr_layer_register(ctx: *mut MrContext, layer: *const MrLaye
 /// `FiddleCall`), both on this machine stack, so the frame is the lowest
 /// one in there, and there are none of the interpreter's own below it.
 unsafe extern "C" fn mr_running_layer(sp: *const c_void) -> *const MrLayer {
-    if crate::vm::vm_try().is_none() {
-        return std::ptr::null();
-    }
     let Some((target, globals)) = crate::builtins::fiddle::innermost_call() else {
         return std::ptr::null();
     };

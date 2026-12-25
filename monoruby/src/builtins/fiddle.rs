@@ -555,16 +555,14 @@ fn fiddle_call_inner(
 /// codes the arguments were marshalled with. `made` is told of the buffer
 /// before the call: the C function can be left by an exception
 /// ([`call_with_cif`]), and nothing here may need dropping then.
-///
-/// None for a type code that is not one of a return type.
 unsafe fn call_raw(
     cif: &Cif,
     func: CodePtr,
     ffi_args: &[Arg],
     ret_type_code: i64,
     made: *mut *mut c_void,
-) -> Option<i64> {
-    Some(match ret_type_code {
+) -> i64 {
+    match ret_type_code {
         // For void, call with i64 return and discard.
         TYPE_VOID => {
             let _: i64 = unsafe { cif.call(func, &ffi_args) };
@@ -595,8 +593,8 @@ unsafe fn call_raw(
             cif.call_return_into(func, ffi_args, Ret::new(&mut *buf));
             buf as i64
         },
-        _ => return None,
-    })
+        _ => unreachable!("`cif` was made for another return type"),
+    }
 }
 
 /// Box a raw result from [`call_raw`] as the Ruby value its type code means.
@@ -652,14 +650,14 @@ unsafe fn call_raising(
     func: CodePtr,
     ffi_args: &[Arg],
     ret_type_code: i64,
-) -> (Option<i64>, bool) {
+) -> (i64, bool) {
     struct RawCall<'a> {
         cif: &'a Cif,
         func: CodePtr,
         ffi_args: &'a [Arg<'a>],
         ret_type_code: i64,
         made: *mut c_void,
-        res: Option<i64>,
+        res: i64,
     }
     unsafe extern "C" fn run(raw: *mut c_void) {
         let raw = raw.cast::<RawCall>();
@@ -680,7 +678,7 @@ unsafe fn call_raising(
         ffi_args,
         ret_type_code,
         made: std::ptr::null_mut(),
-        res: None,
+        res: 0,
     };
     // SAFETY: the caller's contract. What a leap skips are C frames, and
     // `run`'s and `call_raw`'s, which have nothing to drop.
@@ -738,11 +736,6 @@ unsafe fn call_with_cif(
         // then if it could.
         return Err(err.unwrap_or(raised));
     }
-    let Some(bits) = bits else {
-        return Err(MonorubyErr::runtimeerr(format!(
-            "Fiddle: unsupported return type code {ret_type_code}"
-        )));
-    };
     // SAFETY: what the call has just returned.
     let val = unsafe { bits_to_value(cif, bits, ret_type_code, ret_as_string) };
     match err {
@@ -836,12 +829,10 @@ impl FfiWorkerCall {
         let ffi_args: SmallVec<[Arg; PREPARED_INLINE_ARGS]> =
             self.args.iter().map(|ca| ca.as_libffi_arg()).collect();
         // SAFETY: `self.args` outlives `ffi_args`, and the CIF was built from
-        // the codes those arguments were marshalled with. The return code was
-        // validated by `___prepare`, so `call_raw` has an answer.
+        // the codes those arguments were marshalled with.
         let mut made = std::ptr::null_mut();
-        let res = unsafe {
-            call_raw(&pf.cif, pf.ptr, &ffi_args, pf.ret_code, &raw mut made).unwrap_or(0)
-        };
+        let res =
+            unsafe { call_raw(&pf.cif, pf.ptr, &ffi_args, pf.ret_code, &raw mut made) };
         save_errno();
         res
     }
@@ -1989,11 +1980,10 @@ pub(crate) fn landing_layer() -> Option<*const MrLayer> {
     }
     unsafe extern "C" fn set_cur(_: *mut c_void) {}
     unsafe extern "C" fn leave() {
-        if let Some(call) = running_fiddle_call() {
-            // SAFETY: `monoruby_land` is running, and the frames up to it are
-            // C's and those `call_with_cif` allows for.
-            unsafe { monoruby_leap(call.landing.get()) }
-        }
+        let call = running_fiddle_call().expect("`landing_layer` has just found it");
+        // SAFETY: `monoruby_land` is running, and the frames up to it are
+        // C's and those `call_with_cif` allows for.
+        unsafe { monoruby_leap(call.landing.get()) }
     }
     static LANDING: MrLayer = MrLayer {
         cur,
