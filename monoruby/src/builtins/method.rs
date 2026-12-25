@@ -130,7 +130,7 @@ fn umethod_eq(
     }
     let a = self_val.as_umethod();
     let b = other.as_umethod();
-    if a.owner() != b.owner() {
+    if umethod_class(&globals.store, a) != umethod_class(&globals.store, b) {
         return Ok(Value::bool(false));
     }
     let eq = match (a.method_missing_name(), b.method_missing_name()) {
@@ -339,8 +339,28 @@ fn module_bound(store: &Store, method: Value) -> bool {
     if !method.rvalue().method_is_bound() {
         return false;
     }
-    let owner = store[method.as_method().owner()].get_module().as_val();
+    let owner = store[body_class(store, method.as_method())]
+        .get_module()
+        .as_val();
     owner.ty() == Some(ObjTy::MODULE) && owner.class() != REFINEMENT_CLASS
+}
+
+/// The class the body of `method` was defined in, which `#inspect` names
+/// and `#==` compares: not the owner where that only re-declared the
+/// visibility (`Store::body_class`).
+fn body_class(store: &Store, method: &MethodInner) -> ClassId {
+    match method.method_missing_name() {
+        Some(_) => method.owner(),
+        None => store.body_class(method.owner(), method.lookup_name(store), method.func_id()),
+    }
+}
+
+/// [`body_class`] of an UnboundMethod.
+fn umethod_class(store: &Store, method: &UMethodInner) -> ClassId {
+    match method.method_missing_name() {
+        Some(_) => method.owner(),
+        None => store.body_class(method.owner(), method.lookup_name(store), method.func_id()),
+    }
 }
 
 /// The class `method` belongs to, CRuby's `METHOD::klass`, which
@@ -541,13 +561,14 @@ fn inspect(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
         method.lookup_name(store),
         method.original_name(store),
     );
+    let owner = body_class(store, method);
     let recv = (!named_by_owner(store, self_val)).then(|| method.receiver());
     method_inspect_value(
         vm,
         globals,
         "#<Method: ",
         recv,
-        method.owner(),
+        owner,
         names,
         method.func_id(),
         method.method_missing_name().is_some(),
@@ -584,12 +605,13 @@ fn uinspect(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
         method.lookup_name(store),
         method.original_name(store),
     );
+    let owner = umethod_class(store, method);
     method_inspect_value(
         vm,
         globals,
         "#<UnboundMethod: ",
         None,
-        method.owner(),
+        owner,
         names,
         method.func_id(),
         method.method_missing_name().is_some(),
@@ -1062,17 +1084,12 @@ fn method_hash(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 ///
 /// ### UnboundMethod#hash
 ///
-/// Symmetric to `Method#hash`: same `func_id` + same `owner` -> same hash.
+/// Of the body alone: `==` also asks where that was defined, which is
+/// looked up in method tables that may change while the object is a key.
 #[monoruby_builtin]
 fn umethod_hash(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let self_val = lfp.self_val();
-    let method = self_val.as_umethod();
-    let fid: i64 = method.func_id().get() as i64;
-    let owner_id: i64 = method.owner().u32() as i64;
-    let h = fid
-        .wrapping_mul(0x100000001b3i64)
-        .wrapping_add(owner_id.rotate_left(13));
-    Ok(Value::from_hash_digest(h as u64))
+    let fid = lfp.self_val().as_umethod().func_id().get() as u64;
+    Ok(Value::from_hash_digest(fid.wrapping_mul(0x100000001b3)))
 }
 
 ///

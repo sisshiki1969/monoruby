@@ -133,13 +133,14 @@ pub(crate) const BASIC_OP_DEFS: &[(ClassId, &str)] = &[
     (TRUE_CLASS, "!"),
     (FALSE_CLASS, "!"),
     // ---- indexing: `runtime::get_index` answers Array and Hash receivers
-    // inline, and `runtime::set_index` answers `Array#[]=` with a fixnum
-    // index (`Hash#[]=` already dispatches, so it needs no entry). Unlike
-    // the dispatch-table ops these are plain Rust helpers, so they consult
-    // [`BasicOpTable::redefined`] directly instead of being swapped out.
+    // inline, and `runtime::set_index` answers `Hash#[]=` and `Array#[]=`
+    // with a fixnum index. Unlike the dispatch-table ops these are plain
+    // Rust helpers, so they consult [`BasicOpTable::redefined`] directly
+    // instead of being swapped out.
     (ARRAY_CLASS, "[]"),
     (HASH_CLASS, "[]"),
     (ARRAY_CLASS, "[]="),
+    (HASH_CLASS, "[]="),
 ];
 
 /// Interned [`BASIC_OP_DEFS`], plus the bootstrap latch.
@@ -557,11 +558,12 @@ mod tests {
             ("Hash", "[](k)", "({1=>2})[1]"),
         ];
         // Keeps the table and this list from drifting apart: a new entry in
-        // `BASIC_OP_DEFS` fails here until it is exercised. The one entry
-        // not covered above is `Array#[]=`, whose own test follows (an
-        // assignment expression cannot show which `[]=` ran).
+        // `BASIC_OP_DEFS` fails here until it is exercised. The two entries
+        // not covered above are `Array#[]=`, whose own test follows (an
+        // assignment expression cannot show which `[]=` ran), and
+        // `Hash#[]=` (`tests/visibility_basic_op.rs`).
         assert_eq!(
-            cases.len() + 1,
+            cases.len() + 2,
             BASIC_OP_DEFS.len(),
             "every BASIC_OP_DEFS entry needs a case here"
         );
