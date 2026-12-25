@@ -1001,13 +1001,36 @@ pub(crate) fn wait_fd(
 }
 
 /// Multi-fd variant of [`wait_fd`] (backs `IO.select`).
+///
+/// macOS tells no poll(2) that the last writer of a FIFO has closed it
+/// (golang/go#24164): a wait for a FIFO of the file system ends after a
+/// while there, for the caller to look for the end of the file itself.
 pub(crate) fn wait_fds(
     vm: &mut Executor,
     globals: &mut Globals,
     fds: &[(i32, i16)],
     deadline: Option<Instant>,
 ) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let deadline = if fds.iter().any(|&(fd, _)| is_named_fifo(fd)) {
+        let slice = Instant::now() + std::time::Duration::from_millis(20);
+        Some(deadline.map_or(slice, |dl| dl.min(slice)))
+    } else {
+        deadline
+    };
     native::wait_fds(vm, globals, fds, deadline)
+}
+
+/// Whether `fd` is a FIFO opened by its name. A pipe(2), whose end poll(2)
+/// does report, is of the same file type but on no device.
+#[cfg(target_os = "macos")]
+fn is_named_fifo(fd: i32) -> bool {
+    // SAFETY: a zeroed `stat` is a valid one for fstat(2) to fill in.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `st` is valid for writes; a bad `fd` is an error answer.
+    (unsafe { libc::fstat(fd, &mut st) }) == 0
+        && st.st_mode & libc::S_IFMT == libc::S_IFIFO
+        && st.st_dev != 0
 }
 
 /// An fd is about to be closed (`FileDescriptor::drop`): a kernel

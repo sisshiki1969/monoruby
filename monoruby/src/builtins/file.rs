@@ -372,17 +372,7 @@ fn file_binread(
     } else {
         None
     };
-    let mut file = match File::open(&filename) {
-        Ok(file) => file,
-        Err(err) => {
-            return Err(MonorubyErr::errno_with_path(
-                &globals.store,
-                &err,
-                "rb_sysopen",
-                &filename,
-            ));
-        }
-    };
+    let mut file = open_path(vm, globals, &filename, libc::O_RDONLY)?;
     if let Some(offset) = offset {
         match file.seek(SeekFrom::Start(offset as _)) {
             Ok(_) => {}
@@ -396,35 +386,15 @@ fn file_binread(
             }
         };
     }
-    if let Some(length) = length {
-        // Up to `length` bytes: a file that ends sooner gives what it
-        // has, and nil when that is nothing (`IO#read(length)`).
-        let mut contents = vec![];
-        let mut limited = std::io::Read::take(&mut file, length as u64);
-        if let Err(err) = std::io::Read::read_to_end(&mut limited, &mut contents) {
-            return Err(MonorubyErr::errno_with_path(
-                &globals.store,
-                &err,
-                "io_fread",
-                &filename,
-            ));
-        };
-        if contents.is_empty() && length > 0 {
-            return Ok(Value::nil());
-        }
-        Ok(Value::bytes(contents))
-    } else {
-        let mut contents = vec![];
-        if let Err(err) = std::io::Read::read_to_end(&mut file, &mut contents) {
-            return Err(MonorubyErr::errno_with_path(
-                &globals.store,
-                &err,
-                "io_fread",
-                &filename,
-            ));
-        };
-        Ok(Value::bytes(contents))
+    let mut contents = vec![];
+    let limit = length.map(|n| n as u64);
+    read_onto(vm, globals, &mut file, &filename, limit, &mut contents)?;
+    // A file that ends sooner gives what it has, and nil when that is
+    // nothing (`IO#read(length)`).
+    if contents.is_empty() && limit.is_some_and(|n| n > 0) {
+        return Ok(Value::nil());
     }
+    Ok(Value::bytes(contents))
 }
 
 
@@ -1541,7 +1511,20 @@ pub(super) fn sysopen(
     oflags: i32,
     perm: u32,
 ) -> Result<OwnedFd> {
-    let cpath = std::ffi::CString::new(path.0)
+    try_sysopen(vm, globals, path.0, oflags, perm)?
+        .map_err(|err| MonorubyErr::errno_with_path(&globals.store, &err, "rb_sysopen", path))
+}
+
+/// [`sysopen`], with the failure of open(2) itself apart from an exception
+/// that another thread or a signal handler raised in this one meanwhile.
+pub(super) fn try_sysopen(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    path: &[u8],
+    oflags: i32,
+    perm: u32,
+) -> Result<std::io::Result<OwnedFd>> {
+    let cpath = std::ffi::CString::new(path)
         .map_err(|_| MonorubyErr::argumenterr("path name contains null byte"))?;
     let flags = oflags | libc::O_CLOEXEC;
     // A FIFO's open(2) blocks in the kernel until the peer end appears;
@@ -1549,7 +1532,7 @@ pub(super) fn sysopen(
     // the FIFO up front and run the blocking open with the GVL released
     // (doc/threads.md §9). A TOCTOU miss here just falls back to
     // the inline open.
-    let is_fifo = std::fs::metadata(bytes_to_pathbuf(path.0))
+    let is_fifo = std::fs::metadata(bytes_to_pathbuf(path))
         .map(|m| std::os::unix::fs::FileTypeExt::is_fifo(&m.file_type()))
         .unwrap_or(false);
     let (fd, err) = if is_fifo {
@@ -1572,15 +1555,100 @@ pub(super) fn sysopen(
         (fd, std::io::Error::last_os_error())
     };
     if fd < 0 {
-        return Err(MonorubyErr::errno_with_path(
-            &globals.store,
-            &err,
-            "rb_sysopen",
-            path,
-        ));
+        return Ok(Err(err));
     }
     // SAFETY: `fd` is a fresh descriptor from open(2), owned by nothing else.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    Ok(Ok(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+/// [`sysopen`] for a method that takes a path and reads or writes the file
+/// itself.
+pub(super) fn open_path(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    path: &FilePath,
+    oflags: i32,
+) -> Result<File> {
+    let (bytes, enc) = path.raw();
+    sysopen(vm, globals, (&bytes, enc), oflags, 0o666).map(File::from)
+}
+
+/// Read from `file`, opened from `path`, to its end or up to `limit` bytes,
+/// onto `buf`.
+///
+/// What is not a regular file (a FIFO, a terminal) may have nothing to read
+/// yet: it is waited for and read with the GVL released, and an interrupt
+/// reaches the thread there.
+pub(super) fn read_onto(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    file: &mut File,
+    path: &FilePath,
+    limit: Option<u64>,
+    buf: &mut Vec<u8>,
+) -> Result<()> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    let limit = limit.unwrap_or(u64::MAX);
+    let fail = |globals: &Globals, err| {
+        MonorubyErr::errno_with_path(&globals.store, &err, "io_fread", path)
+    };
+    let fd = file.as_raw_fd();
+    let regular = file.metadata().ok().filter(|m| m.is_file());
+    if let Some(regular) = regular {
+        // The size is a guess: the file may grow, and one of `/proc` says 0.
+        let rest = regular
+            .len()
+            .saturating_sub(file.stream_position().unwrap_or(0));
+        let mut left = limit;
+        if rest > 0 {
+            // One more byte for the read that finds the end.
+            buf.reserve_exact(rest.saturating_add(1).min(limit) as usize);
+            while left > 0 && buf.len() < buf.capacity() {
+                let spare = buf.spare_capacity_mut();
+                let want = left.min(spare.len() as u64) as usize;
+                // SAFETY: `want` bytes from the start of `spare` can be
+                // written to.
+                let n = unsafe { libc::read(fd, spare.as_mut_ptr().cast(), want) };
+                match n {
+                    0 => return Ok(()),
+                    1.. => {
+                        // SAFETY: read(2) has filled the next `n` bytes.
+                        unsafe { buf.set_len(buf.len() + n as usize) };
+                        left -= n as u64;
+                    }
+                    _ => {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() != std::io::ErrorKind::Interrupted {
+                            return Err(fail(globals, err));
+                        }
+                    }
+                }
+            }
+        }
+        return match file.take(left).read_to_end(buf) {
+            Ok(_) => Ok(()),
+            Err(err) => Err(fail(globals, err)),
+        };
+    }
+    let mut chunk = vec![0u8; limit.min(64 * 1024) as usize];
+    let mut left = limit;
+    while left > 0 {
+        crate::scheduler::wait_fd(vm, globals, fd, libc::POLLIN, None)?;
+        let want = left.min(chunk.len() as u64) as usize;
+        // The wait also ends when a signal handler has run, so the read may
+        // still block.
+        match crate::scheduler::without_gvl(vm, || file.read(&mut chunk[..want])) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                left -= n as u64;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(fail(globals, err)),
+        }
+    }
+    Ok(())
 }
 
 ///
