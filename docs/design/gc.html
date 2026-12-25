@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-d63e1543.js";
+            window.path_to_searchindex_js = "../searchindex-0531612c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -687,6 +687,22 @@ GC の後の最初の呼び出しだけが全ページのビットを消し(<cod
 <li><code>reachable_objects_from_root</code> は <code>Root</code> のマークを種類ごとに分けて走らせる(<code>"vm"</code>、
 <code>"global_tbl"</code>、<code>"machine_context"</code>)。Symbol はヒープのオブジェクトではないので、CRuby の
 <code>"global_symbols"</code> はない。</li>
+</ul>
+<h3 id="611-ヒープのダンプobjectspacedump--dump_all-builtinsobject_spacedumprs"><a class="header" href="#611-ヒープのダンプobjectspacedump--dump_all-builtinsobject_spacedumprs">6.11 ヒープのダンプ(<code>ObjectSpace.dump</code> / <code>dump_all</code>, <code>builtins/object_space/dump.rs</code>)</a></h3>
+<p>1 オブジェクト 1 行の JSON で、キーとその順序は CRuby の <code>objspace_dump.c</code> に合わせる
+(heapy などの道具がそのまま読める)。中身は §6.8 の型、§6.9 の大きさ、§6.10 の参照。</p>
+<ul>
+<li>ダンプの間はオブジェクトを割り当てず、Ruby のコードも走らせないので、GC は起きず、
+アドレスは一つの時点のものになる。参照先はすべてダンプの中に行がある。</li>
+<li>出力先が普通のファイルなら 64 KB ごとに直接書く。それ以外(文字列、パイプなど)は
+全体を文字列にしてから渡す。GVL を持ったまま、Ruby のスレッドが読む側のパイプに
+書いて止まることを避けるため。</li>
+<li>フレームは <code>"IMEMO"</code>(<code>"imemo_type":"env"</code>)、共有バッファの隠れた根は <code>"class"</code> のない
+<code>"STRING"</code> / <code>"ARRAY"</code> の行になる。<code>full: true</code> なら空きセルも <code>"NONE"</code> の行になる。</li>
+<li><code>"shape_id"</code> と <code>"SHAPE"</code> の行はない(シェイプがない。<code>dump_shapes</code> は
+NotImplementedError)。<code>"file"</code> / <code>"line"</code> / <code>"generation"</code> は割り当ての記録がないので
+出ない。そのため <code>since:</code> を渡すと、割り当てを記録していない CRuby と同じく、
+オブジェクトの行は出ない。</li>
 </ul>
 <hr>
 <h2 id="7-書き込みバリア"><a class="header" href="#7-書き込みバリア">7. 書き込みバリア</a></h2>
