@@ -689,6 +689,8 @@ impl Codegen {
         );
         self.a64_slot_value(X3); // new
         monoasm_arm64!(&mut self.jit,
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            str x(PC.0), [x(EXEC.0), #(EXECUTOR_SITE_PC as u32)];
             mov x9, (runtime::alias_method as *const () as u64);
             blr x9;
             ldur x(LFP.0), [x29, #(-((BP_CFP + CFP_LFP) as i32))];  // reload LFP (see `a64_checked_store_next`)
@@ -707,6 +709,8 @@ impl Codegen {
             mov x0, x(EXEC.0);
             mov x1, x(GLOBALS.0);
             ldr w2, [x(PC.0)];  // name
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            str x(PC.0), [x(EXEC.0), #(EXECUTOR_SITE_PC as u32)];
             mov x9, (runtime::undef_method as *const () as u64);
             blr x9;
             ldur x(LFP.0), [x29, #(-((BP_CFP + CFP_LFP) as i32))];  // reload LFP (see `a64_checked_store_next`)

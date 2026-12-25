@@ -1280,16 +1280,14 @@ impl Executor {
         // `rb_const_set_visibility`: the same wording (and same `$stderr`
         // delivery) used by `Module#const_set` so mspec's `complain`
         // matcher catches both code-paths.
-        let location = source_loc
-            .as_ref()
-            .map(|(file, line)| format!("{file}:{line}"));
+        let location = source_loc.as_ref().map(|loc| loc.to_string());
         self.warn_already_initialized_constant(globals, parent, name, location);
         globals.set_constant(parent, name, val);
-        if let Some((file, line)) = &source_loc {
-            globals.store[parent].record_constant_location(name, file.clone(), *line);
+        if let Some(loc) = &source_loc {
+            globals.store[parent].record_constant_location(name, loc.clone());
         }
         let receiver = globals.store[parent].get_module().into();
-        let site = source_loc.map(|(file, line)| HookSite::Line(file, line));
+        let site = source_loc.map(|loc| HookSite::Line(loc.source, loc.line));
         self.invoke_const_added(globals, receiver, name, site)
     }
 

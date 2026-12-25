@@ -24,6 +24,11 @@ impl SuperPosition {
         }
     }
 
+    /// The class or module of the chain.
+    pub(crate) fn module_id(self) -> ClassId {
+        self.module.id()
+    }
+
     /// The two halves as Ruby values, for a frame to keep
     /// (`Lfp::set_super_entry`).
     pub(crate) fn to_values(self) -> (Value, Value) {
@@ -508,7 +513,7 @@ pub struct ClassInfo {
     /// the runtime (e.g. via `define_class_inner` from Rust builtins) have
     /// no entry and `const_source_location` returns `nil` for them.
     ///
-    constant_locations: HashMap<IdentId, (String, u32)>,
+    constant_locations: HashMap<IdentId, ConstLoc>,
     ///
     /// class variable table (insertion-ordered).
     ///
@@ -808,7 +813,7 @@ impl ClassInfo {
             + table(self.constants.capacity(), size_of::<(IdentId, ConstState)>())
             + table(
                 self.constant_locations.capacity(),
-                size_of::<(IdentId, (String, u32))>(),
+                size_of::<(IdentId, ConstLoc)>(),
             )
             + self.class_variables.as_ref().map_or(0, |vars| {
                 table(vars.capacity(), size_of::<usize>())
@@ -1235,7 +1240,7 @@ impl ClassInfo {
         self.mark_dirty();
     }
 
-    pub(crate) fn record_constant_location(&mut self, name: IdentId, file: String, line: u32) {
+    pub(crate) fn record_constant_location(&mut self, name: IdentId, location: ConstLoc) {
         // An assignment made by the thread running this constant's
         // autoload is deferred along with the value it belongs to, so
         // that `const_source_location` in every other thread keeps
@@ -1244,13 +1249,13 @@ impl ClassInfo {
             && let ConstStateKind::Autoload(entry) = &mut state.kind
             && entry.loading_here()
         {
-            entry.location = Some((file, line));
+            entry.location = Some(location);
             return;
         }
-        self.constant_locations.insert(name, (file, line));
+        self.constant_locations.insert(name, location);
     }
 
-    pub(crate) fn get_constant_location(&self, name: IdentId) -> Option<(&str, u32)> {
+    pub(crate) fn get_constant_location(&self, name: IdentId) -> Option<&ConstLoc> {
         // The loading thread sees where the file actually assigned the
         // constant; everyone else still sees the `autoload` line.
         if let Some(entry) = self
@@ -1258,13 +1263,11 @@ impl ClassInfo {
             .get(&name)
             .and_then(|state| state.autoload_entry())
             && entry.loading_here()
-            && let Some((file, line)) = &entry.location
+            && let Some(location) = &entry.location
         {
-            return Some((file.as_str(), *line));
+            return Some(location);
         }
-        self.constant_locations
-            .get(&name)
-            .map(|(f, l)| (f.as_str(), *l))
+        self.constant_locations.get(&name)
     }
 
     /// Returns true if a constant `name` is defined directly on this
@@ -3219,6 +3222,43 @@ impl Store {
     }
 
     ///
+    /// The body of the method *name* of *class_id* itself that a new
+    /// definition (with the body *new*) discards, None when nothing is lost
+    /// by it: CRuby warns "method redefined" for no other.
+    ///
+    /// That is an alias, or a body that some entry still names after the
+    /// change: an alias of it, or the method made of its `Method` object.
+    /// The core's twins (`collect` / `map`) are methods of their own.
+    ///
+    pub(crate) fn replaced_definition(
+        &self,
+        class_id: ClassId,
+        name: IdentId,
+        new: Option<FuncId>,
+    ) -> Option<FuncId> {
+        let entry = self.classes[class_id].methods.get(&name)?;
+        let old = entry.func_id().filter(|old| Some(*old) != new)?;
+        let original_name = entry.original_name();
+        if entry.is_visibility_shadow() || original_name != name {
+            return None;
+        }
+        // `alias x x` is how a program says that it means to replace `x`.
+        if entry.is_alias() && self[old].name() == Some(name) || self[old].is_module_function() {
+            return None;
+        }
+        let owners = self[old].owner_class();
+        let shared = owners.iter().any(|owner| {
+            self.classes[*owner].methods.iter().any(|(other, entry)| {
+                entry.func_id() == Some(old)
+                    && entry.original_name() == original_name
+                    && !entry.is_visibility_shadow()
+                    && (*owner, *other) != (class_id, name)
+            })
+        });
+        (!shared).then_some(old)
+    }
+
+    ///
     /// Remove method.
     ///
     /// This fn increments class version.
@@ -4725,6 +4765,44 @@ impl Store {
             }
         }
         n
+    }
+
+    ///
+    /// Whether the method *body* is one of *class* or of an ancestor of it.
+    ///
+    pub(crate) fn inherits_method_body(&self, class: ClassId, body: FuncId) -> bool {
+        let owner = self[body].owner_class();
+        let in_refinements = self.is_in_refinement(body);
+        let mut module = Some(self.get_module(class));
+        while let Some(m) = module {
+            if owner.contains(&m.id())
+                || in_refinements && self.refinements_with(m, body).next().is_some()
+            {
+                return true;
+            }
+            module = m.superclass();
+        }
+        false
+    }
+
+    ///
+    /// The class of the ancestor chain of *class* that brings the method at
+    /// *position* in: the one that defines it, or that includes the module
+    /// that does.
+    ///
+    pub(crate) fn includer_of(&self, class: ClassId, position: SuperPosition) -> ClassId {
+        let mut includer = position.module;
+        let mut module = Some(self.method_search_start(class));
+        while let Some(m) = module {
+            if !m.is_iclass() {
+                includer = m;
+            }
+            if m.as_val().id() == position.module.as_val().id() {
+                break;
+            }
+            module = m.superclass();
+        }
+        includer.id()
     }
 
     ///

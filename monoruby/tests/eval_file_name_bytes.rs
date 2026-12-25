@@ -96,3 +96,39 @@ fn syntax_error() {
         NAMES,
     );
 }
+
+/// `const_source_location` (#3157).
+#[test]
+fn constants() {
+    run_test_with_prelude(
+        r##"
+        NAMES.map do |f|
+          m = Module.new
+          m.module_eval("K = 1", f, 3)
+          m.module_eval("class C; end\nmodule D; end", f, -7)
+          m.module_eval("const_set(:E, 1)", f, 9)
+          m.module_eval("autoload :F, '/efn_nosuch'", f, 11)
+          show(*%i[K C D E F].map { |c| m.const_source_location(c) })
+        end + [show(Object.const_source_location(:String))]
+        "##,
+        NAMES,
+    );
+}
+
+#[test]
+fn redefined_constant() {
+    run_test_with_prelude(
+        r##"
+        [["efn1.rb", 1], ["efn2.rb", -3]].map do |f, l|
+          m = Module.new
+          saved, $stderr = $stderr, Object.new.tap { |o| def o.write(s) = (@s ||= +"") << s; def o.s = @s }
+          m.module_eval("K = 1", f, l)
+          m.module_eval("K = 2", f, l + 1)
+          out = $stderr.s
+          $stderr = saved
+          out.gsub(/#<Module:0x\h+>/, "M")
+        end
+        "##,
+        NAMES,
+    );
+}

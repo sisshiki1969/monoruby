@@ -2867,7 +2867,7 @@ rb_undef_method(VALUE klass, const char *name)
         rb_class_modify_check(klass);
         return;
     }
-    BCALL(rb_cModule, "undef_method", klass, 1, sym);
+    BCALL(rb_cModule, "__undef_method", klass, 1, sym);
 }
 
 void

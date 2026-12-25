@@ -70,10 +70,10 @@ pub(crate) struct AutoloadEntry {
     /// the path and `const_source_location` the `autoload` line, while
     /// the loading thread already sees the real constant.
     pub value: Option<Value>,
-    /// The `[file, line]` of that assignment, published with it. The
+    /// The location of that assignment, published with it. The
     /// `autoload` call site stays in `constant_locations` meanwhile,
     /// which is what the other threads go on reading.
-    pub location: Option<(String, u32)>,
+    pub location: Option<ConstLoc>,
     /// Every other spelling of `feature` that a loaded path may match:
     /// its `realpath`, and for an extension-less feature the `.rb` /
     /// `.so` forms and *their* `realpath`s.
@@ -363,8 +363,8 @@ impl ClassInfoTable {
         let value = entry.value.take()?;
         let location = entry.location.take();
         slot.kind = ConstStateKind::Loaded(value);
-        if let Some((file, line)) = location {
-            self[class_id].record_constant_location(name, file, line);
+        if let Some(location) = location {
+            self[class_id].record_constant_location(name, location);
         }
         self[class_id].mark_dirty();
         Some(value)

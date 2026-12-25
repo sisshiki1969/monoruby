@@ -1934,7 +1934,11 @@ impl AsmIr {
     pub(super) fn undef_method(&mut self, state: &AbstractFrame, undef: IdentId) {
         let using_fpr = state.using_fpr_offset();
         let error = self.new_error(state);
-        self.push(AsmInst::UndefMethod { undef, using_fpr });
+        self.push(AsmInst::UndefMethod {
+            undef,
+            pc: state.pc(),
+            using_fpr,
+        });
         self.handle_error(error);
     }
 
@@ -1955,6 +1959,7 @@ impl AsmIr {
         self.push(AsmInst::AliasMethod {
             new,
             old,
+            pc: state.pc(),
             using_fpr,
         });
         self.handle_error(error);
@@ -4979,6 +4984,7 @@ pub(super) enum AsmInst {
 
     UndefMethod {
         undef: IdentId,
+        pc: BytecodePtr,
         using_fpr: UsingFpr,
     },
     /// `CheckExit`: `check_nonlocal_exit(vm, globals, kind, val)`; the
@@ -4991,6 +4997,7 @@ pub(super) enum AsmInst {
     AliasMethod {
         new: SlotId,
         old: SlotId,
+        pc: BytecodePtr,
         using_fpr: UsingFpr,
     },
     AliasGvar {

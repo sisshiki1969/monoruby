@@ -938,6 +938,10 @@ struct FuncExt {
     /// (`ClassInfoTable::super_occurrences`). An alias is not one: it
     /// belongs to the class it was made from.
     other_names: Vec<IdentId>,
+    /// `Module#module_function` copied this method to the singleton class.
+    /// The two are one definition from then on: CRuby gives no "method
+    /// redefined" for either.
+    module_function: bool,
     /// `DestLabel` of entry site.
     entry: Option<DestLabel>,
     /// parameter information of this function.
@@ -1119,6 +1123,7 @@ impl FuncInfo {
                 ty,
                 owner: vec![],
                 other_names: Vec::new(),
+                module_function: false,
                 entry: None,
                 params,
                 effect,
@@ -1344,6 +1349,14 @@ impl FuncInfo {
         if !self.names().any(|n| n == name) {
             self.ext.other_names.push(name);
         }
+    }
+
+    pub(crate) fn is_module_function(&self) -> bool {
+        self.ext.module_function
+    }
+
+    pub(crate) fn set_module_function(&mut self) {
+        self.ext.module_function = true;
     }
 
     ///

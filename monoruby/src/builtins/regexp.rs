@@ -1277,8 +1277,7 @@ fn teq(
     } else {
         return Ok(Value::bool(false));
     };
-    check_subject_match_encoding(&globals.store, &regex, subject)?;
-    warn_binary_regexp_match(vm, globals, &regex, subject);
+    prepare_subject_match(vm, globals, &regex, subject)?;
     // A subject Onigmo walks natively is matched on its own bytes (see
     // `Regexp#match`).
     if let Some(rs) = subject.is_rstring()
@@ -1392,15 +1391,37 @@ fn regexp_encoding_mismatch(
     )
 }
 
-/// Run [`check_match_encoding`] for a subject `Value` — only Strings
+/// [`check_match_encoding`], with the warning CRuby gives there for a
+/// `/n` regexp ([`RegexpInner::reads_as_binary`]).
+pub(crate) fn prepare_match(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    regex: &RegexpInner,
+    subject: &RStringInner,
+) -> Result<()> {
+    check_match_encoding(&globals.store, regex, subject)?;
+    if regex.reads_as_binary(subject) {
+        let encoding = subject.encoding().name();
+        vm.ruby_warn_caller(
+            globals,
+            &format!(
+                "warning: historical binary regexp match /.../n against {encoding} string"
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+/// Run [`prepare_match`] for a subject `Value` — only Strings
 /// carry an encoding that can clash; Symbols are always compatible.
-fn check_subject_match_encoding(
-    store: &Store,
+fn prepare_subject_match(
+    vm: &mut Executor,
+    globals: &mut Globals,
     regex: &RegexpInner,
     subject: Value,
 ) -> Result<()> {
     if subject.is_rstring().is_some() {
-        check_match_encoding(store, regex, &subject.as_rstring_inner())?;
+        prepare_match(vm, globals, regex, &subject.as_rstring_inner())?;
     } else if let Some(sym) = subject.try_symbol() {
         // `rb_reg_match` reads a Symbol as its String (US-ASCII when
         // 7-bit, UTF-8 otherwise), so a regexp that cannot match such a
@@ -1412,37 +1433,9 @@ fn check_subject_match_encoding(
             crate::value::Encoding::UTF8
         };
         let inner = RStringInner::from_encoding(name.as_bytes(), enc);
-        check_match_encoding(store, regex, &inner)?;
+        prepare_match(vm, globals, regex, &inner)?;
     }
     Ok(())
-}
-
-/// CRuby's `historical binary regexp match` warning (`rb_reg_prepare_enc`):
-/// a `/n` (NOENCODING) regexp matched against a String that carries
-/// non-ASCII content in an encoding other than ASCII-8BIT relies on
-/// byte-wise matching that predates encoding-aware regexps. Warn at the
-/// default level, once per match, like CRuby. No-op for a Symbol subject
-/// or an ASCII-only / already-BINARY String.
-fn warn_binary_regexp_match(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    regex: &RegexpInner,
-    subject: Value,
-) {
-    if regex.option() & RegexpInner::NOENCODING == 0 || subject.is_rstring().is_none() {
-        return;
-    }
-    let inner = subject.as_rstring_inner();
-    let enc = inner.encoding();
-    if enc != crate::value::Encoding::Ascii8 && !inner.is_ascii_only() {
-        let _ = vm.ruby_warn(
-            globals,
-            &format!(
-                "warning: historical binary regexp match /.../n against {} string",
-                enc.name()
-            ),
-        );
-    }
 }
 
 ///
@@ -1472,8 +1465,7 @@ fn regexp_match(
     // encoding to $&/$`/$'/$1..$N) when it is a UTF-8-valid String;
     // Symbols and non-UTF-8 subjects fall back to the owned conversion.
     let arg0 = reg_operand(vm, globals, arg0_)?;
-    check_subject_match_encoding(&globals.store, &regex, arg0)?;
-    warn_binary_regexp_match(vm, globals, &regex, arg0);
+    prepare_subject_match(vm, globals, &regex, arg0)?;
     // A subject in a non-UTF-8 encoding Onigmo has a native codec for
     // is matched on its raw bytes (see `Regexp#match`); the result is
     // the *character* index of the match start.
@@ -1800,8 +1792,7 @@ pub(crate) fn reg_match_p(
             inner.encoding().name()
         )));
     }
-    check_subject_match_encoding(&globals.store, &regex, arg0)?;
-    warn_binary_regexp_match(vm, globals, &regex, arg0);
+    prepare_subject_match(vm, globals, &regex, arg0)?;
     // A subject in a non-UTF-8 encoding Onigmo has a native codec for is
     // matched on its raw bytes, as `match` / `=~` do: read lossily, a
     // BINARY "\xC3" became U+FFFD and `/\xC3/n.match?` answered false.
@@ -1932,8 +1923,7 @@ fn rmatch(
             )));
         }
     }
-    check_subject_match_encoding(&globals.store, &regex, arg0)?;
-    warn_binary_regexp_match(vm, globals, &regex, arg0);
+    prepare_subject_match(vm, globals, &regex, arg0)?;
     // Subject declared in a non-UTF-8 encoding Onigmo has a native
     // codec for: compile the source under that codec and match the
     // raw bytes, so char boundaries follow the subject's *declared*
@@ -2268,7 +2258,7 @@ fn regexp_timeout_set(
 #[monoruby_builtin]
 fn regexp_tilde(
     vm: &mut Executor,
-    _globals: &mut Globals,
+    globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
@@ -2281,6 +2271,7 @@ fn regexp_tilde(
     }
     let self_ = lfp.self_val();
     let regex = self_.is_regex().unwrap();
+    prepare_subject_match(vm, globals, &regex, target)?;
     let s = match target.is_str() {
         Some(s) => s.to_string(),
         None => return Ok(Value::nil()),

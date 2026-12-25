@@ -551,6 +551,7 @@ fn struct_initialize(
     let inline = members.len() <= crate::value::STRUCT_INLINE_SLOTS;
     for (i, name) in seen.iter().copied().enumerate() {
         let slot = i as u16;
+        vm.warn_method_redefinition(globals, class_id, name, MethodChange::Attribute);
         globals.define_struct_reader(class_id, name, slot, inline, Visibility::Public);
         vm.invoke_method_added(globals, class_id, name, None)?;
         let writer_name = struct_attrset_id(globals, name)?;

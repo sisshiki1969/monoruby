@@ -1429,6 +1429,26 @@ pub(crate) fn source_path_value(source: &SourceInfoRef) -> Value {
     }
 }
 
+/// Where a constant was assigned, or its `autoload` was registered: what
+/// `Module#const_source_location` answers.
+#[derive(Clone, Debug)]
+pub struct ConstLoc {
+    pub(crate) source: SourceInfoRef,
+    pub(crate) line: i64,
+}
+
+impl PartialEq for ConstLoc {
+    fn eq(&self, other: &Self) -> bool {
+        std::rc::Rc::ptr_eq(&self.source, &other.source) && self.line == other.line
+    }
+}
+
+impl std::fmt::Display for ConstLoc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.source.file_name(), self.line)
+    }
+}
+
 /// The encoding of the path String a backtrace line read from *source*
 /// starts with: the source's own (`SourceInfo::path_encoding`), fixed
 /// when it was parsed (`parser::source_path_encoding`).

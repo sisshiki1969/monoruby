@@ -200,6 +200,11 @@ impl<'a> JitContext<'a> {
             let mother_fid = self.store[self.iseq().mother().0].func_id();
             let ambiguous = self.store[self_fid].meta().is_proc_method()
                 || self.store[mother_fid].is_block_style()
+                // A block whose `self` is an object without the method
+                // (`runtime::check_super_site`).
+                || (self_fid != mother_fid
+                    && recv_class
+                        .is_some_and(|rc| !self.store.inherits_method_body(rc.into(), mother_fid)))
                 || match (recv_class, self.store[mother_fid].name()) {
                     (Some(rc), Some(name)) => {
                         self.store.super_occurrences(rc, mother_fid, name) > 1

@@ -4316,6 +4316,14 @@ fn encode_ospath<'a>(
     }
 }
 
+/// Whether *path* is one an `eval` without a file name gets, which is no
+/// place in the file system: CRuby's `rb_f_require_relative` goes by
+/// the name (`eval_default_path`).
+fn is_made_up_eval_name(path: &std::path::Path) -> bool {
+    let name = super::file::pathbuf_bytes(path);
+    name.starts_with(b"(eval at ") && name.ends_with(b")")
+}
+
 ///
 /// ### Kernel.#require_relative
 ///
@@ -4331,7 +4339,19 @@ fn require_relative(
     arg0: Value,
 ) -> Result<Value> {
     let mut file_name: std::path::PathBuf = globals.current_source_path(vm).into();
+    if is_made_up_eval_name(&file_name) {
+        return Err(MonorubyErr::loaderr(
+            "cannot infer basepath",
+            std::path::PathBuf::new(),
+        ));
+    }
     file_name.pop();
+    // The name of an `eval` may be relative: it is from here then.
+    if file_name.is_relative()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        file_name = cwd.join(file_name);
+    }
     let (feature, enc) = feature_arg(vm, globals, arg0)?;
     file_name.extend(&feature);
     // No extension munging here: the shared resolution appends `.rb`
