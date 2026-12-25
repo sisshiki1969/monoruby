@@ -968,6 +968,7 @@ impl Codegen {
                 class,
                 imm,
                 depth,
+                exact,
                 flags,
             } => {
                 self.encode_linst(LInst::KindOfConst {
@@ -975,6 +976,7 @@ impl Codegen {
                     class,
                     imm,
                     depth,
+                    exact,
                     flags,
                 });
             }
@@ -1591,6 +1593,24 @@ impl Codegen {
                 let split =
                     split.map(|(fids, other)| (fids, frame.resolve_label(&mut self.jit, other)));
                 self.emit_guard_send_resolvable(callid, recv, using_fpr, cache, &deopt, split);
+            }
+            AsmInst::GuardNativeTarget {
+                bit,
+                using_fpr,
+                deopt,
+            } => {
+                let deopt = self.deopt_label(labels, deopt, DeoptCause::Value(GP::Rdi));
+                self.emit_guard_native_target(bit, using_fpr, &deopt);
+            }
+            AsmInst::RespondTo {
+                cache,
+                name,
+                include_all,
+                using_fpr,
+                deopt,
+            } => {
+                let deopt = self.deopt_label(labels, deopt, DeoptCause::Static("respond_to?"));
+                self.emit_respond_to(cache, name, include_all, using_fpr, &deopt);
             }
             AsmInst::GenericSend {
                 callid,

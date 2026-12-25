@@ -1796,7 +1796,7 @@ impl<'a> JitContext<'a> {
             if let Some(slot) = self.wants_cond_flags(dst) {
                 // Only the branch ahead reads the answer: left in the
                 // condition flags.
-                let flags = state.gen_kind_of_flags(ir, slot, rhs, target.id(), imm, depth);
+                let flags = state.gen_kind_of_flags(ir, slot, rhs, target.id(), imm, depth, false);
                 self.set_cond_flags(slot, flags);
                 return Ok(BinaryLowering::Emitted);
             }
@@ -1806,6 +1806,7 @@ impl<'a> JitContext<'a> {
                 class: target.id(),
                 imm,
                 depth,
+                exact: false,
                 flags: false,
             });
             // Leaves `Value::bool` in rax, exactly like the generic helper:
@@ -2695,31 +2696,77 @@ impl<'a> JitContext<'a> {
     }
 
     ///
-    /// `rax <- Value::bool(subject.is_a?(target))` for a subject of which
-    /// no class is known: the test `Klass === v` compiles to, for
-    /// `Kernel#is_a?` where neither a proven class nor a class set
-    /// answers (a multi-class dispatch arm, the inline arm of a residual).
-    /// Any Value, in any representation.
-    ///
-    /// Clobbers rdi, rax and rcx.
+    /// `dst = subject.is_a?(target)` for a subject of which no class is
+    /// known: the test `Klass === v` compiles to, for `Kernel#is_a?` where
+    /// neither a proven class nor a class set answers (a site that has seen
+    /// several classes, `Self::native_target_call`; a multi-class dispatch
+    /// arm). Any Value, in any representation.
     ///
     pub(crate) fn kind_of_any_class(
         &self,
         state: &mut AbstractState,
         ir: &mut AsmIr,
+        dst: SlotId,
         subject: SlotId,
         target: ClassId,
     ) {
         // The answers of the immediates are baked in.
         self.guard_class_version(state, ir, true);
         let (imm, depth) = self.kind_of_operands(target);
+        self.class_test(state, ir, dst, subject, target, imm, depth, false);
+    }
+
+    ///
+    /// `dst = subject.instance_of?(target)`, as [`Self::kind_of_any_class`].
+    /// `false`, with nothing emitted, when *target* is not a class the
+    /// displays can tell (a module, a singleton class).
+    ///
+    pub(crate) fn instance_of_any_class(
+        &self,
+        state: &mut AbstractState,
+        ir: &mut AsmIr,
+        dst: SlotId,
+        subject: SlotId,
+        target: ClassId,
+    ) -> bool {
+        let Some(depth) = self.store.display_depth(target) else {
+            return false;
+        };
+        // What class an immediate has does not change.
+        let imm = ImmediateIsA::new(ImmediateIsA::CLASSES.map(|class| class == target));
+        self.class_test(state, ir, dst, subject, target, imm, Some(depth), true);
+        true
+    }
+
+    /// The test of [`Self::kind_of_any_class`] and
+    /// [`Self::instance_of_any_class`]: into the condition flags when only
+    /// the following branch reads the answer, else a bool.
+    #[allow(clippy::too_many_arguments)]
+    fn class_test(
+        &self,
+        state: &mut AbstractState,
+        ir: &mut AsmIr,
+        dst: SlotId,
+        subject: SlotId,
+        class: ClassId,
+        imm: ImmediateIsA,
+        depth: Option<u32>,
+        exact: bool,
+    ) {
+        if let Some(slot) = self.wants_cond_flags(Some(dst)) {
+            let flags = state.gen_kind_of_flags(ir, slot, subject, class, imm, depth, exact);
+            self.set_cond_flags(slot, flags);
+            return;
+        }
         state.load(ir, subject, GP::Rdi);
         ir.push(AsmInst::KindOfConst {
             reg: GP::Rdi,
-            class: target,
+            class,
             imm,
             depth,
+            exact,
             flags: false,
         });
+        state.def_rax2acc(ir, dst);
     }
 }

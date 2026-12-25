@@ -1451,6 +1451,141 @@ impl Codegen {
     }
 
     ///
+    /// Look the class with the id in rax up in the table at *cache*
+    /// (`runtime::GenericSendCache`): go on when its entry holds that class
+    /// as of the current class version, with r11 <- the table and rsi <-
+    /// twice the entry's number, or leave for *miss*.
+    ///
+    /// ### destroy
+    /// - rax
+    ///
+    fn probe_class_table(&mut self, cache: u64, miss: &DestLabel) {
+        // An entry is 16 bytes: the index register holds twice the entry
+        // number, scaled by 8.
+        const _: () = assert!(runtime::GENERIC_SEND_WAY_SHIFT == 4);
+        let ways = runtime::GENERIC_SEND_CACHE_WAYS;
+        let class_version = self.class_version_label();
+        monoasm! { &mut self.jit,
+            movq r11, (cache);
+            movq rsi, [r11 + (runtime::GENERIC_SEND_CACHE_MULTIPLIER)];
+            imul rsi, rax;
+            shrq rsi, (runtime::GENERIC_SEND_INDEX_SHIFT);
+            addq rsi, rsi;
+            cmpl rax, [r11 + rsi * 8 + (ways)];
+            jne  miss;
+            movl rax, [rip + class_version];
+            cmpl rax, [r11 + rsi * 8 + (ways + runtime::GENERIC_SEND_WAY_VERSION)];
+            jne  miss;
+        }
+    }
+
+    ///
+    /// Emit *f* out of line, between the labels *entry* and *exit*, on the
+    /// cold page. Code that is itself being emitted there gets it in line,
+    /// jumped over.
+    ///
+    fn out_of_line(&mut self, entry: DestLabel, exit: &DestLabel, f: impl FnOnce(&mut Self)) {
+        let cold = self.jit.get_page() != 0;
+        if cold {
+            monoasm! { &mut self.jit, jmp exit; }
+        } else {
+            self.jit.select_page(1);
+        }
+        self.jit.bind_label(entry);
+        f(self);
+        if !cold {
+            monoasm! { &mut self.jit, jmp exit; }
+            self.jit.select_page(0);
+        }
+    }
+
+    /// See `AsmInst::GuardNativeTarget`.
+    pub(in crate::codegen::jitgen) fn emit_guard_native_target(
+        &mut self,
+        bit: u32,
+        using_fpr: UsingFpr,
+        deopt: &DestLabel,
+    ) {
+        let miss = self.jit.label();
+        let exit = self.jit.label();
+        let class_version = self.class_version_label();
+        monoasm! { &mut self.jit,
+            testq rdi, 0b111;
+            jnz  exit;
+            movl rax, [rdi + (RVALUE_OFFSET_CLASS)];
+            movq rcx, [r12 + (GLOBALS_NATIVE_TARGETS)];
+            movq rax, [rcx + rax * 8];
+            cmpl rax, [rip + class_version];
+            jne  miss;
+            shrq rax, (NativeTargets::BITS_SHIFT);
+            testq rax, (1i64 << bit);
+            jz   miss;
+        }
+        self.out_of_line(miss, &exit, |this| {
+            monoasm! { &mut this.jit,
+                subq rsp, 16;
+                movq [rsp], rdi;
+            }
+            this.fpr_save(using_fpr);
+            monoasm! { &mut this.jit,
+                movq rsi, rdi;
+                movq rdi, r12;
+                movl rdx, (bit);
+                movq rax, (runtime::jit_native_target);
+                call rax;
+            }
+            this.fpr_restore(using_fpr);
+            monoasm! { &mut this.jit,
+                movq rdi, [rsp];
+                addq rsp, 16;
+                testq rax, rax;
+                jz   deopt;
+            }
+        });
+        self.jit.bind_label(exit);
+    }
+
+    /// See `AsmInst::RespondTo`.
+    pub(in crate::codegen::jitgen) fn emit_respond_to(
+        &mut self,
+        cache: u64,
+        name: IdentId,
+        include_all: bool,
+        using_fpr: UsingFpr,
+        deopt: &DestLabel,
+    ) {
+        let miss = self.jit.label();
+        let exit = self.jit.label();
+        let get_class = self.get_class.clone();
+        let answer = runtime::GENERIC_SEND_CACHE_WAYS + runtime::GENERIC_SEND_WAY_FID;
+        monoasm! { &mut self.jit,
+            call get_class;                       // rax <- receiver's ClassId
+        }
+        self.probe_class_table(cache, &miss);
+        monoasm! { &mut self.jit,
+            movl rax, [r11 + rsi * 8 + (answer)];
+        }
+        self.out_of_line(miss, &exit, |this| {
+            this.fpr_save(using_fpr);
+            monoasm! { &mut this.jit,
+                movq rsi, rdi;
+                movq rdi, r12;
+                movq rdx, (cache);
+                movl rcx, (name.get());
+                movl r8, (include_all as u32);
+                movq rax, (runtime::jit_respond_to);
+                call rax;
+            }
+            this.fpr_restore(using_fpr);
+            monoasm! { &mut this.jit,
+                testq rax, rax;
+                jz   deopt;
+            }
+        });
+        self.jit.bind_label(exit);
+    }
+
+    ///
     /// The admission test of a generic send: a hit on its cache admits.
     /// The cache (`runtime::GenericSendCache`) is a direct-mapped table
     /// indexed by the top bits of the receiver's class id times the table's
@@ -1475,24 +1610,13 @@ impl Codegen {
         let miss = self.jit.label();
         let hit = self.jit.label();
         let get_class = self.get_class.clone();
-        let class_version = self.class_version_label();
-        // An entry is 16 bytes: the index register holds twice the entry
-        // number, scaled by 8.
-        const _: () = assert!(runtime::GENERIC_SEND_WAY_SHIFT == 4);
         let ways = runtime::GENERIC_SEND_CACHE_WAYS;
         monoasm! { &mut self.jit,
             movq rdi, [rbp - (jrbp_local(recv))];
             call get_class;                       // rax <- receiver's ClassId
-            movq r11, (cache);
-            movq rsi, [r11 + (runtime::GENERIC_SEND_CACHE_MULTIPLIER)];
-            imul rsi, rax;
-            shrq rsi, (runtime::GENERIC_SEND_INDEX_SHIFT);
-            addq rsi, rsi;
-            cmpl rax, [r11 + rsi * 8 + (ways)];
-            jne  miss;
-            movl rax, [rip + class_version];
-            cmpl rax, [r11 + rsi * 8 + (ways + runtime::GENERIC_SEND_WAY_VERSION)];
-            jne  miss;
+        }
+        self.probe_class_table(cache, &miss);
+        monoasm! { &mut self.jit,
             addl [r11 + rsi * 8 + (ways + runtime::GENERIC_SEND_WAY_HITS)], 1;
             movl rax, [r11 + rsi * 8 + (ways + runtime::GENERIC_SEND_WAY_FID)];
             movl [r11 + (runtime::GENERIC_SEND_CACHE_FID)], rax;

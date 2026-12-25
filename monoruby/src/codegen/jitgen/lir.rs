@@ -640,6 +640,7 @@ pub(in crate::codegen) enum LInst {
         class: ClassId,
         imm: ImmediateIsA,
         depth: Option<u32>,
+        exact: bool,
         flags: bool,
     },
     /// `rax <- Value::bool(class(reg) ∈ classes)`; see

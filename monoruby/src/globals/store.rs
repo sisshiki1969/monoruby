@@ -2336,6 +2336,42 @@ fn is_display_class(module: Module) -> bool {
     !module.is_module() && !module.is_iclass() && !module.is_singleton_like()
 }
 
+///
+/// Which of the builtins that answer for any receiver
+/// (`BuiltinDef::any_receiver`: `nil?`, `is_a?`, `class`, ..) the instances
+/// of a class are known to call, for machine code
+/// (`AsmInst::GuardNativeTarget`): bit *i* of `bits` says that the class
+/// resolves name *i* (`InlineTable::native_target_name`) to the public
+/// builtin of that name, as of the class version `version`. A clear bit, or
+/// another version, says nothing: `runtime::jit_native_target` finds out
+/// and fills the word in.
+///
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct NativeTargets {
+    version: u32,
+    bits: u32,
+}
+
+impl NativeTargets {
+    /// How many names there is room for: the machine code tests a bit as a
+    /// positive 32-bit immediate.
+    pub(crate) const BITS: usize = 31;
+
+    /// Machine code loads the two halves as one 64-bit word.
+    pub(crate) const BITS_SHIFT: u32 = 8 * std::mem::offset_of!(Self, bits) as u32;
+
+    fn set(&mut self, version: u32, bit: u32) {
+        if self.version != version {
+            *self = Self { version, bits: 0 };
+        }
+        self.bits |= 1 << bit;
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<NativeTargets>() == 8);
+const _: () = assert!(NativeTargets::BITS_SHIFT == 32);
+
 pub struct ClassInfoTable {
     table: Vec<ClassInfo>,
     /// `ClassInfo::object` mirrored into a flat, machine-code-readable
@@ -2362,6 +2398,9 @@ pub struct ClassInfoTable {
     /// What `displays` points into; a singleton class shares the display
     /// of its class.
     display_store: Vec<Option<std::rc::Rc<[u32]>>>,
+    /// The any-receiver builtins the instances of each class call, indexed
+    /// by `ClassId`: see [`NativeTargets`].
+    pub(in crate::globals) native_targets: MonoVec<NativeTargets>,
     /// The functions monoruby itself defines — natives and the
     /// `builtins/*.rb` bootstrap bodies — as they are installed as
     /// methods; `is_internal_helper` finds its own helpers among them.
@@ -2444,15 +2483,18 @@ impl ClassInfoTable {
     fn new() -> Self {
         let mut objects = MonoVec::with_capacity(256);
         let mut displays = MonoVec::with_capacity(256);
+        let mut native_targets = MonoVec::with_capacity(256);
         for _ in 0..100 {
             objects.push(None);
             displays.push(ClassDisplayPtr::EMPTY);
+            native_targets.push(NativeTargets::default());
         }
         Self {
             table: vec![ClassInfo::new(); 100],
             objects,
             displays,
             display_store: vec![None; 100],
+            native_targets,
             builtin_funcs: HashSet::default(),
             original_builtins: HashMap::default(),
             original_builtins_armed: false,
@@ -2573,6 +2615,12 @@ impl ClassInfoTable {
         }
     }
 
+    /// Note that the instances of *class* call the any-receiver builtin of
+    /// name *bit*, as of the class version *version*.
+    pub(crate) fn set_native_target(&mut self, class: ClassId, version: u32, bit: u32) {
+        self.native_targets[class.u32() as usize].set(version, bit);
+    }
+
     fn display(&self, id: ClassId) -> &[u32] {
         match &self.display_store[id.u32() as usize] {
             Some(display) => &display[1..],
@@ -2619,6 +2667,7 @@ impl ClassInfoTable {
         self.objects.push(None);
         self.displays.push(ClassDisplayPtr::EMPTY);
         self.display_store.push(None);
+        self.native_targets.push(NativeTargets::default());
         ClassId::new(id as u32)
     }
 
@@ -2629,6 +2678,7 @@ impl ClassInfoTable {
         self.table.push(info);
         self.displays.push(ClassDisplayPtr::EMPTY);
         self.display_store.push(None);
+        self.native_targets.push(NativeTargets::default());
         ClassId::new(id as u32)
     }
 
@@ -2637,6 +2687,7 @@ impl ClassInfoTable {
         self.objects[class.u32() as usize] = None;
         self.displays[class.u32() as usize] = ClassDisplayPtr::EMPTY;
         self.display_store[class.u32() as usize] = None;
+        self.native_targets[class.u32() as usize] = NativeTargets::default();
     }
 
     pub(crate) fn search_method_by_class_id(

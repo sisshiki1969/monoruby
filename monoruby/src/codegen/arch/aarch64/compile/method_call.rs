@@ -113,6 +113,141 @@ impl Codegen {
     }
 
     ///
+    /// Look the class with the id in x0 up in the table at *cache*: go on
+    /// with x9 <- its entry, or leave for *miss*. x86 twin:
+    /// `probe_class_table`. Clobbers x9-x11.
+    ///
+    fn probe_class_table(&mut self, cache: u64, miss: &DestLabel) {
+        let gv_addr = self
+            .jit
+            .get_label_address(&self.class_version_label())
+            .as_ptr() as u64;
+        // The entry of the direct-mapped table the class id selects.
+        let ways = crate::codegen::runtime::GENERIC_SEND_CACHE_WAYS as u32;
+        monoasm_arm64!(&mut self.jit,
+            mov x9, (cache);
+            ldr x10, [x9, #(crate::codegen::runtime::GENERIC_SEND_CACHE_MULTIPLIER as u32)];
+            mul x10, x10, x0;
+            lsr x10, x10, #(crate::codegen::runtime::GENERIC_SEND_INDEX_SHIFT);
+            add x9, x9, #(ways);
+            add x9, x9, x10, lsl #(crate::codegen::runtime::GENERIC_SEND_WAY_SHIFT);
+            ldr w11, [x9];                     // the entry's class
+            cmp w0, w11;
+        );
+        self.jit.bcond_label(monoasm::Cond::Ne, miss);
+        monoasm_arm64!(&mut self.jit,
+            mov x10, (gv_addr);
+            ldr w10, [x10];                    // VM class version
+            ldr w11, [x9, #(crate::codegen::runtime::GENERIC_SEND_WAY_VERSION as u32)];
+            cmp w10, w11;
+        );
+        self.jit.bcond_label(monoasm::Cond::Ne, miss);
+    }
+
+    /// See `AsmInst::GuardNativeTarget`. x86 twin:
+    /// `emit_guard_native_target`; the C call is laid out in line here.
+    pub(in crate::codegen::jitgen) fn emit_guard_native_target(
+        &mut self,
+        bit: u32,
+        using_fpr: UsingFpr,
+        deopt: &DestLabel,
+    ) {
+        let r = GP::Rdi.a64().0;
+        let f = crate::codegen::runtime::jit_native_target as *const () as u64;
+        let gv_addr = self
+            .jit
+            .get_label_address(&self.class_version_label())
+            .as_ptr() as u64;
+        let miss = self.jit.label();
+        let exit = self.jit.label();
+        let deopt = deopt.clone();
+        monoasm_arm64!(&mut self.jit,
+            mov x9, (0b111);
+            and x9, x(r), x9;
+            cbnz x9, exit;                     // an immediate
+            ldr w9, [x(r), #(RVALUE_OFFSET_CLASS as u32)];
+            mov x11, (GLOBALS_NATIVE_TARGETS as u64);
+            add x11, x20, x11;                 // x20 = &Globals
+            ldr x11, [x11];                    // table data ptr
+            ldr x11, [x11, x9, lsl #3];        // the class's `NativeTargets`
+            mov x10, (gv_addr);
+            ldr w10, [x10];                    // VM class version
+            cmp w11, w10;
+        );
+        self.jit.bcond_label(monoasm::Cond::Ne, &miss);
+        monoasm_arm64!(&mut self.jit,
+            tbnz x11, #(NativeTargets::BITS_SHIFT + bit), exit;
+        miss:
+            str x(r), [sp, #-16]!;
+        );
+        self.emit_fpr_save(using_fpr, false);
+        monoasm_arm64!(&mut self.jit,
+            mov x1, x(r);                      // receiver
+            mov x0, x20;                       // globals
+            mov x2, (bit as u64);
+            str x30, [sp, #-16]!;
+            mov x9, (f);
+            blr x9;                            // x0 = 1, or 0
+            ldr x30, [sp], #16;
+        );
+        self.emit_fpr_restore(using_fpr, false);
+        monoasm_arm64!(&mut self.jit,
+            ldr x(r), [sp], #16;
+            cbz x0, deopt;
+        exit:
+        );
+    }
+
+    /// See `AsmInst::RespondTo`. x86 twin: `emit_respond_to`; the C call is
+    /// laid out in line here.
+    pub(in crate::codegen::jitgen) fn emit_respond_to(
+        &mut self,
+        cache: u64,
+        name: IdentId,
+        include_all: bool,
+        using_fpr: UsingFpr,
+        deopt: &DestLabel,
+    ) {
+        let r = GP::Rdi.a64().0;
+        let f = crate::codegen::runtime::jit_respond_to as *const () as u64;
+        let get_class = self.get_class.clone();
+        let miss = self.jit.label();
+        let exit = self.jit.label();
+        let deopt = deopt.clone();
+        monoasm_arm64!(&mut self.jit,
+            mov x0, x(r);
+            str x30, [sp, #-16]!;
+        );
+        self.a64_far_branch(&get_class, true); // x0 = receiver's ClassId
+        monoasm_arm64!(&mut self.jit,
+            ldr x30, [sp], #16;
+        );
+        self.probe_class_table(cache, &miss);
+        monoasm_arm64!(&mut self.jit,
+            ldr w0, [x9, #(crate::codegen::runtime::GENERIC_SEND_WAY_FID as u32)];
+            b exit;
+        miss:
+        );
+        self.emit_fpr_save(using_fpr, false);
+        monoasm_arm64!(&mut self.jit,
+            mov x1, x(r);                      // receiver
+            mov x0, x20;                       // globals
+            mov x2, (cache);
+            mov x3, (name.get() as u64);
+            mov x4, (include_all as u64);
+            str x30, [sp, #-16]!;
+            mov x9, (f);
+            blr x9;                            // x0 = Option<Value>
+            ldr x30, [sp], #16;
+        );
+        self.emit_fpr_restore(using_fpr, false);
+        monoasm_arm64!(&mut self.jit,
+            cbz x0, deopt;
+        exit:
+        );
+    }
+
+    ///
     /// The admission test of a generic send. x86 twin:
     /// `emit_guard_send_resolvable`, which carries the full note.
     ///
@@ -127,10 +262,6 @@ impl Codegen {
     ) {
         let lfp = GP::R14.a64().0;
         let f = crate::codegen::runtime::jit_generic_send_check as *const () as u64;
-        let gv_addr = self
-            .jit
-            .get_label_address(&self.class_version_label())
-            .as_ptr() as u64;
         let get_class = self.get_class.clone();
         let miss = self.jit.label();
         let hit = self.jit.label();
@@ -139,27 +270,10 @@ impl Codegen {
             str x30, [sp, #-16]!;
         );
         self.a64_far_branch(&get_class, true); // x0 = receiver's ClassId
-        // The entry of the direct-mapped table the class id selects.
-        let ways = crate::codegen::runtime::GENERIC_SEND_CACHE_WAYS as u32;
         monoasm_arm64!(&mut self.jit,
             ldr x30, [sp], #16;
-            mov x9, (cache);
-            ldr x10, [x9, #(crate::codegen::runtime::GENERIC_SEND_CACHE_MULTIPLIER as u32)];
-            mul x10, x10, x0;
-            lsr x10, x10, #(crate::codegen::runtime::GENERIC_SEND_INDEX_SHIFT);
-            add x9, x9, #(ways);
-            add x9, x9, x10, lsl #(crate::codegen::runtime::GENERIC_SEND_WAY_SHIFT);
-            ldr w11, [x9];                     // the entry's class
-            cmp w0, w11;
         );
-        self.jit.bcond_label(monoasm::Cond::Ne, &miss);
-        monoasm_arm64!(&mut self.jit,
-            mov x10, (gv_addr);
-            ldr w10, [x10];                    // VM class version
-            ldr w11, [x9, #(crate::codegen::runtime::GENERIC_SEND_WAY_VERSION as u32)];
-            cmp w10, w11;
-        );
-        self.jit.bcond_label(monoasm::Cond::Ne, &miss);
+        self.probe_class_table(cache, &miss);
         // A hit: count it, and leave the target for `emit_generic_send`.
         monoasm_arm64!(&mut self.jit,
             ldr w11, [x9, #(crate::codegen::runtime::GENERIC_SEND_WAY_HITS as u32)];

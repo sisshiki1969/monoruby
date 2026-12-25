@@ -127,6 +127,10 @@ pub(crate) struct InlineTable {
     /// and representation (`BuiltinDef::any_receiver`), each with the
     /// address of its native body.
     any_receiver: HashMap<FuncId, usize>,
+    /// The method names those methods are registered under, each with the
+    /// native body it was first given. The index of a name is its bit in
+    /// the classes' `NativeTargets`.
+    any_receiver_names: Vec<(IdentId, usize)>,
 }
 
 impl InlineTable {
@@ -138,8 +142,39 @@ impl InlineTable {
         self.table.insert(func_id, info);
     }
 
-    pub(crate) fn set_any_receiver(&mut self, func_id: FuncId, body: BuiltinFn) {
-        self.any_receiver.insert(func_id, body as usize);
+    pub(crate) fn set_any_receiver(
+        &mut self,
+        func_id: FuncId,
+        body: BuiltinFn,
+        names: impl Iterator<Item = IdentId>,
+    ) {
+        let body = body as usize;
+        self.any_receiver.insert(func_id, body);
+        for name in names {
+            if !self.any_receiver_names.iter().any(|(n, _)| *n == name) {
+                self.any_receiver_names.push((name, body));
+            }
+        }
+        assert!(self.any_receiver_names.len() <= NativeTargets::BITS);
+    }
+
+    ///
+    /// The bit that says in a class's `NativeTargets` that its instances
+    /// call the any-receiver builtin *func_id* by *name*, or another
+    /// registration of the same body. `None` when *func_id* is not the
+    /// builtin that name stands for.
+    ///
+    pub(crate) fn native_target_bit(&self, name: IdentId, func_id: FuncId) -> Option<u32> {
+        let body = self.any_receiver.get(&func_id)?;
+        self.any_receiver_names
+            .iter()
+            .position(|entry| *entry == (name, *body))
+            .map(|bit| bit as u32)
+    }
+
+    /// The method name that *bit* of a `NativeTargets` is about.
+    pub(crate) fn native_target_name(&self, bit: u32) -> IdentId {
+        self.any_receiver_names[bit as usize].0
     }
 
     ///

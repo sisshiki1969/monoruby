@@ -6453,8 +6453,7 @@ fn kernel_is_a(
         // receiver's class at run time, as `Klass === v` does: any Value,
         // in any representation.
         if let Some(dst) = dst {
-            ctx.kind_of_any_class(state, ir, recv, target_id);
-            state.def_rax2acc(ir, dst);
+            ctx.kind_of_any_class(state, ir, dst, recv, target_id);
         }
         true
     }
@@ -7764,7 +7763,7 @@ fn respond_to(
     // name is interned for it and the second argument passed *as given*
     // (nil when omitted), and the override's answer is returned as is.
     if let Some(fid) = globals.check_method(self_val, IdentId::RESPOND_TO_MISSING_) {
-        if let Some(v) = respond_to_missing_const(globals, fid) {
+        if let Some(v) = respond_to_missing_const(&globals.store, fid) {
             return Ok(v);
         }
         // Only now, and only for a body that will see it, is the name
@@ -7790,11 +7789,11 @@ fn respond_to(
 /// that answers a literal. Such a body can be answered from the hint (the
 /// same shortcut `invoke_func_inner` takes) without a Ruby call and, for a
 /// name no symbol existed for, without interning it.
-fn respond_to_missing_const(globals: &Globals, fid: FuncId) -> Option<Value> {
-    let func = &globals.store[fid];
+fn respond_to_missing_const(store: &Store, fid: FuncId) -> Option<Value> {
+    let func = &store[fid];
     if let Some(iseq) = func.is_iseq()
         && func.is_not_block()
-        && let ISeqHint::ConstReturn(v) = globals.store[iseq].hint
+        && let ISeqHint::ConstReturn(v) = store[iseq].hint
         && func.no_keyword()
         && func.positional_arity_ok(2)
     {
@@ -7842,7 +7841,7 @@ pub(crate) fn basic_obj_respond_to(
     let Some(fid) = globals.check_method(recv, IdentId::RESPOND_TO_MISSING_) else {
         return Ok(false);
     };
-    if let Some(v) = respond_to_missing_const(globals, fid) {
+    if let Some(v) = respond_to_missing_const(&globals.store, fid) {
         return Ok(v.as_bool());
     }
     let result = vm.invoke_func_inner(
@@ -7865,33 +7864,10 @@ fn object_respond_to(
     recv_class: Option<CachedClass>,
     _: Option<CachedClass>,
 ) -> bool {
-    let callsite = &store[callid];
-    if !callsite.is_simple() {
-        return false;
-    }
-    let CallSiteInfo {
-        recv,
-        dst,
-        args,
-        pos_num,
-        ..
-    } = *callsite;
-    let include_all = if pos_num != 1 {
-        if state.is_truthy(args + 1usize) {
-            true
-        } else if state.is_falsy(args + 1usize) {
-            false
-        } else {
-            return false;
-        }
-    } else {
-        false
-    };
-    let method_name = if let Some(name) = state.is_symbol_literal(args) {
-        name
-    } else {
+    let Some((method_name, include_all)) = respond_to_question(state, store, callid) else {
         return false;
     };
+    let CallSiteInfo { recv, dst, .. } = store[callid];
     let answer =
         |class: CachedClass| respond_to_answer(store, ctx, class, method_name, include_all);
     if let Some(recv_class) = recv_class {
@@ -7911,6 +7887,64 @@ fn object_respond_to(
     }
 }
 
+/// What a `respond_to?` call site asks, `(name, include_all)`, when both are
+/// known at compile time.
+pub(crate) fn respond_to_question(
+    state: &AbstractState,
+    store: &Store,
+    callid: CallSiteId,
+) -> Option<(IdentId, bool)> {
+    let callsite = &store[callid];
+    if !callsite.is_simple() {
+        return None;
+    }
+    let CallSiteInfo { args, pos_num, .. } = *callsite;
+    let include_all = match pos_num {
+        1 => false,
+        2 if state.is_truthy(args + 1usize) => true,
+        2 if state.is_falsy(args + 1usize) => false,
+        _ => return None,
+    };
+    Some((state.is_symbol_literal(args)?, include_all))
+}
+
+///
+/// What `respond_to?(name, include_all)` answers for every instance of
+/// *class*, in a scope with no refinement active, as of the current class
+/// version *version*: `None` when that takes a call, of a `respond_to?` the
+/// class defines or of a `respond_to_missing?` that does not just return a
+/// constant. The run-time counterpart of [`respond_to_answer`], and what
+/// [`basic_obj_respond_to`] does with nothing left to run.
+///
+pub(crate) fn class_responds_to(
+    store: &Store,
+    class: ClassId,
+    name: IdentId,
+    include_all: bool,
+    version: u32,
+) -> Option<bool> {
+    let lookup = |name| store.lookup_method(class, name, RefinementSetId::EMPTY, version);
+    let builtin = lookup(IdentId::RESPOND_TO_)?;
+    if !builtin.is_public() || builtin.func_id() != Some(store.respond_to_fid()?) {
+        return None;
+    }
+    if let Some(entry) = lookup(name)
+        && let Some(fid) = entry.func_id()
+    {
+        if store[fid].is_not_implemented() {
+            return Some(false);
+        }
+        if include_all || entry.is_public() {
+            return Some(true);
+        }
+    }
+    let missing = lookup(IdentId::RESPOND_TO_MISSING_).and_then(|entry| entry.func_id());
+    match missing {
+        Some(fid) => respond_to_missing_const(store, fid).map(|v| v.as_bool()),
+        None => Some(false),
+    }
+}
+
 /// The compile-time `respond_to?` answer for one cache class, or `None`
 /// when it depends on something the class version does not pin down.
 fn respond_to_answer(
@@ -7920,14 +7954,38 @@ fn respond_to_answer(
     method_name: IdentId,
     include_all: bool,
 ) -> Option<bool> {
+    if class != CachedClass::BOOL {
+        return respond_to_answer_of(store, ctx, class, method_name, include_all);
+    }
+    // `BOOL_CLASS` stands for `true` and `false` in the caches, and no method
+    // can be looked up there (`Value::class_for_ic`): ask their own classes.
+    let [t, f] = [TRUE_CLASS, FALSE_CLASS].map(|class| {
+        let class = CachedClass::from_class(class);
+        respond_to_answer_of(store, ctx, class, method_name, include_all)
+    });
+    if t == f { t } else { None }
+}
+
+/// [`respond_to_answer`] for a class that is one.
+fn respond_to_answer_of(
+    store: &Store,
+    ctx: &JitContext,
+    class: CachedClass,
+    method_name: IdentId,
+    include_all: bool,
+) -> Option<bool> {
     // The resolutions this answer stands on are recorded for the
     // class-version salvage, which otherwise re-asks only the call sites'
     // own (`respond_to?` itself, which a later `def evaluate` leaves as it
-    // was). A visibility change alone (`private :evaluate`) is not caught;
-    // the single-class fold never was either.
+    // was).
     let entry =
         store.lookup_method(class.id(), method_name, RefinementSetId::EMPTY, ctx.class_version());
-    ctx.assume_resolution(class, method_name, entry.as_ref().and_then(|e| e.func_id()));
+    match entry.as_ref().and_then(|e| Some((e.func_id()?, e.visibility()))) {
+        Some((fid, visibility)) => {
+            ctx.assume_funcall_method(class, method_name, fid, visibility)
+        }
+        None => ctx.assume_funcall_resolution(class, method_name, None),
+    }
     // A function the platform lacks answers false whatever
     // `respond_to_missing?` would say (`basic_obj_respond_to`).
     if let Some(fid) = entry.as_ref().and_then(|e| e.func_id())
@@ -7956,7 +8014,7 @@ fn respond_to_answer(
             ctx.class_version(),
         )
         .and_then(|e| e.func_id());
-    ctx.assume_resolution(class, IdentId::RESPOND_TO_MISSING_, fid);
+    ctx.assume_funcall_resolution(class, IdentId::RESPOND_TO_MISSING_, fid);
     let iseq = store[ctx.ready(fid?)?].is_iseq()?;
     if let ISeqHint::ConstReturn(v) = store[iseq].hint {
         Some(v.as_bool())
@@ -8248,7 +8306,9 @@ fn kernel_instance_of(
     } else {
         // No class to answer for (see `kernel_is_a`): compare the
         // receiver's real class at run time, without a method frame.
-        if let Some(dst) = dst {
+        if let Some(dst) = dst
+            && !ctx.instance_of_any_class(state, ir, dst, recv, target.id())
+        {
             state.load(ir, recv, GP::Rdx);
             state.load(ir, args, GP::Rcx);
             let using_fpr = state.get_using_fpr(ir);

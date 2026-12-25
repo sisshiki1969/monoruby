@@ -1,3 +1,4 @@
+use crate::codegen::jitgen::lir::ImmediateIsA;
 use crate::{
     codegen::jitgen::{context::JitStackFrame, state::LinkMode},
     executor::inline::InlineFuncInfo,
@@ -209,6 +210,12 @@ impl<'a> JitContext<'a> {
                 return Ok(CompileResult::Deopt);
             }
         }
+        // A site that has seen several classes and calls the one builtin on
+        // all of them, by a name that hardly any class redefines (`nil?`,
+        // `is_a?`, `respond_to?`, ..): ask only for that, not for the class.
+        if recv_class.is_none() && self.native_target_call(state, ir, callid) {
+            return Ok(CompileResult::Continue);
+        }
         // A site the VM saw reaching several *different* targets: dispatch on
         // the receiver class instead of guarding it against the one class the
         // inline cache happens to hold (see `compile/pic.rs`). Only when the
@@ -356,6 +363,147 @@ impl<'a> JitContext<'a> {
             callid,
             RecvMissMode::Learn,
         )
+    }
+
+    ///
+    /// Compile a call site that has seen several receiver classes, and one
+    /// builtin that needs none of them (`BuiltinDef::any_receiver`: `nil?`,
+    /// `is_a?`, `class`, ..; `respond_to?` of a literal name), without
+    /// telling the classes apart. Answers whether it did.
+    ///
+    /// ```text
+    ///         <class version guard>
+    ///         an immediate                   -> ok     ; checked at compile time
+    ///         its class calls the builtin    -> ok     ; one bit of the class
+    ///         deopt
+    ///   ok:   <the builtin's inline form>
+    /// ```
+    ///
+    /// Such a site is megamorphic in what it is given and monomorphic in
+    /// what it calls, and a dispatch on the class (the class-set guard, the
+    /// PIC and the residual behind them, [`Self::residual_arm`]) answers a
+    /// question nobody asked, at a cost that grows with the classes. All the
+    /// inline form needs to know is that the receiver's class has not
+    /// redefined the method, which the class itself says
+    /// (`AsmInst::GuardNativeTarget`). And with no call left in any arm, the
+    /// method around the site can be inlined without a frame.
+    ///
+    /// A receiver whose class does redefine it leaves by a recompiling exit
+    /// that stamps the site (`RecompileReason::ImpureHelper`), and the site
+    /// is compiled as a dispatch from then on; so is one where the VM has
+    /// already seen another target.
+    ///
+    /// Which class defines what is read at run time, under the class version
+    /// the bits carry. What is baked in is that the classes immediates have
+    /// call the builtin, which is recorded for the class-version salvage.
+    /// (`respond_to?` bakes in nothing: `AsmInst::RespondTo` looks up
+    /// every class in the site's table.)
+    ///
+    fn native_target_call(
+        &mut self,
+        state: &mut AbstractState,
+        ir: &mut AsmIr,
+        callid: CallSiteId,
+    ) -> bool {
+        let callsite = &self.store[callid];
+        let Some(name) = callsite.name else {
+            return false;
+        };
+        let pmc = &callsite.pmc;
+        if !pmc.is_polymorphic()
+            || callsite.block_fid.is_some()
+            || !callsite.is_simple()
+            || self.in_dispatch_arm()
+            || state.pc().impure_helper()
+            || !self.refinements().is_empty()
+        {
+            return false;
+        }
+        let Some(func_id) = pmc.entries().first().and_then(|entry| entry.fid) else {
+            return false;
+        };
+        if !self.inline_arity_ok(func_id, callid) {
+            return false;
+        }
+        if self.store.respond_to_fid() == Some(func_id) {
+            return pmc.entries().iter().all(|e| e.fid == Some(func_id))
+                && self.respond_to_any_class(state, ir, callid);
+        }
+        let store = self.store;
+        let info = &store.inline_info;
+        let Some(bit) = info.native_target_bit(name, func_id) else {
+            return false;
+        };
+        let is_native = |fid: Option<FuncId>| {
+            fid.is_some_and(|fid| info.native_target_bit(name, fid) == Some(bit))
+        };
+        if !pmc.entries().iter().all(|entry| is_native(entry.fid)) {
+            return false;
+        }
+        let mut immediates = [None; ImmediateIsA::CLASSES.len()];
+        for (class, target) in ImmediateIsA::CLASSES.into_iter().zip(&mut immediates) {
+            match self.jit_check_call(CachedClass::from_class(class), Some(name)) {
+                Some((fid, Visibility::Public)) if is_native(Some(fid)) => {
+                    *target = Some((class, fid));
+                }
+                _ => return false,
+            }
+        }
+        let recv = callsite.recv;
+        let ir_save = ir.save();
+        let state_save = state.clone();
+        self.guard_class_version(state, ir, true);
+        let using_fpr = state.get_using_fpr(ir);
+        let deopt = self.pure_helper_miss(state, ir);
+        state.load(ir, recv, GP::Rdi);
+        ir.push(AsmInst::GuardNativeTarget {
+            bit,
+            using_fpr,
+            deopt,
+        });
+        let generate = info.any_receiver_gen(func_id).unwrap();
+        if !generate(state, ir, self, store, callid, None, None) {
+            // An argument the inline form does not take.
+            *state = state_save;
+            ir.restore(ir_save);
+            return false;
+        }
+        for (class, fid) in immediates.into_iter().flatten() {
+            let class = CachedClass::from_class(class);
+            self.assume_call(class, name, fid, Visibility::Public);
+        }
+        state.unset_side_effect_guard();
+        true
+    }
+
+    /// The `respond_to?` half of [`Self::native_target_call`]: the answer
+    /// for the receiver's class, from a table the site keeps.
+    fn respond_to_any_class(
+        &mut self,
+        state: &mut AbstractState,
+        ir: &mut AsmIr,
+        callid: CallSiteId,
+    ) -> bool {
+        let Some((name, include_all)) =
+            crate::builtins::respond_to_question(state, self.store, callid)
+        else {
+            return false;
+        };
+        let CallSiteInfo { recv, dst, .. } = self.store[callid];
+        let cache = self.store.respond_to_cache(callid, name, include_all);
+        let using_fpr = state.get_using_fpr(ir);
+        let deopt = self.pure_helper_miss(state, ir);
+        state.load(ir, recv, GP::Rdi);
+        ir.push(AsmInst::RespondTo {
+            cache,
+            name,
+            include_all,
+            using_fpr,
+            deopt,
+        });
+        state.def_rax2acc(ir, dst);
+        state.unset_side_effect_guard();
+        true
     }
 
     ///
