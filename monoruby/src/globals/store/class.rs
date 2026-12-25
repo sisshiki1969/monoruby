@@ -347,9 +347,9 @@ impl ClassId {
 }
 
 /// Whether any class has ever been named by a constant whose name is
-/// not UTF-8 text (see `ClassInfo::name_raw`). Never cleared, and shared
-/// by every interpreter in the process: it only lets the usual
-/// `Module#name` / `#to_s` skip looking for such a name.
+/// not UTF-8 text, or temporarily (see `ClassInfo::name_raw`). Never
+/// cleared, and shared by every interpreter in the process: it only lets
+/// the usual `Module#name` / `#to_s` skip looking for such a name.
 static ANY_RAW_CLASS_NAME: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -382,13 +382,18 @@ pub struct ClassInfo {
     ///
     /// The bytes and encoding of `name` when it is not UTF-8 text — a
     /// constant named in EUC-JP or ISO-8859-1 — where `name` holds the
-    /// lossy rendering. `Module#name` is built from these bytes.
+    /// lossy rendering. `Module#name` is built from these bytes. A name
+    /// given by `Module#set_temporary_name` is recorded here unless it is
+    /// US-ASCII: its encoding is part of the name even when its bytes are
+    /// ASCII.
     ///
     name_raw: Option<Box<(Vec<u8>, crate::value::Encoding)>>,
     ///
     /// Cached frozen `String` Value of `name`. Lazily populated by
     /// `Module#name` so that repeated calls return the same identical
-    /// (frozen) string object, matching CRuby's behavior.
+    /// (frozen) string object, matching CRuby's behavior. For a name given
+    /// by `Module#set_temporary_name` it is no cache but the name itself,
+    /// the String that was handed in or a frozen copy of it.
     ///
     name_value: Option<Value>,
     ///
@@ -1066,10 +1071,23 @@ impl ClassInfo {
         self.name_raw.as_deref()
     }
 
-    pub(crate) fn set_temporary_name(&mut self, name: String) {
-        self.name = Some(name);
-        self.name_raw = None;
-        self.name_value = None;
+    /// Name the module by `Module#set_temporary_name`: `name` is the
+    /// frozen String that `Module#name` answers from now on.
+    pub(crate) fn set_temporary_name(&mut self, name: Value) {
+        let inner = name.as_rstring_inner();
+        self.name = Some(match inner.to_str() {
+            Ok(s) => s.to_string(),
+            Err(_) => String::from_utf8_lossy(inner.as_bytes()).into_owned(),
+        });
+        self.name_raw = match inner.encoding() {
+            crate::value::Encoding::UsAscii => None,
+            enc => {
+                ANY_RAW_CLASS_NAME.store(true, std::sync::atomic::Ordering::Relaxed);
+                Some(Box::new((inner.as_bytes().to_vec(), enc)))
+            }
+        };
+        self.name_value = Some(name);
+        self.mark_dirty();
         self.name_permanent = false;
         self.name_explicit_temporary = true;
         self.name_erased = false;
@@ -1142,8 +1160,13 @@ impl ClassInfo {
     /// time it's called, instead of returning the cached value. Needed
     /// when something external to `set_name` mutates the rendered
     /// path — e.g. when a parent's permanence flips.
+    ///
+    /// A name given by `set_temporary_name` depends on nothing else, and
+    /// stays.
     pub(crate) fn invalidate_cached_name_value(&mut self) {
-        self.name_value = None;
+        if !self.name_explicit_temporary {
+            self.name_value = None;
+        }
     }
 
     pub(crate) fn get_name(&self) -> Option<&str> {
@@ -1385,28 +1408,32 @@ impl ClassInfoTable {
     /// *erased* one yields nothing, and re-naming that ancestor brings
     /// the whole subtree's names back.
     pub(crate) fn is_name_erased(&self, class: ClassId) -> bool {
-        if self[class].is_name_erased() {
-            return true;
-        }
         let mut cur = class;
-        while let Some(parent) = self[cur].parent {
-            if parent == OBJECT_CLASS || parent == class || self[parent].name.is_some() {
-                // A named ancestor terminates the walk: everything below
-                // it renders through that name.
-                return false;
-            }
-            if self[parent].is_name_erased() {
+        // (The bound keeps the walk finite where modules nest in a cycle
+        // that `class` is not on.)
+        for _ in 0..1024 {
+            let info = &self[cur];
+            if info.is_name_erased() {
                 return true;
             }
-            cur = parent;
+            if info.is_name_permanent() || info.is_name_explicit_temporary() {
+                // Everything below renders through this name.
+                return false;
+            }
+            match info.parent {
+                Some(parent) if parent != OBJECT_CLASS && parent != class => cur = parent,
+                _ => return false,
+            }
         }
         false
     }
 
     /// The path [`get_parents`](Self::get_parents) renders, as bytes,
-    /// when a name on it is not UTF-8 text (see `ClassInfo::name_raw`):
-    /// each such segment as its own bytes, the path in that segment's
-    /// encoding. `None` when every segment is UTF-8.
+    /// when a name on it has bytes or an encoding of its own (see
+    /// `ClassInfo::name_raw`): each such segment as its own bytes. The
+    /// path starts in the encoding of its outermost segment and takes
+    /// that of a segment that is not ASCII, as `rb_str_append` does.
+    /// `None` when no segment has one.
     pub(crate) fn get_class_path_raw(
         &self,
         class: ClassId,
@@ -1418,6 +1445,9 @@ impl ClassInfoTable {
             if self[c].name_raw.is_some() {
                 break;
             }
+            if self[c].is_name_explicit_temporary() {
+                return None;
+            }
             match self[c].parent {
                 // (A chain that comes round is cut where `get_parents`
                 // cuts it; the bound only keeps any other loop finite.)
@@ -1428,7 +1458,10 @@ impl ClassInfoTable {
         // `get_parents` walks the parent chain from the leaf, a segment
         // per class, until it renders an anonymous one (always last).
         let segments = self.get_parents(class);
-        let mut enc = None;
+        // The encoding of the innermost raw segment that is not ASCII, and
+        // that of the outermost segment.
+        let mut raw_enc = None;
+        let mut outer_enc = Encoding::UsAscii;
         let mut out: Vec<Vec<u8>> = Vec::with_capacity(segments.len());
         let mut cur = Some(class);
         for seg in &segments {
@@ -1439,14 +1472,24 @@ impl ClassInfoTable {
             });
             match raw {
                 Some((bytes, e)) => {
-                    enc.get_or_insert(*e);
+                    outer_enc = *e;
+                    if !e.is_ascii_compatible() || !bytes.is_ascii() {
+                        raw_enc.get_or_insert(*e);
+                    }
                     out.push(bytes.clone());
                 }
-                None => out.push(seg.as_bytes().to_vec()),
+                None => {
+                    outer_enc = Encoding::UsAscii;
+                    out.push(seg.as_bytes().to_vec());
+                }
             }
             cur = cur.and_then(|c| self[c].parent);
         }
-        let enc = enc?;
+        let enc = match raw_enc {
+            Some(enc) => enc,
+            None if segments.iter().all(|seg| seg.is_ascii()) => outer_enc,
+            None => Encoding::UTF8,
+        };
         out.reverse();
         Some((out.join(&b"::"[..]), enc))
     }
@@ -1454,6 +1497,12 @@ impl ClassInfoTable {
     pub(crate) fn get_parents(&self, mut class: ClassId) -> Vec<String> {
         let start = class;
         let mut parents = vec![self[class].name.clone().unwrap()];
+        // A temporary name set by `set_temporary_name` is the whole path.
+        if self[class].is_name_explicit_temporary() {
+            return parents;
+        }
+        // The ancestors passed so far.
+        let mut passed: smallvec::SmallVec<[ClassId; 8]> = smallvec::SmallVec::new();
         while let Some(parent) = self[class].parent {
             if parent == OBJECT_CLASS {
                 break;
@@ -1462,8 +1511,8 @@ impl ClassInfoTable {
             // (`m::N::Back = m`) closes the chain: where it would come
             // round, the module whose name this is renders as the
             // anonymous module it was when the path was made, as CRuby
-            // does.
-            if parent == start {
+            // does. So does an ancestor on a cycle that `start` is not on.
+            if parent == start || passed.contains(&parent) {
                 let obj = self[parent].get_module().as_val();
                 let kind = if obj.ty() == Some(ObjTy::MODULE) { "Module" } else { "Class" };
                 parents.push(format!("#<{kind}:0x{:016x}>", obj.id()));
@@ -1492,6 +1541,7 @@ impl ClassInfoTable {
                     break;
                 }
             }
+            passed.push(parent);
             class = parent;
         }
         parents

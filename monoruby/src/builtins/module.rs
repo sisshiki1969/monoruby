@@ -3708,17 +3708,10 @@ pub(crate) fn class_name_value(globals: &mut Globals, class_id: ClassId) -> Opti
             RStringInner::from_encoding(path.as_bytes(), enc)
         }
     };
-    let val = if globals.store[class_id].is_name_explicit_temporary() {
-        // The name `set_temporary_name` was given is the one that is not
-        // an fstring: CRuby keeps a frozen copy of the argument.
-        let mut val = Value::string_from_inner(path);
-        val.set_frozen();
-        val
-    } else {
-        // The class path is an fstring (`rb_fstring` in
-        // `build_const_path`).
-        fstring::fstr(path.as_bytes(), path.encoding())
-    };
+    // The class path is an fstring (`rb_fstring` in `build_const_path`).
+    // The one name that is none, the String `set_temporary_name` was
+    // given, is always there (`cached_name_value`).
+    let val = fstring::fstr(path.as_bytes(), path.encoding());
     globals.store[class_id].set_cached_name_value(val);
     Some(val)
 }
@@ -4274,22 +4267,24 @@ fn ruby2_keywords_skip_reason(globals: &Globals, func_id: FuncId) -> Option<&'st
     None
 }
 
-/// True when `s` parses as `(::)?CONST(::CONST)*` where each `CONST`
-/// matches `[A-Z][A-Za-z0-9_]*`. Used by `set_temporary_name` to reject
-/// names that would shadow real constant lookups.
-fn is_constant_path(s: &str) -> bool {
-    let body = s.strip_prefix("::").unwrap_or(s);
-    if body.is_empty() {
-        return false;
-    }
-    body.split("::").all(|seg| {
-        let mut chars = seg.chars();
-        match chars.next() {
-            Some(c) if c.is_ascii_uppercase() => {}
-            _ => return false,
+/// Whether *path* is a constant path, `(::)?CONST(::CONST)*` with each
+/// `CONST` a constant name of the String's encoding (CRuby's
+/// `is_constant_path`). Used by `set_temporary_name` to reject names that
+/// would shadow real constant lookups.
+fn is_constant_path(path: &RStringInner) -> bool {
+    let enc = path.encoding();
+    let bytes = path.as_bytes();
+    let mut rest = bytes.strip_prefix(b"::").unwrap_or(bytes);
+    loop {
+        let sep = rest.windows(2).position(|w| w == b"::");
+        if !is_const_name_bytes(&rest[..sep.unwrap_or(rest.len())], enc) {
+            return false;
         }
-        chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-    })
+        match sep {
+            Some(i) => rest = &rest[i + 2..],
+            None => return true,
+        }
+    }
 }
 
 /// [https://docs.ruby-lang.org/ja/latest/method/Module/i/set_temporary_name.html]
@@ -4311,8 +4306,8 @@ fn set_temporary_name(
     if name_val.is_nil() {
         globals.store[class_id].clear_name();
     } else {
-        let name = name_val.coerce_to_string(vm, globals)?;
-        if name.is_empty() {
+        let name = name_val.coerce_to_rstring(vm, globals)?;
+        if name.as_bytes().is_empty() {
             return Err(MonorubyErr::argumenterr("empty class/module name"));
         }
         // Reject anything that *looks* like a syntactically valid
@@ -4324,11 +4319,13 @@ fn set_temporary_name(
                 "the temporary name must not be a constant path to avoid confusion",
             ));
         }
+        let name = super::string::new_frozen(&globals.store, name.as_val());
         globals.store[class_id].set_temporary_name(name);
     }
-    // The receiver's leaf changed; any descendant that renders its
-    // own `Module#name` through us has a stale frozen-string cache.
-    // Invalidate so the next call rebuilds with the new chain.
+    // The modules nested in the receiver are named after it again, and
+    // any other descendant that renders its own `Module#name` through it
+    // has a stale frozen-string cache.
+    globals.store.rename_nested_modules(class_id);
     globals.store.invalidate_descendant_name_caches(class_id);
     Ok(lfp.self_val())
 }

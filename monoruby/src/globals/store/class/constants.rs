@@ -709,6 +709,14 @@ impl ClassInfoTable {
                 self[target].set_parent(class_id);
                 self[target].set_name_ident(name);
                 self[target].set_name_permanent(true);
+            } else if self[target].is_name_explicit_temporary()
+                && self[target].parent_id().is_none()
+                && class_id != target
+            {
+                // The temporary name stays, but the module is nested here
+                // from now on: a permanent name of this one reaches it
+                // (`propagate_permanent_name`).
+                self[target].set_parent(class_id);
             }
             // When the target's permanence flipped, walk its descendants
             // and promote any of *their* non-permanent names too —
@@ -750,11 +758,11 @@ impl ClassInfoTable {
                     seen.remove(&id);
                     continue;
                 }
-                if self[id].get_name().is_none() {
-                    // No own name — nothing to promote, and it can't
-                    // have permanent named descendants either (a
-                    // permanent name is propagated through named
-                    // ancestors only).
+                if (self[id].get_name().is_none() || self[id].is_name_explicit_temporary())
+                    && self.find_constant_binding(parent, id).is_none()
+                {
+                    // No name, or one of its own, and no constant of the
+                    // parent to name it by: nothing to promote.
                     continue;
                 }
                 if !self[id].is_name_permanent() {
@@ -764,14 +772,14 @@ impl ClassInfoTable {
             }
         }
         for (id, parent) in to_promote {
-            // If `set_temporary_name` had overridden the leaf, find
-            // the original constant-bound leaf name on the parent and
-            // restore it. Otherwise keep the existing leaf — it's
+            // If `set_temporary_name` had overridden or erased the leaf,
+            // find the original constant-bound leaf name on the parent
+            // and restore it. Otherwise keep the existing leaf — it's
             // already the constant-bound one.
-            if self[id].is_name_explicit_temporary()
+            if (self[id].get_name().is_none() || self[id].is_name_explicit_temporary())
                 && let Some(original) = self.find_constant_binding(parent, id)
             {
-                self[id].set_name(original.get_name().to_string());
+                self[id].set_name_ident(original);
             }
             self[id].set_name_permanent(true);
             // Drop the explicit-temporary flag too, otherwise
@@ -783,6 +791,50 @@ impl ClassInfoTable {
         // Also invalidate the root's cached name Value: it may have
         // been previously rendered as anonymous.
         self[root].invalidate_cached_name_value();
+    }
+
+    /// `root` has been given a temporary name, or had its name erased:
+    /// every module without a permanent name that is reached through
+    /// constants from `root` takes the name of its constant again, below
+    /// that of `root`, in place of a temporary name of its own (CRuby's
+    /// `set_sub_temporary_name`).
+    pub(crate) fn rename_nested_modules(&mut self, root: ClassId) {
+        let mut stack = vec![root];
+        let mut seen = std::collections::HashSet::from([root]);
+        while let Some(parent) = stack.pop() {
+            // Of several constants of one module, the one it is named by
+            // already comes first.
+            let mut nested: Vec<(bool, IdentId, ClassId)> = self[parent]
+                .constants
+                .iter()
+                .filter_map(|(name, state)| {
+                    let ConstStateKind::Loaded(v) = state.kind else {
+                        return None;
+                    };
+                    let module = v.is_class_or_module()?;
+                    let id = module.id();
+                    let info = &self[id];
+                    // (A singleton class is never named by a constant,
+                    // see `set_constant`.)
+                    if info.is_name_permanent() || module.is_singleton().is_some() {
+                        return None;
+                    }
+                    let current = info.parent_id() == Some(parent)
+                        && info.get_name() == Some(name.to_string().as_str());
+                    Some((!current, *name, id))
+                })
+                .collect();
+            nested.sort_by_key(|(other, name, _)| (*other, name.get()));
+            for (_, name, id) in nested {
+                if !seen.insert(id) {
+                    continue;
+                }
+                self[id].set_parent(parent);
+                self[id].set_name_ident(name);
+                self[id].set_name_permanent(false);
+                stack.push(id);
+            }
+        }
     }
 
     /// Drop the cached frozen-`String` returned by `Module#name` for

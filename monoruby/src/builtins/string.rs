@@ -11108,20 +11108,27 @@ fn string_uminus(
             },
         );
     }
-    let inner = self_.as_rstring_inner();
-    let class = match self_.class() {
-        STRING_CLASS => STRING_CLASS,
-        _ => self_.real_class(&globals.store).id(),
-    };
-    if class == STRING_CLASS {
+    if self_.class() == STRING_CLASS || self_.real_class(&globals.store).id() == STRING_CLASS {
+        let inner = self_.as_rstring_inner();
         return Ok(fstring::fstr(inner.as_bytes(), inner.encoding()));
     }
-    // A fresh String, not a `dup`: the bytes and the class are carried
-    // over, the instance variables left behind.
-    let mut copy = Value::string_from_inner(inner.clone());
-    copy.change_class_fresh(class);
+    Ok(new_frozen(&globals.store, self_))
+}
+
+/// `rb_str_new_frozen`: `s` itself when it is frozen, and otherwise a
+/// frozen String of its content and class, without its instance variables
+/// and its singleton class.
+pub(super) fn new_frozen(store: &Store, s: Value) -> Value {
+    if s.is_frozen() {
+        return s;
+    }
+    let class = s.real_class(store).id();
+    let mut copy = Value::string_from_inner(s.as_rstring_inner().clone());
+    if class != STRING_CLASS {
+        copy.change_class_fresh(class);
+    }
     copy.set_frozen();
-    Ok(copy)
+    copy
 }
 
 ///
