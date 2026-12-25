@@ -199,6 +199,16 @@ impl MessageBuf {
         self.text.extend_from_slice(text.as_bytes());
     }
 
+    /// [`Self::push`] of the only text not of our own, which gives the
+    /// message its encoding: nothing to convert.
+    fn push_first(&mut self, text: &[u8], enc: Encoding) {
+        debug_assert!(self.enc.is_none() && enc.is_ascii_compatible());
+        if !text.is_ascii() {
+            self.enc = Some(enc);
+        }
+        self.text.extend_from_slice(text);
+    }
+
     pub(crate) fn push(&mut self, store: &Store, text: &[u8], enc: Encoding) {
         if text.is_ascii() && enc.is_ascii_compatible() {
             self.text.extend_from_slice(text);
@@ -239,6 +249,37 @@ impl MessageBuf {
                 (String::from_utf8_lossy(&raw).into_owned(), Some((raw, enc)))
             }
         }
+    }
+}
+
+/// What a `SystemCallError` names after the description of its errno: text
+/// of monoruby's own, or a path as the program gave it, which keeps its
+/// encoding in the message.
+pub(crate) trait ErrnoText {
+    fn push_to(&self, buf: &mut MessageBuf, store: &Store);
+}
+
+impl<T: ErrnoText + ?Sized> ErrnoText for &T {
+    fn push_to(&self, buf: &mut MessageBuf, store: &Store) {
+        (**self).push_to(buf, store)
+    }
+}
+
+impl ErrnoText for str {
+    fn push_to(&self, buf: &mut MessageBuf, store: &Store) {
+        buf.push(store, self.as_bytes(), Encoding::UTF8)
+    }
+}
+
+impl ErrnoText for String {
+    fn push_to(&self, buf: &mut MessageBuf, store: &Store) {
+        self.as_str().push_to(buf, store)
+    }
+}
+
+impl ErrnoText for (&[u8], Encoding) {
+    fn push_to(&self, buf: &mut MessageBuf, store: &Store) {
+        buf.push(store, self.0, self.1)
     }
 }
 
@@ -2380,17 +2421,23 @@ impl MonorubyErr {
         store: &Store,
         err: &std::io::Error,
         syscall: &str,
-        path: impl AsRef<std::ffi::OsStr>,
+        path: impl ErrnoText,
     ) -> MonorubyErr {
-        let desc = errno_description(err);
-        let path = path.as_ref();
-        let msg = format!("{} @ {} - {}", desc, syscall, path.to_string_lossy());
-        let mut e = Self::from_io_err(store, err, msg);
-        let bytes = path.as_encoded_bytes();
-        if std::str::from_utf8(bytes).is_err() {
-            let mut raw = format!("{} @ {} - ", desc, syscall).into_bytes();
-            raw.extend_from_slice(bytes);
-            e.raw_message = Some((raw, crate::value::Encoding::Ascii8));
+        let mut buf = MessageBuf::default();
+        buf.push_ascii(&errno_description(err));
+        buf.push_ascii(" @ ");
+        buf.push_ascii(syscall);
+        buf.push_ascii(" - ");
+        path.push_to(&mut buf, store);
+        Self::from_io_err_buf(store, err, buf)
+    }
+
+    /// [`Self::from_io_err`] with a message put together from Strings.
+    fn from_io_err_buf(store: &Store, err: &std::io::Error, buf: MessageBuf) -> MonorubyErr {
+        let (message, raw) = buf.into_message();
+        let mut e = Self::from_io_err(store, err, message);
+        if raw.is_some() {
+            e.raw_message = raw;
         }
         e
     }
@@ -2408,32 +2455,22 @@ impl MonorubyErr {
         store: &Store,
         err: &std::io::Error,
         syscall: &str,
-        from: impl AsRef<std::ffi::OsStr>,
-        to: impl AsRef<std::ffi::OsStr>,
+        from: impl ErrnoText,
+        to: impl ErrnoText,
     ) -> MonorubyErr {
         if err.raw_os_error() == Some(libc::EEXIST) {
             return Self::errno_with_path(store, err, "syserr_fail2_in", to);
         }
-        let desc = errno_description(err);
-        let (from, to) = (from.as_ref(), to.as_ref());
-        let msg = format!(
-            "{} @ {} - ({}, {})",
-            desc,
-            syscall,
-            from.to_string_lossy(),
-            to.to_string_lossy()
-        );
-        let mut e = Self::from_io_err(store, err, msg);
-        let (fb, tb) = (from.as_encoded_bytes(), to.as_encoded_bytes());
-        if std::str::from_utf8(fb).is_err() || std::str::from_utf8(tb).is_err() {
-            let mut raw = format!("{desc} @ {syscall} - (").into_bytes();
-            raw.extend_from_slice(fb);
-            raw.extend_from_slice(b", ");
-            raw.extend_from_slice(tb);
-            raw.push(b')');
-            e.raw_message = Some((raw, crate::value::Encoding::Ascii8));
-        }
-        e
+        let mut buf = MessageBuf::default();
+        buf.push_ascii(&errno_description(err));
+        buf.push_ascii(" @ ");
+        buf.push_ascii(syscall);
+        buf.push_ascii(" - (");
+        from.push_to(&mut buf, store);
+        buf.push_ascii(", ");
+        to.push_to(&mut buf, store);
+        buf.push_ascii(")");
+        Self::from_io_err_buf(store, err, buf)
     }
 
     /// `rb_syserr_fail_str(e, str)`: `"<description> - <str>"`, `str`
@@ -2480,19 +2517,13 @@ impl MonorubyErr {
     pub(crate) fn errno_with_msg(
         store: &Store,
         err: &std::io::Error,
-        path: impl AsRef<std::ffi::OsStr>,
+        text: impl ErrnoText,
     ) -> MonorubyErr {
-        let desc = errno_description(err);
-        let path = path.as_ref();
-        let msg = format!("{} - {}", desc, path.to_string_lossy());
-        let mut e = Self::from_io_err(store, err, msg);
-        let bytes = path.as_encoded_bytes();
-        if std::str::from_utf8(bytes).is_err() {
-            let mut raw = format!("{} - ", desc).into_bytes();
-            raw.extend_from_slice(bytes);
-            e.raw_message = Some((raw, crate::value::Encoding::Ascii8));
-        }
-        e
+        let mut buf = MessageBuf::default();
+        buf.push_ascii(&errno_description(err));
+        buf.push_ascii(" - ");
+        text.push_to(&mut buf, store);
+        Self::from_io_err_buf(store, err, buf)
     }
 
     /// An OS error for the IO layer to hand to the IO builtins, which
@@ -2504,24 +2535,21 @@ impl MonorubyErr {
     pub(crate) fn os_error_pending(
         err: &std::io::Error,
         func: &str,
-        path: Option<&[u8]>,
+        path: Option<(&[u8], Encoding)>,
     ) -> MonorubyErr {
-        let desc = errno_description(err);
-        let mut e = match path {
-            Some(path) => {
-                let mut e = MonorubyErr::runtimeerr(format!(
-                    "{desc} @ {func} - {}",
-                    String::from_utf8_lossy(path)
-                ));
-                if std::str::from_utf8(path).is_err() {
-                    let mut raw = format!("{desc} @ {func} - ").into_bytes();
-                    raw.extend_from_slice(path);
-                    e.raw_message = Some((raw, crate::value::Encoding::Ascii8));
-                }
-                e
-            }
-            None => MonorubyErr::runtimeerr(desc),
-        };
+        let mut buf = MessageBuf::default();
+        buf.push_ascii(&errno_description(err));
+        if let Some((path, enc)) = path {
+            buf.push_ascii(" @ ");
+            buf.push_ascii(func);
+            buf.push_ascii(" - ");
+            // A path is in an ASCII-compatible encoding, so it goes in as
+            // it is.
+            buf.push_first(path, enc);
+        }
+        let (message, raw) = buf.into_message();
+        let mut e = MonorubyErr::runtimeerr(message);
+        e.raw_message = raw;
         let errno = err.raw_os_error().unwrap_or(0);
         e.payload = Some((Value::integer(errno as i64), OS_ERRNO_PAYLOAD));
         e

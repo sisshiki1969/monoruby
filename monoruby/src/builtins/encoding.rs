@@ -929,17 +929,24 @@ fn enc_load(
 // String instance methods related to encoding
 // -------------------------------------------------------
 
-/// Resolve an encoding argument (String or Encoding object) to a validated
-/// constant name via `enc_name_to_const`.  Returns the constant name on
-/// success or an ArgumentError on unknown encoding.
-fn resolve_enc_arg(vm: &mut Executor, globals: &mut Globals, arg: Value) -> Result<&'static str> {
+/// Resolve a converter's encoding argument (String or Encoding object) to
+/// a validated constant name via `enc_name_to_const`, or, when it names no
+/// encoding, to the label as it was given (`Err`): the converters report
+/// that as an `Encoding::ConverterNotFoundError`, where `Encoding.find`
+/// raises an ArgumentError.
+fn resolve_enc_label(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    arg: Value,
+) -> Result<std::result::Result<&'static str, Vec<u8>>> {
     let name = if is_encoding_object(globals, arg) {
         let s = globals.store.get_ivar(arg, IdentId::_ENCODING).unwrap();
         Some(s.as_str().to_string())
     } else {
         let s = arg.coerce_to_rstring(vm, globals)?;
         if s.encoding().is_ascii_compatible() {
-            Some(s.to_str()?.to_string())
+            // (No encoding's name holds a byte that is not ASCII.)
+            std::str::from_utf8(s.as_bytes()).ok().map(str::to_string)
         } else {
             None
         }
@@ -957,7 +964,7 @@ fn resolve_enc_arg(vm: &mut Executor, globals: &mut Globals, arg: Value) -> Resu
         .and_then(|name| known_encoding_name(globals, &name))
         .and_then(|canonical| enc_name_to_const(&canonical))
     {
-        return Ok(c);
+        return Ok(Ok(c));
     }
     // A name that resolves to nothing is read a second time: CRuby's
     // `enc_arg` asks `rb_to_encoding_index` first and, when that
@@ -965,17 +972,7 @@ fn resolve_enc_arg(vm: &mut Executor, globals: &mut Globals, arg: Value) -> Resu
     // argument is converted once more — and the second answer is the
     // one the message names.
     let label = arg.coerce_to_rstring(vm, globals)?;
-    let name = cstr_label(&label)?;
-    // CRuby raises `Encoding::ConverterNotFoundError` (not
-    // ArgumentError) for `String#encode("xyz")` when the label is
-    // unknown. The encoding-search path below the call
-    // (`Encoding.find`) does still raise ArgumentError; the wrapper at
-    // `resolve_enc_label` lifts it to `ConverterNotFoundError` for the
-    // converter paths.
-    Err(MonorubyErr::argumenterr(format!(
-        "unknown encoding name - {}",
-        name
-    )))
+    Ok(Err(cstr_label(&label)?))
 }
 
 /// `name` as the converters read a label that is no known encoding's:
@@ -984,7 +981,7 @@ fn resolve_enc_arg(vm: &mut Executor, globals: &mut Globals, arg: Value) -> Resu
 /// `ConverterNotFoundError`. In UTF-16 and UTF-32 the NUL is a whole
 /// code unit; what is read is still a C string, which ends at its first
 /// zero byte (`"UTF-8"` in UTF-16LE is `"U"`, #2682).
-fn cstr_label(name: &crate::value::RStringInner) -> Result<String> {
+fn cstr_label(name: &crate::value::RStringInner) -> Result<Vec<u8>> {
     use crate::value::Encoding as E;
     let bytes = name.as_bytes();
     let unit = match name.encoding() {
@@ -994,14 +991,14 @@ fn cstr_label(name: &crate::value::RStringInner) -> Result<String> {
             if bytes.contains(&0) {
                 return Err(MonorubyErr::argumenterr("string contains null byte"));
             }
-            return Ok(name.to_str()?.to_string());
+            return Ok(bytes.to_vec());
         }
     };
     if bytes.chunks_exact(unit).any(|c| c.iter().all(|b| *b == 0)) {
         return Err(MonorubyErr::argumenterr("string contains null char"));
     }
     let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
-    Ok(String::from_utf8_lossy(&bytes[..end]).into_owned())
+    Ok(bytes[..end].to_vec())
 }
 
 /// The canonical name [`dynamic_alias_object`] resolves `name` to, for
@@ -1012,27 +1009,6 @@ fn cstr_label(name: &crate::value::RStringInner) -> Result<String> {
 fn dynamic_alias_name(globals: &Globals, name: &str) -> Option<String> {
     let v = dynamic_alias_object(globals, name)?;
     encoding_object_name(globals, v)
-}
-
-/// `resolve_enc_arg` variant that lifts the unknown-encoding
-/// `ArgumentError` to `Encoding::ConverterNotFoundError`,
-/// matching CRuby's `String#encode` semantics.
-fn resolve_enc_label(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    arg: Value,
-) -> Result<std::result::Result<&'static str, String>> {
-    match resolve_enc_arg(vm, globals, arg) {
-        Ok(c) => Ok(Ok(c)),
-        // Only the unknown-encoding-name case is a label; other
-        // argument errors (TypeError on a non-coercible argument,
-        // etc.) pass through unchanged.
-        Err(e) if e.message().starts_with("unknown encoding name - ") => Ok(Err(e
-            .message()
-            .trim_start_matches("unknown encoding name - ")
-            .to_string())),
-        Err(e) => Err(e),
-    }
 }
 
 /// The source of a converter request: an argument, or the receiver's
@@ -1095,12 +1071,12 @@ fn resolve_converter_pair(
         let s = resolve_src(vm, globals)?;
         (s, resolve_enc_label(vm, globals, dst)?)
     };
-    let display = |label: &std::result::Result<&'static str, String>| match label {
-        Ok(c) => canonical_encoding_name(c).to_string(),
+    let display = |label: &std::result::Result<&'static str, Vec<u8>>| match label {
+        Ok(c) => canonical_encoding_name(c).as_bytes().to_vec(),
         Err(given) => given.clone(),
     };
     let (sname, dname) = (display(&src_label), display(&dst_label));
-    let not_found = |store: &Store| converter_not_found_named(store, &sname, &dname, ecflags);
+    let not_found = |store: &Store| converter_not_found_given(store, &sname, &dname, ecflags);
     let (Ok(s), Ok(d)) = (&src_label, &dst_label) else {
         return Err(not_found(&globals.store));
     };
@@ -2794,7 +2770,7 @@ pub(super) fn value_to_encoding(
         return Ok(enc);
     }
     let name = encoding_name_arg(vm, globals, arg0)?;
-    let name = name.to_str()?;
+    let name = String::from_utf8_lossy(name.as_bytes());
     if let Some(enc) = special_encoding_name(globals, &name) {
         return Ok(enc);
     }
@@ -3944,10 +3920,16 @@ fn converter_of_convpath(
     globals: &mut Globals,
     path: Array,
 ) -> Result<ConverterInner> {
-    let decoration_failed =
-        |name: &str| MonorubyErr::argumenterr(format!("decoration failed: {name}"));
-    let conversion_failed = |s: &str, d: &str| {
-        MonorubyErr::argumenterr(format!("adding conversion failed: {s} to {d}"))
+    // The names are shown as C strings, in no encoding.
+    let failed = |store: &Store, what: &str, names: &[u8]| {
+        MonorubyErr::argumenterr("").showing(store, what, names, Encoding::Ascii8, "")
+    };
+    let conversion_failed = |store: &Store, [s, d]: &[Vec<u8>; 2]| {
+        failed(
+            store,
+            "adding conversion failed: ",
+            &[s, &b" to "[..], d].concat(),
+        )
     };
     let mut steps: Vec<ConvStep> = vec![];
     let mut ends: Option<(Encoding, Encoding)> = None;
@@ -3975,13 +3957,11 @@ fn converter_of_convpath(
             None => (elt, None),
         };
         let Some(pair) = pair else {
-            let name = decorator.coerce_to_str(vm, globals)?;
-            if name.contains('\0') {
-                return Err(MonorubyErr::argumenterr("string contains null byte"));
-            }
+            let name = decorator.coerce_to_rstring(vm, globals)?;
+            let name = cstr_label(&name)?;
             let bit = DECORATOR_STEPS
                 .iter()
-                .find(|(_, n)| *n == name)
+                .find(|(_, n)| n.as_bytes() == name.as_slice())
                 .map(|(bit, _)| *bit)
                 .filter(|bit| {
                     // What the quotes of `xml_attr_quote` pass through
@@ -3991,7 +3971,7 @@ fn converter_of_convpath(
                         && !(decorators & ECONV_XML_ATTR_QUOTE != 0
                             && bit & (ECONV_XML_TEXT | ECONV_XML_ATTR_CONTENT) != 0)
                 })
-                .ok_or_else(|| decoration_failed(&name))?;
+                .ok_or_else(|| failed(&globals.store, "decoration failed: ", &name))?;
             decorators |= bit;
             steps.push(ConvStep::Decorator(bit));
             continue;
@@ -3999,24 +3979,24 @@ fn converter_of_convpath(
         // Read before a `to_str` can shorten the pair.
         let labels = [pair[0], pair[1]];
         vm.temp_push(labels[1]);
-        let mut names = [String::new(), String::new()];
+        let mut names = [vec![], vec![]];
         let mut encs = [None, None];
         for (k, label) in labels.into_iter().enumerate() {
             match resolve_enc_label(vm, globals, label)? {
                 Ok(c) => {
-                    names[k] = canonical_encoding_name(c).to_string();
+                    names[k] = canonical_encoding_name(c).as_bytes().to_vec();
                     encs[k] = encoding_from_canonical_name(c);
                 }
                 Err(given) => names[k] = given,
             }
         }
         let [Some(src), Some(dst)] = encs else {
-            return Err(conversion_failed(&names[0], &names[1]));
+            return Err(conversion_failed(&globals.store, &names));
         };
         let hops = validate_converter_pair(src, dst, 0, &globals.store)
             .ok()
             .and_then(|_| econv_path(src, dst))
-            .ok_or_else(|| conversion_failed(&names[0], &names[1]))?;
+            .ok_or_else(|| conversion_failed(&globals.store, &names))?;
         let first = ends.map_or(src, |(first, _)| first);
         ends = Some((first, dst));
         steps.extend(hops.windows(2).map(|w| ConvStep::Hop(w[0], w[1])));
@@ -4027,7 +4007,7 @@ fn converter_of_convpath(
             ConvStep::Decorator(_) => None,
         });
         if !walked.eq(whole.windows(2).map(|w| (w[0], w[1]))) {
-            return Err(conversion_failed(&names[0], &names[1]));
+            return Err(conversion_failed(&globals.store, &names));
         }
     }
     let mut conv = match ends {
@@ -6657,7 +6637,7 @@ fn enc_find(
         return Ok(arg0);
     }
     let name = encoding_name_arg(vm, globals, arg0)?;
-    let name = name.to_str()?;
+    let name = String::from_utf8_lossy(name.as_bytes());
     // Special names resolved at query time: the locale encoding follows
     // the locale charmap, the filesystem/external ones follow
     // `default_external`, and "internal" may name nothing. The lookup

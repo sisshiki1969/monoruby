@@ -5504,6 +5504,40 @@ pub(crate) fn converter_not_found_named(
     MonorubyErr::converter_not_found_error(store, format!("code converter not found ({desc})"))
 }
 
+/// [`converter_not_found_named`] for names as the program gave them,
+/// which need not be ASCII: `rb_econv_open_exc` puts the C strings
+/// together, in no encoding.
+pub(crate) fn converter_not_found_given(
+    store: &Store,
+    sname: &[u8],
+    dname: &[u8],
+    flags: i64,
+) -> MonorubyErr {
+    if let (Ok(sname), Ok(dname)) = (std::str::from_utf8(sname), std::str::from_utf8(dname))
+        && sname.is_ascii()
+        && dname.is_ascii()
+    {
+        return converter_not_found_named(store, sname, dname, flags);
+    }
+    let names = [sname, dname]
+        .into_iter()
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>()
+        .join(&b" to "[..]);
+    let after = if flags & ECONV_DECORATORS == 0 {
+        ")".to_string()
+    } else {
+        format!(" with {})", econv_description("", "", flags))
+    };
+    MonorubyErr::converter_not_found_error(store, String::new()).showing(
+        store,
+        "code converter not found (",
+        &names,
+        Encoding::Ascii8,
+        &after,
+    )
+}
+
 /// A converter as `econv_description` words it, for that message and
 /// for `Encoding::Converter#inspect`.
 pub(crate) fn econv_description(sname: &str, dname: &str, flags: i64) -> String {

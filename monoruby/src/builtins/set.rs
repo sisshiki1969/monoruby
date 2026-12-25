@@ -349,7 +349,7 @@ fn check_replace_during_iteration(set: Value) -> Result<()> {
 /// Convert an enumerable Value to a Vec of elements, each of which is
 /// also pushed onto the temp stack: the callers run Ruby (`#hash` /
 /// `#eql?`) between one element and the next, while the elements of a
-/// `#to_a` answer, or ones that Ruby removes from `val` meanwhile, are
+/// collected answer, or ones that Ruby removes from `val` meanwhile, are
 /// held by nothing else. Call it inside `with_temp_scope`.
 fn enum_to_vec(vm: &mut Executor, globals: &mut Globals, val: Value) -> Result<Vec<Value>> {
     let elems: Vec<Value> = if is_set(val, &globals.store) {
@@ -357,15 +357,15 @@ fn enum_to_vec(vm: &mut Executor, globals: &mut Globals, val: Value) -> Result<V
     } else if let Some(ary) = val.try_array_ty() {
         ary.iter().copied().collect()
     } else {
-        // Check if it responds to each (is enumerable)
-        let each_id = IdentId::EACH;
-        if globals.check_method(val, each_id).is_none() {
-            return Err(MonorubyErr::argumenterr(format!(
-                "value must be enumerable"
-            )));
-        }
-        let result = vm.invoke_method_inner(globals, IdentId::TO_A, val, &[], None, None)?;
-        let ary = result.expect_array_ty(globals)?;
+        // A Range answers the same through its `to_a`, only sooner.
+        let ary = if val.is_range().is_some() {
+            vm.invoke_method_inner(globals, IdentId::TO_A, val, &[], None, None)?
+        } else {
+            let members_of = IdentId::get_id("__members_of");
+            let set = Value::hash_with_class_and_default(SET_CLASS, Value::nil());
+            vm.invoke_method_inner(globals, members_of, set, &[val], None, None)?
+        };
+        let ary = ary.expect_array_ty(globals)?;
         ary.iter().copied().collect()
     };
     for v in &elems {

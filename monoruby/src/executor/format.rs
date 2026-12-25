@@ -1,5 +1,6 @@
 use super::*;
 use crate::value::IntegerBase;
+use crate::value::coerce::CInt;
 use crate::value::rvalue::{CodeRange, Encoding, RStringInner, char_width_at, map_bytes_to_utf8};
 use num::Signed;
 
@@ -310,8 +311,8 @@ fn encode_codepoint(code: i64, enc: Encoding) -> Result<Vec<u8>> {
 
 ///
 /// `%c` of anything but a String (whose first character goes the way
-/// of a `%.1s`): one character in the result encoding. An Integer goes
-/// through [`encode_codepoint`]; other objects via `to_int` / `to_str`.
+/// of a `%.1s`): one character in the result encoding, by its code point
+/// ([`encode_codepoint`]), which is read as a C `int` (`NUM2INT`).
 ///
 fn format_char(
     vm: &mut Executor,
@@ -319,25 +320,20 @@ fn format_char(
     val: Value,
     ctx: &mut FormatCtx,
 ) -> Result<String> {
-    if let RV::Fixnum(i) = val.unpack() {
-        // CRuby's `rb_ascii8bit_appendable_encoding_index`: a byte that
-        // US-ASCII cannot hold makes the result a binary String
-        // (#2693).
-        if ctx.enc == Encoding::UsAscii && (0x80..=0xFF).contains(&i) {
-            ctx.enc = Encoding::Ascii8;
-        }
-        let bytes = encode_codepoint(i, ctx.enc)?;
-        return Ok(if ctx.byte_space {
-            map_bytes_to_utf8(&bytes)
-        } else {
-            // Outside byte space `enc` is UTF-8, so the bytes
-            // `encode_codepoint` produced are valid UTF-8.
-            String::from_utf8_lossy(&bytes).into_owned()
-        });
+    let i = val.num2cint(vm, globals, CInt::Int)?;
+    // CRuby's `rb_ascii8bit_appendable_encoding_index`: a byte that
+    // US-ASCII cannot hold makes the result a binary String
+    // (#2693).
+    if ctx.enc == Encoding::UsAscii && (0x80..=0xFF).contains(&i) {
+        ctx.enc = Encoding::Ascii8;
     }
-    Ok(match val.coerce_to_char(vm, globals)? {
-        Some(c) => c.to_string(),
-        None => String::new(),
+    let bytes = encode_codepoint(i, ctx.enc)?;
+    Ok(if ctx.byte_space {
+        map_bytes_to_utf8(&bytes)
+    } else {
+        // Outside byte space `enc` is UTF-8, so the bytes
+        // `encode_codepoint` produced are valid UTF-8.
+        String::from_utf8_lossy(&bytes).into_owned()
     })
 }
 
@@ -1474,6 +1470,14 @@ impl Executor {
                 v
             };
             i += 1; // consume the specifier character
+            // `%c` asks for a String before it asks for an Integer
+            // (`rb_check_string_type`).
+            let val = match ch {
+                'c' if val.try_fixnum().is_none() => {
+                    val.check_string_type(self, globals)?.unwrap_or(val)
+                }
+                _ => val,
+            };
             // Specifier
             let format = match ch {
                 'c' | 's' if ch == 's' || val.is_rstring_inner().is_some() => {

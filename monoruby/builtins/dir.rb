@@ -187,8 +187,14 @@ class Dir
   def self.empty?(path)
     # A path that exists but is not a directory is not "empty" — it returns
     # false rather than raising (core/dir/empty_spec.rb). A missing path still
-    # raises Errno::ENOENT (surfaced by `children`/`entries`).
-    return false if File.exist?(path) && !File.directory?(path)
-    children(path).empty?
+    # raises Errno::ENOENT.
+    fd = __open_fd(__to_path(path), "rb_dir_s_empty_p")
+    begin
+      __entries_fd(fd, nil).size <= 2
+    ensure
+      __close_fd(fd)
+    end
+  rescue Errno::ENOTDIR
+    false
   end
 end

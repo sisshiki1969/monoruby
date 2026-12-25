@@ -694,6 +694,99 @@ pub(super) fn get_members(store: &Store, mut class: Module) -> Result<Array> {
         .as_array())
 }
 
+/// Fill the members of *self_val* from the pairs of *hash*
+/// (`struct_hash_set_i`). A key names a member as the index of `Struct#[]`
+/// does: a Symbol, a String, or anything else through `to_int`. The keys
+/// that name none are reported together, after the others are set.
+fn set_by_keyword(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    mut self_val: Value,
+    members: Array,
+    hash: Hashmap,
+) -> Result<()> {
+    for i in 0..members.len() {
+        self_val.set_struct_slot(i, Value::nil());
+    }
+    let mut unknown = vec![];
+    let runs_ruby = |k: Value| {
+        k.try_symbol().is_none()
+            && k.is_rstring_inner().is_none()
+            && k.try_fixnum().is_none()
+            && k.try_float().is_none()
+    };
+    if hash.iter().any(|(k, _)| runs_ruby(k)) {
+        // A `to_int` can change the Hash the walk is over.
+        let pairs: Vec<_> = hash.iter().collect();
+        vm.with_temp_scope(|vm| {
+            for (k, v) in &pairs {
+                vm.temp_push(*k);
+                vm.temp_push(*v);
+            }
+            for (k, v) in pairs {
+                match keyword_pos(vm, globals, members, k)? {
+                    Ok(i) => self_val.set_struct_slot(i, v),
+                    Err(name) => push_unknown(&mut unknown, &name),
+                }
+            }
+            Ok(())
+        })?;
+    } else {
+        for (k, v) in hash.iter() {
+            match keyword_pos(vm, globals, members, k)? {
+                Ok(i) => self_val.set_struct_slot(i, v),
+                Err(name) => push_unknown(&mut unknown, &name),
+            }
+        }
+    }
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    // `%s`: the bytes of the names, in a BINARY message.
+    let mut err = MonorubyErr::argumenterr(String::from_utf8_lossy(&unknown));
+    err.raw_message = Some((unknown, Encoding::Ascii8));
+    Err(err)
+}
+
+fn push_unknown(msg: &mut Vec<u8>, name: &[u8]) {
+    msg.extend_from_slice(if msg.is_empty() {
+        b"unknown keywords: "
+    } else {
+        b", "
+    });
+    msg.extend_from_slice(name);
+}
+
+/// `rb_struct_pos`: the member *key* stands for, or how a message shows a
+/// key that stands for none.
+fn keyword_pos(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    members: Array,
+    key: Value,
+) -> Result<std::result::Result<usize, Vec<u8>>> {
+    let pos = |id: IdentId| members.iter().position(|m| m.try_symbol() == Some(id));
+    if let Some(sym) = key.try_symbol() {
+        return Ok(
+            pos(sym).ok_or_else(|| super::symbol::symbol_string_inner(sym).as_bytes().to_vec())
+        );
+    }
+    if let Some(name) = key.is_rstring_inner() {
+        super::string::check_symbol_bytes(&globals.store, name, true)?;
+        return Ok(super::string::existing_name_id(name)
+            .and_then(pos)
+            .ok_or_else(|| name.as_bytes().to_vec()));
+    }
+    let i = key.num2long(vm, globals)?;
+    let len = members.len() as i64;
+    let at = if i < 0 { i + len } else { i };
+    Ok(if (0..len).contains(&at) {
+        Ok(at as usize)
+    } else {
+        Err(i.to_string().into_bytes())
+    })
+}
+
 #[monoruby_builtin]
 fn initialize(
     vm: &mut Executor,
@@ -721,9 +814,10 @@ fn initialize(
         // `Struct.new(:a, :b, keyword_init: true)`. Accepts kwargs (preferred)
         // or a single Hash. Combinations of positional + kwargs raise.
         if !pos_args.is_empty() && kw_args.is_some() {
+            // The keywords are one more argument here.
             return Err(MonorubyErr::argumenterr(format!(
                 "wrong number of arguments (given {}, expected 0)",
-                pos_args.len()
+                pos_args.len() + 1
             )));
         }
         let hash_opt = if let Some(kw) = kw_args {
@@ -748,30 +842,7 @@ fn initialize(
             )));
         };
         if let Some(hash) = hash_opt {
-            // Validate all keys are declared members.
-            let mut unknown: Vec<String> = Vec::new();
-            let known: Vec<IdentId> = members.iter().filter_map(|m| m.try_symbol()).collect();
-            for (k, _) in hash.iter() {
-                if let Some(sym) = k.try_symbol() {
-                    if !known.contains(&sym) {
-                        unknown.push(sym.get_name().to_string());
-                    }
-                } else {
-                    return Err(MonorubyErr::argumenterr("non-symbol key in keyword args"));
-                }
-            }
-            if !unknown.is_empty() {
-                return Err(MonorubyErr::argumenterr(format!(
-                    "unknown keywords: {}",
-                    unknown.join(", ")
-                )));
-            }
-            for (i, m) in members.iter().enumerate() {
-                let sym = m.try_symbol().unwrap();
-                let key = Value::symbol(sym);
-                let v = hash.get(key, vm, globals)?.unwrap_or(Value::nil());
-                self_val.set_struct_slot(i, v);
-            }
+            set_by_keyword(vm, globals, self_val, members, hash)?;
         } else {
             for i in 0..members.len() {
                 self_val.set_struct_slot(i, Value::nil());
@@ -788,25 +859,7 @@ fn initialize(
     // the historical behavior the spec still tests.
     if let Some(kw_hash) = kw_args {
         if pos_args.is_empty() && !never_by_keyword {
-            // Validate kwargs are member symbols.
-            let known: Vec<IdentId> = members.iter().filter_map(|m| m.try_symbol()).collect();
-            for (k, _) in kw_hash.iter() {
-                if let Some(sym) = k.try_symbol() {
-                    if !known.contains(&sym) {
-                        return Err(MonorubyErr::argumenterr(format!(
-                            "unknown keywords: {}",
-                            sym.get_name()
-                        )));
-                    }
-                }
-            }
-            for (i, m) in members.iter().enumerate() {
-                let sym = m.try_symbol().unwrap();
-                let v = kw_hash
-                    .get(Value::symbol(sym), vm, globals)?
-                    .unwrap_or(Value::nil());
-                self_val.set_struct_slot(i, v);
-            }
+            set_by_keyword(vm, globals, self_val, members, kw_hash)?;
             return Ok(Value::nil());
         } else {
             // pos + kwargs: kwargs become one extra positional Hash.

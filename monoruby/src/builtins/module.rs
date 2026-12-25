@@ -1820,49 +1820,6 @@ fn single_byte_const_starts(name: &str) -> u128 {
     }
 }
 
-/// What `rb_mod_const_get` / `rb_mod_const_defined` refuse of a String
-/// path before any segment of it is looked up: a path in an encoding
-/// that is not ASCII-compatible (an `ArgumentError`), and — segment by
-/// segment, each one a name handed to `rb_check_id_cstr` — a segment
-/// that is broken in the path's encoding (`EncodingError: invalid
-/// symbol in encoding …`, #1987). A well-formed segment ahead of the
-/// broken one that is no constant name is refused first, as the walk
-/// would have refused it.
-fn check_constant_path_string(store: &Store, path: &RStringInner) -> Result<()> {
-    let enc = path.encoding();
-    if !enc.is_ascii_compatible() || enc.is_cruby_dummy() {
-        return Err(MonorubyErr::argumenterr(
-            "invalid class path encoding (non ASCII)",
-        ));
-    }
-    if path.is_valid_encoding() {
-        return Ok(());
-    }
-    let bytes = path.as_bytes();
-    let mut rest = bytes.strip_prefix(b"::").unwrap_or(bytes);
-    loop {
-        let (seg, tail) = match rest.windows(2).position(|w| w == b"::") {
-            Some(i) => (&rest[..i], Some(&rest[i + 2..])),
-            None => (rest, None),
-        };
-        let seg_str = RStringInner::from_encoding(seg, enc);
-        crate::builtins::string::check_symbol_bytes(store, &seg_str, true)?;
-        if !is_const_name_bytes(seg, enc) {
-            return Err(MonorubyErr::nameerr_with_bytes(
-                store,
-                "wrong constant name ",
-                seg,
-                enc,
-                "",
-            ));
-        }
-        match tail {
-            Some(tail) => rest = tail,
-            None => return Ok(()),
-        }
-    }
-}
-
 /// One segment of a [`ConstPath`] that is a constant name, as the walk
 /// reaches it (`rb_check_id_cstr`'s answer for it then).
 enum ConstSeg {
@@ -1884,6 +1841,9 @@ enum ConstPathBad {
     /// The segment at this byte range of the path, which is no constant
     /// name.
     Seg(std::ops::Range<usize>),
+    /// The segment at this byte range of the path, which is broken in the
+    /// path's encoding.
+    Broken(std::ops::Range<usize>),
 }
 
 /// A constant path given to `const_get` / `const_defined?` /
@@ -1904,7 +1864,8 @@ struct ConstPath {
     segs: Vec<std::ops::Range<usize>>,
     /// What stops the walk after `segs`: the "wrong constant name"
     /// NameError of the first segment that is no constant name (or of
-    /// the whole path, when it is malformed at that point). CRuby
+    /// the whole path, when it is malformed at that point), or the
+    /// EncodingError of one broken in its encoding (#1987). CRuby
     /// validates a segment only when the walk reaches it, so
     /// `"Nope::bad"` is an uninitialized `Nope` and `"X::y"` with a
     /// non-module `X` a TypeError before `y` is looked at.
@@ -1952,12 +1913,16 @@ impl ConstPath {
         name
     }
 
-    /// The NameError [`Self::bad`] stands for, carrying *receiver* and —
+    /// The error [`Self::bad`] stands for; a NameError carries *receiver* and —
     /// as `#name` — the path given when it is wrong as a whole, else the
     /// segment's Symbol when one of that name exists, the segment itself
     /// otherwise.
     fn bad_error(&self, globals: &mut Globals, receiver: Value) -> MonorubyErr {
         let (bytes, name) = match &self.bad {
+            Some(ConstPathBad::Broken(range)) => {
+                let seg = RStringInner::from_encoding(&self.bytes[range.clone()], self.enc);
+                return crate::builtins::string::broken_symbol_error(&globals.store, &seg);
+            }
             Some(ConstPathBad::Seg(range)) => {
                 let seg = &self.bytes[range.clone()];
                 let name = match existing_name_id(seg, self.enc) {
@@ -1982,10 +1947,22 @@ impl ConstPath {
     /// `"X::y" does not refer to class/module`: a segment that has
     /// more path after it resolved to something that is no module.
     fn not_a_module(&self, store: &Store) -> MonorubyErr {
+        let path = RStringInner::from_encoding(&self.bytes, self.enc);
         MonorubyErr::typeerr(format!(
             "{} does not refer to class/module",
-            self.path.to_s(store)
+            quote_unprintable(store, &path)
         ))
+    }
+
+    /// The error of `const_get` where segment *i* is no module and the path
+    /// goes on: it looks at the bytes of the next segment first.
+    fn stop_at(&self, globals: &mut Globals, i: usize, receiver: Value) -> MonorubyErr {
+        match self.bad {
+            Some(ConstPathBad::Broken(_)) if i + 1 == self.segs.len() => {
+                self.bad_error(globals, receiver)
+            }
+            _ => self.not_a_module(&globals.store),
+        }
     }
 }
 
@@ -2071,9 +2048,14 @@ fn constant_path_segments(
         ))
         .quoting(&globals.store, name_arg));
     };
-    check_constant_path_string(&globals.store, path.as_rstring_inner())?;
     let inner = path.as_rstring_inner();
     let (bytes, enc) = (inner.as_bytes().to_vec(), inner.encoding());
+    if !enc.is_ascii_compatible() || enc.is_cruby_dummy() {
+        return Err(MonorubyErr::argumenterr(
+            "invalid class path encoding (non ASCII)",
+        ));
+    }
+    let well_formed = inner.is_valid_encoding();
     // `::` — being ASCII — never occurs inside a character of an
     // ASCII-compatible encoding, so the path splits bytewise.
     let start_at_object = bytes.len() > 2 && bytes.starts_with(b"::");
@@ -2089,6 +2071,10 @@ fn constant_path_segments(
         // segment they are met at.
         if start == end {
             break Some(ConstPathBad::Whole);
+        }
+        if !well_formed && !RStringInner::from_encoding(&bytes[start..end], enc).is_valid_encoding()
+        {
+            break Some(ConstPathBad::Broken(start..end));
         }
         let next = if end == bytes.len() {
             None
@@ -2196,7 +2182,7 @@ fn lookup_constant_path(
                 }
                 match v.is_class_or_module() {
                     Some(m) => current = m,
-                    None => return Err(path.not_a_module(&globals.store)),
+                    None => return Err(path.stop_at(globals, i, receiver.as_val())),
                 }
                 continue;
             }
@@ -2226,7 +2212,7 @@ fn lookup_constant_path(
         }
         match v.is_class_or_module() {
             Some(m) => current = m,
-            None => return Err(path.not_a_module(&globals.store)),
+            None => return Err(path.stop_at(globals, i, receiver.as_val())),
         }
     }
     Err(path.bad_error(globals, receiver.as_val()))
