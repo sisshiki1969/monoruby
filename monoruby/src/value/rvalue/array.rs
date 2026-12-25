@@ -367,7 +367,7 @@ impl ArrayInner {
     /// Owned, with the elements on the heap (not in the inline buffer) —
     /// the only buffer that can be moved into a root and viewed.
     #[inline(always)]
-    fn owned_spilled(&self) -> bool {
+    pub(crate) fn owned_spilled(&self) -> bool {
         // SAFETY: tag-discriminated; `owned` is the live variant.
         !self.0.is_shared() && unsafe { self.0.owned.spilled() }
     }

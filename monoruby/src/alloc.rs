@@ -1898,6 +1898,16 @@ impl<T: GCBox> Allocator<T> {
     /// handed out again.
     ///
     pub(crate) fn for_each_live(&mut self, mut f: impl FnMut(&T)) {
+        self.for_each_cell(|cell| {
+            if cell.is_alive() {
+                f(cell);
+            }
+        });
+    }
+
+    /// Call `f` with every cell that has ever been handed out, also those
+    /// that are free now ([`Allocator::for_each_live`]).
+    pub(crate) fn for_each_cell(&mut self, mut f: impl FnMut(&T)) {
         self.finish_sweep();
         for pinfo in self.pages.iter() {
             // SAFETY: every page in `pages` is live and fully handed
@@ -1906,9 +1916,7 @@ impl<T: GCBox> Allocator<T> {
                 let page = pinfo.as_ref();
                 let mut ptr = page.get_first_cell();
                 for _ in 0..DATA_LEN {
-                    if (*ptr).is_alive() {
-                        f(&*ptr);
-                    }
+                    f(&*ptr);
                     ptr = ptr.add(1);
                 }
             }
@@ -1919,9 +1927,7 @@ impl<T: GCBox> Allocator<T> {
             let page = self.current_page.as_ref();
             let mut ptr = page.get_first_cell();
             for _ in 0..self.used_in_current.min(DATA_LEN) {
-                if (*ptr).is_alive() {
-                    f(&*ptr);
-                }
+                f(&*ptr);
                 ptr = ptr.add(1);
             }
         }

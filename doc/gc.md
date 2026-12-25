@@ -544,6 +544,23 @@ objspace の `reachable_objects_from` は、そのオブジェクトから直接
   `"global_tbl"`、`"machine_context"`)。Symbol はヒープのオブジェクトではないので、CRuby の
   `"global_symbols"` はない。
 
+### 6.11 ヒープのダンプ(`ObjectSpace.dump` / `dump_all`, `builtins/object_space/dump.rs`)
+
+1 オブジェクト 1 行の JSON で、キーとその順序は CRuby の `objspace_dump.c` に合わせる
+(heapy などの道具がそのまま読める)。中身は §6.8 の型、§6.9 の大きさ、§6.10 の参照。
+
+- ダンプの間はオブジェクトを割り当てず、Ruby のコードも走らせないので、GC は起きず、
+  アドレスは一つの時点のものになる。参照先はすべてダンプの中に行がある。
+- 出力先が普通のファイルなら 64 KB ごとに直接書く。それ以外(文字列、パイプなど)は
+  全体を文字列にしてから渡す。GVL を持ったまま、Ruby のスレッドが読む側のパイプに
+  書いて止まることを避けるため。
+- フレームは `"IMEMO"`(`"imemo_type":"env"`)、共有バッファの隠れた根は `"class"` のない
+  `"STRING"` / `"ARRAY"` の行になる。`full: true` なら空きセルも `"NONE"` の行になる。
+- `"shape_id"` と `"SHAPE"` の行はない(シェイプがない。`dump_shapes` は
+  NotImplementedError)。`"file"` / `"line"` / `"generation"` は割り当ての記録がないので
+  出ない。そのため `since:` を渡すと、割り当てを記録していない CRuby と同じく、
+  オブジェクトの行は出ない。
+
 ---
 
 ## 7. 書き込みバリア

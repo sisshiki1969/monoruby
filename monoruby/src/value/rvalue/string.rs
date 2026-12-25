@@ -5205,7 +5205,7 @@ impl RStringInner {
     }
 
     /// The owned buffer's capacity (not for a shared view).
-    fn owned_capacity(&self) -> usize {
+    pub(crate) fn owned_capacity(&self) -> usize {
         debug_assert!(!self.content.is_shared());
         // SAFETY: tag-discriminated; `owned` is the live variant.
         unsafe { self.content.owned.capacity() }

@@ -1904,14 +1904,9 @@ fn objspace_stubs() {
         require "objspace"
         raise unless ObjectSpace.internal_super_of(String) == Object
         raise unless ObjectSpace.internal_super_of(Kernel).nil?
-        %i[dump_all dump_shapes].each do |m|
-          ObjectSpace.send(m)
-          raise "#{m} did not raise"
-        rescue NotImplementedError
-        end
         begin
-          ObjectSpace.dump("a")
-          raise "dump did not raise"
+          ObjectSpace.dump_shapes
+          raise "dump_shapes did not raise"
         rescue NotImplementedError
         end
         "##,

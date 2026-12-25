@@ -12,6 +12,8 @@
 
 use super::*;
 
+mod dump;
+
 pub(super) fn init(globals: &mut Globals) {
     let name = IdentId::get_id("ObjectSpace");
     let object_space = match globals.store.get_constant_noautoload(OBJECT_CLASS, name) {
@@ -102,6 +104,7 @@ pub(super) fn init(globals: &mut Globals) {
         object_space,
         builtin_sig("__store_counts", STORE_COUNTS_SIG).module_function(),
     );
+    dump::init(globals, object_space);
     // objspace's references.
     globals.define_builtin(
         object_space,
@@ -383,28 +386,35 @@ fn handed_out(mut v: Value) {
     }
 }
 
+/// The class of *rv*, which for an iclass is the module it stands for; a
+/// frame and the hidden root of a shared buffer have none to speak of.
+fn class_of(store: &Store, rv: &RValue) -> Option<Value> {
+    if rv.ty() == ObjTy::FRAME || rv.is_hidden_root() {
+        return None;
+    }
+    let class = match Value::from_rvalue_ref(rv).is_class_or_module() {
+        Some(module) if module.is_iclass() => module.id(),
+        _ => rv.class(),
+    };
+    Some(store[class].get_module().as_val())
+}
+
 /// The objects *rv* refers to directly, its class first, each once. Besides
 /// what the collector marks through it, that is what it keeps outside of
 /// itself: the constants, class variables and method bodies of a class.
 ///
 /// An Integer or a Float has none, not even its class, as in CRuby.
 fn references_of(store: &Store, rv: &RValue) -> Vec<std::ptr::NonNull<RValue>> {
+    if matches!(rv.ty(), ObjTy::BIGNUM | ObjTy::FLOAT) {
+        return vec![];
+    }
     use crate::alloc::GC;
     use crate::alloc::GCBox;
     let v = Value::from_rvalue_ref(rv);
     crate::alloc::ALLOC.with(|alloc| {
         let mut found = alloc.borrow_mut().collect_marked(|alloc| {
-            match rv.ty() {
-                ObjTy::BIGNUM | ObjTy::FLOAT => return,
-                // These have no class to speak of.
-                ObjTy::FRAME => {}
-                _ if rv.is_hidden_root() => {}
-                _ => match v.is_class_or_module() {
-                    Some(module) if module.is_iclass() => {
-                        store[module.id()].get_module().mark(alloc)
-                    }
-                    _ => store[rv.class()].get_module().mark(alloc),
-                },
+            if let Some(class) = class_of(store, rv) {
+                class.mark(alloc);
             }
             rv.mark_children(alloc);
             if let Some(module) = v.is_class_or_module()
