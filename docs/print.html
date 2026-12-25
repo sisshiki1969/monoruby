@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-25e9309d.js";
+            window.path_to_searchindex_js = "searchindex-c386a9a7.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -9729,7 +9729,9 @@ yet”); otherwise a 2-element <code>Array</code> container <code>[$~, $_]</code
 method-introducing frame owns one — blocks walk the outer chain to the LEP.
 The slot also has the frame’s <code>ScopeWord</code>, a Fixnum that says how the frame
 was entered and what its default visibility is (<code>doc/cref.md</code>): alone, or
-as the container’s third element.</li>
+as the container’s third element. A fourth is the method entry the frame
+was dispatched through, kept for a <code>super</code> in a block that outlives it
+(<code>doc/super_resolution.md</code> §4.4).</li>
 <li><strong>block</strong> — the block passed to this call, if any.</li>
 <li><strong>self</strong> — the receiver, and register slot <code>%0</code>. Locals follow it
 contiguously, so <code>Lfp::register_ptr</code> addresses slot <code>i</code> as
@@ -11212,9 +11214,29 @@ refinement, when a sibling refinement is made.</p>
 <p>Only what is <em>written</em> in the refinement is stamped. An <code>alias</code>, a visibility
 change and <code>define_method(name, method)</code> put a body into its method table that
 belongs to another method, which goes on seeing what it saw where it was
-written (#3114). <code>import_methods</code> shares the module’s bodies as well, but they
-have to see the refinement; until they are copied, the module’s own methods see
-it too (#3119).</p>
+written (#3114).</p>
+<p><code>import_methods</code> puts methods written elsewhere into the refinement which do
+have to see it, while the module’s own must not (#3119). CRuby shares the iseq
+and gives the imported entry a cref of its own. With the set on the iseq, the
+body needs an iseq of its own: <code>bytecodegen::copy_method</code> parses the source of
+the module’s method again, finds the <code>def</code> by its place, and compiles it as a
+deferred <code>def</code> body is, blocks, nested <code>def</code>s, call sites and inline caches
+included. Constants, class variables and nested <code>def</code>s resolve as in the
+original, whose lexical context the copy takes over. The cost is one parse per
+source and <code>import_methods</code> call (about 1.3 ms for 1,000 lines). <code>Coverage</code>
+counts the copy as a method of its own, on the lines and branches of the
+original, as CRuby does.</p>
+<p>Two things to know:</p>
+<ul>
+<li>The source of a file that is not UTF-8 is not kept byte for byte
+(<code>SourceInfo::code</code>), so its <code>def</code>s may not be found again. The body is then
+shared (<code>RefinementTable::add_imported</code>), and the module’s method sees the
+refinement too.</li>
+<li>CRuby 4.0.9 can answer the module’s method with what the imported one
+resolved to, or the other way round, when both are called: the first call
+seems to fill the inline cache of the iseq they share. monoruby keeps them
+apart.</li>
+</ul>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="class-proofs-and-singleton-classes"><a class="header" href="#class-proofs-and-singleton-classes">Class proofs and singleton classes</a></h1>
 <p>The JIT’s abstract state proves things about the classes of the values it
@@ -11701,9 +11723,9 @@ send / specialized send / yield / specialized yield の 4 箇所すべてで発�
 <code>lfp.outermost()</code>(proc-method 境界で停止する外側連鎖)でメソッド LFP を
 求め、その LFP を実行している CFP まで下る。ブロックが Fiber で動いていて
 そこに無ければ、resume した側の Fiber へ辿る(#3113)。メソッドがもう
-return したか別スレッドで動いているときはフレームが無い。<code>super</code> の先が
-フレームによらない本体(<code>super_is_static</code>)なら最初の出現とし、それ以外は
-決められない(#3120)。</p>
+return したか別スレッドで動いているときはフレームが無いので、フレームに
+記録しておいたエントリ(4.4)を使う。<code>super</code> の先がフレームによらない本体
+(<code>super_is_static</code>)では記録せず、最初の出現とする。</p>
 </li>
 <li>
 <p>そのフレームが何によって入られたかを <code>entered_by</code> で復号する:</p>
@@ -11773,6 +11795,27 @@ Method / UnboundMethod が持ち、<code>super_method</code> はそこから 1 �
 差し替え済みの旧本体をディスパッチした場合など)は、#890 以前の
 <strong>owner 登録ベースの走査</strong>にフォールバックし、それも失敗したら
 レシーバクラスからの直接検索(UnboundMethod#bind 対応)を試す。</p>
+<h3 id="44-メソッドより長く生きるブロック3120"><a class="header" href="#44-メソッドより長く生きるブロック3120">4.4 メソッドより長く生きるブロック(#3120)</a></h3>
+<p>返された Proc、<code>Thread.new { super() }</code>、メソッドの外で再開される Fiber や
+Enumerator、<code>Binding#eval</code> では、<code>super</code> の時点でメソッドのフレームが
+マシンスタックに無く、4.1 の復元ができない。CRuby は cme を環境(ep)に
+置くので困らない。</p>
+<p>そこで、Proc / lambda / Binding を作ってフレームをヒープへ移すとき
+(<code>generate_proc_inner</code> / <code>generate_lambda</code> / <code>generate_binding</code>)に、まだ
+スタックにあるうちにエントリを求め、メソッドのフレームに記録する
+(<code>runtime::record_super_position</code>)。記録先は <code>LFP_SVAR</code> のコンテナの 4 番目
+(<code>[$~, $_, ScopeWord, [名前, モジュール, refinement]]</code>、
+<code>Lfp::super_entry</code>)で、フレームの配置は変わらない。<code>method_position</code> は記録が
+あればそれを答える。</p>
+<p>記録するのは必要なときだけである:</p>
+<ul>
+<li>ブロック自身かその内側に <code>super</code> / <code>defined?(super)</code> がある
+(<code>ISeqInfo::has_super</code>。バイトコード生成時に外側へ向かって印を付ける)。
+<code>eval</code> と <code>binding</code> の呼び出しも、後から <code>super</code> を持ち込めるので同じに
+扱う。Binding は常に対象とする。</li>
+<li>本体が <code>super_is_static</code> でない。答えは (クラスバージョン, クラス) ごとに
+iseq に覚えておく(<code>ISeqInfo::static_super</code>)。</li>
+</ul>
 <hr>
 <h2 id="5-キャッシュとの整合"><a class="header" href="#5-キャッシュとの整合">5. キャッシュとの整合</a></h2>
 <p>super の解決結果はコールサイトのインラインキャッシュに
@@ -16528,12 +16571,13 @@ monoruby の Fiddle は GVL を持ったまま呼ぶので、
 間にあるフレームのうち、いちばん内側のものを選ぶ。どちらも同じ
 マシンスタック上にあるので、別のファイバーのフレームや、もう無いフレームは
 この範囲に入らず、間にインタプリタ（Rust）のフレームも無い。
-フレームが無く、その呼び出しが Fiddle のものなら、<code>ffi_call</code> を
-<code>_setjmp</code> で包む小さな C 関数（<code>csrc/landing.c</code>）へ飛び、
-<code>Fiddle::Function#call</code> がその例外を上げる。小さな呼び出しでは 1 割ほどの
-費用になるので、<code>need_gvl: true</code> の関数（CRuby の Fiddle で例外を上げて
-よいのはこれだけ）と <code>___call</code> に限る（<code>PREPARE_RAISES</code>）。行き先を
-尋ねるのは例外のときだけである。</li>
+フレームが無く、その呼び出しが Fiddle のもの（ffi gem の置き換え版の
+呼び出しも同じ、#3106）なら、libffi の <code>ffi_call</code> を包む短い
+アセンブリの関数（<code>ffi_call_landing</code>、builtins/fiddle.rs）へ飛び、
+<code>Fiddle::Function#call</code> がその例外を上げる。<code>setjmp</code> と違い、callee-saved
+レジスタを積んでスタックの位置を記録するだけで、読み戻すのは例外のとき
+だけなので、費用は小さな呼び出しで 2% 足らずで、GVL を持ったままの
+呼び出しすべてに付ける。行き先を尋ねるのは例外のときだけである。</li>
 <li><strong>Ruby が走る間は <code>capi_cur</code> を空にする</strong>（#3097）。C 関数が Ruby を呼ぶ
 口（<code>rb_funcallv</code>、<code>rb_yield</code> など）は、呼ぶ前に <code>capi_cur</code> を NULL にし、
 戻ったら元に戻す（<code>frame_leave</code> / <code>frame_return</code>）。残しておくと、その下で
@@ -16832,8 +16876,7 @@ finalize）。<code>rb_gc_mark</code> 系だけが使える。</li>
 （CRuby の Fiddle は既定で GVL を放す）。</li>
 <li>C API 層を持つ拡張の関数を、層の無い拡張（<code>monoruby_ext</code> で書いた Rust の拡張）が
 ポインタで呼び、そこから例外が出ると abort する（Rust のフレームを
-飛び越えられない）。<code>need_gvl: true</code> でない Fiddle の関数と ffi の関数から
-出たときも同じ（CRuby の ffi は GVL を持ったまま呼ぶので上がる）。<code>rb_nogvl</code> の区間と、§3.33 の <code>frame_leave</code> を通らずに
+飛び越えられない）。<code>rb_nogvl</code> の区間と、§3.33 の <code>frame_leave</code> を通らずに
 間接的に Ruby を走らせる API 関数の間は <code>capi_cur</code> が残る。</li>
 <li><code>rb_iter_break</code> は隠し例外で実装しているので、<code>rb_block_call</code> /
 <code>rb_iterate</code> の外（<code>rb_funcall</code> で呼んだメソッドに渡した

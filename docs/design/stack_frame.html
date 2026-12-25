@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-25e9309d.js";
+            window.path_to_searchindex_js = "../searchindex-c386a9a7.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -298,7 +298,9 @@ yet”); otherwise a 2-element <code>Array</code> container <code>[$~, $_]</code
 method-introducing frame owns one — blocks walk the outer chain to the LEP.
 The slot also has the frame’s <code>ScopeWord</code>, a Fixnum that says how the frame
 was entered and what its default visibility is (<code>doc/cref.md</code>): alone, or
-as the container’s third element.</li>
+as the container’s third element. A fourth is the method entry the frame
+was dispatched through, kept for a <code>super</code> in a block that outlives it
+(<code>doc/super_resolution.md</code> §4.4).</li>
 <li><strong>block</strong> — the block passed to this call, if any.</li>
 <li><strong>self</strong> — the receiver, and register slot <code>%0</code>. Locals follow it
 contiguously, so <code>Lfp::register_ptr</code> addresses slot <code>i</code> as

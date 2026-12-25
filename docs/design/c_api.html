@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-25e9309d.js";
+            window.path_to_searchindex_js = "../searchindex-c386a9a7.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -1894,12 +1894,13 @@ monoruby の Fiddle は GVL を持ったまま呼ぶので、
 間にあるフレームのうち、いちばん内側のものを選ぶ。どちらも同じ
 マシンスタック上にあるので、別のファイバーのフレームや、もう無いフレームは
 この範囲に入らず、間にインタプリタ（Rust）のフレームも無い。
-フレームが無く、その呼び出しが Fiddle のものなら、<code>ffi_call</code> を
-<code>_setjmp</code> で包む小さな C 関数（<code>csrc/landing.c</code>）へ飛び、
-<code>Fiddle::Function#call</code> がその例外を上げる。小さな呼び出しでは 1 割ほどの
-費用になるので、<code>need_gvl: true</code> の関数（CRuby の Fiddle で例外を上げて
-よいのはこれだけ）と <code>___call</code> に限る（<code>PREPARE_RAISES</code>）。行き先を
-尋ねるのは例外のときだけである。</li>
+フレームが無く、その呼び出しが Fiddle のもの（ffi gem の置き換え版の
+呼び出しも同じ、#3106）なら、libffi の <code>ffi_call</code> を包む短い
+アセンブリの関数（<code>ffi_call_landing</code>、builtins/fiddle.rs）へ飛び、
+<code>Fiddle::Function#call</code> がその例外を上げる。<code>setjmp</code> と違い、callee-saved
+レジスタを積んでスタックの位置を記録するだけで、読み戻すのは例外のとき
+だけなので、費用は小さな呼び出しで 2% 足らずで、GVL を持ったままの
+呼び出しすべてに付ける。行き先を尋ねるのは例外のときだけである。</li>
 <li><strong>Ruby が走る間は <code>capi_cur</code> を空にする</strong>（#3097）。C 関数が Ruby を呼ぶ
 口（<code>rb_funcallv</code>、<code>rb_yield</code> など）は、呼ぶ前に <code>capi_cur</code> を NULL にし、
 戻ったら元に戻す（<code>frame_leave</code> / <code>frame_return</code>）。残しておくと、その下で
@@ -2198,8 +2199,7 @@ finalize）。<code>rb_gc_mark</code> 系だけが使える。</li>
 （CRuby の Fiddle は既定で GVL を放す）。</li>
 <li>C API 層を持つ拡張の関数を、層の無い拡張（<code>monoruby_ext</code> で書いた Rust の拡張）が
 ポインタで呼び、そこから例外が出ると abort する（Rust のフレームを
-飛び越えられない）。<code>need_gvl: true</code> でない Fiddle の関数と ffi の関数から
-出たときも同じ（CRuby の ffi は GVL を持ったまま呼ぶので上がる）。<code>rb_nogvl</code> の区間と、§3.33 の <code>frame_leave</code> を通らずに
+飛び越えられない）。<code>rb_nogvl</code> の区間と、§3.33 の <code>frame_leave</code> を通らずに
 間接的に Ruby を走らせる API 関数の間は <code>capi_cur</code> が残る。</li>
 <li><code>rb_iter_break</code> は隠し例外で実装しているので、<code>rb_block_call</code> /
 <code>rb_iterate</code> の外（<code>rb_funcall</code> で呼んだメソッドに渡した
