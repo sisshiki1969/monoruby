@@ -24,7 +24,7 @@ Where `def`, constant lookup, and visibility land is decided by monoruby's CREF 
 
 ## `super` resolution
 
-CRuby frames carry a callable-method-entry that tells `super` both the method name to search and where in the ancestor chain to continue. monoruby frames carry only a `FuncId`, so `super` **reconstructs** that information from the caller pc saved in the continuation frame: it recovers the call site's opcode and call-site info, derives the originally-called name (correct across `alias` and multi-name `define_method`), and counts how many times the running body occurs in the ancestor chain so a method aliased into several places supers past the right occurrence. See [`doc/super_resolution.md`](design/super_resolution.md).
+CRuby frames carry a callable-method-entry that tells `super` both the method name to search and where in the ancestor chain to continue. monoruby frames carry only a `FuncId`, so `super` **reconstructs** that information from the caller pc saved in the continuation frame: it recovers the call site's opcode and call-site info, and from them the method entry the frame was dispatched through: the entry the called name finds from the receiver's class (correct across `alias` and multi-name `define_method`), or, for a frame entered by another `super`, the entry that `super` found from the position of its own frame. A body that occurs several times in the ancestor chain so supers past the right occurrence. See [`doc/super_resolution.md`](design/super_resolution.md).
 
 ## Further reading
 

@@ -829,105 +829,182 @@ pub(crate) fn entered_by(globals: &Globals, cfp: executor::Cfp) -> Option<(bool,
     }
 }
 
-/// The calling frame's 1-based position in the run of consecutive
-/// super-linked frames executing the same method body on the same
-/// receiver — i.e. which occurrence of the body in the receiver's
-/// ancestor chain this frame corresponds to — plus the send callsite
-/// that entered the bottom of the run.
+/// The method an operator of the calling frame called to create the frame
+/// `cfp`: [`entered_by`] for the instructions that are no sends (`a - b`,
+/// `-a`, `a[i]`, …), whose pc is in the cont-frame slot as well, whether
+/// they were compiled into a call or a generic helper made it
+/// (`Executor::at_site`).
 ///
-/// Returns `(k, entry_callid, exact)`. `entry_callid` is `Some` only
-/// when the run's bottom frame was entered by a plain method call
-/// (its callsite name is the name the method was invoked under).
-/// `exact` is `false` when a link could not be decoded (invoker
-/// boundary etc.), in which case `k` is a lower bound and callers
-/// should fall back to frame-independent resolution.
-fn super_run(
+/// A helper may call another method than the operator's (`coerce`, or `==`
+/// for a `!=`), so what the invoker noted goes before this
+/// (`Executor::invoked_func`).
+fn entered_by_operator(globals: &Globals, cfp: executor::Cfp) -> Option<CallSiteId> {
+    let slot = cfp.caller_pc_slot();
+    if slot == 0 || slot % 8 != 0 {
+        return None;
+    }
+    let iseq = globals.store[cfp.prev()?.lfp().func_id()].is_iseq()?;
+    // SAFETY: validated against the bytecode span below.
+    let pc = unsafe { crate::bytecode::BytecodePtr::from_raw(slot as *mut _)? };
+    if !globals.store[iseq].contains_pc(pc) || pc.op()?.has_inline_cache() {
+        return None;
+    }
+    let bc_pos = globals.store[iseq].get_pc_index(Some(pc));
+    globals.store.get_callsite_id(iseq, bc_pos)
+}
+
+/// What the running method was dispatched through, as far as `super` in it
+/// goes: CRuby reads both off the frame's method entry.
+struct MethodPosition {
+    /// The entry's original name, which `super` searches for.
+    name: IdentId,
+    /// Where the entry is in the receiver's ancestor chain: `super`
+    /// searches from the module after it. `None` if that is not known.
+    module: Option<Module>,
+}
+
+/// The method entry the method running in the frame `cfp` was dispatched
+/// through ([`MethodPosition`]), told from how the frame was entered. A
+/// frame holds only the `FuncId` of the body it runs, and one body can be
+/// behind several entries: a block installed under several names by
+/// `define_method`, or a `def` that ran more than once and so is in
+/// several modules of one chain.
+///
+/// - Entered by a `super`: the entry that `super` found, searching from
+///   the position of the caller's own entry.
+/// - By a call: the entry the name called finds from the receiver's class.
+/// - Through an invoker: the function it noted (`Executor::invoked_func`),
+///   which for a `define_method` is one entry's own.
+///
+/// `None` when it cannot be told.
+fn method_position(
     vm: &Executor,
     globals: &Globals,
-    method_fid: FuncId,
-) -> (usize, Option<(CallSiteId, Lfp)>, bool) {
+    mut cfp: executor::Cfp,
+) -> Option<MethodPosition> {
     // `super` in a block resolves against the enclosing method: locate
     // the frame executing the method body (the outermost lfp, stopping
     // at a proc-method boundary, mirroring `method_func_id`).
-    let home = vm.cfp().lfp().outermost().0;
-    let mut cfp = vm.cfp();
+    let home = cfp.lfp().outermost().0;
     while cfp.lfp() != home {
-        match cfp.prev() {
-            Some(prev) => cfp = prev,
-            None => return (1, None, false),
-        }
+        cfp = cfp.prev()?;
     }
-    let self_val = home.self_val();
-    let mut k = 1;
-    loop {
-        match entered_by(globals, cfp) {
-            Some((true, _)) => {
-                // Entered via `super`. If the caller frame executes the
-                // same body on the same receiver, this frame is the next
-                // occurrence of that body in the ancestor chain.
-                let Some(caller) = cfp.prev() else {
-                    return (k, None, false);
-                };
-                if caller.method_func_id() == method_fid && caller.lfp().self_val() == self_val {
-                    k += 1;
-                    cfp = caller;
-                    continue;
-                }
-                // `super` from a different method (an ordinary super
-                // chain hop): the run ends here; the called name is not
-                // recoverable from this link.
-                return (k, None, true);
+    let store = &globals.store;
+    let body = home.func_id();
+    let self_class = home.self_val().class();
+    let find = |from: Option<Module>, name: IdentId| {
+        let (name, module) = store.find_method_position(from?, name, body)?;
+        Some(MethodPosition {
+            name,
+            module: Some(module),
+        })
+    };
+    let named = |name: IdentId| find(Some(store.method_search_start(self_class)), name);
+    let func = |func_id: FuncId| {
+        let info = &store[func_id];
+        if !matches!(&info.kind, crate::globals::FuncKind::Proc(p) if p.func_id() == body) {
+            return None;
+        }
+        let name = info.name()?;
+        Some(MethodPosition {
+            name,
+            module: store.proc_method_position(self_class, name, func_id),
+        })
+    };
+    let called = |callid: CallSiteId| {
+        let caller = cfp.prev()?.lfp();
+        match called_method_object(globals, callid, caller) {
+            Some(func_id) if func_id == body || func(func_id).is_some() => func(func_id),
+            _ => named(called_name(globals, callid, caller)?),
+        }
+    };
+    let noted = vm.invoked_func();
+    let any_noted = || func(noted?.0);
+    match entered_by(globals, cfp) {
+        Some((true, _)) => {
+            let caller = cfp.prev()?;
+            if caller.lfp().self_val().id() != home.self_val().id() {
+                return None;
             }
-            Some((false, callid)) => {
-                let caller = cfp.prev().unwrap().lfp();
-                return (k, Some((callid, caller)), true);
+            let MethodPosition { name, module } = method_position(vm, globals, caller)?;
+            find(module?.superclass(), name)
+        }
+        Some((false, callid)) => called(callid).or_else(any_noted),
+        None => {
+            if let Some((func_id, from)) = noted
+                && from == cfp.prev()
+                && (func_id == body || func(func_id).is_some())
+            {
+                return func(func_id);
             }
-            None => return (k, None, false),
+            match entered_by_operator(globals, cfp) {
+                Some(callid) => called(callid).or_else(any_noted),
+                // An invoker that notes nothing called a `def` by its name.
+                None => any_noted().or_else(|| named(store[body].name()?)),
+            }
         }
     }
 }
 
-/// Resolve the name and chain position for a `super` dispatch from the
-/// current frame.
+/// The method `super` in the method running in the current frame calls.
+struct SuperTarget {
+    /// The name searched for.
+    name: IdentId,
+    func_id: Option<FuncId>,
+    /// Whether the answer is *frame-independent*: the same for every frame
+    /// that runs this body on a receiver of this class.
+    cacheable: bool,
+}
+
+/// Resolve `super` from the current frame.
 ///
-/// - The *name*: CRuby resolves `super` under the method entry's
-///   original name for the name the method was **called** with — which
-///   differs from the `FuncInfo`-stamped name when one body is
-///   installed under several names (`define_method` in a loop) or
-///   aliased. Recover the called name from the caller's callsite (via
-///   the cont-frame pc), map it through the method table (accepting a
-///   proc-method wrapper whose inner proc is the running body), and
-///   take that entry's original name. Falls back to the stamped name.
-/// - The *occurrence*: `Some(k)` when the frame's position among
-///   consecutive same-body super frames could be decoded exactly (see
-///   `super_run`), for positional resolution in `check_super_at`.
-fn super_resolution(
-    vm: &Executor,
-    globals: &Globals,
-    func_id: FuncId,
-    self_class: ClassId,
-) -> (IdentId, Option<usize>) {
-    let (k, entry_callid, exact) = super_run(vm, globals, func_id);
-    let func_name = entry_callid
-        .and_then(|(callid, caller)| called_name(globals, callid, caller))
-        // No callsite PC to read the name from: the frame was entered
-        // through an invoker (`send`, `Method#call`, a Rust-side
-        // dispatch), which records the name it called instead.
-        .or_else(|| vm.invoked_as())
-        .and_then(|called| {
-            let entry = globals.store.check_method_for_class(self_class, called)?;
-            let entry_fid = entry.func_id()?;
-            let dispatches_here = entry_fid == func_id
-                || matches!(&globals.store[entry_fid].kind,
-                    crate::globals::FuncKind::Proc(p) if p.func_id() == func_id);
-            if dispatches_here {
-                Some(entry.original_name())
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| globals.store[func_id].name().unwrap());
-    (func_name, exact.then_some(k))
+/// For most methods the body and the receiver's class say it all. Two kinds
+/// of method need the entry the frame was dispatched through
+/// ([`method_position`]):
+///
+/// - a `define_method` body. The same block can be installed under several
+///   names, and `super` searches for the one it was *called* as.
+///   `is_block_style` does not catch it — `define_method` turns the body
+///   method-style for its strict arity. The JIT leaves these to the VM by
+///   the same test (`compile/method_call.rs`'s ambiguous-super guard).
+/// - a body that is in the ancestor chain more than once: each occurrence
+///   has another `super`.
+fn super_target(vm: &Executor, globals: &Globals) -> SuperTarget {
+    let store = &globals.store;
+    let func_id = vm.method_func_id();
+    let self_class = vm.cfp().lfp().self_val().class();
+    let name = store[func_id].name().unwrap();
+    let cacheable = !store[func_id].is_block_style()
+        && !store[func_id].meta().is_proc_method()
+        && store.super_occurrences(self_class, func_id, name) <= 1;
+    let position = if cacheable {
+        None
+    } else {
+        method_position(vm, globals, vm.cfp())
+    };
+    let name = position.as_ref().map_or(name, |p| p.name);
+    let func_id = match position.and_then(|p| p.module) {
+        Some(module) => store.super_method_from(module, name),
+        None => store.check_super_from_any(self_class, func_id, name),
+    };
+    SuperTarget {
+        name,
+        func_id,
+        cacheable,
+    }
+}
+
+/// The function of the Method object whose `call` (`===`, `[]`) at
+/// *callid* of the frame *caller* JIT code turned into a call of that
+/// function itself (`builtins/method.rs`'s `method_object_call`), so that
+/// the callee was entered from the call site of the `call`.
+fn called_method_object(globals: &Globals, callid: CallSiteId, caller: Lfp) -> Option<FuncId> {
+    let callsite = &globals.store[callid];
+    let name = callsite.name?;
+    if name != IdentId::CALL && name != IdentId::_TEQ && name != IdentId::_INDEX {
+        return None;
+    }
+    Some(caller.register(callsite.recv)?.is_method()?.func_id())
 }
 
 /// The name the frame entered from *callid* (a plain method call in
@@ -945,7 +1022,7 @@ fn super_resolution(
 fn called_name(globals: &Globals, callid: CallSiteId, caller: Lfp) -> Option<IdentId> {
     let callsite = &globals.store[callid];
     let name = callsite.name?;
-    if name != IdentId::get_id("send") && name != IdentId::get_id("__send__") {
+    if name != IdentId::SEND && name != IdentId::__SEND__ {
         return Some(name);
     }
     if let Some(direct) = callsite.send_direct {
@@ -964,16 +1041,14 @@ fn called_name(globals: &Globals, callid: CallSiteId, caller: Lfp) -> Option<Ide
 }
 
 /// Resolve a `super` dispatch from the current frame. The second element
-/// of the result is whether the resolution is *frame-independent* (safe to
-/// stamp into the callsite's inline cache): false for a define_method body
-/// (the super name follows the called name) or a body occupying several
-/// ancestor-chain positions (each occurrence supers to a different target).
+/// of the result is whether the resolution is *frame-independent*
+/// ([`SuperTarget::cacheable`]), i.e. safe to stamp into the callsite's
+/// inline cache.
 fn find_super(
     vm: &mut Executor,
     globals: &mut Globals,
     callid: CallSiteId,
 ) -> Result<(FuncId, bool)> {
-    let func_id = vm.method_func_id();
     // zsuper (implicit-argument `super`) forwards the frame's
     // arguments by the *definition-time* parameter layout, which is
     // meaningless for a method created by define_method (the block's
@@ -981,36 +1056,22 @@ fn find_super(
     // RuntimeError at call time; `super()` / explicit arguments are
     // fine. zsuper is the only super shape compiled with the
     // `forwarding` flag set on its callsite.
-    if globals[callid].forwarding && globals.store[func_id].is_block_style() {
+    if globals[callid].forwarding && globals.store[vm.method_func_id()].is_block_style() {
         return Err(MonorubyErr::runtimeerr(
             "implicit argument passing of super from method defined by define_method() is not supported. Specify all arguments explicitly.",
         ));
     }
-    let self_val = vm.cfp().lfp().self_val();
-    let self_class = self_val.class();
-    let (func_name, occurrence) = super_resolution(vm, globals, func_id, self_class);
-    let cacheable = !globals.store[func_id].is_block_style()
-        // A `define_method` body: the same block can be installed under
-        // several names, and `super` searches under the name it was
-        // *called* as, so one call site's answer does not hold for the
-        // next. `is_block_style` does not catch it — `define_method`
-        // turns the body method-style for its strict arity — and the JIT
-        // already excludes this case by the same test
-        // (`compile/method_call.rs`'s ambiguous-super guard), which
-        // relies on the VM not caching here.
-        && !globals.store[func_id].meta().is_proc_method()
-        && globals
-            .store
-            .super_occurrences(self_class, func_id, func_name)
-            <= 1;
-    match globals
-        .store
-        .check_super_at(self_class, func_id, func_name, occurrence)
-    {
-        Some(func_id) => Ok((func_id, cacheable)),
-        None => Err(MonorubyErr::super_method_not_found(
-            globals, func_name, self_val,
-        )),
+    let target = super_target(vm, globals);
+    match target.func_id {
+        Some(func_id) => Ok((func_id, target.cacheable)),
+        None => {
+            let self_val = vm.cfp().lfp().self_val();
+            Err(MonorubyErr::super_method_not_found(
+                globals,
+                target.name,
+                self_val,
+            ))
+        }
     }
 }
 
@@ -4282,14 +4343,7 @@ fn is_method_defined(
 /// return "super" if callable, `nil` if not.
 ///
 pub(super) extern "C" fn defined_super(vm: &mut Executor, globals: &mut Globals) -> Value {
-    let func_id = vm.method_func_id();
-    let self_val = vm.cfp().lfp().self_val();
-    let self_class = self_val.class();
-    let (name, occurrence) = super_resolution(vm, globals, func_id, self_class);
-    if globals
-        .check_super_at(self_class, func_id, name, occurrence)
-        .is_some()
-    {
+    if super_target(vm, globals).func_id.is_some() {
         defined_frozen_str("super")
     } else {
         Value::nil()

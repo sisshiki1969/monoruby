@@ -551,19 +551,26 @@ pub struct Executor {
     /// a later `send(:method_missing, :other)` is then no call of that
     /// scope.
     method_missing_refinements: (IdentId, RefinementSetId),
-    /// The name of the method currently being dispatched through an
-    /// *invoker* (`send`, `Method#call`, a Rust-side `invoke_method_*`),
-    /// i.e. a call that leaves no callsite PC in the callee's cont-frame
-    /// slot. `super` needs the name its frame was called under
-    /// (`runtime::super_resolution`); it normally reads it back from that
-    /// slot, and reads this instead when the slot is not a callsite.
+    /// The method currently being dispatched through an *invoker* (`send`,
+    /// `Method#call`, a Rust-side `invoke_method_*`), i.e. a call that may
+    /// leave no callsite PC in the callee's cont-frame slot, and the frame
+    /// it was dispatched from. `super` needs the method entry its frame
+    /// was called through (`runtime::method_position`); it normally tells
+    /// it from that slot, and from this when the slot is not a callsite.
+    ///
+    /// Noted where the function says more than its name does: for a
+    /// `define_method` (`invoke_func`: each has a function of its own,
+    /// while the frame runs the block's, which several may share), and for
+    /// a Method object (`invoke_method_object_func`), which need not be
+    /// what its name finds in the receiver's class.
     ///
     /// Saved and restored around each dispatch rather than pushed and
     /// popped: a frame reads it while it is running, so the innermost
-    /// invoker dispatch still on the stack is its own. A stale name is
-    /// harmless — the resolution verifies that the named entry really
-    /// dispatches to the running body before using it.
-    invoked_as: Option<IdentId>,
+    /// noted dispatch still on the stack is its own if it was made from
+    /// the frame below it. One that was not may be another method's; the
+    /// resolution verifies that the function runs the frame's body before
+    /// using it.
+    invoked_func: Option<(FuncId, Option<Cfp>)>,
     require_level: usize,
     /// The wrap module of the `load(path, wrap)` whose top level is
     /// running (CRuby's `th->top_wrapper`); `None` outside one and in a
@@ -726,7 +733,7 @@ impl std::default::Default for Executor {
             temp_stack: vec![],
             method_missing_call: MethodMissingCall::default(),
             method_missing_refinements: (IdentId::METHOD_MISSING, RefinementSetId::EMPTY),
-            invoked_as: None,
+            invoked_func: None,
             require_level: 0,
             top_wrapper: None,
             catch_tags: vec![],

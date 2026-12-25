@@ -194,7 +194,7 @@ impl<'a> JitContext<'a> {
             // in the receiver's ancestry, so a compile-time resolution
             // from there always fails. That is exactly the frame-dependent
             // case: the super name follows the *called* name
-            // (`runtime::super_resolution`), which only the frame knows.
+            // (`runtime::method_position`), which only the frame knows.
             let self_fid = self.iseq().func_id();
             let mother_fid = self.store[self.iseq().mother().0].func_id();
             let ambiguous = self.store[self_fid].meta().is_proc_method()

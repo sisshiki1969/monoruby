@@ -266,7 +266,7 @@ callback が NULL なら自分のブロックをそのまま渡す。
 
 `rb_call_super` は新しい ABI 項目 `call_super`: コンテキストのフレーム
 （この C メソッド自身の lfp）の `FuncId` と名前、`self` のクラスから
-`Store::check_super` で次の定義を引き、`invoke_func_named` で呼ぶ。
+`Store::check_super` で次の定義を引き、`invoke_func_inner` で呼ぶ。
 ブロックは呼び出し元のものを渡す（CRuby の `rb_call_super` と同じ）。
 メソッドの外（`Init_`）では RuntimeError。
 
@@ -1982,7 +1982,7 @@ Ractor ローカル記憶域は本物にした。`rb_ractor_local_storage_value*
   探し、そこから上で最初の組み込み（`builtin_method_from`）を答える。
   `owner` がレシーバ自身なら特異クラスの祖先から（`Time.at`、
   `GC.start`、`Kernel.format`）。答えはクラスバージョンでメモ化する。
-- 起動は `invoke_func_named`（可視性は見ない。private な組み込みも
+- 起動は `invoke_func_inner`（可視性は見ない。private な組み込みも
   CRuby の C 関数と同じく呼べる）。
 - CRuby でもメソッドを呼ぶもの（`rb_funcall` 系、`rb_equal`、`rb_inspect`、
   `rb_obj_as_string`、`rb_io_write`、`rb_check_convert_type`、`Warning.warn`、

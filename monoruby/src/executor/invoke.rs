@@ -449,7 +449,7 @@ impl Executor {
     ) -> Result<Value> {
         match self.find_method_in(globals, receiver, method, is_func_call, set) {
             Ok(func_id) => {
-                self.invoke_func_named(globals, func_id, method, receiver, args, bh, kw_args)
+                self.invoke_func_inner(globals, func_id, receiver, args, bh, kw_args)
             }
             Err(original_err) => self.invoke_method_missing_for(
                 globals,
@@ -521,10 +521,9 @@ impl Executor {
                     smallvec::SmallVec::with_capacity(args.len() + 1);
                 mm_args.push(Value::symbol(method));
                 mm_args.extend_from_slice(args);
-                self.invoke_func_named(
+                self.invoke_func_inner(
                     globals,
                     mm_func_id,
-                    IdentId::METHOD_MISSING,
                     receiver,
                     &mm_args,
                     bh,
@@ -1436,6 +1435,12 @@ impl Executor {
                 _ => {}
             }
         }
+        // `super` in a `define_method` body needs to know which of the
+        // methods made from the body this is.
+        let saved_func = self.invoked_func;
+        if matches!(func.kind, FuncKind::Proc(_)) {
+            self.invoked_func = Some((func_id, self.cfp));
+        }
         let bh = bh.map(|bh| bh.delegate());
         let kw_ext = kw_args.is_some() && globals.ext.note_kw_entry(func_id);
         // The call an operator's generic helper makes for the operator
@@ -1463,6 +1468,7 @@ impl Executor {
             kw_args,
         );
         self.jit_helper_cfp = mark;
+        self.invoked_func = saved_func;
         if kw_ext {
             // Taken by the trampoline on entry; dropped here should the
             // invoker have failed before reaching it.
@@ -1590,30 +1596,30 @@ impl Executor {
             .ok_or_else(|| self.take_error())
     }
 
-    /// [`Self::invoke_func_inner`] for a dispatch that knows the name it
-    /// is calling: the callee frame gets no callsite PC, so record the
-    /// name in `invoked_as` for the duration — `super` inside a
-    /// `define_method` body searches under the name it was called as
+    /// [`Self::invoke_func_inner`] for a call through a Method object: it
+    /// enters *func_id* itself, whatever its name finds in the receiver's
+    /// class, so the function is noted in `invoked_func` for the duration
     /// (see the field's doc).
-    pub(crate) fn invoke_func_named(
+    pub(crate) fn invoke_method_object_func(
         &mut self,
         globals: &mut Globals,
         func_id: FuncId,
-        name: IdentId,
         receiver: Value,
         args: &[Value],
         bh: Option<BlockHandler>,
         kw_args: Option<Hashmap>,
     ) -> Result<Value> {
-        let saved = self.invoked_as.replace(name);
+        let saved = self.invoked_func.replace((func_id, self.cfp));
         let res = self.invoke_func_inner(globals, func_id, receiver, args, bh, kw_args);
-        self.invoked_as = saved;
+        self.invoked_func = saved;
         res
     }
 
-    /// The name of the innermost invoker dispatch still on the stack, if
-    /// any. See the `invoked_as` field.
-    pub(crate) fn invoked_as(&self) -> Option<IdentId> {
-        self.invoked_as
+    /// The function noted by the innermost invoker dispatch still on the
+    /// stack that noted one, and the frame that dispatch was made from: if
+    /// this is the frame below a method's, that dispatch is what entered
+    /// the method. See the `invoked_func` field.
+    pub(crate) fn invoked_func(&self) -> Option<(FuncId, Option<Cfp>)> {
+        self.invoked_func
     }
 }

@@ -190,11 +190,9 @@ fn call(
         );
     }
 
-    let name = method.lookup_name(&globals.store);
-    vm.invoke_func_named(
+    vm.invoke_method_object_func(
         globals,
         func_id,
-        name,
         receiver,
         &rest,
         lfp.block(),
@@ -1066,8 +1064,7 @@ fn bind_call(
     let owner = method.owner();
     let func_id = method.func_id();
     check_bind_receiver(globals, owner, receiver)?;
-    let name = method.lookup_name(&globals.store);
-    vm.invoke_func_named(globals, func_id, name, receiver, args, lfp.block(), kw)
+    vm.invoke_method_object_func(globals, func_id, receiver, args, lfp.block(), kw)
 }
 
 #[cfg(test)]
