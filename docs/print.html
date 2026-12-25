@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-908c41c3.js";
+            window.path_to_searchindex_js = "searchindex-9b8d83c4.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -13432,10 +13432,11 @@ Broken は <code>iter_char_bytes</code> を歩く。</li>
 プロセスは際限なく太った（#3063）。</p>
 <p>fstring はヘッダフラグのビット 5 <code>FSTR_BIT</code>（<code>Header::is_fstr</code>）を
 持つ。これが CRuby の <code>RSTRING_FSTR</code> にあたり、「frozen かつ特異クラスを
-作れない」（<code>singleton_class</code> / <code>extend</code> / <code>def s.x</code> は <code>TypeError: can't define singleton</code>）を意味する。テーブルを通らずに同じ扱いになる <code>Symbol#name</code>、
-<code>Module#name</code> の String も、このビットだけを立てる。ビットは
-<code>NEWBORN_FLAG_MASK</code> の外にあるので、<code>dup</code> / <code>clone</code> したものは普通の String に
-なる。<code>Store::is_fstring</code> はこのビットを読むだけで、テーブルは引かない。</p>
+作れない」（<code>singleton_class</code> / <code>extend</code> / <code>def s.x</code> は <code>TypeError: can't define singleton</code>）を意味する。<code>Symbol#name</code> と <code>Module#name</code> もテーブルの
+fstring を答え、<code>Globals::symbol_names</code> とクラスがそれぞれ握る（#3064。例外は
+<code>set_temporary_name</code> で付けた名前で、CRuby と同じく fstring ではない frozen な
+String になる）。ビットは <code>NEWBORN_FLAG_MASK</code> の外にあるので、<code>dup</code> / <code>clone</code>
+したものは普通の String になる。<code>Store::is_fstring</code> はこのビットを読むだけで、テーブルは引かない。</p>
 <p>エントリは内容の 64 ビット Fx ハッシュを一緒に持ち、ハッシュは 1 回の操作で 1 度
 だけ計算する。ハッシュが同じ 2 つの内容は、内容の比較で見分ける別々のエントリに
 なる。</p>
@@ -13786,8 +13787,10 @@ inline（≤ 3 ペア）Hash のキーとして許され、リテラルキーも
 端点はバイトで反復）を再現する。</li>
 </ul>
 <p><code>-@</code> / <code>dedup</code> は Rust の <code>string_uminus</code> で、素の String は fstring テーブルを
-通して重複排除する（§3.1、§3.5）。サブクラスのインスタンスとインスタンス変数を
-持つものは対象外で、frozen ならそれ自身、そうでなければ frozen な複製を返す。</p>
+通して重複排除する（§3.1、§3.5）。unfrozen なレシーバのインスタンス変数と特異
+クラスは無視し、内容だけで引く。それらを持つ frozen な String はそれ自身を返す。
+サブクラスのインスタンスは対象外で、frozen ならそれ自身、そうでなければ frozen な
+複製を返す。</p>
 <hr>
 <h2 id="7-cruby-との実装差異"><a class="header" href="#7-cruby-との実装差異">7. CRuby との実装差異</a></h2>
 <div class="table-wrapper">
