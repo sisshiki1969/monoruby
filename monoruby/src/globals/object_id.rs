@@ -105,6 +105,13 @@ impl Globals {
         }
     }
 
+    /// The `object_id` of the heap object `obj`, if it has been given one.
+    pub(crate) fn issued_object_id(&self, obj: &RValue) -> Option<u64> {
+        obj.has_object_id()
+            .then(|| self.object_ids.map.get(&Key::of_cell(obj)).copied())
+            .flatten()
+    }
+
     /// The live heap object whose `#object_id` is `id`.
     pub(crate) fn object_of_id(&self, id: u64) -> Option<Value> {
         self.object_ids.find(id)

@@ -1,5 +1,5 @@
-//! `ObjectSpace.count_objects` and objspace's counts, sizes and
-//! references. The numbers
+//! `ObjectSpace.count_objects` and objspace's counts, sizes,
+//! references and dumps. The numbers
 //! are of monoruby's own heap, so what is compared with CRuby is what they
 //! grow by when a program makes some objects of a kind, and that the size
 //! of an object covers what is in it.
@@ -439,6 +439,9 @@ fn reachable_objects_from_root() {
         r##"
         require "objspace"
         require "stringio"
+        # What an earlier interpreter of this OS thread left on the heap has
+        # classes that this one does not know.
+        GC.start
         o = ObjectSpace
         kept = StringIO.new("kept string")
         weak = o::WeakMap.new
@@ -455,6 +458,189 @@ fn reachable_objects_from_root() {
           raise "collected #{weak.size}" if weak.size > 50
         end
         raise "stringio" unless o.reachable_objects_from(kept).any? { |v| kept.string.equal?(v) }
+        "##,
+    );
+}
+
+/// A dumped object is CRuby's line for it, but for what tells of the heap.
+#[test]
+fn dump_objects() {
+    run_test_once(
+        r##"
+        require "objspace"
+        require "json"
+        class DmpHolder
+          CONST = "cst"
+          def initialize; @a = "iv"; @b = [1]; end
+        end
+        dmp_struct = Struct.new(:a)
+        keys = %w[type frozen bytesize value encoding coderange broken length size ivars name
+                  singleton real_class_name fd struct]
+        line = ->(v) do
+          text = ObjectSpace.dump(v)
+          h = JSON.parse(text)
+          [h.slice(*keys), h["references"]&.size, text.end_with?("}\n"),
+           h["address"].match?(/\A0x\h+\z/), h["memsize"] > 0, h["flags"]["age"].class]
+        end
+        long = "x" * 300
+        [
+          [nil, true, false, 1, -5, :abc, :"a\"b", :"日", 1.5, 0.0, -0.1, 1e10].map { ObjectSpace.dump(_1) },
+          [
+            Object.new, DmpHolder.new, "abc", "日本", "\xff\x00".b, "\xff", (0..127).map(&:chr).join,
+            "日".encode("Shift_JIS"), "ab".encode("UTF-16LE"), "ab".freeze, long, "", "".b,
+            [], [1, "a"], (1..100).to_a, {}, { "k" => "v", 1 => 2 }, Hash.new(Object.new),
+            1..2, 1e300 * 1.5, -1e300, Float::NAN, Float::INFINITY, -Float::INFINITY, 2**70,
+            Complex(1, 2), dmp_struct.new("x"), Set["a"], Time.now,
+          ].map(&line),
+          line.(DmpHolder)[0], line.(DmpHolder.singleton_class)[0], line.(Module.new)[0],
+          line.(Class.new)[0], line.(Kernel)[0],
+          [proc {}, "x".method(:upcase), String.instance_method(:upcase), binding, [].each, Fiber.new {},
+           Thread.current, $stdout].map { |v| line.(v)[0] },
+          JSON.parse(ObjectSpace.dump(/ab/))["type"], JSON.parse(ObjectSpace.dump(/a/.match("a")))["type"],
+        ]
+        "##,
+    );
+    // What the keys refer to.
+    run_test_once(
+        r##"
+        require "objspace"
+        require "json"
+        at = ->(v) { JSON.parse(ObjectSpace.dump(v))["address"] }
+        of = ->(v) { JSON.parse(ObjectSpace.dump(v)) }
+        class DmpBase; end
+        class DmpSub < DmpBase; end
+        o = Object.new
+        default = proc { 1 }
+        grown = +""
+        2000.times { grown << "x" }
+        big = "z" * 5000
+        view = big[1000..]
+        res = [
+          of.(o)["class"] == at.(Object), of.(o)["flags"]["object_id"],
+          (o.object_id; of.(o)["flags"]["object_id"] == o.object_id),
+          of.([o])["references"] == [at.(o)],
+          of.(DmpSub)["superclass"] == at.(DmpBase),
+          of.(Hash.new(&default))["default"] == at.(default),
+          of.("abc")["embedded"], of.([1])["embedded"], of.(o)["embedded"], of.((1..99).to_a)["embedded"],
+          of.(grown)["capacity"] >= 2000, of.(view)["shared"], of.(view)["bytesize"], of.((1..99).to_a[5..])["shared"],
+        ]
+        GC.start; GC.start; GC.start; GC.start
+        res << of.(o)["flags"]["old"]
+        "##,
+    );
+}
+
+/// Where a dump goes.
+#[test]
+fn dump_output() {
+    run_test_once(
+        r##"
+        require "objspace"
+        require "tempfile"
+        # What an earlier interpreter of this OS thread left on the heap has
+        # classes that this one does not know.
+        GC.start
+        o = ObjectSpace
+        err = ->(&b) { b.call rescue [$!.class, $!.message[/\A[\w :]+/]] }
+        res = %i[dump dump_all].map do |m|
+          args = m == :dump ? ["abc"] : []
+          rest = m == :dump ? {} : { shapes: false }
+          held = "abc"
+          [:file, nil].map do |output|
+            f = o.send(m, *args, output: output, **rest)
+            pos = f.pos
+            f.rewind
+            text = f.read
+            [f.class, File.basename(f.path)[/\A[a-z]+/], File.extname(f.path), pos == text.bytesize,
+             text.include?('"value":"abc"')]
+          ensure
+            f.close
+            File.unlink(f.path)
+          end + [
+            Tempfile.create("dmp") do |f|
+              f.write("ahead\n")
+              same = o.send(m, *args, output: f, **rest).equal?(f)
+              f.write("after\n")
+              f.rewind
+              lines = f.readlines
+              [same, lines.first, lines.last, lines.any? { |l| l.include?('"value":"abc"') }]
+            end,
+            o.send(m, *args, output: :string, **rest).then { |s| [s.class, s.encoding.to_s, s.include?('"value":"abc"')] },
+            err.() { o.send(m, *args, output: :other) }, err.() { o.send(m, *args, output: 3) },
+          ]
+        end
+        res << err.() { o.dump_all(output: :string, shapes: "a") } << err.() { o.dump_all(output: :string, since: "a") }
+        # Nothing tells the generation of an object while none is traced.
+        res << o.dump_all(output: :string, since: GC.count, shapes: false)
+        res << o.dump_all(output: :string, since: 0, shapes: false).lines.all? { |l| l.include?('"type":"ROOT"') }
+        "##,
+    );
+    run_test_no_result_check(
+        r##"
+        require "objspace"
+        GC.start
+        # A pipe, which CRuby's `dump_all` cannot write a heap to.
+        r, w = IO.pipe
+        reader = Thread.new { r.read }
+        ObjectSpace.dump_all(output: w)
+        w.close
+        raise "pipe" unless reader.value.lines.size > 1000
+        r, w = IO.pipe
+        pid = fork do
+          STDOUT.reopen(w)
+          raise "dump" unless ObjectSpace.dump("abc", output: :stdout).nil?
+          raise "dump_all" unless ObjectSpace.dump_all(output: :stdout).nil?
+          STDOUT.flush
+          exit!(0)
+        end
+        w.close
+        lines = r.readlines
+        Process.wait(pid)
+        raise unless $?.success? && lines[0].include?('"value":"abc"') && lines.size > 1000
+        # A descriptor that cannot be written to.
+        f = File.open("/tmp/monoruby_dump_ro_#{$$}", "w+")
+        ro = File.open(f.path)
+        begin
+          ObjectSpace.dump_all(output: ro)
+          raise "written"
+        rescue IOError, SystemCallError
+        ensure
+          File.unlink(f.path)
+        end
+        "##,
+    );
+}
+
+/// The dump of the heap: every line is JSON, and whatever a line refers to
+/// has a line of its own.
+#[test]
+fn dump_all_is_closed() {
+    run_test_no_result_check(
+        r##"
+        require "objspace"
+        require "json"
+        class DmpIncl; include Comparable; end
+        captured = "in a frame"
+        kept = [proc { captured }, ("y" * 5000)[1000..], (1..500).to_a[5..], Object.new.extend(Comparable)]
+        junk = Array.new(5000) { Object.new }
+        junk = nil
+        GC.start
+        lines = ObjectSpace.dump_all(output: :string, full: true).lines
+        objs = lines.map { |l| JSON.parse(l) }
+        types = objs.map { |o| o["type"] }.tally
+        raise "roots" unless objs.select { |o| o["type"] == "ROOT" }.map { |o| o["root"] } == %w[vm global_tbl machine_context]
+        %w[OBJECT STRING ARRAY HASH CLASS MODULE ICLASS IMEMO DATA NONE].each do |t|
+          raise "no #{t}: #{types}" unless types[t]
+        end
+        known = objs.to_h { |o| [o["address"], o["type"]] }
+        objs.each do |o|
+          [o["class"], o["superclass"], o["default"], *o["references"]].compact.each do |a|
+            raise "dangling #{a} in #{o}" if known[a].nil? || known[a] == "NONE"
+          end
+        end
+        raise "not full" if ObjectSpace.dump_all(output: :string).include?('"type":"NONE"')
+        raise "sum" unless objs.sum { |o| o["memsize"] || 0 } > 100_000
+        kept
         "##,
     );
 }

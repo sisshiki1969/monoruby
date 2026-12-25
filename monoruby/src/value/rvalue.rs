@@ -1580,6 +1580,12 @@ impl RValue {
         self.header.has_finalizer()
     }
 
+    /// How many collections the object has survived, up to the most the
+    /// header counts.
+    pub(crate) fn gc_age(&self) -> u8 {
+        self.header.age()
+    }
+
     pub(crate) fn has_object_id(&self) -> bool {
         self.header.has_object_id()
     }

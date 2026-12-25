@@ -10,8 +10,9 @@
 # found on `$LOAD_PATH` is rightly refused.
 #
 # The sizes (`memsize_of`, `memsize_of_all`, `count_objects_size`), the
-# references (`reachable_objects_from`, `reachable_objects_from_root`),
-# `count_symbols` and `count_tdata_objects` are real. Every other function
+# references (`reachable_objects_from`, `reachable_objects_from_root`), the
+# dumps (`dump`, `dump_all`), `count_symbols` and `count_tdata_objects` are
+# real. Every other function
 # is still a stub (#1951): it takes the arguments CRuby's takes and answers
 # with a value of the same kind, but counts and records nothing.
 # That is enough for a program that calls them on the way to something else
@@ -21,8 +22,7 @@
 #   allocated while `trace_object_allocations` is off, and the tracer
 #   itself only runs its block.
 # - `count_nodes` and `count_imemo_objects` count nothing.
-# - `dump`, `dump_all` and `dump_shapes` raise NotImplementedError: a heap
-#   dump with nothing in it would only mislead whoever reads the file.
+# - `dump_shapes` raises NotImplementedError: there are no object shapes.
 
 module ObjectSpace
   # Stands for an object that is not a program's to touch, wherever a
@@ -128,12 +128,45 @@ module ObjectSpace
     Class === obj ? obj.superclass : nil
   end
 
+  # A line of JSON that describes *obj*, with CRuby's keys.
   def dump(obj, output: :string)
-    raise NotImplementedError, "ObjectSpace.dump is not implemented on monoruby"
+    out = __dump_output(output, "rubyobj")
+    out << __dump(obj)
+    output == :stdout ? nil : out
   end
 
+  # A line of JSON for each root and for each object of the heap.
+  #
+  # *shapes* is there for CRuby's sake: this heap has none.
   def dump_all(output: :file, full: false, since: nil, shapes: true)
-    raise NotImplementedError, "ObjectSpace.dump_all is not implemented on monoruby"
+    Integer === shapes || !shapes || shapes == true or
+      raise TypeError, "no implicit conversion of #{shapes.class} into Integer"
+    out = __dump_output(output, "rubyheap")
+    if IO === out && out.stat.file?
+      # Straight to the file: the text can be as large as the heap.
+      out.flush
+      __dump_all(full, since, out.fileno)
+    else
+      out << __dump_all(full, since)
+    end
+    output == :stdout ? nil : out
+  end
+
+  # Where a dump goes, by the argument *output*.
+  def __dump_output(output, name)
+    case output
+    when :file, nil
+      require "tempfile"
+      Tempfile.create([name, ".json"])
+    when :stdout
+      STDOUT
+    when :string
+      +""
+    when IO
+      output
+    else
+      raise ArgumentError, "wrong output option: #{output.inspect}"
+    end
   end
 
   def dump_shapes(output: :file, since: 0)
