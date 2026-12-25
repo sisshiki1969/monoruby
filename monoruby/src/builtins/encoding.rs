@@ -3317,8 +3317,8 @@ fn default_internal_or_external(globals: &mut Globals) -> Option<Encoding> {
 }
 
 /// `rb_str_escape`: `s` as ASCII text. A character that is printable
-/// ASCII in an ASCII-compatible encoding stays; `\n`, `\t` and the
-/// other C escapes are spelled so, and DEL is `\c?`; any other
+/// ASCII in an ASCII-compatible encoding stays; `\0`, `\n`, `\t` and
+/// the other C escapes are spelled so, and DEL is `\c?`; any other
 /// character is `\uXXXX` /
 /// `\u{XXXXX}` in a Unicode encoding (printable ASCII staying itself
 /// there too) and `\xXX` / `\x{XXXX}` elsewhere; and a byte that
@@ -3354,6 +3354,7 @@ pub(crate) fn str_escape(s: &RStringInner) -> String {
         };
         p += n;
         let named = match c {
+            0x00 => Some('0'),
             0x0a => Some('n'),
             0x0d => Some('r'),
             0x09 => Some('t'),

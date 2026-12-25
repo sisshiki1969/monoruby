@@ -3700,7 +3700,10 @@ pub(crate) fn class_name_value(globals: &mut Globals, class_id: ClassId) -> Opti
         Some((bytes, enc)) => RStringInner::from_encoding(&bytes, enc),
         None => {
             let path = globals.store.get_class_path(class_id);
-            let enc = if path.is_ascii() {
+            let enc = if path.starts_with('#') && path.is_ascii() {
+                // Under an anonymous module: `rb_sprintf`'s text.
+                Encoding::Ascii8
+            } else if path.is_ascii() {
                 Encoding::UsAscii
             } else {
                 Encoding::UTF8

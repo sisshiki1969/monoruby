@@ -1,5 +1,6 @@
 use super::*;
 use num::BigInt;
+use symbol::symbol_string_inner;
 
 //
 // Marshal module
@@ -70,7 +71,7 @@ fn dump(
     // Marshal version header
     buf.push(0x04);
     buf.push(0x08);
-    let mut symbols: Vec<IdentId> = Vec::new();
+    let mut symbols = DumpSymbols::default();
     // Object link table: every non-immediate object written takes a slot
     // in dump order; a repeated reference is emitted as a back-reference.
     // It is rooted for the whole walk (see `DumpLinks`), and an object
@@ -407,9 +408,9 @@ struct MarshalReader<'a> {
     /// entries go in, so a String key is stored as the object read (not
     /// as a frozen copy).
     identity_hash_next: bool,
-    /// The `c` / `m` about to be read is wrapped in an `I`: its name is
-    /// UTF-8 rather than bare bytes.
-    class_name_is_utf8: bool,
+    /// The `c` / `m` / `M` about to be read is wrapped in an `I`: what
+    /// follows its name says the encoding.
+    class_name_has_enc: bool,
 }
 
 impl<'a> MarshalReader<'a> {
@@ -428,7 +429,7 @@ impl<'a> MarshalReader<'a> {
             extmod: Vec::new(),
             extmod_armed: false,
             identity_hash_next: false,
-            class_name_is_utf8: false,
+            class_name_has_enc: false,
         }
     }
 
@@ -989,7 +990,10 @@ impl<'a> MarshalReader<'a> {
             }
             _ => {
                 self.pos -= 1;
-                self.class_name_is_utf8 = matches!(inner_tag, b'c' | b'm');
+                if matches!(inner_tag, b'c' | b'm' | b'M') {
+                    self.class_name_has_enc = true;
+                    return self.read_value_inner(vm, globals);
+                }
                 self.read_ivar_wrapped_object(vm, globals)
             }
         }
@@ -1193,7 +1197,7 @@ impl<'a> MarshalReader<'a> {
             None if !cruby_allocates(module) => {
                 return Err(no_allocator_err(globals, module.id()));
             }
-            _ if class_sym.get_name() == "Range"
+            _ if module_inherits(module, RANGE_CLASS)
                 || is_exception_class(globals, module)
                 || module_inherits(module, SET_CLASS) => {}
             _ => return Err(cold_arg_err("dump format error")),
@@ -1245,7 +1249,7 @@ impl<'a> MarshalReader<'a> {
         // Built-in classes with internal storage (e.g. Range, Exception)
         // can't be represented as generic 'o' objects; reconstruct the
         // real value from its ivars.
-        let built_obj = if class_name == "Range" {
+        let built_obj = if module_inherits(module, RANGE_CLASS) {
             let mut begin = Value::nil();
             let mut end = Value::nil();
             let mut excl = false;
@@ -1257,7 +1261,13 @@ impl<'a> MarshalReader<'a> {
                     _ => {}
                 }
             }
-            Value::range(begin, end, excl)
+            if module.id() == RANGE_CLASS {
+                Value::range(begin, end, excl)
+            } else {
+                let mut range = Value::range_uninit_with_class(module.id());
+                range.as_range_mut().initialize(begin, end, excl);
+                range
+            }
         } else if is_exception_class(globals, module) {
             // Rebuild an Exception from its `:mesg` / `:bt` ivars, then
             // restore any user ivars and the backtrace.
@@ -1754,7 +1764,7 @@ impl<'a> MarshalReader<'a> {
     fn read_extended(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
         let module_sym = self.read_symbol(vm, globals)?;
         let module_name = module_sym.get_name();
-        let module = resolve_class_path(vm, globals, &module_sym.get_ident_name_clone())?;
+        let module = resolve_class_path(vm, globals, &symbol_string_inner(module_sym))?;
         if module.as_val().is_class().is_some() {
             // CRuby: a Class here records a module prepended to the
             // object's own class; it must name that very class.
@@ -1905,16 +1915,36 @@ impl<'a> MarshalReader<'a> {
         })
     }
 
-    /// Read a 'c' (TYPE_CLASS) or 'm' (TYPE_MODULE) payload: a
-    /// length-prefixed name. It is UTF-8 inside an `I` wrapper, which is
-    /// how a name that is not ASCII is dumped, and plain bytes otherwise.
-    fn read_class_or_module_name(&mut self) -> Result<IdentName> {
-        let is_utf8 = std::mem::take(&mut self.class_name_is_utf8);
-        let bytes = self.read_byte_string()?;
-        Ok(match std::str::from_utf8(bytes) {
-            Ok(s) if is_utf8 || s.is_ascii() => IdentName::Utf8(s.to_string()),
-            _ => IdentName::Bytes(bytes.to_vec()),
-        })
+    /// Read the payload of a 'c' (TYPE_CLASS), 'm' (TYPE_MODULE) or 'M'
+    /// (TYPE_MODULE_OLD), a length-prefixed name, and find the module it
+    /// names. Inside an `I` wrapper, which is how a name that is not ASCII
+    /// is dumped, its encoding follows, and it is plain bytes otherwise.
+    /// An instance variable there is refused (`prohibit_ivar`), and so is
+    /// the encoding of an 'M'.
+    fn read_module_by_name(
+        &mut self,
+        vm: &mut Executor,
+        globals: &mut Globals,
+        kind: &str,
+    ) -> Result<(Module, String)> {
+        let wrapped = std::mem::take(&mut self.class_name_has_enc);
+        let bytes = self.read_byte_string()?.to_vec();
+        let mut enc = Encoding::Ascii8;
+        let mut has_ivar = false;
+        if wrapped {
+            let (e, ivars) = self.read_encoding_ivars(vm, globals)?;
+            enc = e;
+            has_ivar = !ivars.is_empty() || kind == "class/module";
+        }
+        let name = String::from_utf8_lossy(&bytes).into_owned();
+        let path = RStringInner::from_encoding(&bytes, enc);
+        let module = resolve_class_path(vm, globals, &path)?;
+        if has_ivar {
+            return Err(cold_type_err(format!(
+                "can't override instance variable of {kind} '{name}'"
+            )));
+        }
+        Ok((module, name))
     }
 
     /// Read a 'c' (TYPE_CLASS) reference. The payload names a class
@@ -1924,13 +1954,9 @@ impl<'a> MarshalReader<'a> {
     /// the resolved constant is a Module).
     #[inline(never)]
     fn read_class_ref(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
-        let name = self.read_class_or_module_name()?;
-        let module = resolve_class_path(vm, globals, &name)?;
+        let (module, name) = self.read_module_by_name(vm, globals, "class")?;
         if module.as_val().ty() == Some(ObjTy::MODULE) {
-            return Err(cold_arg_err(format!(
-                "{} does not refer to class",
-                name.to_string_lossy()
-            )));
+            return Err(cold_arg_err(format!("{name} does not refer to class")));
         }
         let val = module.as_val();
         self.objects.push(val);
@@ -1941,13 +1967,9 @@ impl<'a> MarshalReader<'a> {
     /// but rejects Class with `TypeError`.
     #[inline(never)]
     fn read_module_ref(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
-        let name = self.read_class_or_module_name()?;
-        let module = resolve_class_path(vm, globals, &name)?;
+        let (module, name) = self.read_module_by_name(vm, globals, "module")?;
         if module.as_val().ty() != Some(ObjTy::MODULE) {
-            return Err(cold_arg_err(format!(
-                "{} does not refer to module",
-                name.to_string_lossy()
-            )));
+            return Err(cold_arg_err(format!("{name} does not refer to module")));
         }
         let val = module.as_val();
         self.objects.push(val);
@@ -1962,8 +1984,7 @@ impl<'a> MarshalReader<'a> {
         vm: &mut Executor,
         globals: &mut Globals,
     ) -> Result<Value> {
-        let name = self.read_class_or_module_name()?;
-        let module = resolve_class_path(vm, globals, &name)?;
+        let (module, _) = self.read_module_by_name(vm, globals, "class/module")?;
         let val = module.as_val();
         self.objects.push(val);
         Ok(val)
@@ -1980,13 +2001,13 @@ impl<'a> MarshalReader<'a> {
 fn resolve_class_path(
     vm: &mut Executor,
     globals: &mut Globals,
-    path: &IdentName,
+    path: &RStringInner,
 ) -> Result<Module> {
     let bytes = path.as_bytes();
     if matches!(bytes.first(), None | Some(b'#')) {
         return Err(MonorubyErr::argumenterr(format!(
             "can't retrieve anonymous class {}",
-            path.to_string_lossy()
+            String::from_utf8_lossy(bytes)
         )));
     }
     let mut current: Option<Module> = None;
@@ -2000,14 +2021,14 @@ fn resolve_class_path(
             [_, b':', ..] => name_end + 2,
             _ => return Err(undefined_path_err(globals, path, name_end)),
         };
-        // No constant is found by a name that is not UTF-8.
-        let name = std::str::from_utf8(&bytes[start..name_end])
-            .ok()
-            .filter(|name| path.is_utf8() || name.is_ascii());
-        let val = match name {
+        let name = RStringInner::from_encoding(&bytes[start..name_end], path.encoding());
+        if !name.is_valid_encoding() {
+            super::string::check_symbol_bytes(&globals.store, &name, true)?;
+        }
+        let val = match super::string::existing_name_id(&name) {
             Some(name) => {
                 let class_id = current.map_or(OBJECT_CLASS, |m| m.id());
-                vm.get_constant(globals, class_id, IdentId::get_id(name))?
+                vm.get_constant(globals, class_id, name)?
             }
             None => None,
         };
@@ -2017,7 +2038,7 @@ fn resolve_class_path(
             .ok_or_else(|| {
                 MonorubyErr::typeerr(format!(
                     "{} does not refer to class/module",
-                    path.to_string_lossy()
+                    String::from_utf8_lossy(bytes)
                 ))
             })?;
         current = Some(module);
@@ -2032,45 +2053,21 @@ fn resolve_class_path(
 /// (`rb_str_escape`).
 #[cold]
 #[inline(never)]
-fn undefined_path_err(globals: &mut Globals, path: &IdentName, end: usize) -> MonorubyErr {
-    use std::fmt::Write;
-    let mut msg = "undefined class/module ".to_string();
+fn undefined_path_err(globals: &mut Globals, path: &RStringInner, end: usize) -> MonorubyErr {
     let bytes = &path.as_bytes()[..end];
-    let text = match std::str::from_utf8(bytes) {
-        Ok(s) if path.is_utf8() && !path.as_bytes().is_ascii() => Some(s),
-        _ => None,
-    };
-    if let Some(s) = text
+    let enc = path.encoding();
+    if enc == Encoding::UTF8
         && super::encoding::inspect_resenc(globals) == Encoding::UTF8
+        && let Ok(s) = std::str::from_utf8(bytes)
         && s.chars()
             .all(|c| c == '\u{85}' || crate::value::rvalue::unicode_prints(c))
     {
-        msg.push_str(s);
-        return MonorubyErr::argumenterr(msg);
+        return MonorubyErr::argumenterr(format!("undefined class/module {s}"));
     }
-    let chars: Vec<u32> = match text {
-        Some(s) => s.chars().map(|c| c as u32).collect(),
-        None => bytes.iter().map(|b| *b as u32).collect(),
-    };
-    for c in chars {
-        let _ = match c {
-            0x20..=0x7e => write!(msg, "{}", c as u8 as char),
-            0x00 => write!(msg, "\\0"),
-            0x07 => write!(msg, "\\a"),
-            0x08 => write!(msg, "\\b"),
-            0x09 => write!(msg, "\\t"),
-            0x0a => write!(msg, "\\n"),
-            0x0b => write!(msg, "\\v"),
-            0x0c => write!(msg, "\\f"),
-            0x0d => write!(msg, "\\r"),
-            0x1b => write!(msg, "\\e"),
-            0x7f => write!(msg, "\\c?"),
-            _ if text.is_none() => write!(msg, "\\x{c:02X}"),
-            0x10000.. => write!(msg, "\\u{{{c:X}}}"),
-            _ => write!(msg, "\\u{c:04X}"),
-        };
-    }
-    MonorubyErr::argumenterr(msg)
+    MonorubyErr::argumenterr(format!(
+        "undefined class/module {}",
+        super::encoding::str_escape(&RStringInner::from_encoding(bytes, enc))
+    ))
 }
 
 /// The number a Float's text starts with (CRuby reads it with
@@ -2097,7 +2094,7 @@ fn leading_float(text: &[u8]) -> f64 {
 /// `path2class`: [`resolve_class_path`], and a module where a class is
 /// wanted is the ArgumentError `… does not refer to class`.
 fn resolve_class(vm: &mut Executor, globals: &mut Globals, path: IdentId) -> Result<Module> {
-    let module = resolve_class_path(vm, globals, &path.get_ident_name_clone())?;
+    let module = resolve_class_path(vm, globals, &symbol_string_inner(path))?;
     if module.as_val().ty() == Some(ObjTy::MODULE) {
         return Err(MonorubyErr::argumenterr(format!(
             "{} does not refer to class",
@@ -2551,8 +2548,8 @@ fn intern_symbol_bytes(bytes: &[u8], enc: Encoding) -> IdentId {
     IdentId::get_id_from_bytes(bytes.to_vec(), enc)
 }
 
-fn marshal_write_symbol(buf: &mut Vec<u8>, id: IdentId, symbols: &mut Vec<IdentId>) {
-    if let Some(idx) = symbols.iter().position(|&s| s == id) {
+fn marshal_write_symbol(buf: &mut Vec<u8>, id: IdentId, symbols: &mut DumpSymbols) {
+    if let Some(idx) = symbols.ids.iter().position(|&s| s == id) {
         buf.push(b';');
         marshal_write_fixnum(buf, idx as i32);
         return;
@@ -2570,13 +2567,13 @@ fn marshal_write_symbol(buf: &mut Vec<u8>, id: IdentId, symbols: &mut Vec<IdentI
         buf.push(b':');
         marshal_write_fixnum(buf, bytes.len() as i32);
         buf.extend_from_slice(bytes);
-        symbols.push(id);
+        symbols.ids.push(id);
     } else {
         buf.push(b'I');
         buf.push(b':');
         marshal_write_fixnum(buf, bytes.len() as i32);
         buf.extend_from_slice(bytes);
-        symbols.push(id);
+        symbols.ids.push(id);
         marshal_write_fixnum(buf, 1); // 1 ivar
         marshal_write_encoding_ivar_pair(buf, enc, symbols);
     }
@@ -2590,7 +2587,7 @@ fn marshal_write_name_err_mesg(
     buf: &mut Vec<u8>,
     mesg: Value,
     vm: &mut Executor,
-    symbols: &mut Vec<IdentId>,
+    symbols: &mut DumpSymbols,
     objects: &mut DumpLinks,
 ) {
     let inner = mesg.as_rstring_inner();
@@ -2611,7 +2608,7 @@ fn marshal_write_name_err_mesg(
 /// Write just the encoding instance-variable *pair* (symbol + value),
 /// without the leading ivar count — used when other user ivars share the
 /// same `I` block.
-fn marshal_write_encoding_ivar_pair(buf: &mut Vec<u8>, enc: Encoding, symbols: &mut Vec<IdentId>) {
+fn marshal_write_encoding_ivar_pair(buf: &mut Vec<u8>, enc: Encoding, symbols: &mut DumpSymbols) {
     match enc {
         // The short `E: true/false` form names UTF-8, US-ASCII and
         // BINARY and nothing else — a `UTF8_VARIANTS` member other
@@ -2629,6 +2626,92 @@ fn marshal_write_encoding_ivar_pair(buf: &mut Vec<u8>, enc: Encoding, symbols: &
             buf.extend_from_slice(name);
         }
     }
+}
+
+/// `Marshal.dump`'s symbol table, and the classes whose path it has
+/// looked up.
+#[derive(Default)]
+struct DumpSymbols {
+    /// The symbols written, by slot.
+    ids: Vec<IdentId>,
+    /// The paths [`marshal_class_path`] has answered in this dump.
+    paths: Vec<(ClassId, IdentId)>,
+}
+
+/// The name of *class* as a Symbol, in its own encoding: `rb_class_path`,
+/// which must be the name of a constant rather than the rendering of an
+/// anonymous module.
+fn marshal_class_name(store: &Store, class: ClassId, kind: &str) -> Result<IdentId> {
+    if let Some((bytes, enc)) = store.get_class_path_raw(class)
+        && !bytes.starts_with(b"#")
+    {
+        if !enc.is_ascii_compatible() {
+            let name = super::encoding::str_escape(&RStringInner::from_encoding(&bytes, enc));
+            return Err(cold_type_err(format!("can't dump non-ascii {kind} name {name}")));
+        }
+        let enc = if bytes.is_ascii() { Encoding::UTF8 } else { enc };
+        return Ok(intern_symbol_bytes(&bytes, enc));
+    }
+    let name = store.get_class_name(class);
+    if name.starts_with('#') {
+        return Err(cold_type_err(format!("can't dump anonymous {kind} {name}")));
+    }
+    Ok(IdentId::get_id_from_string(name))
+}
+
+/// `class2path`: the path *class* is written by, which has to lead back to
+/// it. One that leads nowhere (a name given by `set_temporary_name`, a
+/// constant removed since) is the ArgumentError of
+/// [`resolve_class_path`], and one that leads to another class the
+/// TypeError `… can't be referred to`.
+fn marshal_class_path(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    class: ClassId,
+    symbols: &mut DumpSymbols,
+) -> Result<IdentId> {
+    if let Some((_, path)) = symbols.paths.iter().find(|(c, _)| *c == class) {
+        return Ok(*path);
+    }
+    if let Some(path) = globals.store.toplevel_constant_name(class) {
+        symbols.paths.push((class, path));
+        return Ok(path);
+    }
+    let module = globals.store[class].get_module();
+    if module.is_singleton().is_some() {
+        return Err(cold_type_err("singleton class can't be dumped"));
+    }
+    let kind = if module.as_val().ty() == Some(ObjTy::MODULE) {
+        "module"
+    } else {
+        "class"
+    };
+    let path = marshal_class_name(&globals.store, class, kind)?;
+    let found = resolve_class_path(vm, globals, &symbol_string_inner(path))?;
+    if found.id() != class {
+        return Err(cold_type_err(format!(
+            "{} can't be referred to",
+            path.get_name()
+        )));
+    }
+    symbols.paths.push((class, path));
+    Ok(path)
+}
+
+/// Emit the `'e'` wrapper of every module *obj* was `extend`ed with.
+/// CRuby writes their names without looking them up (`w_extended`).
+fn marshal_write_extended(
+    buf: &mut Vec<u8>,
+    globals: &Globals,
+    obj: Value,
+    symbols: &mut DumpSymbols,
+) -> Result<()> {
+    for m in marshal_extended_modules(globals, obj) {
+        let name = marshal_class_name(&globals.store, m, "class")?;
+        buf.push(b'e');
+        marshal_write_symbol(buf, name, symbols);
+    }
+    Ok(())
 }
 
 /// `Marshal.dump`'s link table: what has been written, by slot, so that
@@ -2800,7 +2883,7 @@ fn marshal_write_ivar_block(
     ivars: &[(IdentId, Value)],
     vm: &mut Executor,
     globals: &mut Globals,
-    symbols: &mut Vec<IdentId>,
+    symbols: &mut DumpSymbols,
     objects: &mut DumpLinks,
     limit: i32,
 ) -> Result<()> {
@@ -2858,33 +2941,18 @@ fn marshal_check_singleton(globals: &Globals, obj: Value) -> Result<()> {
 /// it is the outermost of the three.
 fn marshal_write_extended_and_class(
     buf: &mut Vec<u8>,
-    globals: &Globals,
+    vm: &mut Executor,
+    globals: &mut Globals,
     obj: Value,
     base_class: ClassId,
-    symbols: &mut Vec<IdentId>,
+    symbols: &mut DumpSymbols,
 ) -> Result<()> {
-    for m in marshal_extended_modules(globals, obj) {
-        let name = globals.get_class_name(m);
-        if name.starts_with("#<") {
-            return Err(cold_type_err(format!(
-                "can't dump anonymous class {}",
-                name
-            )));
-        }
-        buf.push(b'e');
-        marshal_write_symbol(buf, IdentId::get_id(&name), symbols);
-    }
+    marshal_write_extended(buf, globals, obj, symbols)?;
     let real = obj.real_class(&globals.store).id();
     if real != base_class {
-        let name = globals.get_class_name(real);
-        if name.starts_with("#<") {
-            return Err(cold_type_err(format!(
-                "can't dump anonymous class {}",
-                name
-            )));
-        }
+        let path = marshal_class_path(vm, globals, real, symbols)?;
         buf.push(b'C');
-        marshal_write_symbol(buf, IdentId::get_id(&name), symbols);
+        marshal_write_symbol(buf, path, symbols);
     }
     Ok(())
 }
@@ -2901,17 +2969,13 @@ fn marshal_dump_set(
     obj: Value,
     vm: &mut Executor,
     globals: &mut Globals,
-    symbols: &mut Vec<IdentId>,
+    symbols: &mut DumpSymbols,
     objects: &mut DumpLinks,
     limit: i32,
 ) -> Result<()> {
     marshal_check_singleton(globals, obj)?;
-    let class_name = obj.get_real_class_name(&globals.store);
-    if class_name.starts_with("#<") {
-        return Err(cold_type_err(format!(
-            "can't dump anonymous class {class_name}"
-        )));
-    }
+    let class = obj.real_class(&globals.store).id();
+    let class_path = marshal_class_path(vm, globals, class, symbols)?;
     // Snapshot the members: dumping one can re-enter user code, which
     // may remove the rest, so they are held.
     let (members, cbi): (Vec<Value>, bool) = {
@@ -2923,16 +2987,9 @@ fn marshal_dump_set(
     if !ivars.is_empty() {
         buf.push(b'I');
     }
-    for m in marshal_extended_modules(globals, obj) {
-        let name = globals.get_class_name(m);
-        if name.starts_with("#<") {
-            return Err(cold_type_err(format!("can't dump anonymous class {name}")));
-        }
-        buf.push(b'e');
-        marshal_write_symbol(buf, IdentId::get_id(&name), symbols);
-    }
+    marshal_write_extended(buf, globals, obj, symbols)?;
     buf.push(b'o');
-    marshal_write_symbol(buf, IdentId::get_id(&class_name), symbols);
+    marshal_write_symbol(buf, class_path, symbols);
     marshal_write_fixnum(buf, 1);
     marshal_write_symbol(buf, IdentId::get_id("@hash"), symbols);
     // The inner Hash is an object of its own in CRuby's link table (a
@@ -3036,42 +3093,30 @@ fn marshal_try_user_protocol(
     obj: Value,
     vm: &mut Executor,
     globals: &mut Globals,
-    symbols: &mut Vec<IdentId>,
+    symbols: &mut DumpSymbols,
     objects: &mut DumpLinks,
     limit: i32,
 ) -> Result<bool> {
     let marshal_dump_id = IdentId::get_id("marshal_dump");
     let dump_id = IdentId::get_id("_dump");
     if globals.check_method(obj, marshal_dump_id).is_some() {
-        // Use the *real* class (skipping any singleton/iclass) so an
-        // extended object reports e.g. `UserDefined`, matching Ruby-level
-        // `#class`, not `#<Class:#<…>>`.
-        let class_name = obj.get_real_class_name(&globals.store);
-        if class_name.starts_with("#<") {
-            return Err(cold_type_err(format!(
-                "can't dump anonymous class {}",
-                class_name
-            )));
-        }
-        let class_name_id = IdentId::get_id(&class_name);
         // 'U' (TYPE_USRMARSHAL): the object takes its link slot *before*
         // its #marshal_dump payload is serialized.
         objects.add(vm, obj);
         let payload = vm.invoke_method_inner(globals, marshal_dump_id, obj, &[], None, None)?;
+        // The class is looked up only then, by its *real* class (skipping
+        // any singleton/iclass), so an extended object reports e.g.
+        // `UserDefined`, matching Ruby-level `#class`. The payload is held
+        // meanwhile: the lookup may run an autoload.
+        marshal_hold(vm, payload);
+        let class = obj.real_class(&globals.store).id();
+        let class_path = marshal_class_path(vm, globals, class, symbols)?;
         buf.push(b'U');
-        marshal_write_symbol(buf, class_name_id, symbols);
+        marshal_write_symbol(buf, class_path, symbols);
         marshal_dump_value(buf, payload, vm, globals, symbols, objects, limit)?;
         return Ok(true);
     }
     if globals.check_method(obj, dump_id).is_some() {
-        let class_name = obj.get_real_class_name(&globals.store);
-        if class_name.starts_with("#<") {
-            return Err(cold_type_err(format!(
-                "can't dump anonymous class {}",
-                class_name
-            )));
-        }
-        let class_name_id = IdentId::get_id(&class_name);
         // #_dump receives the recursion-depth limit (unlimited = -1 here)
         // and must return a String.
         let payload =
@@ -3081,6 +3126,8 @@ fn marshal_try_user_protocol(
             .ok_or_else(|| MonorubyErr::typeerr("_dump() must return string"))?;
         let bytes = s.as_bytes().to_vec();
         let enc = s.encoding();
+        let class = obj.real_class(&globals.store).id();
+        let class_path = marshal_class_path(vm, globals, class, symbols)?;
         // Time: CRuby wraps the 8-byte `_dump` payload in an 'I' block
         // carrying `:offset` (for non-UTC times) and `:zone` ivars (plus
         // any user ivars), since the payload alone can't recover the zone.
@@ -3099,7 +3146,7 @@ fn marshal_try_user_protocol(
             let user_ivars = marshal_ivars(vm, globals, obj);
             buf.push(b'I');
             buf.push(b'u');
-            marshal_write_symbol(buf, class_name_id, symbols);
+            marshal_write_symbol(buf, class_path, symbols);
             marshal_write_fixnum(buf, bytes.len() as i32);
             buf.extend_from_slice(&bytes);
             // ivar count: user ivars + optional sub-microsecond
@@ -3180,7 +3227,7 @@ fn marshal_try_user_protocol(
             buf.push(b'I');
         }
         buf.push(b'u');
-        marshal_write_symbol(buf, class_name_id, symbols);
+        marshal_write_symbol(buf, class_path, symbols);
         marshal_write_fixnum(buf, bytes.len() as i32);
         buf.extend_from_slice(&bytes);
         if ivar_count > 0 {
@@ -3219,7 +3266,7 @@ fn marshal_dump_value(
     obj: Value,
     vm: &mut Executor,
     globals: &mut Globals,
-    symbols: &mut Vec<IdentId>,
+    symbols: &mut DumpSymbols,
     objects: &mut DumpLinks,
     limit: i32,
 ) -> Result<()> {
@@ -3298,7 +3345,7 @@ fn marshal_dump_value(
                         marshal_dump_container(buf, obj, vm, globals, symbols, objects, limit)
                     }
                     Some(ObjTy::CLASS) | Some(ObjTy::MODULE) => {
-                        marshal_dump_class(buf, obj, globals, symbols)
+                        marshal_dump_class(buf, obj, vm, globals, symbols)
                     }
                     Some(ObjTy::RANGE) => {
                         marshal_dump_range(buf, obj, vm, globals, symbols, objects, limit)
@@ -3394,7 +3441,7 @@ fn marshal_dump_string(
     obj: Value,
     vm: &mut Executor,
     globals: &mut Globals,
-    symbols: &mut Vec<IdentId>,
+    symbols: &mut DumpSymbols,
     objects: &mut DumpLinks,
     limit: i32,
 ) -> Result<()> {
@@ -3413,7 +3460,7 @@ fn marshal_dump_string(
         if has_i {
             buf.push(b'I');
         }
-        marshal_write_extended_and_class(buf, globals, obj, STRING_CLASS, symbols)?;
+        marshal_write_extended_and_class(buf, vm, globals, obj, STRING_CLASS, symbols)?;
         buf.push(b'"');
         marshal_write_fixnum(buf, bytes.len() as i32);
         buf.extend_from_slice(&bytes);
@@ -3456,7 +3503,7 @@ fn marshal_dump_container(
     obj: Value,
     vm: &mut Executor,
     globals: &mut Globals,
-    symbols: &mut Vec<IdentId>,
+    symbols: &mut DumpSymbols,
     objects: &mut DumpLinks,
     limit: i32,
 ) -> Result<()> {
@@ -3490,7 +3537,7 @@ fn marshal_array_head(
     obj: Value,
     vm: &mut Executor,
     globals: &mut Globals,
-    symbols: &mut Vec<IdentId>,
+    symbols: &mut DumpSymbols,
     body: &mut ContainerBody,
 ) -> Result<()> {
     // Snapshot the elements so re-entrant user code
@@ -3502,7 +3549,7 @@ fn marshal_array_head(
     if !body.ivars.is_empty() {
         buf.push(b'I');
     }
-    marshal_write_extended_and_class(buf, globals, obj, ARRAY_CLASS, symbols)?;
+    marshal_write_extended_and_class(buf, vm, globals, obj, ARRAY_CLASS, symbols)?;
     buf.push(b'[');
     marshal_write_fixnum(buf, body.vals.len() as i32);
     Ok(())
@@ -3513,40 +3560,34 @@ fn marshal_array_head(
 fn marshal_dump_class(
     buf: &mut Vec<u8>,
     obj: Value,
+    vm: &mut Executor,
     globals: &mut Globals,
-    symbols: &mut Vec<IdentId>,
+    symbols: &mut DumpSymbols,
 ) -> Result<()> {
     // Class ⇒ 'c', Module ⇒ 'm', payload is the
     // qualified name as a length-prefixed string.
-    // CRuby raises TypeError on anonymous classes;
-    // monoruby renders them as `#<Class:0x...>`,
-    // which is not a constant path.
-    let is_module = obj.ty() == Some(ObjTy::MODULE);
-    let class_id = obj.as_class_id();
-    let class_name = globals.get_class_name(class_id);
-    if class_name.starts_with("#<") {
-        return Err(cold_type_err(format!(
-            "can't dump anonymous {} {}",
-            if is_module { "module" } else { "class" },
-            class_name
-        )));
-    }
-    let tag = if is_module { b'm' } else { b'c' };
-    let name_bytes = class_name.as_bytes();
-    // A name with non-ASCII (UTF-8) bytes is wrapped in
-    // an 'I' block recording its encoding, like a
+    let tag = if obj.ty() == Some(ObjTy::MODULE) {
+        b'm'
+    } else {
+        b'c'
+    };
+    let path = marshal_class_path(vm, globals, obj.as_class_id(), symbols)?;
+    let name = path.get_ident_name_clone();
+    let name_bytes = name.as_bytes();
+    // A name with non-ASCII bytes is wrapped in an 'I'
+    // block recording its encoding, like a
     // String/Symbol.
-    let ascii = name_bytes.is_ascii();
-    if !ascii {
+    let enc = path.symbol_encoding().unwrap_or(Encoding::UTF8);
+    let has_enc_ivar = !name_bytes.is_ascii() && enc != Encoding::Ascii8;
+    if has_enc_ivar {
         buf.push(b'I');
     }
     buf.push(tag);
     marshal_write_fixnum(buf, name_bytes.len() as i32);
     buf.extend_from_slice(name_bytes);
-    if !ascii {
+    if has_enc_ivar {
         marshal_write_fixnum(buf, 1);
-        marshal_write_symbol(buf, IdentId::get_id("E"), symbols);
-        buf.push(b'T'); // class names are UTF-8
+        marshal_write_encoding_ivar_pair(buf, enc, symbols);
     }
     Ok(())
 }
@@ -3558,34 +3599,40 @@ fn marshal_dump_range(
     obj: Value,
     vm: &mut Executor,
     globals: &mut Globals,
-    symbols: &mut Vec<IdentId>,
+    symbols: &mut DumpSymbols,
     objects: &mut DumpLinks,
     limit: i32,
 ) -> Result<()> {
     // Serialize Range as a generic 'o' object with the
     // three ivars CRuby uses, in CRuby's order:
-    // :excl, :begin, :end. An anonymous Range subclass
-    // cannot be dumped.
-    let range_class = obj.get_real_class_name(&globals.store);
-    if range_class.starts_with("#<") {
-        return Err(cold_type_err(format!(
-            "can't dump anonymous class {}",
-            range_class
-        )));
-    }
+    // :excl, :begin, :end.
+    let class = obj.real_class(&globals.store).id();
+    let class_path = marshal_class_path(vm, globals, class, symbols)?;
     let range = obj.as_range();
     let begin = range.start();
     let end = range.end();
-    let excl = range.exclude_end();
+    let excl = match range.is_initialized() {
+        false => b'0',
+        true if range.exclude_end() => b'T',
+        true => b'F',
+    };
+    let ivars = marshal_ivars(vm, globals, obj);
+    if !ivars.is_empty() {
+        buf.push(b'I');
+    }
+    marshal_write_extended(buf, globals, obj, symbols)?;
     buf.push(b'o');
-    marshal_write_symbol(buf, IdentId::get_id("Range"), symbols);
+    marshal_write_symbol(buf, class_path, symbols);
     marshal_write_fixnum(buf, 3);
     marshal_write_symbol(buf, IdentId::get_id("excl"), symbols);
-    buf.push(if excl { b'T' } else { b'F' });
+    buf.push(excl);
     marshal_write_symbol(buf, IdentId::get_id("begin"), symbols);
     marshal_dump_value(buf, begin, vm, globals, symbols, objects, limit)?;
     marshal_write_symbol(buf, IdentId::get_id("end"), symbols);
     marshal_dump_value(buf, end, vm, globals, symbols, objects, limit)?;
+    if !ivars.is_empty() {
+        marshal_write_ivar_block(buf, &ivars, vm, globals, symbols, objects, limit)?;
+    }
     Ok(())
 }
 
@@ -3597,7 +3644,7 @@ fn marshal_hash_head(
     obj: Value,
     vm: &mut Executor,
     globals: &mut Globals,
-    symbols: &mut Vec<IdentId>,
+    symbols: &mut DumpSymbols,
     body: &mut ContainerBody,
 ) -> Result<()> {
     // Snapshot the pairs (each key followed by its
@@ -3638,9 +3685,7 @@ fn marshal_hash_head(
     if has_ivars {
         buf.push(b'I');
     }
-    marshal_write_extended_and_class(
-        buf, globals, obj, HASH_CLASS, symbols,
-    )?;
+    marshal_write_extended_and_class(buf, vm, globals, obj, HASH_CLASS, symbols)?;
     // A compare_by_identity hash is marked by a
     // `C :Hash` wrapper (nested inside the subclass
     // wrapper, if any).
@@ -3671,7 +3716,7 @@ fn marshal_dump_object(
     obj: Value,
     vm: &mut Executor,
     globals: &mut Globals,
-    symbols: &mut Vec<IdentId>,
+    symbols: &mut DumpSymbols,
     objects: &mut DumpLinks,
     limit: i32,
 ) -> Result<()> {
@@ -3691,7 +3736,7 @@ fn marshal_object_head(
     obj: Value,
     vm: &mut Executor,
     globals: &mut Globals,
-    symbols: &mut Vec<IdentId>,
+    symbols: &mut DumpSymbols,
 ) -> Result<Vec<(IdentId, Value)>> {
     // User-defined object with instance variables: 'o'
     // tag. The class is carried by the tag's symbol
@@ -3720,13 +3765,8 @@ fn marshal_object_head(
             "no _dump_data is defined for class {class_name}"
         )));
     }
-    if class_name.starts_with("#<") {
-        return Err(cold_type_err(format!(
-            "can't dump anonymous class {}",
-            class_name
-        )));
-    }
-    let class_name_id = IdentId::get_id(&class_name);
+    let class = obj.real_class(&globals.store).id();
+    let class_path = marshal_class_path(vm, globals, class, symbols)?;
     let mut ivars = marshal_ivars(vm, globals, obj);
     // The fields CRuby keeps under names without an
     // `@` come first.
@@ -3743,19 +3783,9 @@ fn marshal_object_head(
         }
         ivars.splice(0..0, fields);
     }
-    for m in marshal_extended_modules(globals, obj) {
-        let name = globals.get_class_name(m);
-        if name.starts_with("#<") {
-            return Err(cold_type_err(format!(
-                "can't dump anonymous class {}",
-                name
-            )));
-        }
-        buf.push(b'e');
-        marshal_write_symbol(buf, IdentId::get_id(&name), symbols);
-    }
+    marshal_write_extended(buf, globals, obj, symbols)?;
     buf.push(b'o');
-    marshal_write_symbol(buf, class_name_id, symbols);
+    marshal_write_symbol(buf, class_path, symbols);
     marshal_write_fixnum(buf, ivars.len() as i32);
     Ok(ivars)
 }
@@ -3768,7 +3798,7 @@ fn marshal_dump_struct(
     obj: Value,
     vm: &mut Executor,
     globals: &mut Globals,
-    symbols: &mut Vec<IdentId>,
+    symbols: &mut DumpSymbols,
     objects: &mut DumpLinks,
     limit: i32,
 ) -> Result<()> {
@@ -3793,7 +3823,7 @@ fn marshal_struct_head(
     obj: Value,
     vm: &mut Executor,
     globals: &mut Globals,
-    symbols: &mut Vec<IdentId>,
+    symbols: &mut DumpSymbols,
 ) -> Result<(Vec<IdentId>, Vec<(IdentId, Value)>)> {
     // Struct subclass instance: 'S' tag, wrapped in 'I'
     // when it carries user ivars and preceded by 'e'
@@ -3801,17 +3831,7 @@ fn marshal_struct_head(
     // Format: symbol(class_name) + member_count +
     //         (member_sym + value)*
     let real = obj.real_class(&globals.store);
-    let class_name = globals.get_class_name(real.id());
-    // CRuby raises TypeError on anonymous classes;
-    // `get_class_name` renders anonymous classes
-    // as `#<Class:0x...>`, which is not a valid
-    // constant path.
-    if class_name.starts_with("#<") {
-        return Err(cold_type_err(format!(
-            "can't dump anonymous class {class_name}"
-        )));
-    }
-    let class_name_id = IdentId::get_id(&class_name);
+    let class_path = marshal_class_path(vm, globals, real.id(), symbols)?;
     // SAFETY: STRUCT-typed values are only produced
     // via `Struct.new` (which stores `/members` on
     // the class or an ancestor); CRuby blocks
@@ -3825,19 +3845,9 @@ fn marshal_struct_head(
     if has_ivars {
         buf.push(b'I');
     }
-    for m in marshal_extended_modules(globals, obj) {
-        let name = globals.get_class_name(m);
-        if name.starts_with("#<") {
-            return Err(cold_type_err(format!(
-                "can't dump anonymous class {}",
-                name
-            )));
-        }
-        buf.push(b'e');
-        marshal_write_symbol(buf, IdentId::get_id(&name), symbols);
-    }
+    marshal_write_extended(buf, globals, obj, symbols)?;
     buf.push(b'S');
-    marshal_write_symbol(buf, class_name_id, symbols);
+    marshal_write_symbol(buf, class_path, symbols);
     // The names are read out first. The members Array
     // is a Ruby object (`ObjectSpace.each_object`
     // finds it), and Ruby run by a member's dump may
@@ -3856,7 +3866,7 @@ fn marshal_dump_regexp(
     obj: Value,
     vm: &mut Executor,
     globals: &mut Globals,
-    symbols: &mut Vec<IdentId>,
+    symbols: &mut DumpSymbols,
     objects: &mut DumpLinks,
     limit: i32,
 ) -> Result<()> {
@@ -3883,9 +3893,7 @@ fn marshal_dump_regexp(
     if has_i {
         buf.push(b'I');
     }
-    marshal_write_extended_and_class(
-        buf, globals, obj, REGEXP_CLASS, symbols,
-    )?;
+    marshal_write_extended_and_class(buf, vm, globals, obj, REGEXP_CLASS, symbols)?;
     buf.push(b'/');
     marshal_write_fixnum(buf, src.len() as i32);
     buf.extend_from_slice(&src);
@@ -3911,7 +3919,7 @@ fn marshal_dump_exception(
     obj: Value,
     vm: &mut Executor,
     globals: &mut Globals,
-    symbols: &mut Vec<IdentId>,
+    symbols: &mut DumpSymbols,
     objects: &mut DumpLinks,
     limit: i32,
 ) -> Result<()> {
@@ -3919,14 +3927,8 @@ fn marshal_dump_exception(
     // ivars are the special `:mesg` (message, or nil
     // when it was never given) and `:bt` (backtrace,
     // nil unless set), followed by any user ivars.
-    let class_name = obj.get_real_class_name(&globals.store);
-    if class_name.starts_with("#<") {
-        return Err(cold_type_err(format!(
-            "can't dump anonymous class {}",
-            class_name
-        )));
-    }
-    let class_name_id = IdentId::get_id(&class_name);
+    let class = obj.real_class(&globals.store).id();
+    let class_path = marshal_class_path(vm, globals, class, symbols)?;
     // Whether a message was ever given. CRuby stores
     // nil in `:mesg` until one is, and an exception
     // that still carries its deferred default has not
@@ -4086,7 +4088,7 @@ fn marshal_dump_exception(
     let write_mesg = !uninit;
     let write_bt = !uninit || has_locations;
     buf.push(b'o');
-    marshal_write_symbol(buf, class_name_id, symbols);
+    marshal_write_symbol(buf, class_path, symbols);
     marshal_write_fixnum(
         buf,
         (usize::from(write_mesg)

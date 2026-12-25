@@ -984,6 +984,60 @@ impl Store {
         }
     }
 
+    /// The name of *class* when it is a plain one that the constant of
+    /// that name in `Object` leads back to, which settles what
+    /// `rb_path_to_class` finds for most classes. `None` says nothing:
+    /// the path has to be looked up.
+    pub(crate) fn toplevel_constant_name(&self, class: ClassId) -> Option<IdentId> {
+        let info = &self.classes[class];
+        if info.name_raw().is_some()
+            || info.is_name_explicit_temporary()
+            || info
+                .parent_id()
+                .is_some_and(|parent| parent != OBJECT_CLASS)
+            || self.classes.is_name_erased(class)
+        {
+            return None;
+        }
+        let name = IdentId::try_get_id(info.get_name()?)?;
+        let state = self.get_constant(OBJECT_CLASS, name)?;
+        match state.kind {
+            ConstStateKind::Loaded(v)
+                if !state.is_deprecated() && v == info.get_module().as_val() =>
+            {
+                Some(name)
+            }
+            _ => None,
+        }
+    }
+
+    /// `rb_any_to_s`: `#<ClassName:0x…` and then *end* (`>`, for the whole
+    /// text). The class name is in its own encoding, which the text takes
+    /// when the name is not ASCII; an ASCII one is BINARY, as `rb_sprintf`
+    /// makes it (#1494).
+    pub(crate) fn any_to_s(&self, v: Value, end: &str) -> RStringInner {
+        use crate::value::Encoding;
+        let class = v.real_class(self).id();
+        let (name, enc) = match self.get_class_path_raw(class) {
+            // (Text in UTF-16 could not be mixed with the rest.)
+            Some((name, enc)) if enc.is_ascii_compatible() => (name, enc),
+            _ => (self.get_class_name(class).into_bytes(), Encoding::UTF8),
+        };
+        let enc = if name.is_ascii() {
+            Encoding::Ascii8
+        } else {
+            enc
+        };
+        let mut s = Vec::with_capacity(name.len() + end.len() + 21);
+        s.extend_from_slice(b"#<");
+        s.extend_from_slice(&name);
+        s.extend_from_slice(b":0x");
+        let id = v.id();
+        s.extend((0..16).map(|i| b"0123456789abcdef"[(id >> (60 - i * 4)) as usize & 15]));
+        s.extend_from_slice(end.as_bytes());
+        RStringInner::from_vec_cr(s, enc, CodeRange::Unknown)
+    }
+
     /// How a singleton class names the object it is attached to
     /// (`rb_mod_to_s`): a class or module by its own name, anything else
     /// as `rb_any_to_s` renders it — `#<String:0x…>`, never the object's
