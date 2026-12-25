@@ -499,6 +499,9 @@ GVL を持ったまま実行すると、その間ほかの全スレッドが止�
     `IO.readlines` / `foreach` / `copy_stream` / `IO#reopen`)はすべて
     `file::sysopen` を通る。`File.read` / `binread` が開いたものが通常のファイルで
     なければ、続く `read(2)` も GVL なしで待つ(`file::read_onto`、#3108)。
+    macOS の `poll(2)` は FIFO の最後の書き手が閉じたことを知らせないので、
+    名前付き FIFO の待ち(`scheduler::wait_fds`)はそこでは 20 ms で戻り、
+    呼び出し側が `read(2)` で終端を確かめる。
   - `fcntl(2)` の**待つコマンド**(`NativeOp::Fcntl`): `F_SETLKW`(および Linux の
     `F_OFD_SETLKW`)は record lock が空くまでカーネルで待つ。`IO#fcntl` に String
     (packed `struct flock`)を渡す形だけが対象で、待たないコマンドは
