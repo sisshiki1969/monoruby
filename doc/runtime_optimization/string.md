@@ -236,8 +236,8 @@ fstring はヘッダフラグのビット 5 `FSTR_BIT`（`Header::is_fstr`）を
 作れない」（`singleton_class` / `extend` / `def s.x` は `TypeError: can't
 define singleton`）を意味する。`Symbol#name` と `Module#name` もテーブルの
 fstring を答え、`Globals::symbol_names` とクラスがそれぞれ握る（#3064。例外は
-`set_temporary_name` で付けた名前で、CRuby と同じく fstring ではない frozen な
-String になる）。ビットは `NEWBORN_FLAG_MASK` の外にあるので、`dup` / `clone`
+`set_temporary_name` で付けた名前で、CRuby と同じく渡した String そのものか、その frozen な
+コピーになる、#3070）。ビットは `NEWBORN_FLAG_MASK` の外にあるので、`dup` / `clone`
 したものは普通の String になる。`Store::is_fstring` はこのビットを読むだけで、テーブルは引かない。
 
 エントリは内容の 64 ビット Fx ハッシュを一緒に持ち、ハッシュは 1 回の操作で 1 度

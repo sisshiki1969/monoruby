@@ -924,9 +924,9 @@ impl Store {
         }
     }
 
-    /// [`Self::get_class_path`] as bytes, when a name on the path is not
-    /// UTF-8 text; `None` otherwise (and for an anonymous class or one
-    /// with a temporary name).
+    /// [`Self::get_class_path`] as bytes, when a name on the path has
+    /// bytes or an encoding of its own (`ClassInfo::name_raw`); `None`
+    /// otherwise, and for an anonymous class.
     #[inline]
     pub(crate) fn get_class_path_raw(
         &self,
@@ -943,10 +943,7 @@ impl Store {
         &self,
         class: ClassId,
     ) -> Option<(Vec<u8>, crate::value::Encoding)> {
-        if self.classes[class].get_name().is_none()
-            || self.classes.is_name_erased(class)
-            || self.classes[class].is_name_explicit_temporary()
-        {
+        if self.classes[class].get_name().is_none() || self.classes.is_name_erased(class) {
             return None;
         }
         self.classes.get_class_path_raw(class)

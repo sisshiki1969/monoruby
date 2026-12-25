@@ -5019,3 +5019,147 @@ fn const_path_walk_survives_collections() {
             "##,
     );
 }
+
+/// `mk(name)`: a class with the temporary name *name*; `n(mod)`: what
+/// there is to say about the name of *mod*.
+const TEMPORARY_NAME_PRELUDE: &str = r##"
+def mk(name) = Class.new.set_temporary_name(name)
+def n(mod) = [mod.name&.b, mod.name&.encoding&.to_s, mod.name.frozen?]
+def err; yield; rescue => e; "#{e.class}: #{e.message}"; end
+"##;
+
+#[test]
+fn set_temporary_name_keeps_the_string() {
+    // #3070: the name is the String that was given when it is frozen,
+    // and otherwise a frozen copy of it, in its encoding.
+    run_test_with_prelude(
+        r##"
+        frozen = "f<x>".freeze
+        unfrozen = +"f<x>"
+        copied = mk(unfrozen)
+        unfrozen << "q"
+        sub = Class.new(String)
+        sub_unfrozen = sub.new("f<x>")
+        sub_frozen = sub.new("f<x>").freeze
+        with_ivar = +"f<x>"
+        with_ivar.instance_variable_set(:@a, 1)
+        ivar_copied = mk(with_ivar).name.instance_variables
+        with_ivar.freeze
+        conv = Object.new
+        def conv.to_str() = "f<x>"
+        shared = ("abc" * 40 + "<").byteslice(1, 100)
+        [
+          mk(frozen).name.equal?(frozen),
+          copied.name, copied.name.frozen?, unfrozen.frozen?,
+          mk(sub_unfrozen).name.class == sub, mk(sub_unfrozen).name.equal?(sub_unfrozen),
+          mk(sub_frozen).name.equal?(sub_frozen),
+          ivar_copied, mk(with_ivar).name.equal?(with_ivar),
+          mk(shared).name == shared,
+          n(mk(conv)),
+          n(mk("f<x>")),
+          n(mk("f<x>".encode("US-ASCII"))),
+          n(mk("f<x>".encode("ISO-8859-1"))),
+          n(mk("oé<>".encode("ISO-8859-1"))),
+          n(mk("あ<".encode("EUC-JP"))),
+          n(mk("あ<".encode("UTF-16LE"))),
+          n(mk("\xff<".b)),
+          n(mk("\xff")),
+          mk("fé<x>").to_s, mk("fé<x>").to_s.encoding.to_s,
+          mk("oé<>".encode("ISO-8859-1")).to_s.encoding.to_s,
+          mk("fé<x>").new.inspect[0, 8],
+        ]
+        "##,
+        TEMPORARY_NAME_PRELUDE,
+    );
+}
+
+#[test]
+fn set_temporary_name_refuses_constant_paths_of_any_encoding() {
+    run_test_with_prelude(
+        r##"
+        [
+          err { mk("É") }, err { mk("A::É") }, err { mk("::É") },
+          err { mk("É".encode("ISO-8859-1")) },
+          err { mk("") }, err { mk(5) },
+          mk("é").name, mk("A::é").name, mk("A::").name, mk("::").name, mk("A\n").name,
+          mk("A".encode("UTF-16LE")).name.bytes,
+        ]
+        "##,
+        TEMPORARY_NAME_PRELUDE,
+    );
+}
+
+#[test]
+fn set_temporary_name_renames_nested_modules() {
+    // #3070: a nested module is named after its outer one again, in place
+    // of a temporary name of its own.
+    run_test_with_prelude(
+        r##"
+        res = []
+        # A path below a temporary name takes its encoding, and is an fstring.
+        c = mk("f<x>"); d = c.const_set(:D, Class.new)
+        res << n(d) << d.name.equal?(-"f<x>::D")
+        ["oé<>".encode("ISO-8859-1"), "f<x>".encode("US-ASCII"), "あ<".encode("EUC-JP")].each do |s|
+          res << n(mk(s).const_set(:D, Class.new))
+        end
+        c = mk("o<>".encode("ISO-8859-1")); res << n(c.const_set("É", Class.new))
+
+        c = Class.new
+        d = c.const_set(:D, Class.new)
+        e = d.const_set(:E, Module.new)
+        d.set_temporary_name("in<>"); res << [n(d), n(e)]
+        e.set_temporary_name("e<>"); res << [n(d), n(e)]
+        c.set_temporary_name("out<>"); res << [n(c), n(d), n(e)]
+        d.set_temporary_name(nil); res << [n(c), n(d), n(e)]
+        c.set_temporary_name("o2<>"); res << [n(c), n(d), n(e)]
+        d.set_temporary_name("in<>")
+        c.set_temporary_name(nil); res << [n(c), n(d), n(e), e.inspect[0, 11]]
+        d.set_temporary_name("in<>"); res << [n(c), n(d), n(e)]
+        c.set_temporary_name("o3<>"); res << [n(c), n(d), n(e)]
+
+        # A permanently named module keeps its name.
+        c = Class.new; c.const_set(:D, String); c.set_temporary_name("p<>")
+        res << String.name
+        # Cycles.
+        c = mk("o<>"); c.const_set(:D, c); c.set_temporary_name("p<>"); res << n(c)
+        c = mk("o<>"); d = c.const_set(:D, Class.new); d.const_set(:C, c)
+        c.set_temporary_name("p<>"); res << [n(c), n(d)]
+        c = Class.new; d = Class.new; d.const_set(:C, c); c.const_set(:D, d)
+        e = c.const_set(:E, Class.new)
+        res << e.name.end_with?("::C::E")
+        d.set_temporary_name("d<>"); res << [n(c), n(d), n(e)]
+        d.set_temporary_name(nil); res << [n(c), n(d), n(e)]
+        # A singleton class is rendered as before.
+        c = mk("o<>"); o = Object.new
+        c.const_set(:S, c.singleton_class); c.const_set(:T, o.singleton_class)
+        c.set_temporary_name("p<>")
+        res << c::S.inspect << c::T.inspect.start_with?("#<Class:#<Object:") << c.name
+        # An autoload constant stays unloaded.
+        c = Class.new; c.autoload(:Zz, "/nonexistent_3070"); c.set_temporary_name("p<>")
+        res << c.autoload?(:Zz)
+        res
+        "##,
+        TEMPORARY_NAME_PRELUDE,
+    );
+}
+
+#[test]
+fn permanent_name_reaches_temporarily_named_nested_modules() {
+    // #3070: also one that had its temporary name before it was bound,
+    // and one whose name was erased.
+    run_test_once(&format!(
+        r##"
+        {TEMPORARY_NAME_PRELUDE}
+        res = []
+        c = mk("o<>"); d = mk("d<>"); c.const_set(:D, d)
+        res << n(d); c.set_temporary_name("p<>"); res << n(d)
+        c = mk("o<>"); d = mk("d<>"); c.const_set(:D, d); Q3070A = c
+        res << n(c) << n(d) << err {{ d.set_temporary_name("x<>") }}
+        c = mk("o<>"); d = c.const_set(:D, Class.new); d.set_temporary_name(nil); Q3070B = c
+        res << n(c) << n(d)
+        c = Class.new; d = mk("d<>"); c.const_set("É", d); Q3070C = c
+        res << n(c) << n(d)
+        res
+        "##
+    ));
+}
