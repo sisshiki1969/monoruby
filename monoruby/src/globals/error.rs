@@ -1635,6 +1635,18 @@ impl MonorubyErr {
         Self::not_method(store, "super: no superclass method '", name, obj)
     }
 
+    /// The `NoMethodError` of a `super` where there is no method: it has no
+    /// `#name`, `#receiver` or `#args`.
+    pub(crate) fn super_outside_of_method() -> MonorubyErr {
+        MonorubyErr::new(
+            MonorubyErrKind::NotMethod {
+                name: None,
+                receiver: None,
+            },
+            "super called outside of method",
+        )
+    }
+
     pub(crate) fn method_not_found_for_class(
         store: &Store,
         name: IdentId,

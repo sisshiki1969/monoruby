@@ -663,6 +663,28 @@ impl Lfp {
     }
 
     ///
+    /// The method (or `define_method` body) this frame is written in:
+    /// the frame that owns the method's body, and its name. `None` when
+    /// there is no method at all, where `__method__` and `__callee__` are
+    /// `nil` and `super` is an error.
+    ///
+    pub(crate) fn enclosing_method(&self, store: &Store) -> Option<(Lfp, IdentId)> {
+        let outer = self.outermost().0;
+        let fid = outer.func_id();
+        // A `define_method` body is a Proc-typed function (not
+        // `FuncType::Method`) but runs in a frame tagged `proc_method` and
+        // carries the installed method name, so accept those too.
+        if !store[fid].is_method() && !outer.meta().is_proc_method() {
+            return None;
+        }
+        // The main script's body carries the internal `/main` label (and,
+        // running inside TOPLEVEL_BINDING, a proc_method-tagged frame) —
+        // but the top level is not a method, as in CRuby.
+        let name = store[fid].name().filter(|sym| *sym != IdentId::_MAIN)?;
+        Some((outer, name))
+    }
+
+    ///
     /// Walk the outer chain to the frame whose block `yield` /
     /// `block_given?` refer to. Unlike [`Self::outermost`], this does
     /// NOT stop at a `define_method` proc-method boundary: a

@@ -426,20 +426,6 @@ fn check_bind_receiver(globals: &mut Globals, owner: ClassId, recv: Value) -> Re
     )))
 }
 
-fn source_loc_suffix(store: &Store, func_id: FuncId, is_mm: bool) -> String {
-    if is_mm {
-        return String::new();
-    }
-    // CRuby's `method_inspect` appends `rb_iseq_path`, the very string
-    // `#source_location` returns — so the rendering shows the path as
-    // the script was reached, not its basename, and a method with no
-    // location shows none (#1517).
-    match source_path_line(store, func_id) {
-        Some((path, line)) => format!(" {path}:{line}"),
-        None => String::new(),
-    }
-}
-
 /// Render the CRuby-compatible `Method#inspect` / `UnboundMethod#inspect`
 /// string (also used for `#to_s`, which CRuby aliases to `#inspect`).
 ///
@@ -539,7 +525,20 @@ fn method_inspect_value(
     } else {
         buf.append_str(store, &super::proc::signature_string(store, func_id))?;
     }
-    buf.append_str(store, &source_loc_suffix(store, func_id, is_mm))?;
+    // CRuby's `method_inspect` appends `rb_iseq_path`, the very string
+    // `#source_location` returns — so the rendering shows the path as
+    // the script was reached, not its basename, and a method with no
+    // location shows none (#1517).
+    if !is_mm && let Some((source, line)) = source_line(store, func_id) {
+        let path = crate::globals::source_path_value(source);
+        buf.cat(" ");
+        // A name in another encoding than the rest is shown as text, where
+        // `rb_str_catf` converts it.
+        if buf.append(store, path.as_rstring_inner()).is_err() {
+            buf.append_str(store, &crate::globals::display_path(source))?;
+        }
+        buf.cat(&format!(":{line}"));
+    }
     buf.cat(">");
     Ok(buf.into_value())
 }
@@ -642,15 +641,31 @@ fn source_location(
 /// `[path, line]` for a method's iseq, or `nil` for a method written in
 /// Rust.
 fn iseq_source_location(store: &Store, func_id: FuncId) -> Option<Value> {
-    let (path, line) = source_path_line(store, func_id)?;
-    Some(Value::array2(Value::string(path), Value::integer(line)))
+    let (source, line) = source_line(store, func_id)?;
+    Some(Value::array2(
+        crate::globals::source_path_value(source),
+        Value::integer(line),
+    ))
 }
 
-/// The `(path, line)` a method reports, or `None` for one that has
+/// The path, as text, and line of [`source_line`].
+pub(crate) fn source_path_line(store: &Store, func_id: FuncId) -> Option<(String, i64)> {
+    let (source, line) = source_line(store, func_id)?;
+    Some((crate::globals::display_path(source).into_owned(), line))
+}
+
+/// The source and line a method reports, or `None` for one that has
 /// none. Shared by `#source_location` and the trailing `file:line` of
 /// `#inspect`, which CRuby takes from the same place — so the two can
 /// never disagree (#1517).
-pub(crate) fn source_path_line(store: &Store, func_id: FuncId) -> Option<(String, i64)> {
+///
+/// The bootstrap `builtins/` tree renders as `<internal:NAME>`, like
+/// CRuby's `Kernel.instance_method(:tap).source_location`
+/// (`["<internal:kernel>", …]`). Everything else reports the path it
+/// was loaded from, the vendored standard library and the gems in
+/// monoruby's gem home (both under the install root) included, as
+/// CRuby reports its own `lib/ruby/4.0.0/...`.
+fn source_line(store: &Store, func_id: FuncId) -> Option<(&crate::ast::SourceInfoRef, i64)> {
     // An attribute method has no iseq; the `attr_*` call site it was
     // defined at stands in, as CRuby's does.
     let (sourceinfo, loc) = match store.resolve_iseq(func_id) {
@@ -663,14 +678,7 @@ pub(crate) fn source_path_line(store: &Store, func_id: FuncId) -> Option<(String
             (sourceinfo, *loc)
         }
     };
-    // The bootstrap `builtins/` tree renders as `<internal:NAME>`, like
-    // CRuby's `Kernel.instance_method(:tap).source_location`
-    // (`["<internal:kernel>", …]`). Everything else reports the path it
-    // was loaded from, the vendored standard library and the gems in
-    // monoruby's gem home (both under the install root) included, as
-    // CRuby reports its own `lib/ruby/4.0.0/...`.
-    let path = crate::globals::display_path(sourceinfo).to_string();
-    Some((path, sourceinfo.get_line(&loc) as i64))
+    Some((sourceinfo, sourceinfo.get_line(&loc)))
 }
 
 ///
