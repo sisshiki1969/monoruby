@@ -3750,7 +3750,7 @@ fn split(
         }
         return match lfp.block() {
             Some(bh) => {
-                split_yield(vm, globals, bh, v, false, self_, None)?;
+                split_yield(vm, globals, bh, v, vec![], false, self_, None)?;
                 Ok(lfp.self_val())
             }
             None => Ok(Value::array_from_vec(v)),
@@ -3914,7 +3914,7 @@ fn split(
         let fields = split_awk_wide(&self_.as_rstring_inner(), lim);
         return match lfp.block() {
             Some(bh) => {
-                split_yield(vm, globals, bh, fields, false, self_, None)?;
+                split_yield(vm, globals, bh, fields, vec![], false, self_, None)?;
                 Ok(lfp.self_val())
             }
             None => Ok(Value::array_from_vec(fields)),
@@ -3973,7 +3973,7 @@ fn split(
         return match lfp.block() {
             Some(bh) => {
                 let sep = sep_string.map(|sep| (sep, trailing));
-                split_yield(vm, globals, bh, out, lim == 0, self_, sep)?;
+                split_yield(vm, globals, bh, out, vec![], lim == 0, self_, sep)?;
                 Ok(lfp.self_val())
             }
             None => Ok(Value::array_from_vec(out)),
@@ -4049,6 +4049,9 @@ fn split(
     // non-empty field follows — so trailing empties are dropped. This
     // mirrors CRuby's `split_string`.
     let mut out: Vec<Value> = Vec::new();
+    // For the block form with a Regexp: what each search left in `$~`
+    // (see `split_yield`).
+    let mut backrefs: Vec<(usize, Value)> = Vec::new();
     let mut ec: i64 = if lim == 0 { 0 } else { -1 };
     let push = |out: &mut Vec<Value>, ec: &mut i64, slice: &[u8]| {
         if *ec >= 0 && slice.is_empty() {
@@ -4201,19 +4204,26 @@ fn split(
             let mut region = crate::value::rvalue::regexp::ScratchRegion::take();
             let mut start = 0usize;
             let mut last_null = false;
+            let has_block = lfp.block().is_some();
             loop {
-                if start > len {
-                    break;
-                }
-                if !re.find_spans(subject, start, &mut region)? {
+                // (A search from past the end fails, as any other.)
+                if start > len || !re.find_spans(subject, start, &mut region)? {
                     if backref {
                         vm.clear_capture_special_variables();
+                        if has_block {
+                            backrefs.push((out.len(), Value::nil()));
+                        }
                     }
                     break;
                 }
                 let spans = spans_of(&region);
-                if backref {
+                // Without a block only the last search's outcome can be
+                // seen: this match's, when the limit ends the walk here.
+                if backref && (has_block || (lim > 0 && lim <= i + 1)) {
                     save_spans(vm, subject, &spans, self_, MatchOrigin::Regexp(re.as_val()));
+                    if has_block {
+                        backrefs.push((out.len(), vm.get_last_matchdata()));
+                    }
                 }
                 let (b0, e0) = spans[0].unwrap();
                 if start == b0 && b0 == e0 {
@@ -4262,7 +4272,7 @@ fn split(
     match lfp.block() {
         Some(bh) => {
             let sep = sep_string.map(|sep| (sep, trailing));
-            split_yield(vm, globals, bh, out, lim == 0, self_, sep)?;
+            split_yield(vm, globals, bh, out, backrefs, lim == 0, self_, sep)?;
             Ok(lfp.self_val())
         }
         None => Ok(Value::array_from_vec(out)),
@@ -4336,11 +4346,19 @@ fn split_ascii_str_ranges(
 /// the same `SPLIT_STR`, so no check follows it. The fields here are cut
 /// before the first yield, from the receiver as it was, so nothing the
 /// block does can reach a buffer the walk still reads.
+///
+/// The searches of a Regexp separator were made up front too, so `$~` is
+/// put back here to what it was at each yield in CRuby: `backrefs` holds,
+/// in the order of the searches, how many fields had been cut before a
+/// search and the `$~` it set (`nil` for the one that failed). What the
+/// block matched itself is replaced by the next search's, and stays when
+/// there is none.
 fn split_yield(
     vm: &mut Executor,
     globals: &mut Globals,
     bh: BlockHandler,
     fields: Vec<Value>,
+    backrefs: Vec<(usize, Value)>,
     deferred_empties: bool,
     recv: Value,
     sep: Option<(Value, bool)>,
@@ -4348,6 +4366,10 @@ fn split_yield(
     let ary = Value::array_from_vec(fields);
     vm.with_temp_scope(|vm| {
         vm.temp_push(ary);
+        for (_, md) in &backrefs {
+            vm.temp_push(*md);
+        }
+        let mut backrefs = backrefs.into_iter().peekable();
         let recv_snap = take_str_snapshot(vm, recv);
         let sep_snap = sep.map(|(sep, trailing)| (sep, take_str_snapshot(vm, sep), trailing));
         let data = vm.get_block_data(globals, bh)?;
@@ -4355,6 +4377,9 @@ fn split_yield(
         // The Array is this call's own, never handed to Ruby, so its
         // elements stay put while the block runs.
         for i in 0..count {
+            while let Some((_, md)) = backrefs.next_if(|(cut, _)| *cut <= i) {
+                vm.set_backref(md);
+            }
             let field = ary.as_array()[i];
             // Read before the yield: the block may change the field.
             let held_back = deferred_empties && field.as_rstring_inner().is_empty();
@@ -4368,6 +4393,9 @@ fn split_yield(
             {
                 snap.check(*sep)?;
             }
+        }
+        if let Some((_, md)) = backrefs.last() {
+            vm.set_backref(md);
         }
         Ok(())
     })
