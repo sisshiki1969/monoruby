@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-e254ad14.js";
+            window.path_to_searchindex_js = "searchindex-6e779ade.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -7721,7 +7721,14 @@ GVL を持ったまま実行すると、その間ほかの全スレッドが止�
 <li><code>flock(2)</code> のブロッキング取得(<code>File#flock</code>)。<code>LOCK_NB</code> / <code>LOCK_UN</code> は
 カーネルでブロックしないのでインライン実行。</li>
 <li><strong>FIFO</strong> に対するブロッキング <code>open(2)</code>(相手が開くまでブロックする)。事前に
-<code>stat</code> して FIFO のときだけ GVL を手放し、それ以外の open はインライン。</li>
+<code>stat</code> して FIFO のときだけ GVL を手放し、それ以外の open はインライン。
+パスを取って自分で開くメソッド(<code>File.open</code> のほか <code>File.read</code> / <code>binread</code> /
+<code>IO.readlines</code> / <code>foreach</code> / <code>copy_stream</code> / <code>IO#reopen</code>)はすべて
+<code>file::sysopen</code> を通る。<code>File.read</code> / <code>binread</code> が開いたものが通常のファイルで
+なければ、続く <code>read(2)</code> も GVL なしで待つ(<code>file::read_onto</code>、#3108)。
+macOS の <code>poll(2)</code> は FIFO の最後の書き手が閉じたことを知らせないので、
+名前付き FIFO の待ち(<code>scheduler::wait_fds</code>)はそこでは 20 ms で戻り、
+呼び出し側が <code>read(2)</code> で終端を確かめる。</li>
 <li><code>fcntl(2)</code> の<strong>待つコマンド</strong>(<code>NativeOp::Fcntl</code>): <code>F_SETLKW</code>(および Linux の
 <code>F_OFD_SETLKW</code>)は record lock が空くまでカーネルで待つ。<code>IO#fcntl</code> に String
 (packed <code>struct flock</code>)を渡す形だけが対象で、待たないコマンドは
