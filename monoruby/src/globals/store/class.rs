@@ -1266,19 +1266,8 @@ impl ClassInfo {
         self.methods.contains_key(&name)
     }
 
-    /// `(name, FuncId, visibility)` for every method defined directly on
-    /// this module, in no particular order. Used by
-    /// `Refinement#import_methods`, which copies them wholesale.
-    pub(crate) fn own_method_entries(&self) -> Vec<(IdentId, Option<FuncId>, Visibility)> {
-        self.methods
-            .iter()
-            .map(|(name, entry)| (*name, entry.func_id(), entry.visibility))
-            .collect()
-    }
-
-    /// Own-method entries with their full table records — for callers
-    /// that need the alias / visibility-shadow flags, not just the fid
-    /// (`Refinement#import_methods`).
+    /// The methods defined directly on this module, in no particular
+    /// order.
     pub(crate) fn own_method_table(&self) -> impl Iterator<Item = (&IdentId, &MethodTableEntry)> {
         self.methods.iter()
     }

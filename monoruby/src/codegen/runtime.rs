@@ -937,7 +937,7 @@ struct MethodPosition {
 ///
 /// `None` when it cannot be told.
 fn method_position(
-    vm: &Executor,
+    mut vm: &Executor,
     globals: &Globals,
     mut cfp: executor::Cfp,
 ) -> Option<MethodPosition> {
@@ -945,9 +945,6 @@ fn method_position(
     // the frame executing the method body (the outermost lfp, stopping
     // at a proc-method boundary, mirroring `method_func_id`).
     let home = cfp.lfp().outermost().0;
-    while cfp.lfp() != home {
-        cfp = cfp.prev()?;
-    }
     let store = &globals.store;
     let body = home.func_id();
     let self_class = home.self_val().class();
@@ -955,6 +952,24 @@ fn method_position(
         name,
         place: Some(place),
     };
+    while cfp.lfp() != home {
+        cfp = match cfp.prev() {
+            Some(prev) => prev,
+            // The block runs in a fiber: the method may be running in the
+            // one that resumed it.
+            None if let Some(parent) = vm.parent_fiber() => {
+                // SAFETY: the parent is suspended in the `resume` of this
+                // fiber, so its executor and its frames are alive.
+                vm = unsafe { parent.as_ref() };
+                vm.cfp()
+            }
+            // The method has returned, or runs on another thread.
+            None if super_is_static(store, self_class, body) => {
+                return store.first_method_position(self_class, body).map(position);
+            }
+            None => return None,
+        };
+    }
     // The refinements the code that called this method sees.
     let refinements = |caller: Option<executor::Cfp>| {
         if !store.refinements().is_active() {
@@ -1045,6 +1060,17 @@ struct SuperTarget {
     cacheable: bool,
 }
 
+/// Whether `super` in the method *body* is the same for every frame that
+/// runs it on a receiver of *self_class* (see [`super_target`]).
+fn super_is_static(store: &Store, self_class: ClassId, body: FuncId) -> bool {
+    let info = &store[body];
+    !info.is_block_style()
+        && !info.meta().is_proc_method()
+        && info
+            .name()
+            .is_some_and(|name| store.super_occurrences(self_class, body, name) <= 1)
+}
+
 /// Resolve `super` from the current frame.
 ///
 /// For most methods the body and the receiver's class say it all. Two kinds
@@ -1066,9 +1092,7 @@ fn super_target(vm: &Executor, globals: &Globals, refinements: RefinementSetId) 
     let func_id = vm.method_func_id();
     let self_class = vm.cfp().lfp().self_val().class();
     let name = store[func_id].name().unwrap();
-    let cacheable = !store[func_id].is_block_style()
-        && !store[func_id].meta().is_proc_method()
-        && store.super_occurrences(self_class, func_id, name) <= 1;
+    let cacheable = super_is_static(store, self_class, func_id);
     let position = if cacheable {
         None
     } else {

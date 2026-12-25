@@ -2777,11 +2777,14 @@ pub(super) fn define_method_in(
 /// - **Singleton-class owner unrelated to target**: error message
 ///   uses CRuby's "can't bind singleton method to a different class"
 ///   wording instead of the generic "subclass of …" form.
+///
+/// A refinement stands for the class it refines.
 pub(crate) fn validate_bind_target(
     globals: &Globals,
     owner: ClassId,
     target: ClassId,
 ) -> Result<()> {
+    let target = globals.store[target].refined_class().unwrap_or(target);
     let owner_module = globals.store[owner].get_module();
     // Module owners (not Class) bind freely — the module can be
     // included on any receiver. CRuby's `rb_obj_method_arity` and
@@ -4453,14 +4456,11 @@ fn refine(
     let module_val = refinement.as_val();
     // CRuby activates a refinement inside its own `refine` block, so a
     // `def` there sees it (a refined method may call its siblings) and
-    // so may the block's own straight-line code. Swap the scope's cell
-    // for the duration; the enclosing body is unaffected once it is put
-    // back.
-    let saved = vm.begin_refine_block(globals, refined, refinement.id());
-    let res =
-        vm.invoke_block_with_self(globals, &data, module_val, ScopeWord::CLASS_EVAL, &[], None);
-    vm.end_refine_block(globals, saved);
-    res?;
+    // so may the block's own straight-line code.
+    if let Some(block) = data.func_id() {
+        vm.begin_refine_block(globals, block, refined, refinement.id());
+    }
+    vm.invoke_block_with_self(globals, &data, module_val, ScopeWord::CLASS_EVAL, &[], None)?;
     // Every refinement defined in one module is visible from every other
     // one's method bodies (CRuby), but the sibling defined *after* this
     // block could not have been in the snapshot its `def`s took. Re-stamp
@@ -4545,6 +4545,7 @@ fn import_methods(
         }
         for (name, func_id, visi) in imports {
             globals.add_method(refinement, name, func_id, visi);
+            globals.store.refinements_mut().add_imported(func_id);
         }
     }
     Globals::class_version_inc();

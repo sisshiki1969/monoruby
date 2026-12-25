@@ -242,7 +242,11 @@ struct MethodPosition {
 
 1. メソッドフレームを特定する。ブロック内の super は外側メソッドに属するため、
    `lfp.outermost()`(proc-method 境界で停止する外側連鎖)でメソッド LFP を
-   求め、その LFP を実行している CFP まで下る。
+   求め、その LFP を実行している CFP まで下る。ブロックが Fiber で動いていて
+   そこに無ければ、resume した側の Fiber へ辿る(#3113)。メソッドがもう
+   return したか別スレッドで動いているときはフレームが無い。`super` の先が
+   フレームによらない本体(`super_is_static`)なら最初の出現とし、それ以外は
+   決められない(#3120)。
 2. そのフレームが何によって入られたかを `entered_by` で復号する:
    - **通常 send(opcode 30/31)**: CallSiteId → `CallSiteInfo::name` =
      **呼ばれた名前**。レシーバクラスのチェーンを先頭から引き、最初に当たった

@@ -730,3 +730,17 @@ make_refinement }` in a loop). A class body does not have the problem:
 `enter_classdef` re-seeds its cell on every entry. (A) remains the faithful
 model if the set is ever wanted per frame, where the default definee and the
 visibility are (`doc/cref.md`).
+
+The body of a `refine` block owns a cell too (`Executor::begin_refine_block`):
+the refinement is active in it, and in the blocks written in it, which may be
+called long after `refine` has returned (`define_method(:m) { .. }`). The cell
+is that of the block and not of the scope around it, where the refinement is
+not active. `restamp_refinement_methods` widens it, with the methods of the
+refinement, when a sibling refinement is made.
+
+Only what is *written* in the refinement is stamped. An `alias`, a visibility
+change and `define_method(name, method)` put a body into its method table that
+belongs to another method, which goes on seeing what it saw where it was
+written (#3114). `import_methods` shares the module's bodies as well, but they
+have to see the refinement; until they are copied, the module's own methods see
+it too (#3119).

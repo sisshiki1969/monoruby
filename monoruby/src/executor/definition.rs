@@ -266,37 +266,44 @@ impl Executor {
     }
 
     ///
-    /// Activate *refinement* in the calling scope for the duration of a
-    /// `refine` block, returning what to restore afterwards.
+    /// Activate *refinement* in the body of its `refine` block, *block*.
     ///
     /// The refinement being defined is active inside its own block
     /// (CRuby), which is what lets a refined method call its siblings and
-    /// what `Refinement#import_methods` relies on.
+    /// what `Refinement#import_methods` relies on. The block keeps the set
+    /// after it has returned: the blocks written in it, such as the body
+    /// of a `define_method`, look there when they are called.
     ///
     pub(crate) fn begin_refine_block(
         &mut self,
         globals: &mut Globals,
+        block: FuncId,
         refined: ClassId,
         refinement: ClassId,
-    ) -> Option<(ISeqId, Option<RefinementSetId>)> {
-        let scope = self.caller_scope_iseq(globals)?;
-        let saved = globals.store[scope].refinements;
-        let base = globals.store.iseq_refinements(scope);
-        let set = globals
-            .store
-            .refinements_mut()
-            .activated(base, &[(refined, refinement)]);
-        globals.store[scope].refinements = Some(set);
-        Some((scope, saved))
+    ) {
+        let Some(block) = globals.store[block].is_iseq() else {
+            return;
+        };
+        let base = self.ruby_level_refinements(globals);
+        let table = globals.store.refinements_mut();
+        table.add_block(refinement, block);
+        let set = table.activated(base, &[(refined, refinement)]);
+        Self::set_iseq_refinements(globals, [block], set);
     }
 
-    pub(crate) fn end_refine_block(
-        &mut self,
+    /// Give each of *iseqs* the refinement set *set*. What was resolved in
+    /// one under another set is out of date.
+    fn set_iseq_refinements(
         globals: &mut Globals,
-        saved: Option<(ISeqId, Option<RefinementSetId>)>,
+        iseqs: impl IntoIterator<Item = ISeqId>,
+        set: RefinementSetId,
     ) {
-        if let Some((scope, saved)) = saved {
-            globals.store[scope].refinements = saved;
+        let mut changed = false;
+        for iseq in iseqs {
+            changed |= globals.store[iseq].refinements.replace(set) != Some(set);
+        }
+        if changed {
+            Globals::class_version_inc();
         }
     }
 
@@ -310,7 +317,8 @@ impl Executor {
     }
 
     ///
-    /// Re-stamp every method defined in any of *owner*'s refinements with
+    /// Re-stamp every method defined in any of *owner*'s refinements, and
+    /// the `refine` blocks themselves, with
     /// the set "the scope that ran `refine` ∪ all of *owner*'s
     /// refinements".
     ///
@@ -320,6 +328,11 @@ impl Executor {
     /// refinements mutually visible from their method bodies. Running
     /// this at the end of each `refine` converges: by the last one, every
     /// body has the whole set.
+    ///
+    /// An `alias`, a visibility change or a `define_method` from a
+    /// `Method` puts a body into the refinement's table that is not
+    /// written in it: such a body is the original method's too, and goes
+    /// on seeing what it saw where it was written (#3114).
     ///
     pub(crate) fn restamp_refinement_methods(&mut self, globals: &mut Globals, owner: ClassId) {
         // The owner's *own* refinements only. A module it includes may
@@ -332,20 +345,22 @@ impl Executor {
         }
         let base = self.ruby_level_refinements(globals);
         let set = globals.store.refinements_mut().activated(base, &entries);
+        let store = &globals.store;
+        let blocks = entries.iter().flat_map(|(_, r)| store.refinements().blocks(*r));
         let iseqs: Vec<ISeqId> = entries
             .iter()
-            .flat_map(|(_, r)| {
-                globals.store[*r]
-                    .own_method_entries()
-                    .into_iter()
-                    .filter_map(|(_, fid, _)| fid)
-                    .collect::<Vec<_>>()
+            .flat_map(|(_, r)| store[*r].own_method_table().map(move |(_, entry)| (*r, entry)))
+            .filter_map(|(r, entry)| {
+                let fid = entry.func_id()?;
+                let info = &store[fid];
+                let written_here = info.owner_class().first() == Some(&r);
+                (written_here || store.refinements().is_imported(fid))
+                    .then(|| info.is_iseq())
+                    .flatten()
             })
-            .filter_map(|fid| globals.store[fid].is_iseq())
+            .chain(blocks.copied())
             .collect();
-        for iseq in iseqs {
-            globals.store[iseq].refinements = Some(set);
-        }
+        Self::set_iseq_refinements(globals, iseqs, set);
     }
 
     ///
