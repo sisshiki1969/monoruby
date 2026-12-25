@@ -2828,7 +2828,12 @@ impl<'a> JitContext<'a> {
         // for super
         let mother = self.iseq().mother().0;
         let mother_fid = self.store[mother].func_id();
-        let func_name = self.store[mother_fid].name().unwrap();
+        // The body of a script or of a class is no method, whatever its name
+        // is (`runtime::check_super_site`).
+        if !self.store[mother_fid].is_method() {
+            return None;
+        }
+        let func_name = self.store[mother_fid].name()?;
         let func_id = self.store.check_super(
             recv_class.id(),
             mother_fid,

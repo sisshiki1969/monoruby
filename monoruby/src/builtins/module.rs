@@ -1405,8 +1405,7 @@ fn class_eval(
         let path = if supplied >= 2 {
             crate::builtins::eval_file_name(vm, globals, args[1])?
         } else {
-            let caller_loc = globals.store.get_caller_loc(caller_cfp, Some(pc));
-            format!("(eval at {})", caller_loc)
+            crate::builtins::default_eval_file_name(globals, caller_cfp, pc)
         };
         let lineno: i64 = if supplied >= 3 {
             args[2].num2long(vm, globals)?

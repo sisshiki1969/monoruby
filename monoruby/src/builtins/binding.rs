@@ -119,8 +119,7 @@ fn eval(
     let fname = if let Some(f) = arg1 {
         crate::builtins::eval_file_name(vm, globals, f)?
     } else {
-        let caller_loc = globals.store.get_caller_loc(caller_cfp, Some(pc));
-        format!("(eval at {})", caller_loc)
+        crate::builtins::default_eval_file_name(globals, caller_cfp, pc)
     };
     let lineno: i64 = if let Some(l) = arg2 {
         l.num2long(vm, globals)?

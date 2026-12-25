@@ -1169,11 +1169,19 @@ fn super_is_static_cached(store: &Store, self_class: ClassId, body: FuncId) -> b
 ///
 /// *refinements* are those `super` sees: the ones active where it is
 /// written, as for a method call.
-fn super_target(vm: &Executor, globals: &Globals, refinements: RefinementSetId) -> SuperTarget {
+///
+/// `None` where there is no method: in the body of a script or of a class,
+/// or a block of either.
+fn super_target(
+    vm: &Executor,
+    globals: &Globals,
+    refinements: RefinementSetId,
+) -> Option<SuperTarget> {
     let store = &globals.store;
-    let func_id = vm.method_func_id();
-    let self_class = vm.cfp().lfp().self_val().class();
-    let name = store[func_id].name().unwrap();
+    let lfp = vm.cfp().lfp();
+    let (home, name) = lfp.enclosing_method(store)?;
+    let func_id = home.func_id();
+    let self_class = lfp.self_val().class();
     let cacheable = super_is_static(store, self_class, func_id);
     let position = if cacheable {
         None
@@ -1185,11 +1193,11 @@ fn super_target(vm: &Executor, globals: &Globals, refinements: RefinementSetId) 
         Some(place) => store.super_method_from(place, name, refinements),
         None => store.check_super_from_any(self_class, func_id, name, refinements),
     };
-    SuperTarget {
+    Some(SuperTarget {
         name,
         func_id,
         cacheable,
-    }
+    })
 }
 
 /// The Method object whose `call` (`===`, `[]`) at
@@ -1239,6 +1247,28 @@ fn called_name(globals: &Globals, callid: CallSiteId, caller: Lfp) -> Option<Ide
     }
 }
 
+/// The error of a `super` at *callid* that is one wherever the method it
+/// would call is: no `method_missing` is asked.
+fn check_super_site(vm: &Executor, globals: &Globals, callid: CallSiteId) -> Result<()> {
+    let store = &globals.store;
+    let Some((home, _)) = vm.cfp().lfp().enclosing_method(store) else {
+        return Err(MonorubyErr::super_outside_of_method());
+    };
+    // zsuper (implicit-argument `super`) forwards the frame's
+    // arguments by the *definition-time* parameter layout, which is
+    // meaningless for a method created by define_method (the block's
+    // captured outer frame is not this call's frame). CRuby raises
+    // RuntimeError at call time; `super()` / explicit arguments are
+    // fine. zsuper is the only super shape compiled with the
+    // `forwarding` flag set on its callsite.
+    if store[callid].forwarding && store[home.func_id()].is_block_style() {
+        return Err(MonorubyErr::runtimeerr(
+            "implicit argument passing of super from method defined by define_method() is not supported. Specify all arguments explicitly.",
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve a `super` dispatch from the current frame. The second element
 /// of the result is whether the resolution is *frame-independent*
 /// ([`SuperTarget::cacheable`]), i.e. safe to stamp into the callsite's
@@ -1248,19 +1278,9 @@ fn find_super(
     globals: &mut Globals,
     callid: CallSiteId,
 ) -> Result<(FuncId, bool)> {
-    // zsuper (implicit-argument `super`) forwards the frame's
-    // arguments by the *definition-time* parameter layout, which is
-    // meaningless for a method created by define_method (the block's
-    // captured outer frame is not this call's frame). CRuby raises
-    // RuntimeError at call time; `super()` / explicit arguments are
-    // fine. zsuper is the only super shape compiled with the
-    // `forwarding` flag set on its callsite.
-    if globals[callid].forwarding && globals.store[vm.method_func_id()].is_block_style() {
-        return Err(MonorubyErr::runtimeerr(
-            "implicit argument passing of super from method defined by define_method() is not supported. Specify all arguments explicitly.",
-        ));
-    }
-    let target = super_target(vm, globals, vm.site_refinements(globals));
+    check_super_site(vm, globals, callid)?;
+    let target = super_target(vm, globals, vm.site_refinements(globals))
+        .ok_or_else(MonorubyErr::super_outside_of_method)?;
     match target.func_id {
         Some(func_id) => Ok((func_id, target.cacheable)),
         None => {
@@ -3361,13 +3381,12 @@ pub(crate) extern "C" fn invoke_method_missing(
         // A super call that found no superclass method: like CRuby,
         // fall through to method_missing with the calling method's
         // name (the default method_missing then raises the
-        // super-flavored NoMethodError). One exception: the
-        // define_method-zsuper RuntimeError from `find_super` is a
-        // hard error, not a missing method.
-        if vm
-            .exception()
-            .is_some_and(|err| !matches!(err.kind(), MonorubyErrKind::NotMethod { .. }))
-        {
+        // super-flavored NoMethodError). What `check_super_site` rejects
+        // is no missing method. It is asked again here since a site whose
+        // inline cache says there is none comes straight to this function.
+        if let Err(err) = check_super_site(vm, globals, callsite) {
+            vm.discard_error();
+            vm.set_error(err);
             return None;
         }
     }
@@ -4541,7 +4560,7 @@ fn is_method_defined(
 /// only a refinement defines does not count.
 ///
 pub(super) extern "C" fn defined_super(vm: &mut Executor, globals: &mut Globals) -> Value {
-    if super_target(vm, globals, RefinementSetId::EMPTY).func_id.is_some() {
+    if super_target(vm, globals, RefinementSetId::EMPTY).is_some_and(|t| t.func_id.is_some()) {
         defined_frozen_str("super")
     } else {
         Value::nil()
