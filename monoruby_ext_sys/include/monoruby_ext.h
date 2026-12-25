@@ -70,6 +70,17 @@ typedef MrValue (*MrMethodDataFn)(MrContext *ctx, MrValue self, int argc,
 typedef int (*MrInitFn)(MrContext *ctx);
 /* Run by call_blocking on a worker thread; must not touch Ruby. */
 typedef int64_t (*MrBlockingFn)(void *arg);
+/* A copy of the C API layer, as the interpreter and the other copies see it
+ * (layer_register). None of the functions calls the interpreter. */
+typedef struct MrLayer {
+    void *(*cur)(void);           /* its innermost frame on this thread, an
+                                     address on the machine stack, or NULL */
+    void  (*set_cur)(void *frame);/* make that frame, one cur has answered, or none */
+    void  (*leave)(void);         /* leave the running C functions for that
+                                     frame, an exception being pending in the
+                                     interpreter; does not return */
+} MrLayer;
+
 /* The hooks of a global variable registered with gvar_hook: the getter
  * returns the value (MR_UNDEF with an error pending), the setter 0 (-1
  * with an error pending). */
@@ -322,6 +333,18 @@ struct MrApi {
      * f must not raise. -1 (f is never run) where foreign_ctx does not
      * answer 2, else 0. */
     int     (*foreign_return)(void (*f)(void *data), void *data);
+    /* The block given to the method whose call foreign_ctx tells of, or
+     * MR_UNDEF. */
+    MrValue (*foreign_block)(void);
+    /* Tell of this extension's copy of the C API layer, which layer
+     * describes for as long as the extension is loaded. */
+    void    (*layer_register)(MrContext *ctx, const MrLayer *layer);
+    /* The layer whose frame C code with the stack pointer sp runs under:
+     * the innermost of all the frames that belong to the innermost call
+     * into C. A layer without a frame, which can only be left, when there is
+     * none and Fiddle made that call to a function that may raise; NULL when
+     * there is none at all. */
+    const MrLayer *(*running_layer)(const void *sp);
 };
 
 /* Onigmo's entry points as linked into monoruby, types erased: regex_t *

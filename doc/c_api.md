@@ -1735,15 +1735,13 @@ ffi gem 1.17.4 の `ffi_c`（`gem install ffi --platform ruby`）は層で
   呼び出しが戻るときに、ABI の `foreign_return` で頼んでおいた関数を
   インタプリタが呼び、フレームとそのバッファを捨てる（呼び出しは入れ子に
   なるので、内側が終わっても外側のバッファは残る）。temp スタックは
-  `with_callback_context` が呼び出し前の高さに戻す。フレームは約 600
+  `call_with_cif` が呼び出し前の高さに戻す。フレームは約 600
   バイトあるので、必要になったスレッドでだけヒープに確保し、層のスレッド
   ごとの状態（`struct capi_thread`、§3.34）からたどる。`capi_cur` には
   しない（`frame_restore`）: 関数がいつ終わったかは層には分からず、残すと
   次の呼び出しが、もう無いかもしれないファイバーの `Executor` を使う。`ruby_native_thread_p()` は層のフレームがあるか
-  `foreign_ctx` が 0 以外なら 1。このフレームには `rb_protect` の外へ
-  例外を運ぶ先が無いので、そこで例外が上がると
-  「an exception was raised in a C function that was called through a pointer」で abort
-  する（ffi のコールバックは `rb_rescue2` の中でブロックを呼ぶ）。
+  `foreign_ctx` が 0 以外なら 1。このフレームに `setjmp` は無く、例外の
+  行き先は次の「例外の行き先」のとおり。
   monoruby の Fiddle は GVL を持ったまま呼ぶので、
   `ruby_thread_has_gvl_p()` はここで 1（CRuby の Fiddle は既定で GVL を
   放すので 0。`need_gvl: true` なら同じ）。
@@ -1762,6 +1760,37 @@ ffi gem 1.17.4 の `ffi_c`（`gem install ffi --platform ruby`）は層で
   いちばん内側の C への呼び出し（`callback_scope.target`）の文脈を渡す。
   通し番号は聞かれたときに初めて振る（`Executor::callback_notes`）ので、
   聞かれない呼び出しの費用は変わらない。
+- **例外の行き先**（#3088）。ポインタで呼ばれた関数から例外が出るとき、
+  行き先のフレームは別の拡張の層にある（呼んだ側のメソッド、その
+  `rb_protect` など）。層はそれぞれ自分の鎖（`capi_cur`）しか知らず、以前は
+  自分の鎖の先頭へ飛んだので、鎖が空なら abort し、外側に自分のメソッドが
+  あれば途中の `rescue` / `ensure` / `rb_protect` を飛び越えた。いまは
+  ロード時に各層が `MrLayer`（いまのフレームの番地、その付け替え、そこへの
+  `longjmp`）を ABI の `layer_register` で届け、`capi_unwind` は
+  `running_layer` に行き先を尋ねる。インタプリタは、いまのスタック位置と
+  いちばん内側の C への呼び出しが登録した番地（`callback_scope.target`）の
+  間にあるフレームのうち、いちばん内側のものを選ぶ。どちらも同じ
+  マシンスタック上にあるので、別のファイバーのフレームや、もう無いフレームは
+  この範囲に入らず、間にインタプリタ（Rust）のフレームも無い。
+  フレームが無く、その呼び出しが Fiddle のものなら、`ffi_call` を
+  `_setjmp` で包む小さな C 関数（`csrc/landing.c`）へ飛び、
+  `Fiddle::Function#call` がその例外を上げる。小さな呼び出しでは 1 割ほどの
+  費用になるので、`need_gvl: true` の関数（CRuby の Fiddle で例外を上げて
+  よいのはこれだけ）と `___call` に限る（`PREPARE_RAISES`）。行き先を
+  尋ねるのは例外のときだけである。
+- **Ruby が走る間は `capi_cur` を空にする**（#3097）。C 関数が Ruby を呼ぶ
+  口（`rb_funcallv`、`rb_yield` など）は、呼ぶ前に `capi_cur` を NULL にし、
+  戻ったら元に戻す（`frame_leave` / `frame_return`）。残しておくと、その下で
+  ポインタから呼ばれた同じ拡張の関数が外側のメソッドのフレームを使い、
+  別のファイバーの `Executor` や終わった呼び出しの文脈で動き、
+  `rb_block_given_p` も外側のメソッドのブロックを答えた。ポインタで
+  呼ばれた関数のブロックは、呼んだメソッドのもの（ABI の `foreign_block`）。
+  ポインタで呼んだ側の拡張は、自分の C コードが別の拡張の関数を呼んだことを
+  知らないので `capi_cur` を空にできない。そこで、呼ばれた側が Ruby を呼ぶ
+  ときと `rb_protect` に入るときに `MrLayer` を通して空にし、戻ったら元に
+  戻す（`hide_caller` / `show_caller`）。`rb_exec_recursive` が使う
+  「いま走っているメソッド」は鎖をたどれなくなったので、C のブロックの
+  フレームが、作ったメソッドを覚えておく（`last_func`）。
 - **GVL を放した区間から Ruby へ戻る**（#3005）。`rb_thread_call_without_gvl`
   の関数（や `blocking: true` の ffi 関数）が呼んだクロージャは 0 を返し、
   `rb_thread_call_with_gvl` は関数を呼ばずに NULL を返していた。いまは
@@ -2038,9 +2067,13 @@ Encoding オブジェクトは層がインデックスごとにキャッシュ�
 - GC 中に走る `dfree` / mark 関数から C API の関数を呼ぶと止まる
   （markly の `RTYPEDDATA_DATA(self) = NULL`、sqlite3 の aggregate の
   finalize）。`rb_gc_mark` 系だけが使える。
-- Fiddle か別の拡張がポインタで呼んだ拡張の関数（層のフレームの外、
-  §3.33）で例外が `rb_protect` / `rb_rescue2` の外へ出ると abort する
-  （#3088）。Fiddle からのときの `ruby_thread_has_gvl_p()` は 1（CRuby の Fiddle は既定で GVL を放す）。
+- Fiddle から呼ばれた拡張の関数の中で `ruby_thread_has_gvl_p()` は 1
+  （CRuby の Fiddle は既定で GVL を放す）。
+- C API 層を持つ拡張の関数を、層の無い拡張（`monoruby_ext` で書いた Rust の拡張）が
+  ポインタで呼び、そこから例外が出ると abort する（Rust のフレームを
+  飛び越えられない）。`need_gvl: true` でない Fiddle の関数と ffi の関数から
+  出たときも同じ（CRuby の ffi は GVL を持ったまま呼ぶので上がる）。`rb_nogvl` の区間と、§3.33 の `frame_leave` を通らずに
+  間接的に Ruby を走らせる API 関数の間は `capi_cur` が残る。
 - `rb_iter_break` は隠し例外で実装しているので、`rb_block_call` /
   `rb_iterate` の外（`rb_funcall` で呼んだメソッドに渡した
   `rb_proc_new` の Proc の中など）で使うとその例外が外へ出る。

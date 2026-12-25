@@ -3,7 +3,7 @@
  * Ruby call of this extension: by a method of another one
  * (capi_foreign_caller.c) or by Fiddle. Built against CRuby and against
  * monoruby's C API layer, whose per-extension frame such a function lacks
- * (#3086).
+ * (#3086, #3088, #3097).
  */
 #include <ruby.h>
 #include <stdint.h>
@@ -54,6 +54,50 @@ rescue(int i)
     return NUM2INT(rb_rescue(call_value, INT2NUM(i), rescued, Qnil)) * 10 + (state != 0);
 }
 
+/* An exception that leaves the function: raised by C code, or by the Ruby
+ * callable below an rb_ensure. */
+static int
+raise_it(int i)
+{
+    rb_raise(rb_eArgError, "raised in C: %d", i);
+    return 0;
+}
+
+static VALUE
+ensured(VALUE i)
+{
+    rb_funcall(target, rb_intern("ensured"), 1, i);
+    return Qnil;
+}
+
+static int
+ensure(int i)
+{
+    return NUM2INT(rb_ensure(call_value, INT2NUM(i), ensured, INT2NUM(i)));
+}
+
+/* Of the method that made the call, not of one of this extension's. */
+static int
+block(int i)
+{
+    return rb_block_given_p() ? NUM2INT(rb_yield(INT2NUM(i))) : -1;
+}
+
+/* A method of this extension under which Ruby code runs. */
+static VALUE
+outer(VALUE self)
+{
+    return rb_yield(Qnil);
+}
+
+/* And one that calls through a pointer itself. */
+static VALUE
+call_at(VALUE self, VALUE address, VALUE i)
+{
+    int (*f)(int) = (int (*)(int))(uintptr_t)NUM2ULL(address);
+    return INT2NUM(f(NUM2INT(i)));
+}
+
 static VALUE
 set_target(VALUE self, VALUE callable)
 {
@@ -63,9 +107,22 @@ set_target(VALUE self, VALUE callable)
 static VALUE
 address(VALUE self, VALUE name)
 {
-    ID id = SYM2ID(name);
-    int (*f)(int) = id == rb_intern("call") ? call : id == rb_intern("keep") ? keep : rescue;
-    return ULL2NUM((unsigned long long)(uintptr_t)f);
+    static const struct {
+        const char *name;
+        void *func;
+    } funcs[] = {
+        { "call", (void *)call },
+        { "keep", (void *)keep },
+        { "rescue", (void *)rescue },
+        { "raise_it", (void *)raise_it },
+        { "ensure", (void *)ensure },
+        { "block", (void *)block },
+    };
+    for (size_t i = 0; i < sizeof funcs / sizeof funcs[0]; i++) {
+        if (SYM2ID(name) == rb_intern(funcs[i].name))
+            return ULL2NUM((unsigned long long)(uintptr_t)funcs[i].func);
+    }
+    rb_raise(rb_eKeyError, "no such function");
 }
 
 void
@@ -75,4 +132,6 @@ Init_capi_foreign(void)
     rb_gc_register_address(&target);
     rb_define_singleton_method(mod, "target=", set_target, 1);
     rb_define_singleton_method(mod, "address", address, 1);
+    rb_define_singleton_method(mod, "outer", outer, 0);
+    rb_define_singleton_method(mod, "call_at", call_at, 2);
 }

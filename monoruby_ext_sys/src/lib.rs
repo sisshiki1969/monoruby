@@ -933,6 +933,32 @@ pub struct MrApi {
         f: unsafe extern "C" fn(data: *mut c_void),
         data: *mut c_void,
     ) -> c_int,
+    /// The block given to the method whose call [`MrApi::foreign_ctx`]
+    /// tells of, or `MR_UNDEF`.
+    pub foreign_block: unsafe extern "C" fn() -> MrValue,
+    /// Tell of this extension's copy of the C API layer, which `layer`
+    /// describes for as long as the extension is loaded.
+    pub layer_register: unsafe extern "C" fn(ctx: *mut MrContext, layer: *const MrLayer),
+    /// The layer whose frame C code with the stack pointer `sp` runs under:
+    /// the innermost of all the frames that belong to the innermost call
+    /// into C. A layer without a frame, which can only be left, when there
+    /// is none and Fiddle made that call to a function that may raise; null
+    /// when there is none at all.
+    pub running_layer: unsafe extern "C" fn(sp: *const c_void) -> *const MrLayer,
+}
+
+/// A copy of the C API layer, as the interpreter and the other copies see it
+/// ([`MrApi::layer_register`]). None of the functions calls the interpreter.
+#[repr(C)]
+pub struct MrLayer {
+    /// The innermost frame of it on this thread, an address on the machine
+    /// stack; null when there is none.
+    pub cur: unsafe extern "C" fn() -> *mut c_void,
+    /// Make that `frame`, one `cur` has answered, or none.
+    pub set_cur: unsafe extern "C" fn(frame: *mut c_void),
+    /// Leave the running C functions for that frame, an exception being
+    /// pending in the interpreter. Does not return.
+    pub leave: unsafe extern "C" fn(),
 }
 
 /// Set in [`MrIoState::mode`] next to the FMODE_* bits for an IO object

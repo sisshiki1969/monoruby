@@ -231,7 +231,8 @@ fn capi_extension_matches_cruby() {
 }
 
 /// The C functions of one extension called through a pointer by another
-/// (#3086) and by Fiddle.
+/// (#3086) and by Fiddle: what they may do, and where exceptions leave them
+/// to (#3088).
 #[test]
 fn capi_function_called_through_a_pointer() {
     let names = ["capi_foreign", "capi_foreign_caller"];
@@ -239,7 +240,9 @@ fn capi_function_called_through_a_pointer() {
         eprintln!("skipped: no C compiler");
         return;
     };
-    compare(names[0], &mr_dir, &build_for_cruby(&names));
+    let cr_dir = build_for_cruby(&names);
+    compare(names[0], &mr_dir, &cr_dir);
+    compare("capi_foreign_raise", &mr_dir, &cr_dir);
 }
 
 /// `tests/capi/<name>.rb` on CRuby with `cr_dir` on `$LOAD_PATH`, and on

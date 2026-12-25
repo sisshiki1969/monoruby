@@ -14,11 +14,12 @@
  *     Ruby call that entered C, the block it was given, and a jmp_buf.
  *     Every Ruby->C entry (`capi_dispatch`, `monoruby_capi_init`) and
  *     every `rb_protect` pushes one. A function that calls back into
- *     Ruby restores `capi_cur` afterwards, so a thread switch inside the
- *     call cannot leave another thread's frame current.
+ *     Ruby clears `capi_cur` for the call and restores it afterwards
+ *     (`frame_leave`, `frame_return`): what runs meanwhile may be another
+ *     fiber, or a C function of this extension called through a pointer.
  *   - Exceptions: an API call that fails leaves the error pending in the
  *     interpreter and `capi_unwind` longjmps to the innermost frame. Only
- *     the extension's own C frames are crossed; `capi_dispatch` then
+ *     frames of C code are crossed; `capi_dispatch` then
  *     returns MR_UNDEF with the error still pending, and `rb_protect`
  *     takes it as an exception object.
  *   - Rooting: every heap VALUE the layer hands to C is pushed on the
@@ -273,6 +274,37 @@ frame_init(struct capi_frame *fr, MrContext *c, MrValue block,
 }
 
 /*
+ * A function called through a pointer (below) runs under a frame of the
+ * extension that called it, which is that extension's current one all the
+ * while: it cannot know that its C code has called another's. So it is this
+ * side that takes it away while it does not run on top of the stack - Ruby
+ * code runs, maybe on another fiber, or a frame of this extension has been
+ * pushed - and puts it back. Hence no more than one extension has a current
+ * frame in the running call.
+ */
+struct capi_hidden {
+    const MrLayer *layer;
+    void *frame;
+};
+
+static __attribute__((noinline, cold)) void
+hide_caller(struct capi_hidden *h)
+{
+    h->layer = HAVE_API(running_layer) ? api->running_layer(__builtin_frame_address(0)) : NULL;
+    if (h->layer) {
+        h->frame = h->layer->cur();
+        h->layer->set_cur(NULL);
+    }
+}
+
+static __attribute__((noinline, cold)) void
+show_caller(const struct capi_hidden *h)
+{
+    if (h->layer)
+        h->layer->set_cur(h->frame);
+}
+
+/*
  * The frame of a C function of this extension that was called through a
  * pointer on a Ruby thread, by Fiddle (an ffi callback handed to
  * `Fiddle::Function`) or by a method of another extension: no Ruby call
@@ -285,9 +317,9 @@ frame_init(struct capi_frame *fr, MrContext *c, MrValue block,
  * interpreter ends when that call returns (`foreign_return`): such calls
  * nest, and a frame's buffers must outlive those of the inner ones.
  *
- * There is no `setjmp` under such a function, so an exception that
- * reaches this frame has nowhere to go (capi_unwind): the process
- * aborts. `rb_protect` and `rb_rescue` push frames of their own and work.
+ * There is no `setjmp` for this frame, so an exception never comes to it:
+ * it goes to the frame, of whatever extension, that the function was
+ * called under, or to Fiddle's call (`capi_unwind`).
  *
  * The frame is not part of `struct capi_thread` but allocated: it is
  * ~600 bytes, and few threads ever need one. `fr.prev` is the frame
@@ -295,6 +327,8 @@ frame_init(struct capi_frame *fr, MrContext *c, MrValue block,
  */
 struct capi_ambient {
     struct capi_frame fr;
+    /* While Ruby code that the function called runs. */
+    struct capi_hidden hidden;
     MrContext c;
     uint64_t serial;
     struct capi_ambient *next;
@@ -306,6 +340,30 @@ static inline void
 frame_restore(struct capi_frame *f)
 {
     capi_cur = __builtin_expect(f->prev == f, 0) ? NULL : f;
+}
+
+/* Ruby is about to run, called from `f`: no C function of this extension is
+ * on top. The state is handed on to `frame_return`, a call of the interpreter
+ * being no place where the thread changes. */
+static inline struct capi_thread *
+frame_leave(struct capi_frame *f)
+{
+    struct capi_thread *t = capi_tp;
+    if (__builtin_expect(f->prev == f, 0))
+        hide_caller(&((struct capi_ambient *)f)->hidden);
+    t->cur = NULL;
+    return t;
+}
+
+static inline void
+frame_return(struct capi_thread *t, struct capi_frame *f)
+{
+    if (__builtin_expect(f->prev == f, 0)) {
+        t->cur = NULL;
+        show_caller(&((struct capi_ambient *)f)->hidden);
+    } else {
+        t->cur = f;
+    }
 }
 
 /* Only there to have `capi_thread_free` run when a thread ends. */
@@ -407,7 +465,7 @@ ambient_frame(void)
             abort();
         }
         a->c = c;
-        frame_init(&a->fr, &a->c, MR_UNDEF, NULL, NULL);
+        frame_init(&a->fr, &a->c, HAVE_API(foreign_block) ? api->foreign_block() : MR_UNDEF, NULL, NULL);
         a->fr.prev = &a->fr;
         a->serial = serial;
         a->next = t->ambient;
@@ -417,7 +475,33 @@ ambient_frame(void)
     return &a->fr;
 }
 
+static void *
+layer_cur(void)
+{
+    return capi_cur;
+}
+
+static void
+layer_set_cur(void *frame)
+{
+    capi_own()->cur = frame;
+}
+
+static CAPI_NORETURN void
+layer_leave(void)
+{
+    _longjmp(capi_cur->jb, 1);
+}
+
+/* What the other extensions and the interpreter see of this copy. */
+static const MrLayer capi_layer = { layer_cur, layer_set_cur, layer_leave };
+
 /* Leave for the innermost frame; the error is pending in the interpreter.
+   That frame need not be this extension's: each has a copy of this layer
+   with a chain of its own, and a C function of one can be called through a
+   pointer from another, which may have called `rb_protect` just before, or
+   from Fiddle. The interpreter knows which frame it is (`running_layer`).
+
    _setjmp / _longjmp throughout, never setjmp / longjmp: on macOS the
    latter save and restore the signal mask, and an unwind could leave the
    main thread with the asynchronous signals blocked, as every other Ruby
@@ -426,12 +510,17 @@ ambient_frame(void)
 static CAPI_NORETURN void
 capi_unwind(void)
 {
+    if (api && HAVE_API(running_layer)) {
+        const MrLayer *layer = api->running_layer(__builtin_frame_address(0));
+        if (layer)
+            layer->leave();
+    }
     if (!capi_cur) {
-        fprintf(stderr, "[monoruby C API] an exception was raised in a C function that was "
-                        "called through a pointer, outside a Ruby call of its extension\n");
+        fprintf(stderr, "[monoruby C API] an exception was raised in a C function that "
+                        "no Ruby call is under\n");
         abort();
     }
-    _longjmp(capi_cur->jb, 1);
+    layer_leave();
 }
 
 /*
@@ -766,6 +855,8 @@ monoruby_capi_init(MrContext *c, void (*init)(void))
         return -2;
     api = c->api;
     func_names_reset();
+    if (HAVE_API(layer_register))
+        api->layer_register(c, &capi_layer);
     struct capi_frame fr;
     struct capi_frame *volatile fp = &fr;
     volatile int rc = -1;
@@ -1351,22 +1442,36 @@ errinfo_set(VALUE v)
         api->gc_unpin(ctx(), M(old));
 }
 
+static inline void
+protect_end(struct capi_frame *outer, const struct capi_hidden *hidden)
+{
+    if (__builtin_expect(outer->prev == outer, 0)) {
+        capi_cur = NULL;
+        show_caller(hidden);
+    } else {
+        capi_cur = outer;
+    }
+}
+
 VALUE
 rb_protect(VALUE (*func)(VALUE), VALUE arg, int *state)
 {
     struct capi_frame *outer = frame();
     struct capi_frame fr;
+    struct capi_hidden hidden;
     volatile VALUE result = Qnil;
+    if (__builtin_expect(outer->prev == outer, 0))
+        hide_caller(&hidden);
     frame_init(&fr, outer->ctx, outer->block, NULL, outer->owner);
     capi_cur = &fr;
     if (_setjmp(fr.jb) == 0) {
         result = func(arg);
-        frame_restore(outer);
+        protect_end(outer, &hidden);
         if (state)
             *state = 0;
         return result;
     }
-    frame_restore(outer);
+    protect_end(outer, &hidden);
     MrValue err = api->error_take(outer->ctx);
     errinfo_set(err == MR_UNDEF ? Qnil : root(R(err)));
     if (state)
@@ -1672,10 +1777,12 @@ funcall_block(VALUE recv, ID mid, int argc, const VALUE *argv, MrValue block)
     MrValue small[CAPI_SMALL_ARGS];
     if (capi_ios)
         io_out_all();
+    const MrValue *args = mr_args(argc, argv, small);
+    struct capi_thread *t = frame_leave(saved);
     MrValue r = api->funcall_sym(saved->ctx, M(recv), (MrSym)mid, argc,
-                                 mr_args(argc, argv, small), block);
-    frame_restore(saved);
-    if (capi_ios)
+                                 args, block);
+    frame_return(t, saved);
+    if (t->ios)
         io_in_all();
     return check(r);
 }
@@ -1699,10 +1806,12 @@ funcall_block_kw(VALUE recv, ID mid, int argc, const VALUE *argv, MrValue block,
     MrValue small[CAPI_SMALL_ARGS];
     if (capi_ios)
         io_out_all();
+    const MrValue *args = mr_args(argc, argv, small);
+    struct capi_thread *t = frame_leave(saved);
     MrValue r = api->funcall_kw(saved->ctx, M(recv), (MrSym)mid, argc,
-                                mr_args(argc, argv, small), block, 1);
-    frame_restore(saved);
-    if (capi_ios)
+                                args, block, 1);
+    frame_return(t, saved);
+    if (t->ios)
         io_in_all();
     return check(r);
 }
@@ -1732,10 +1841,12 @@ builtin_block_kw(VALUE owner, ID mid, VALUE recv, int argc, const VALUE *argv, M
     MrValue small[CAPI_SMALL_ARGS];
     if (capi_ios)
         io_out_all();
+    const MrValue *args = mr_args(argc, argv, small);
+    struct capi_thread *t = frame_leave(saved);
     MrValue r = api->call_builtin(saved->ctx, M(owner), (MrSym)mid, M(recv), argc,
-                                  mr_args(argc, argv, small), block, kw_splat);
-    frame_restore(saved);
-    if (capi_ios)
+                                  args, block, kw_splat);
+    frame_return(t, saved);
+    if (t->ios)
         io_in_all();
     return check(r);
 }
@@ -1895,9 +2006,11 @@ rb_yield_values2(int argc, const VALUE *argv)
     MrValue small[CAPI_SMALL_ARGS];
     if (capi_ios)
         io_out_all();
-    MrValue r = api->yield_block(saved->ctx, saved->block, argc, mr_args(argc, argv, small));
-    frame_restore(saved);
-    if (capi_ios)
+    const MrValue *args = mr_args(argc, argv, small);
+    struct capi_thread *t = frame_leave(saved);
+    MrValue r = api->yield_block(saved->ctx, saved->block, argc, args);
+    frame_return(t, saved);
+    if (t->ios)
         io_in_all();
     return check(r);
 }
@@ -1976,9 +2089,11 @@ rb_proc_call_with_block(VALUE proc, int argc, const VALUE *argv, VALUE passed_pr
     MrValue small[CAPI_SMALL_ARGS];
     if (capi_ios)
         io_out_all();
-    MrValue r = api->proc_call(saved->ctx, M(proc), argc, mr_args(argc, argv, small));
-    frame_restore(saved);
-    if (capi_ios)
+    const MrValue *args = mr_args(argc, argv, small);
+    struct capi_thread *t = frame_leave(saved);
+    MrValue r = api->proc_call(saved->ctx, M(proc), argc, args);
+    frame_return(t, saved);
+    if (t->ios)
         io_in_all();
     return check(r);
 }
@@ -3025,9 +3140,10 @@ obj_respond_to(VALUE obj, ID id, int flags)
     struct capi_frame *saved = frame();
     if (capi_ios)
         io_out_all();
+    struct capi_thread *t = frame_leave(saved);
     int r = api->obj_respond_to(saved->ctx, M(obj), (MrSym)id, flags);
-    frame_restore(saved);
-    if (capi_ios)
+    frame_return(t, saved);
+    if (t->ios)
         io_in_all();
     if (r < 0)
         capi_unwind();
@@ -3065,10 +3181,12 @@ rb_check_funcall(VALUE recv, ID mid, int argc, const VALUE *argv)
     int answered = 0;
     if (capi_ios)
         io_out_all();
+    const MrValue *args = mr_args(argc, argv, small);
+    struct capi_thread *t = frame_leave(saved);
     MrValue r = api->check_funcall(saved->ctx, M(recv), (MrSym)mid, argc,
-                                   mr_args(argc, argv, small), &answered);
-    frame_restore(saved);
-    if (capi_ios)
+                                   args, &answered);
+    frame_return(t, saved);
+    if (t->ios)
         io_in_all();
     VALUE v = check(r);
     return answered ? v : Qundef;
@@ -6221,8 +6339,9 @@ rb_thread_local_aref(VALUE thread, ID key)
     if (HAVE_API(thread_local_aref)) {
         /* The fallback inside may run Ruby, as rb_funcall's does. */
         struct capi_frame *saved = frame();
+        struct capi_thread *t = frame_leave(saved);
         MrValue r = api->thread_local_aref(saved->ctx, M(thread), (MrSym)key);
-        frame_restore(saved);
+        frame_return(t, saved);
         return check(r);
     }
     return BCALL(rb_cThread, "[]", thread, 1, ID2SYM(key));
@@ -6844,9 +6963,11 @@ rb_call_super(int argc, const VALUE *argv)
     MrValue small[CAPI_SMALL_ARGS];
     if (capi_ios)
         io_out_all();
-    MrValue r = api->call_super(saved->ctx, argc, mr_args(argc, argv, small), saved->block);
-    frame_restore(saved);
-    if (capi_ios)
+    const MrValue *args = mr_args(argc, argv, small);
+    struct capi_thread *t = frame_leave(saved);
+    MrValue r = api->call_super(saved->ctx, argc, args, saved->block);
+    frame_return(t, saved);
+    if (t->ios)
         io_in_all();
     return check(r);
 }
@@ -6869,10 +6990,22 @@ rb_call_super_kw(int argc, const VALUE *argv, int kw_splat)
  * inside an `rb_block_call` callback yields to the caller's block, as
  * in CRuby), kept as a Proc so the callback may outlive that call.
  */
+/* The method `f` runs, or for a C block's frame the one it was made in
+ * (`block_dispatch`). */
+static const struct capi_method *
+last_func(const struct capi_frame *f)
+{
+    if (f->method)
+        return f->method;
+    return f->self_val == Qundef ? (const struct capi_method *)f->self_data : NULL;
+}
+
 struct capi_block {
     rb_block_call_func_t func;
     VALUE arg;
     VALUE block;
+    /* The method that made the block (`last_func`). */
+    const struct capi_method *method;
 };
 
 static void
@@ -6903,6 +7036,7 @@ block_dispatch(MrContext *c, MrValue self, int argc, const MrValue *argv, MrValu
     struct capi_frame *volatile fp = &fr;
     volatile MrValue result = MR_UNDEF;
     frame_init(&fr, c, NIL_P(b->block) ? MR_UNDEF : M(b->block), NULL, NULL);
+    fr.self_data = (struct capi_data *)b->method;
     capi_own()->cur = &fr;
     if (_setjmp(fr.jb) == 0) {
         VALUE blockarg = Qnil;
@@ -6936,6 +7070,7 @@ block_proc_new(rb_block_call_func_t func, VALUE arg, VALUE block)
     b->func = func;
     b->arg = arg;
     b->block = block;
+    b->method = last_func(frame()->owner);
     VALUE obj = check(api->native_new(ctx(), M(block_class), b, &block_ops));
     VALUE m = BCALL(rb_cObject, "method", obj, 1, ID2SYM(rb_intern("call")));
     return BCALL(rb_cMethod, "to_proc", m, 0);
@@ -7005,10 +7140,12 @@ rb_block_call(VALUE obj, ID mid, int argc, const VALUE *argv, rb_block_call_func
     MrValue small[CAPI_SMALL_ARGS];
     if (capi_ios)
         io_out_all();
+    const MrValue *args = mr_args(argc, argv, small);
+    struct capi_thread *t = frame_leave(saved);
     MrValue r = api->funcall_sym(saved->ctx, M(obj), (MrSym)mid, argc,
-                                 mr_args(argc, argv, small), M(proc));
-    frame_restore(saved);
-    if (capi_ios)
+                                 args, M(proc));
+    frame_return(t, saved);
+    if (t->ios)
         io_in_all();
     return iterate_call(r);
 }
@@ -10483,8 +10620,9 @@ rb_thread_check_ints(void)
     struct capi_frame *saved = frame();
     int64_t out;
     int e = errno;
+    struct capi_thread *t = frame_leave(saved);
     int rc = api->call_blocking(saved->ctx, check_ints_noop, NULL, &out);
-    frame_restore(saved);
+    frame_return(t, saved);
     errno = e;
     if (rc != 0)
         capi_unwind();
@@ -11189,8 +11327,8 @@ recursive_list(void)
        frames of C blocks (an `_outer` call runs its function in one). */
     ID mid = 0;
     for (const struct capi_frame *f = capi_cur; f && !mid; f = f->prev)
-        if (f->method)
-            mid = f->method->mid;
+        if (last_func(f))
+            mid = last_func(f)->mid;
     VALUE sym = ID2SYM(mid ? mid : key);
     VALUE list = rb_hash_lookup2(hash, sym, Qundef);
     if (list == Qundef || !RB_TYPE_P(list, T_HASH)) {

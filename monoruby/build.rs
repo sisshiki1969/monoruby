@@ -37,6 +37,13 @@ fn main() {
     // result is a reproducible, host-independent build: `cargo build`
     // succeeds identically whether or not a host Ruby is present.
 
+    // The one piece of C in the interpreter itself (`_setjmp`).
+    println!("cargo:rerun-if-changed=csrc/landing.c");
+    cc::Build::new()
+        .file("csrc/landing.c")
+        .warnings(false)
+        .compile("monoruby_landing");
+
     // Top-level state dir. Holds version-independent, host-derived state
     // shared across builds: the runtime probe cache (`library_path` /
     // `gem_path`, written at run time) and human-facing breadcrumbs.
