@@ -374,6 +374,7 @@ mod splat_call;
 mod spliced_exit_chain;
 mod spliced_exit_claim;
 mod spliced_exit_delivery;
+mod split_block_backref;
 mod sqlite3;
 mod std_fds;
 mod std_stream_seek;
