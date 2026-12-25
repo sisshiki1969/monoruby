@@ -2026,7 +2026,8 @@ pub(crate) fn io_puts(
                     val.get_real_class_name(&globals.store),
                     val.get_real_class_name(&globals.store),
                     converted.get_real_class_name(&globals.store)
-                )));
+                ))
+                .quoting_both(&globals.store, val, converted));
             }
         }
         vm.temp_at(root_idx).as_array().push(val);
@@ -5284,7 +5285,8 @@ fn io_reopen(
                 let gives = globals.store.get_class_name(conv.real_class(&globals.store).id());
                 return Err(MonorubyErr::typeerr(format!(
                     "can't convert {class} to IO ({class}#to_io gives {gives})"
-                )));
+                ))
+                .quoting_both(&globals.store, arg0, conv));
             }
             return io_reopen_io(globals, lfp.self_val(), conv);
         }
@@ -5892,6 +5894,7 @@ fn io_advise(
             "no implicit conversion of {} into Symbol",
             arg0.builtin_class_name(globals),
         ))
+        .quoting(globals, arg0)
     })?;
     let name = sym.get_name();
     match name.as_str() {
@@ -7092,7 +7095,8 @@ fn io_convert(vm: &mut Executor, globals: &mut Globals, v: Value) -> Result<Valu
         None => Err(MonorubyErr::typeerr(format!(
             "no implicit conversion of {} into IO",
             v.builtin_class_name(globals)
-        ))),
+        ))
+        .quoting(globals, v)),
     }
 }
 
@@ -7311,7 +7315,8 @@ fn select_list(globals: &Globals, arg: Value) -> Result<Option<Array>> {
         None => Err(MonorubyErr::typeerr(format!(
             "wrong argument type {} (expected Array)",
             arg.builtin_class_name(globals)
-        ))),
+        ))
+        .quoting(globals, arg)),
     }
 }
 
@@ -8920,7 +8925,8 @@ fn copy_stream_body(
             return Err(MonorubyErr::typeerr(format!(
                 "no implicit conversion of {} into IO",
                 src_v.builtin_class_name(globals)
-            )));
+            ))
+            .quoting(globals, src_v));
         };
         Src::Obj(src_v, m)
     };
@@ -8946,7 +8952,8 @@ fn copy_stream_body(
         return Err(MonorubyErr::typeerr(format!(
             "no implicit conversion of {} into IO",
             dst_v.builtin_class_name(globals)
-        )));
+        ))
+        .quoting(globals, dst_v));
     };
 
     // Length 0: copy nothing. The source is never read and no `#write`

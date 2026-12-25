@@ -1871,7 +1871,8 @@ fn cmp(
         return Err(MonorubyErr::typeerr(format!(
             "wrong argument type {} (expected IO::Buffer)",
             other.builtin_class_name(globals)
-        )));
+        ))
+        .quoting(globals, other));
     }
     let a = self_.as_iobuffer_inner().read_bytes()?;
     let b = other.as_iobuffer_inner().read_bytes()?;
@@ -1916,7 +1917,8 @@ fn buffer_map(
         return Err(MonorubyErr::typeerr(format!(
             "expected IO or #fileno, {} given",
             io_v.get_real_class_name(globals)
-        )));
+        ))
+        .quoting(globals, io_v));
     };
 
     let offset = match arg2 {

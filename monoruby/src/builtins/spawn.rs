@@ -370,7 +370,8 @@ pub(crate) fn parse_exec_args(
                                 return Err(MonorubyErr::typeerr(format!(
                                     "wrong argument type {} (expected Integer)",
                                     v.builtin_class_name(&globals.store)
-                                )));
+                                ))
+                                .quoting(&globals.store, v));
                             } else {
                                 let n = v.coerce_to_int_i64(vm, globals)?;
                                 if n < 0 {
@@ -727,7 +728,8 @@ fn parse_redirect(
                 "can't convert {} to IO ({0}#to_io gives {})",
                 v.get_real_class_name(&globals.store),
                 io.get_real_class_name(&globals.store)
-            )));
+            ))
+            .quoting_both(&globals.store, v, io));
         }
         RedirectTarget::Fd(io.as_io_inner().fileno()?)
     } else {

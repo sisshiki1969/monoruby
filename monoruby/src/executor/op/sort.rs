@@ -511,6 +511,7 @@ pub(crate) fn cmperr(store: &Store, x: Value, y: Value) -> MonorubyErr {
         y.get_real_class_name(store)
     };
     MonorubyErr::argumenterr(format!("comparison of {x_name} with {y_name} failed"))
+        .quoting_both(store, x, y)
 }
 
 ///

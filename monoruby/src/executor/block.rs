@@ -204,7 +204,8 @@ impl Executor {
         Err(MonorubyErr::typeerr(format!(
             "no implicit conversion of {} into Proc",
             obj.get_real_class_name(&globals.store)
-        )))
+        ))
+        .quoting(&globals.store, obj))
     }
 
     /// [`Self::block_arg_to_proc_in`] for the `&obj` written at *pc* of

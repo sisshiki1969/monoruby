@@ -2484,7 +2484,8 @@ impl Insertions<'_> {
             return Err(MonorubyErr::typeerr(format!(
                 "no implicit conversion of {} into String",
                 rep.builtin_class_name(globals)
-            )));
+            ))
+            .quoting(globals, rep));
         };
         let inner = rep_str.as_rstring_inner();
         if inner.encoding() == self.work_dst {
@@ -2835,10 +2836,14 @@ pub(super) fn unknown_encoding_name(
     arg: Value,
 ) -> Result<MonorubyErr> {
     let shown = vm.obj_as_string(globals, arg)?;
-    Ok(MonorubyErr::argumenterr(format!(
-        "unknown encoding name - {}",
-        shown.as_rstring_inner().to_str()?
-    )))
+    let shown = shown.as_rstring_inner();
+    Ok(MonorubyErr::argumenterr("").showing(
+        &globals.store,
+        "unknown encoding name - ",
+        shown.as_bytes(),
+        shown.encoding(),
+        "",
+    ))
 }
 
 ///
@@ -2937,7 +2942,7 @@ fn resolve_default_encoding_arg(
     if is_encoding_object(globals, val) {
         return Ok(val);
     }
-    let name = if val.is_str().is_some() {
+    let name = if val.is_rstring().is_some() {
         val
     } else {
         let converted = match crate::coerce::check_funcall(vm, globals, val, IdentId::TO_STR)? {
@@ -2950,7 +2955,7 @@ fn resolve_default_encoding_arg(
                 ));
             }
         };
-        if converted.is_str().is_none() {
+        if converted.is_rstring().is_none() {
             // A `#to_str` that ran and answered the wrong type is
             // CRuby's "can't convert X to String (X#to_str gives Y)",
             // not the "no implicit conversion" of a missing one.
@@ -3162,12 +3167,12 @@ fn escape_for_resenc(res: Value, resenc: Encoding) -> Value {
 /// dispatching the method — CRuby's own renderings that embed a string
 /// (`match_inspect`'s captures) call the C function, so a redefined
 /// `String#inspect` does not show in them.
-pub(crate) fn str_inspect(globals: &mut Globals, s: &RStringInner) -> Value {
+pub(crate) fn str_inspect(store: &Store, s: &RStringInner) -> Value {
     // A String of the result encoding's own multibyte encoding keeps
     // its printable characters as they are — bytes, not UTF-8 text.
-    if globals.store.inspect_escape()
-        && crate::value::rvalue::may_be_native_mbc(globals.store.inspect_escape_encoding())
-        && let Some(body) = s.inspect_in(globals.store.inspect_escape_encoding())
+    if store.inspect_escape()
+        && crate::value::rvalue::may_be_native_mbc(store.inspect_escape_encoding())
+        && let Some(body) = s.inspect_in(store.inspect_escape_encoding())
     {
         let mut out = Vec::with_capacity(body.len() + 2);
         out.push(b'"');
@@ -3190,15 +3195,15 @@ pub(crate) fn str_inspect(globals: &mut Globals, s: &RStringInner) -> Value {
         out.push(b'"');
         out.extend_from_slice(bytes);
         out.push(b'"');
-        let enc = if globals.store.inspect_escape() {
-            globals.store.inspect_escape_encoding()
+        let enc = if store.inspect_escape() {
+            store.inspect_escape_encoding()
         } else {
             Encoding::UTF8
         };
         return Value::string_from_inner(RStringInner::from_ascii_bytes(out, enc));
     }
-    let text = crate::value::inspect_string(s, globals.store.inspect_escape());
-    inspect_result(globals, text)
+    let text = crate::value::inspect_string(s, store.inspect_escape());
+    inspect_result(store, text)
 }
 
 /// `rb_obj_as_string`: a String as it is, anything else through its
@@ -3393,8 +3398,8 @@ pub(crate) fn str_escape(s: &RStringInner) -> String {
 /// escaped to `\uXXXX` and tagged with the result encoding when that
 /// cannot show non-ASCII ([`inspect_escape_encoding`]), the UTF-8 text
 /// itself otherwise.
-pub(crate) fn inspect_result(globals: &mut Globals, s: String) -> Value {
-    if globals.store.inspect_escape() {
+pub(crate) fn inspect_result(store: &Store, s: String) -> Value {
+    if store.inspect_escape() {
         // Tagged with the result encoding even when the rendering came
         // out ASCII anyway: CRuby associates `resenc` with what
         // `rb_str_inspect` built, so `"abc".inspect.encoding` is
@@ -3402,7 +3407,7 @@ pub(crate) fn inspect_result(globals: &mut Globals, s: String) -> Value {
         // UTF-8 under a UTF-8 locale.
         Value::string_from_inner(RStringInner::from_encoding(
             crate::value::escape_nonascii_to_u(&s).as_bytes(),
-            globals.store.inspect_escape_encoding(),
+            store.inspect_escape_encoding(),
         ))
     } else {
         Value::string(s)

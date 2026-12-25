@@ -742,6 +742,7 @@ impl Executor {
                 "superclass must be an instance of Class (given an instance of {})",
                 superclass.get_real_class_name(&globals.store)
             ))
+            .quoting(&globals.store, superclass)
         })?;
         if m.is_singleton().is_some() {
             return Err(MonorubyErr::typeerr(

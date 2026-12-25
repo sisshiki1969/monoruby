@@ -323,7 +323,8 @@ fn deconstruct_keys_md(
                 return Err(MonorubyErr::typeerr(format!(
                     "wrong argument type {} (expected Symbol)",
                     key.builtin_class_name(globals)
-                )));
+                ))
+                .quoting(globals, *key));
             };
             let name = sym.with_ident_name(|name, _| name.as_bytes().to_vec());
             // Stop at the first key with no corresponding named
@@ -337,7 +338,8 @@ fn deconstruct_keys_md(
         return Err(MonorubyErr::typeerr(format!(
             "wrong argument type {} (expected Array)",
             arg.builtin_class_name(globals)
-        )));
+        ))
+        .quoting(globals, arg));
     }
     Ok(Value::hash(map))
 }
@@ -751,7 +753,8 @@ fn match_(
         Err(MonorubyErr::typeerr(format!(
             "no implicit conversion of {} into Integer",
             arg.builtin_class_name(globals)
-        )))
+        ))
+        .quoting(globals, arg))
     }
 }
 

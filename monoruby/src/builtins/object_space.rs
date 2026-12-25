@@ -1072,7 +1072,8 @@ fn map_of<'a>(globals: &Globals, v: &'a Value) -> Result<&'a WeakMapInner> {
         None => Err(MonorubyErr::typeerr(format!(
             "wrong argument type {} (expected ObjectSpace::WeakMap)",
             v.builtin_class_name(&globals.store)
-        ))),
+        ))
+        .quoting(&globals.store, *v)),
     }
 }
 

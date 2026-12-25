@@ -157,11 +157,9 @@ class SignalException < Exception
       unless message.nil?
         raise ArgumentError, "wrong number of arguments (given 2, expected 1)"
       end
-      name = sig.to_s.sub(/\ASIG/, "")
-      signo = Signal.list[name]
-      raise ArgumentError, "unsupported signal `SIG#{name}'" unless signo
-      @__signo = signo
-      super("SIG#{name}".b)
+      @__signo = Signal.__signo(sig)
+      name = sig.is_a?(Symbol) ? sig.name : String.try_convert(sig)
+      super("SIG#{name.delete_prefix("SIG")}".b)
     else
       super("SignalException")
     end

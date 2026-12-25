@@ -240,7 +240,8 @@ fn bo_method_missing(
                 return Err(MonorubyErr::argumenterr(format!(
                     "method name must be a Symbol but {} is given",
                     globals.store.get_class_name(class)
-                )));
+                ))
+                .quoting_classes(&globals.store, &[class]));
             }
         },
     };
@@ -372,25 +373,21 @@ pub(crate) fn no_method_error_unknown(
     let inner = name.as_rstring_inner();
     let (bytes, enc) = (inner.as_bytes().to_vec(), inner.encoding());
     let (desc, class_len) = MonorubyErr::receiver_description(&globals.store, receiver);
-    let raw = [
-        b"undefined method '".as_slice(),
-        &bytes,
-        b"' for ",
-        desc.as_bytes(),
-    ]
-    .concat();
-    let mut err = MonorubyErr::with_message(
+    let err = MonorubyErr::with_message(
         MonorubyErrKind::NotMethod {
             name: None,
             receiver: Some(receiver),
         },
-        String::from_utf8_lossy(&raw).into_owned(),
+        String::new(),
+    )
+    .showing(
+        &globals.store,
+        "undefined method '",
+        &bytes,
+        enc,
+        &format!("' for {desc}"),
     )
     .showing_class(class_len, 0);
-    // A name that is not UTF-8 is shown as its own bytes.
-    if std::str::from_utf8(&raw).is_err() {
-        err.raw_message = Some((raw, enc));
-    }
     let call_args = Value::array_from_iter(args.iter().cloned());
     let err = no_method_error_with_args(globals, err, call_args, private_call);
     if let Some(exc) = err.original {

@@ -480,7 +480,8 @@ fn io_try_convert(
         globals.get_class_name(v.class()),
         globals.get_class_name(v.class()),
         globals.get_class_name(result.class()),
-    )))
+    ))
+    .quoting_both(&globals.store, v, result))
 }
 
 ///
@@ -2234,7 +2235,8 @@ fn size_source(vm: &mut Executor, globals: &mut Globals, arg: Value) -> Result<S
                         arg.get_real_class_name(&globals.store),
                         arg.get_real_class_name(&globals.store),
                         io.get_real_class_name(&globals.store),
-                    )));
+                    ))
+                    .quoting_both(&globals.store, arg, io));
                 } else {
                     Some(io)
                 }

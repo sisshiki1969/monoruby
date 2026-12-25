@@ -295,7 +295,8 @@ fn expect_class_for_superclass(val: Value, globals: &Globals) -> Result<Module> 
         None => Err(MonorubyErr::typeerr(format!(
             "superclass must be an instance of Class (given an instance of {})",
             val.get_real_class_name(&globals.store)
-        ))),
+        ))
+        .quoting(&globals.store, val)),
     }
 }
 

@@ -441,7 +441,8 @@ fn int_op(
             "{} can't be coerced into {}",
             y.coerce_failed_name(&globals.store),
             x.get_real_class_name(&globals.store),
-        ))),
+        ))
+        .quoting_both(&globals.store, y, x)),
     }
 }
 

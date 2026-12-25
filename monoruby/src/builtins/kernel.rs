@@ -976,7 +976,8 @@ fn chomp(
         return Err(MonorubyErr::typeerr(format!(
             "$_ value need to be String ({} given)",
             line.get_real_class_name(&globals.store)
-        )));
+        ))
+        .quoting(&globals.store, line));
     }
     let rs = match arg0 {
         Some(rs) => rs,
@@ -995,7 +996,8 @@ fn chop(vm: &mut Executor, globals: &mut Globals, _lfp: Lfp, _: BytecodePtr) -> 
         return Err(MonorubyErr::typeerr(format!(
             "$_ value need to be String ({} given)",
             line.get_real_class_name(&globals.store)
-        )));
+        ))
+        .quoting(&globals.store, line));
     }
     let res = vm.invoke_method_inner(globals, IdentId::get_id("chop"), line, &[], None, None)?;
     vm.set_last_read_line(res);
@@ -2796,7 +2798,7 @@ pub(crate) fn kernel_integer_inner(
             let s = s.as_rstring_inner();
             kernel_must_ascii_compatible(globals, s)?;
             *hard = false;
-            return parse_kernel_integer(s.check_utf8()?, base.unwrap_or(0));
+            return parse_kernel_integer(globals, s, base.unwrap_or(0));
         }
         *hard = false;
         return Err(MonorubyErr::argumenterr(
@@ -2828,8 +2830,7 @@ pub(crate) fn kernel_integer_inner(
             *hard = true;
             kernel_must_ascii_compatible(globals, b)?;
             *hard = false;
-            let s = b.check_utf8()?;
-            return parse_kernel_integer(s, base.unwrap_or(0));
+            return parse_kernel_integer(globals, b, base.unwrap_or(0));
         }
         _ => {}
     };
@@ -2851,7 +2852,7 @@ pub(crate) fn kernel_integer_inner(
         let s = s.as_rstring_inner();
         kernel_must_ascii_compatible(globals, s)?;
         *hard = false;
-        return parse_kernel_integer(s.check_utf8()?, 0);
+        return parse_kernel_integer(globals, s, 0);
     }
     *hard = false;
     // `to_i`, also asked with `rb_check_funcall` (a `respond_to?` of the
@@ -2873,11 +2874,13 @@ pub(crate) fn kernel_integer_inner(
             arg0.get_real_class_name(globals),
             arg0.get_real_class_name(globals),
             result.get_real_class_name(globals),
-        ))),
+        ))
+        .quoting_both(globals, arg0, result)),
         None => Err(MonorubyErr::typeerr(format!(
             "can't convert {} into Integer",
             arg0.builtin_class_name(globals),
-        ))),
+        ))
+        .quoting(globals, arg0)),
     }
 }
 
@@ -2897,10 +2900,28 @@ fn swallowed_by_protect(e: &MonorubyErr) -> bool {
     )
 }
 
-/// *s* as `String#inspect` writes it: how the `invalid value for …`
-/// messages quote the string they refuse (`%+"PRIsVALUE`).
-fn inspect_str(s: &str) -> String {
-    format!("\"{}\"", RStringInner::from_str(s).inspect())
+/// The ArgumentError for a string that is no number: *s* as
+/// `String#inspect` writes it (`%+"PRIsVALUE`).
+#[cold]
+fn invalid_value(store: &Store, func: &str, s: &RStringInner) -> MonorubyErr {
+    let shown = super::encoding::str_inspect(store, s);
+    let shown = shown.as_rstring_inner();
+    MonorubyErr::argumenterr("").showing(
+        store,
+        &format!("invalid value for {func}: "),
+        shown.as_bytes(),
+        shown.encoding(),
+        "",
+    )
+}
+
+/// The text a number is read from. What is not UTF-8 there is never part of
+/// a number, so a replacement character for it is refused as it would be.
+fn number_text(s: &RStringInner) -> std::borrow::Cow<'_, str> {
+    match s.check_utf8() {
+        Ok(text) => text.into(),
+        Err(_) => String::from_utf8_lossy(s.as_bytes()),
+    }
 }
 
 /// Parse `s` as an integer literal the way `Kernel#Integer(s, base)`
@@ -2908,10 +2929,13 @@ fn inspect_str(s: &str) -> String {
 /// prefix or a leading `0`) or a value in `2..=36`. Returns the same
 /// `ArgumentError` shape CRuby produces (the message embeds the
 /// original input, quoted).
-pub(crate) fn parse_kernel_integer(s: &str, given_base: u32) -> Result<Value> {
-    let raw = s;
-    let invalid =
-        || MonorubyErr::argumenterr(format!("invalid value for Integer(): {}", inspect_str(raw)));
+pub(crate) fn parse_kernel_integer(
+    store: &Store,
+    raw: &RStringInner,
+    given_base: u32,
+) -> Result<Value> {
+    let invalid = || invalid_value(store, "Integer()", raw);
+    let s = &*number_text(raw);
     // CRuby trims leading/trailing whitespace: `ISSPACE`, not
     // Unicode's (#2787).
     let trimmed = super::string::trim_c_space(s);
@@ -3024,10 +3048,9 @@ fn is_digit_for_base(b: u8, base: u32) -> bool {
 ///
 /// On any structural problem returns `ArgumentError("invalid value
 /// for Float(): \"...\"")` with the original input quoted.
-pub(crate) fn parse_kernel_float(s: &str) -> Result<Value> {
-    let raw = s;
-    let invalid =
-        || MonorubyErr::argumenterr(format!("invalid value for Float(): {}", inspect_str(raw)));
+pub(crate) fn parse_kernel_float(store: &Store, raw: &RStringInner) -> Result<Value> {
+    let invalid = || invalid_value(store, "Float()", raw);
+    let s = &*number_text(raw);
     // `rb_str_to_dbl` with `badcheck`.
     if s.contains('\0') {
         return Err(MonorubyErr::argumenterr(
@@ -3246,8 +3269,7 @@ fn kernel_float_inner(vm: &mut Executor, globals: &mut Globals, arg0: Value) -> 
         RV::Float(_) => return Ok(arg0),
         RV::String(b) => {
             kernel_must_ascii_compatible(globals, b)?;
-            let s = b.to_str()?;
-            return parse_kernel_float(&s);
+            return parse_kernel_float(globals, b);
         }
         _ => {}
     };
@@ -3436,7 +3458,8 @@ fn complex_convert(
                 return Err(MonorubyErr::typeerr(format!(
                     "can't convert {} into Complex",
                     arg0.builtin_class_name(globals)
-                )));
+                ))
+                .quoting(globals, arg0));
             }
             return Ok(Value::nil());
         }
@@ -3529,8 +3552,7 @@ fn parse_complex_string(globals: &mut Globals, b: &RStringInner) -> Result<Value
             format!("ASCII incompatible encoding: {}", b.encoding().name()),
         ));
     }
-    let s = b.check_utf8()?;
-    let original = s;
+    let s = &*number_text(b);
     if s.bytes().any(|c| c == 0) {
         return Err(MonorubyErr::argumenterr("string contains null byte"));
     }
@@ -3540,10 +3562,7 @@ fn parse_complex_string(globals: &mut Globals, b: &RStringInner) -> Result<Value
             let im = Real::try_from(globals, im)?;
             Ok(Value::complex(re, im))
         }
-        None => Err(MonorubyErr::argumenterr(format!(
-            "invalid value for convert(): {}",
-            inspect_str(original)
-        ))),
+        None => Err(invalid_value(globals, "convert()", b)),
     }
 }
 
@@ -3806,7 +3825,7 @@ fn rational_from_value(vm: &mut Executor, globals: &mut Globals, v: Value) -> Re
         }
         // Strings go through the strict parser (`Rational("abc")` is an
         // ArgumentError, not `String#to_r`'s permissive 0).
-        RV::String(b) => Ok(Value::rational_from_inner(rational_from_str(&b.to_str()?)?)),
+        RV::String(b) => Ok(Value::rational_from_inner(rational_from_str(globals, b)?)),
         _ => {
             // CRuby nurat_convert: #to_r when present — a non-Rational
             // result is an immediate TypeError, never a fallthrough —
@@ -3976,19 +3995,16 @@ pub(crate) fn parse_rational_str(s: &str, strict: bool) -> Option<(num::BigInt, 
 /// Convert a strictly-parsed `Rational(String)` into a Value, raising
 /// CRuby's ArgumentError for garbage and ZeroDivisionError for a zero
 /// denominator.
-fn rational_from_str(s: &str) -> Result<RationalInner> {
+fn rational_from_str(globals: &Globals, s: &RStringInner) -> Result<RationalInner> {
     use num::Zero;
-    match parse_rational_str(s, true) {
+    match parse_rational_str(&number_text(s), true) {
         Some((num, den)) => {
             if den.is_zero() {
                 return Err(MonorubyErr::divide_by_zero());
             }
             Ok(RationalInner::new(num, den))
         }
-        None => Err(MonorubyErr::argumenterr(format!(
-            "invalid value for convert(): {}",
-            inspect_str(s)
-        ))),
+        None => Err(invalid_value(globals, "convert()", s)),
     }
 }
 
@@ -4000,6 +4016,7 @@ fn bad_to_r_error(globals: &Globals, v: Value, result: Value) -> MonorubyErr {
         "can't convert {class} to Rational ({class}#to_r gives {})",
         result.get_real_class_name(&globals.store)
     ))
+    .quoting_both(&globals.store, v, result)
 }
 
 /// The `can't convert ... into Rational` TypeError: nil/true/false are
@@ -4007,7 +4024,7 @@ fn bad_to_r_error(globals: &Globals, v: Value, result: Value) -> MonorubyErr {
 /// else by class name.
 fn rational_type_error(globals: &Globals, v: Value) -> MonorubyErr {
     let name = v.builtin_class_name(&globals.store);
-    MonorubyErr::typeerr(format!("can't convert {name} into Rational"))
+    MonorubyErr::typeerr(format!("can't convert {name} into Rational")).quoting(globals, v)
 }
 
 /// `Some(real_part)` when *v* is a Complex whose imaginary part is
@@ -4040,7 +4057,7 @@ fn val_to_rational(vm: &mut Executor, globals: &mut Globals, v: Value) -> Result
         }
         // Strings go through the strict parser (`Rational("abc", 2)` is
         // an ArgumentError, not `String#to_r`'s permissive 0).
-        RV::String(b) => rational_from_str(&b.to_str()?),
+        RV::String(b) => rational_from_str(globals, b),
         _ => {
             // CRuby nurat_convert: #to_r when present — a non-Rational
             // result is an immediate TypeError, never a fallthrough —
@@ -4856,7 +4873,8 @@ pub(crate) fn time_interval(
             Err(MonorubyErr::typeerr(format!(
                 "can't convert {} into time interval",
                 v.get_real_class_name(&globals.store)
-            )))
+            ))
+            .quoting(&globals.store, v))
         }
     }
 }
@@ -6336,7 +6354,8 @@ fn extend(
             return Err(MonorubyErr::typeerr(format!(
                 "wrong argument type {} (expected Module)",
                 v.builtin_class_name(&globals.store)
-            )));
+            ))
+            .quoting(&globals.store, *v));
         }
     }
     for v in args.iter().cloned().rev() {
@@ -6781,7 +6800,10 @@ fn refuse_copy_without_allocator(globals: &Globals, val: Value) -> Result<()> {
     if refused {
         let class_id = val.real_class(&globals.store).id();
         let name = globals.store.get_class_name(class_id);
-        return Err(MonorubyErr::typeerr(format!("allocator undefined for {name}")));
+        return Err(
+            MonorubyErr::typeerr(format!("allocator undefined for {name}"))
+                .quoting_classes(&globals.store, &[class_id]),
+        );
     }
     Ok(())
 }
@@ -6833,7 +6855,8 @@ fn clone_object(
             return Err(MonorubyErr::argumenterr(format!(
                 "unexpected value for freeze: {}",
                 v.get_real_class_name(&globals.store)
-            )));
+            ))
+            .quoting(&globals.store, v));
         }
     }
     // `freeze: true`  -> copy is frozen; `freeze: false` -> copy is not frozen;
@@ -6965,7 +6988,8 @@ fn register_finalizer(
         return Err(MonorubyErr::argumenterr(format!(
             "cannot define finalizer for {}",
             obj.get_real_class_name(&globals.store)
-        )));
+        ))
+        .quoting(&globals.store, obj));
     }
     // Nor to a frozen object (CRuby's `should_be_finalizable`), as for
     // `undefine_finalizer`.
@@ -6988,7 +7012,8 @@ fn register_finalizer(
         return Err(MonorubyErr::argumenterr(format!(
             "wrong type argument {} (should be callable)",
             callable.get_real_class_name(&globals.store)
-        )));
+        ))
+        .quoting(&globals.store, callable));
     }
     // A finalizer `==` to one already registered for this object is
     // recorded only once; the originally-registered callable is returned.
@@ -7447,7 +7472,8 @@ pub(crate) fn rb_string(vm: &mut Executor, globals: &mut Globals, arg: Value) ->
         None => Err(MonorubyErr::typeerr(format!(
             "can't convert {} into String",
             arg.builtin_class_name(&globals.store)
-        ))),
+        ))
+        .quoting(&globals.store, arg)),
     }
 }
 
@@ -7474,7 +7500,8 @@ fn kernel_hash(
     Err(MonorubyErr::typeerr(format!(
         "can't convert {} into Hash",
         arg.get_real_class_name(&globals.store)
-    )))
+    ))
+    .quoting(&globals.store, arg))
 }
 
 /// Drop `require`'s installed-gem fallback (`Globals::gem_lib_dirs`):
@@ -7515,7 +7542,7 @@ fn define_singleton_method(
     if self_val.is_frozen() && !self_val.is_special_singleton() {
         return Err(MonorubyErr::cant_modify_frozen(&globals.store, self_val));
     }
-    let name = super::module::defined_method_name(vm, globals, arg0, arg1, lfp.block(), false)?;
+    let name = super::module::defined_method_name(vm, globals, arg0, arg1, lfp.block())?;
     // For a proc/block body, the runtime LFP carries the *block*'s
     // FuncId. `super` resolution (`find_super`) reads that FuncId's
     // `name`, so it must be set or it panics. Mirror the decoration
@@ -8379,6 +8406,7 @@ fn singleton_method(
             format_args!("' for '{}'", receiver.inspect(&globals.store)),
             Some(receiver),
         )
+        .quoting(&globals.store, receiver)
     };
     if receiver.is_nil() || receiver == Value::bool(true) || receiver == Value::bool(false) {
         return Err(undefined());
@@ -8679,19 +8707,27 @@ pub(crate) fn name_error_reflection_bytes(
     name_value: Value,
     receiver: Value,
 ) -> MonorubyErr {
-    let raw = [before.as_bytes(), name, after.as_bytes()].concat();
-    let err = name_error_reflection(
-        globals,
-        String::from_utf8_lossy(&raw).into_owned(),
-        name_value,
-        receiver,
-    );
-    // A name that is not UTF-8 is shown as its own bytes.
-    if std::str::from_utf8(&raw).is_err()
+    let mut buf = MessageBuf::default();
+    buf.push(&globals.store, before.as_bytes(), Encoding::UTF8);
+    buf.push(&globals.store, name, enc);
+    buf.push(&globals.store, after.as_bytes(), Encoding::UTF8);
+    name_error_reflection_buf(globals, buf, name_value, receiver)
+}
+
+/// [`name_error_reflection`] with a message put together from Strings.
+pub(crate) fn name_error_reflection_buf(
+    globals: &mut Globals,
+    buf: MessageBuf,
+    name_value: Value,
+    receiver: Value,
+) -> MonorubyErr {
+    let (message, raw) = buf.into_message();
+    let err = name_error_reflection(globals, message, name_value, receiver);
+    if raw.is_some()
         && let Some(mut exc) = err.original
         && let Some(inner) = exc.is_exception_mut()
     {
-        inner.raw_message = Some((raw, enc));
+        inner.raw_message = raw;
     }
     err
 }

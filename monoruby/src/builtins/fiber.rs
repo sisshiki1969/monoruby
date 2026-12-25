@@ -161,7 +161,8 @@ fn validate_storage(globals: &Globals, hash: Value) -> Result<()> {
         return Err(MonorubyErr::typeerr(format!(
             "no implicit conversion of {} into Hash",
             hash.builtin_class_name(&globals.store)
-        )));
+        ))
+        .quoting(&globals.store, hash));
     };
     if hash.is_frozen() {
         return Err(MonorubyErr::frozenerr("can't modify frozen Hash"));
@@ -171,7 +172,8 @@ fn validate_storage(globals: &Globals, hash: Value) -> Result<()> {
             return Err(MonorubyErr::typeerr(format!(
                 "wrong argument type {} (expected Symbol)",
                 k.builtin_class_name(&globals.store)
-            )));
+            ))
+            .quoting(&globals.store, k));
         }
     }
     Ok(())

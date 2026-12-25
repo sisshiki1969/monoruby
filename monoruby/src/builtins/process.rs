@@ -324,6 +324,10 @@ pub(super) fn init(globals: &mut Globals) {
         signal,
         builtin_sig("trap", SIGNAL_TRAP_SIG).module_function(),
     );
+    globals.define_builtin(
+        signal,
+        builtin_sig("__signo", SIGNAL_SIGNO_SIG).class_method(),
+    );
 }
 
 ///
@@ -1145,7 +1149,8 @@ pub(crate) fn hooked_status_fields(
         return Err(MonorubyErr::typeerr(format!(
             "wrong argument type {} (expected Process::Status)",
             answer.builtin_class_name(&globals.store)
-        )));
+        ))
+        .quoting(&globals.store, answer));
     }
     Ok((
         status_field(globals, answer, "/__status"),
@@ -1568,34 +1573,9 @@ fn process_kill(
         }
         i
     } else {
-        let s = if let Some(sym) = sig_arg.try_symbol() {
-            sym.get_name().to_string()
-        } else if let Some(s) = sig_arg.is_str() {
-            s.to_string()
-        } else {
-            // CRuby accepts only Integer / String / Symbol here — no
-            // #to_int / #to_str coercion is attempted.
-            return Err(MonorubyErr::argumenterr(format!(
-                "bad signal type {}",
-                sig_arg.get_real_class_name(&globals.store)
-            )));
-        };
-        let name = match s.strip_prefix('-') {
-            Some(rest) => {
-                to_group = true;
-                rest
-            }
-            None => s.as_str(),
-        };
-        match signal_name_to_number(name) {
-            Some(n) => n,
-            None => {
-                return Err(MonorubyErr::argumenterr(format!(
-                    "unsupported signal SIG{}",
-                    name.trim_start_matches("SIG")
-                )));
-            }
-        }
+        let (signo, minus) = signo_of_name(vm, globals, sig_arg, true, false)?;
+        to_group = minus;
+        signo
     };
     let mut count = 0i64;
     let mut signaled_self = false;
@@ -1702,31 +1682,84 @@ fn trap_signo(vm: &mut Executor, globals: &mut Globals, arg: Value) -> Result<i3
         }
         return Ok(signo);
     }
+    Ok(signo_of_name(vm, globals, arg, false, true)?.0)
+}
+
+///
+/// CRuby's `signm2signo`: the signal a Symbol, a String or what `to_str`
+/// answers names, with or without "SIG" — and whether a `-` stood before
+/// it, which only *negative* allows. "EXIT", which is no signal, is a name
+/// only where *exit* says so (`trap`).
+///
+fn signo_of_name(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    arg: Value,
+    negative: bool,
+    exit: bool,
+) -> Result<(i32, bool)> {
     let name = if let Some(sym) = arg.try_symbol() {
-        sym.get_name().to_string()
-    } else if let Some(s) = arg.is_str() {
-        s.to_string()
+        super::symbol::symbol_string_inner(sym)
     } else if let Some(s) = arg.check_string_type(vm, globals)? {
-        s.expect_string(&globals.store)?
+        s.as_rstring_inner().clone()
     } else {
         return Err(MonorubyErr::argumenterr(format!(
             "bad signal type {}",
             arg.get_real_class_name(&globals.store)
-        )));
-    };
-    // CRuby rejects a leading '-' with a dedicated message before the
-    // signal-table lookup (core/signal/trap_spec.rb).
-    if name.starts_with('-') {
-        return Err(MonorubyErr::argumenterr(format!(
-            "negative signal name: {name}"
-        )));
-    }
-    signal_name_to_number(&name).ok_or_else(|| {
-        MonorubyErr::argumenterr(format!(
-            "unsupported signal 'SIG{}'",
-            name.trim_start_matches("SIG")
         ))
-    })
+        .quoting_cstr(&globals.store, arg));
+    };
+    let (bytes, enc) = (name.as_bytes(), name.encoding());
+    if !enc.is_ascii_compatible() {
+        return Err(MonorubyErr::encoding_compatibility_error_with_store(
+            &globals.store,
+            format!("ASCII incompatible encoding: {}", enc.name()),
+        ));
+    }
+    if bytes.contains(&0) {
+        return Err(MonorubyErr::argumenterr("signal name with null byte"));
+    }
+    let (bytes, minus) = match bytes.strip_prefix(b"-") {
+        Some(_) if !negative => {
+            return Err(MonorubyErr::argumenterr("").showing(
+                &globals.store,
+                "negative signal name: ",
+                bytes,
+                enc,
+                "",
+            ));
+        }
+        Some(rest) => (rest, true),
+        None => (bytes, false),
+    };
+    let bytes = bytes.strip_prefix(b"SIG").unwrap_or(bytes);
+    let signo = SIGNAL_TABLE
+        .iter()
+        .find_map(|(sig, num)| (sig.as_bytes() == bytes && (exit || *num != 0)).then_some(*num));
+    match signo {
+        Some(signo) => Ok((signo, minus)),
+        None => Err(MonorubyErr::argumenterr("").showing(
+            &globals.store,
+            "unsupported signal 'SIG",
+            bytes,
+            enc,
+            "'",
+        )),
+    }
+}
+
+/// `Signal.__signo(name)`: the signal of that name, for
+/// `SignalException.new`.
+#[monoruby_builtin]
+fn signal_signo(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    name: Value,
+) -> Result<Value> {
+    let (signo, _) = signo_of_name(vm, globals, name, false, false)?;
+    Ok(Value::integer(signo as i64))
 }
 
 /// Map a `command` argument to a trap disposition. Mirrors CRuby's
@@ -2303,7 +2336,8 @@ fn resolve_id_arg(_vm: &mut Executor, globals: &mut Globals, v: Value, group: bo
     Err(MonorubyErr::typeerr(format!(
         "no implicit conversion of {} into Integer",
         v.builtin_class_name(&globals.store)
-    )))
+    ))
+    .quoting(&globals.store, v))
 }
 
 macro_rules! id_setter {

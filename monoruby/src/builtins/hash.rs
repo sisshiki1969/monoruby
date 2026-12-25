@@ -534,7 +534,8 @@ fn hash_from_array_pairs(
                 return Err(MonorubyErr::argumenterr(format!(
                     "wrong element type {} at {} (expected array)",
                     label, idx
-                )));
+                ))
+                .quoting_cstr(globals, elem));
             };
             let (k, v) = match pair.len() {
                 1 => (pair[0], Value::nil()),
@@ -589,7 +590,8 @@ fn ruby2_keywords_hash(
         return Err(MonorubyErr::typeerr(format!(
             "no implicit conversion of {} into Hash",
             h.builtin_class_name(&globals.store)
-        )));
+        ))
+        .quoting(&globals.store, h));
     }
     // A full dup: preserves the receiver's class (Hash subclass) and
     // instance variables, exactly like the generic Object#dup path.
@@ -615,7 +617,8 @@ fn ruby2_keywords_hash_p(
         return Err(MonorubyErr::typeerr(format!(
             "no implicit conversion of {} into Hash",
             h.builtin_class_name(&globals.store)
-        )));
+        ))
+        .quoting(&globals.store, h));
     }
     Ok(Value::bool(h.as_hashmap_inner().ruby2_keywords_flag()))
 }
@@ -704,7 +707,8 @@ fn default_proc_assign(
                 return Err(MonorubyErr::typeerr(format!(
                     "wrong default_proc type {} (expected Proc)",
                     arg.get_real_class_name(globals)
-                )));
+                ))
+                .quoting(globals, arg));
             }
         }
     };
@@ -3849,11 +3853,16 @@ fn env_fetch(
     if let Some(default) = arg1 {
         return Ok(default);
     }
-    Err(MonorubyErr::keyerr_with(
-        format!("key not found: {}", name.inspect(&globals.store)),
-        lfp.self_val(),
-        name,
-    ))
+    let inner = name.as_rstring_inner();
+    Err(
+        MonorubyErr::keyerr_with(String::new(), lfp.self_val(), name).showing(
+            &globals.store,
+            "key not found: \"",
+            inner.as_bytes(),
+            inner.encoding(),
+            "\"",
+        ),
+    )
 }
 
 ///
@@ -3904,7 +3913,8 @@ fn env_to_h(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
                 return Err(MonorubyErr::typeerr(format!(
                     "wrong element type {} (expected array)",
                     result.builtin_class_name(&globals.store),
-                )));
+                ))
+                .quoting(&globals.store, result));
             };
             if arr.len() != 2 {
                 return Err(MonorubyErr::argumenterr(format!(

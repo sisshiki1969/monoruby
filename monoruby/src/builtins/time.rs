@@ -392,7 +392,8 @@ fn deconstruct_keys_(
             // CRuby names the class here (`rb_obj_class`), keyword or not.
             "wrong argument type {} (expected Array or nil)",
             arg.get_real_class_name(globals)
-        )));
+        ))
+        .quoting(globals, arg));
     }
     Ok(Value::hash(map))
 }
@@ -3303,6 +3304,7 @@ fn exact_number_err(globals: &Globals, v: Value) -> MonorubyErr {
         "can't convert {} into an exact number",
         v.get_real_class_name(&globals.store)
     ))
+    .quoting(&globals.store, v)
 }
 
 /// CRuby `num_exact`: coerce `v` to an exact number and return its

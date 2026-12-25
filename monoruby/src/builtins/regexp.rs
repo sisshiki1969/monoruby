@@ -1270,7 +1270,8 @@ fn teq(
             let res_class = result.get_real_class_name(&globals.store);
             return Err(MonorubyErr::typeerr(format!(
                 "can't convert {class} to String ({class}#to_str gives {res_class})"
-            )));
+            ))
+            .quoting_both(&globals.store, arg0, result));
         }
         result
     } else {
@@ -2073,7 +2074,8 @@ fn regexp_try_convert(
             arg.get_real_class_name(&globals.store),
             arg.get_real_class_name(&globals.store),
             result.get_real_class_name(&globals.store),
-        )));
+        ))
+        .quoting_both(&globals.store, arg, result));
     }
     Ok(Value::nil())
 }

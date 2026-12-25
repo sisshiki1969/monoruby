@@ -892,7 +892,8 @@ fn to_h(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
                 return Err(MonorubyErr::typeerr(format!(
                     "wrong element type {} at {i} (expected array)",
                     elem.get_real_class_name(&globals.store)
-                )));
+                ))
+                .quoting(&globals.store, elem));
             };
             if elem.len() != 2 {
                 return Err(MonorubyErr::argumenterr(format!(
@@ -2732,7 +2733,8 @@ fn zip(
                 return Err(MonorubyErr::typeerr(format!(
                     "wrong argument type {} (must respond to :each)",
                     a.get_real_class_name(&globals.store),
-                )));
+                ))
+                .quoting(&globals.store, *a));
             }
         }
         let n_args = vm.temp_len() - base;
@@ -4612,7 +4614,8 @@ fn coerce_to_array_for_transpose(
     Err(MonorubyErr::typeerr(format!(
         "no implicit conversion of {} into Array",
         val.builtin_class_name(globals)
-    )))
+    ))
+    .quoting(globals, val))
 }
 
 ///

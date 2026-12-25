@@ -955,6 +955,16 @@ pub(crate) fn quote_unprintable(store: &Store, s: &RStringInner) -> String {
     }
 }
 
+/// The name of *class* as a message shows it through `% "PRIsVALUE`:
+/// [`quote_unprintable`].
+pub(super) fn class_name_quoted(store: &Store, class: ClassId) -> String {
+    let name = match store.get_class_path_raw(class) {
+        Some((name, enc)) => RStringInner::from_encoding(&name, enc),
+        None => RStringInner::from_string(store.get_class_name(class)),
+    };
+    quote_unprintable(store, &name)
+}
+
 /// Shared body of `Module#autoload` and `Kernel#autoload` (the latter
 /// passes its caller's cbase as *target*).
 pub(super) fn autoload_on(
@@ -992,9 +1002,13 @@ pub(super) fn autoload_on(
         let name = crate::builtins::symbol::symbol_string_inner(const_name);
         if !is_const_name_bytes(name.as_bytes(), name.encoding()) {
             let shown = quote_unprintable(&globals.store, &name);
-            return Err(MonorubyErr::nameerr(format!(
-                "autoload must be constant name: {shown}"
-            )));
+            // A plain `rb_raise`, so BINARY where a NameError about a
+            // receiver is US-ASCII.
+            let mut err = MonorubyErr::nameerr(format!("autoload must be constant name: {shown}"));
+            if shown.is_ascii() {
+                err.raw_message = Some((err.message().as_bytes().to_vec(), Encoding::Ascii8));
+            }
+            return Err(err);
         }
     }
     let feature = feature_arg.coerce_to_path_rstring(vm, globals)?;
@@ -1572,7 +1586,7 @@ fn const_missing(
 ) -> Result<Value> {
     let self_val = lfp.self_val();
     let prefix = if self_val.as_class_id() == OBJECT_CLASS {
-        String::new()
+        None
     } else {
         let shown = match vm.invoke_method_inner(
             globals,
@@ -1587,14 +1601,40 @@ fn const_missing(
                 .invoke_method_inner(globals, IdentId::INSPECT, self_val, &[], None, None)
                 .ok(),
         };
-        let shown = shown
-            .and_then(|v| {
-                v.is_rstring_inner()
-                    .map(|s| String::from_utf8_lossy(s.as_bytes()).into_owned())
-            })
-            .unwrap_or_else(|| globals.store.get_class_name(self_val.as_class_id()));
-        format!("{shown}::")
+        Some(
+            shown
+                .and_then(|v| {
+                    v.is_rstring_inner()
+                        .map(|s| (s.as_bytes().to_vec(), s.encoding()))
+                })
+                .unwrap_or_else(|| {
+                    let name = globals.store.get_class_name(self_val.as_class_id());
+                    (name.into_bytes(), Encoding::UTF8)
+                }),
+        )
     };
+    // The module's name is a String too, formatted in like the constant's.
+    let (prefix, raw_prefix) = match prefix {
+        None => (String::new(), None),
+        Some((name, enc)) => (
+            format!("{}::", String::from_utf8_lossy(&name)),
+            (!name.is_ascii() && enc != Encoding::UTF8).then_some((name, enc)),
+        ),
+    };
+    if let Some((class, class_enc)) = raw_prefix {
+        let shown = match name.try_symbol() {
+            Some(sym) => crate::builtins::symbol::symbol_string_inner(sym),
+            None => vm.obj_as_string(globals, name)?.as_rstring_inner().clone(),
+        };
+        let mut buf = crate::globals::MessageBuf::default();
+        buf.push_ascii("uninitialized constant ");
+        buf.push(&globals.store, &class, class_enc);
+        buf.push_ascii("::");
+        buf.push(&globals.store, shown.as_bytes(), shown.encoding());
+        return Err(crate::builtins::kernel::name_error_reflection_buf(
+            globals, buf, name, self_val,
+        ));
+    }
     if let Some(sym) = name.try_symbol() {
         return Err(MonorubyErr::nameerr_showing(
             format_args!("uninitialized constant {prefix}"),
@@ -1809,6 +1849,7 @@ fn check_constant_path_string(store: &Store, path: &RStringInner) -> Result<()> 
         crate::builtins::string::check_symbol_bytes(store, &seg_str, true)?;
         if !is_const_name_bytes(seg, enc) {
             return Err(MonorubyErr::nameerr_with_bytes(
+                store,
                 "wrong constant name ",
                 seg,
                 enc,
@@ -2027,7 +2068,8 @@ fn constant_path_segments(
         return Err(MonorubyErr::typeerr(format!(
             "no implicit conversion of {} into String",
             name_arg.builtin_class_name(&globals.store)
-        )));
+        ))
+        .quoting(&globals.store, name_arg));
     };
     check_constant_path_string(&globals.store, path.as_rstring_inner())?;
     let inner = path.as_rstring_inner();
@@ -2554,30 +2596,24 @@ fn define_method(
 /// `rb_check_id`, then the checks on the body, and only then a Symbol
 /// made for a name that has none — so a call that is refused makes no
 /// Symbol (CRuby's `rb_mod_define_method_with_visibility`).
-/// *class_name* says whether a body of the wrong type is named by its
-/// class (`define_method`) or as `wrong_argument_type` does.
 pub(super) fn defined_method_name(
     vm: &mut Executor,
     globals: &mut Globals,
     arg0: Value,
     arg1: Option<Value>,
     bh: Option<BlockHandler>,
-    class_name: bool,
 ) -> Result<IdentId> {
     let name = super::kernel::checked_name(vm, globals, arg0)?;
     if let Some(body) = arg1 {
         if body.is_proc().is_none() && body.is_method().is_none() && body.is_umethod().is_none() {
-            return Err(if class_name {
-                // `rb_mod_define_method` names the argument's *class*, so
-                // `nil` reports `NilClass` rather than the
-                // `wrong_argument_type` helper's keyword spelling.
-                MonorubyErr::typeerr(format!(
-                    "wrong argument type {} (expected Proc/Method/UnboundMethod)",
-                    body.get_real_class_name(&globals.store),
-                ))
-            } else {
-                MonorubyErr::wrong_argument_type(globals, body, "Proc/Method/UnboundMethod")
-            });
+            // `rb_mod_define_method` names the argument's *class*, so
+            // `nil` reports `NilClass` rather than the
+            // `wrong_argument_type` helper's keyword spelling.
+            return Err(MonorubyErr::typeerr(format!(
+                "wrong argument type {} (expected Proc/Method/UnboundMethod)",
+                body.get_real_class_name(&globals.store),
+            ))
+            .quoting_cstr(&globals.store, body));
         }
     } else if bh.is_none() {
         // No body at all: CRuby's `rb_block_lambda` reports the missing
@@ -2612,7 +2648,7 @@ pub(super) fn define_method_in(
     globals.store.class_modify_check(class_id)?;
     // The name accepts Symbol / String and anything `to_str`-convertible
     // (CRuby's `define_method(obj)` with `obj.to_str`).
-    let name = defined_method_name(vm, globals, arg0, arg1, block, true)?;
+    let name = defined_method_name(vm, globals, arg0, arg1, block)?;
     // For proc-based define_method, the runtime LFP has the *block*'s
     // FuncId (the wrapper jumps directly to the block code, only
     // tagging the meta with `PROC_METHOD_MASK`). For `super` to work
@@ -2652,7 +2688,8 @@ pub(super) fn define_method_in(
             return Err(MonorubyErr::typeerr(format!(
                 "wrong argument type {} (expected Proc/Method/UnboundMethod)",
                 method.get_real_class_name(&globals.store),
-            )));
+            ))
+            .quoting_cstr(&globals.store, method));
         }
     } else if let Some(bh) = block {
         let proc = vm.generate_proc(globals, bh, pc)?;
@@ -2781,7 +2818,7 @@ pub(crate) fn validate_bind_target(
     }
     Err(MonorubyErr::typeerr(format!(
         "bind argument must be a subclass of {}",
-        globals.store.get_class_name(owner)
+        class_name_quoted(&globals.store, owner)
     )))
 }
 
@@ -3228,7 +3265,8 @@ fn require_module_argument(globals: &Globals, arg: Value, op: &str) -> Result<()
         Err(MonorubyErr::typeerr(format!(
             "wrong argument type {} (expected Module)",
             arg.builtin_class_name(&globals.store),
-        )))
+        ))
+        .quoting(&globals.store, arg))
     }
 }
 
@@ -4397,7 +4435,8 @@ fn refine(
             return Err(MonorubyErr::typeerr(format!(
                 "wrong argument type {} (expected Class or Module)",
                 arg.get_real_class_name(&globals.store)
-            )));
+            ))
+            .quoting(&globals.store, arg));
         }
     };
     let Some(bh) = lfp.block() else {
@@ -4475,7 +4514,8 @@ fn import_methods(
                 return Err(MonorubyErr::typeerr(format!(
                     "wrong argument type {} (expected Module)",
                     v.builtin_class_name(&globals.store)
-                )));
+                ))
+                .quoting(&globals.store, *v));
             }
         }
     }
@@ -4512,7 +4552,8 @@ fn import_methods(
                 return Err(MonorubyErr::argumenterr(format!(
                     "Can't import method which is not defined with Ruby code: {}#{name}",
                     globals.store.get_class_name(*module)
-                )));
+                ))
+                .quoting_classes(&globals.store, &[*module]));
             }
             imports.push((*name, func_id, entry.visibility()));
         }
@@ -4678,7 +4719,8 @@ pub(super) fn expect_refinement_module(globals: &Globals, arg: Value) -> Result<
         _ => Err(MonorubyErr::typeerr(format!(
             "wrong argument type {} (expected Module)",
             arg.builtin_class_name(&globals.store)
-        ))),
+        ))
+        .quoting(&globals.store, arg)),
     }
 }
 

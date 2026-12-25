@@ -1,4 +1,5 @@
 use crate::ast::{Loc, ParseErr, ParseErrDiagnostics, SourceInfoRef};
+use crate::value::{Encoding, RStringInner};
 
 /// Reserved message of the internal [`MonorubyErr::signal_interrupt`]
 /// marker error. Chosen to be unmistakable if a bug ever lets it leak to
@@ -174,6 +175,72 @@ pub struct MonorubyErr {
 
 // `Result<Value>` in registers is what the box is for.
 const _: () = assert!(std::mem::size_of::<Result<Value>>() == 16);
+
+///
+/// A message put together from Strings of several encodings: ASCII text goes
+/// into anything, the first text that is not ASCII gives the message its
+/// encoding, and text in another encoding is converted to it, with a
+/// replacement for what does not map.
+///
+/// CRuby agrees as long as the texts share an encoding. Where they do not,
+/// its message holds the bytes of both under one of the two encodings, or
+/// raises Encoding::CompatibilityError when it is read (a NameError's).
+///
+#[derive(Default)]
+pub(crate) struct MessageBuf {
+    text: Vec<u8>,
+    /// `None` while the text is ASCII.
+    enc: Option<Encoding>,
+}
+
+impl MessageBuf {
+    pub(crate) fn push_ascii(&mut self, text: &str) {
+        debug_assert!(text.is_ascii());
+        self.text.extend_from_slice(text.as_bytes());
+    }
+
+    pub(crate) fn push(&mut self, store: &Store, text: &[u8], enc: Encoding) {
+        if text.is_ascii() && enc.is_ascii_compatible() {
+            self.text.extend_from_slice(text);
+            return;
+        }
+        let dst = match self.enc {
+            Some(dst) => dst,
+            None if enc.is_ascii_compatible() => *self.enc.insert(enc),
+            // It can be mixed with nothing.
+            None => *self.enc.insert(Encoding::UTF8),
+        };
+        if dst == enc {
+            self.text.extend_from_slice(text);
+            return;
+        }
+        let opts = crate::value::transcode::TranscodeOpts {
+            invalid_replace: true,
+            undef_replace: true,
+            ..Default::default()
+        };
+        match crate::value::transcode_bytes_with_opts(text, enc, dst, &opts, store) {
+            Ok(converted) => self.text.extend_from_slice(&converted),
+            Err(_) => self.text.extend_from_slice(text),
+        }
+    }
+
+    /// `ErrorBody`'s `message` and `raw_message`.
+    pub(crate) fn into_message(self) -> (String, Option<(Vec<u8>, Encoding)>) {
+        let enc = self.enc.unwrap_or(Encoding::UTF8);
+        match String::from_utf8(self.text) {
+            Ok(message) if enc == Encoding::UTF8 => (message, None),
+            Ok(message) => {
+                let raw = message.clone().into_bytes();
+                (message, Some((raw, enc)))
+            }
+            Err(err) => {
+                let raw = err.into_bytes();
+                (String::from_utf8_lossy(&raw).into_owned(), Some((raw, enc)))
+            }
+        }
+    }
+}
 
 impl MonorubyErr {
     /// The bytes of the error's box, message and trace.
@@ -416,6 +483,152 @@ impl MonorubyErr {
             self.class_span = Some((start as u32, len as u32));
         }
         self
+    }
+
+    ///
+    /// The message shows the name of *val*'s class, bare or in an
+    /// `inspect` form (`#<C:0x…>`).
+    ///
+    /// Where the name is not UTF-8 text (`ClassInfo::name_raw`) `message`
+    /// has a lossy rendering: the exact bytes go to `raw_message`, with the
+    /// encoding `rb_sprintf` gives a message such a name was formatted into.
+    ///
+    pub(crate) fn quoting(self, store: &Store, val: Value) -> Self {
+        if !Self::may_requote(store) {
+            return self;
+        }
+        self.quoting_classes(store, &[val.real_class(store).id()])
+    }
+
+    /// [`Self::quoting`] for a message that shows two classes, *second*'s
+    /// after *first*'s: `can't convert A to Integer (A#to_int gives B)`.
+    pub(crate) fn quoting_both(self, store: &Store, first: Value, second: Value) -> Self {
+        if !Self::may_requote(store) {
+            return self;
+        }
+        let classes = [first.real_class(store).id(), second.real_class(store).id()];
+        self.quoting_classes(store, &classes)
+    }
+
+    /// [`Self::quoting`] for a message that shows *classes* themselves, in
+    /// that order.
+    pub(crate) fn quoting_classes(mut self, store: &Store, classes: &[ClassId]) -> Self {
+        if Self::may_requote(store) {
+            self.requote(store, classes);
+        }
+        self
+    }
+
+    /// [`Self::quoting`] where CRuby formats the name in as a C string
+    /// (`rb_obj_classname`): its bytes, and the message stays BINARY.
+    pub(crate) fn quoting_cstr(self, store: &Store, val: Value) -> Self {
+        let mut err = self.quoting(store, val);
+        let raw = match err.raw_message.take() {
+            Some((raw, _)) => raw,
+            None => err.message.as_bytes().to_vec(),
+        };
+        err.raw_message = Some((raw, Encoding::Ascii8));
+        err
+    }
+
+    /// Whether the text of a class name in a message may differ from what
+    /// `Store::get_class_name` answers.
+    fn may_requote(store: &Store) -> bool {
+        crate::globals::any_raw_class_name() || store.inspect_escape()
+    }
+
+    #[cold]
+    fn requote(&mut self, store: &Store, classes: &[ClassId]) {
+        struct Quoted {
+            /// The name in `message`.
+            shown: String,
+            /// The name itself.
+            name: Vec<u8>,
+            enc: Encoding,
+        }
+        let quoted: Vec<Quoted> = classes
+            .iter()
+            .filter_map(|class| {
+                let shown = store.get_class_name(*class);
+                let (name, enc) = store
+                    .get_class_path_raw(*class)
+                    .unwrap_or_else(|| (shown.clone().into_bytes(), Encoding::UTF8));
+                (!name.is_ascii() && enc.is_ascii_compatible()).then_some(Quoted {
+                    shown,
+                    name,
+                    enc,
+                })
+            })
+            .collect();
+        if quoted.is_empty() || self.raw_message.is_some() {
+            return;
+        }
+        let resenc = if store.inspect_escape() {
+            store.inspect_escape_encoding()
+        } else {
+            Encoding::UTF8
+        };
+        let mut buf = MessageBuf::default();
+        let text = self.message.as_str();
+        let mut rest = text;
+        while let Some((at, q)) = quoted
+            .iter()
+            .filter_map(|q| rest.find(&q.shown).map(|at| (at, q)))
+            .min_by_key(|(at, _)| *at)
+        {
+            let after = &rest[at + q.shown.len()..];
+            // Two names with one lossy rendering: the last one shown is the
+            // second one's.
+            let q = match quoted.last() {
+                Some(last) if last.shown == q.shown && !after.contains(&q.shown) => last,
+                _ => q,
+            };
+            buf.push(store, rest[..at].as_bytes(), Encoding::UTF8);
+            if rest[..at].ends_with("#<") && q.enc != resenc {
+                // Part of an `rb_inspect`, which escapes what the result
+                // encoding cannot show.
+                let name = RStringInner::from_encoding(&q.name, q.enc);
+                buf.push_ascii(&crate::builtins::encoding::str_escape(&name));
+            } else {
+                buf.push(store, &q.name, q.enc);
+            }
+            rest = after;
+        }
+        buf.push(store, rest.as_bytes(), Encoding::UTF8);
+        self.set_message_buf(buf);
+    }
+
+    ///
+    /// This error with the message *before*, *name*, *after* — the name a
+    /// String's bytes and encoding, formatted in as `rb_sprintf` formats a
+    /// `%PRIsVALUE`.
+    ///
+    pub(crate) fn showing(
+        mut self,
+        store: &Store,
+        before: &str,
+        name: &[u8],
+        enc: Encoding,
+        after: &str,
+    ) -> Self {
+        let mut buf = MessageBuf::default();
+        buf.push(store, before.as_bytes(), Encoding::UTF8);
+        buf.push(store, name, enc);
+        buf.push(store, after.as_bytes(), Encoding::UTF8);
+        self.set_message_buf(buf);
+        self
+    }
+
+    /// Replace the message. `raw_message` is set only when `message`
+    /// cannot stand for it.
+    pub(crate) fn set_message_buf(&mut self, buf: MessageBuf) {
+        let (message, raw) = buf.into_message();
+        self.message = message;
+        self.raw_message = raw;
+        self.mesg = None;
+        self.default_message_class = None;
+        self.name_span = None;
+        self.class_span = None;
     }
 
     ///
@@ -1576,21 +1789,13 @@ impl MonorubyErr {
     /// itself into the message (`%1$s`), so a name that is not UTF-8
     /// keeps its own bytes there, in its own encoding.
     pub(crate) fn nameerr_with_bytes(
+        store: &Store,
         before: &str,
         name: &[u8],
-        enc: crate::value::Encoding,
+        enc: Encoding,
         after: &str,
     ) -> MonorubyErr {
-        let raw = [before.as_bytes(), name, after.as_bytes()].concat();
-        match String::from_utf8(raw) {
-            Ok(msg) => Self::nameerr(msg),
-            Err(e) => {
-                let raw = e.into_bytes();
-                let mut err = Self::nameerr(String::from_utf8_lossy(&raw));
-                err.raw_message = Some((raw, enc));
-                err
-            }
-        }
+        Self::nameerr("").showing(store, before, name, enc, after)
     }
 
     /// A NameError whose message is *before*, *name*, *after*, the name
@@ -1671,6 +1876,7 @@ impl MonorubyErr {
             val.builtin_class_name(store),
             store.get_class_name(target_class)
         ))
+        .quoting_classes(store, &[val.real_class(store).id(), target_class])
     }
 
     pub(crate) fn is_not_class_nor_module(name: String) -> MonorubyErr {
@@ -1697,6 +1903,7 @@ impl MonorubyErr {
             "{} is not a symbol nor a string",
             val.inspect(store)
         ))
+        .quoting(store, val)
     }
 
     /// Build an `Encoding::CompatibilityError` with the CRuby-format
@@ -1840,6 +2047,7 @@ impl MonorubyErr {
             "can't convert {class} to {target} ({class}#{method} gives {})",
             result.get_real_class_name(store),
         ))
+        .quoting_both(store, v, result)
     }
 
     ///
@@ -1851,6 +2059,7 @@ impl MonorubyErr {
             "can't convert {} into Float",
             val.builtin_class_name(store)
         ))
+        .quoting(store, val)
     }
 
     ///
@@ -1868,6 +2077,7 @@ impl MonorubyErr {
             "{} can't be coerced into {msg}",
             val.coerce_failed_name(store)
         ))
+        .quoting(store, val)
     }
 
     pub(crate) fn wrong_argument_type(
@@ -1879,6 +2089,7 @@ impl MonorubyErr {
             "wrong argument type {} (expected {expected})",
             val.builtin_class_name(store),
         ))
+        .quoting(store, val)
     }
 
     pub(crate) fn argumenterr(msg: impl ToString) -> MonorubyErr {
@@ -1952,6 +2163,7 @@ impl MonorubyErr {
                 created,
             ),
         )
+        .quoting(store, val)
     }
 
     pub(crate) fn loaderr(msg: impl ToString, path: PathBuf) -> MonorubyErr {
@@ -2509,6 +2721,55 @@ fn errno_to_name(errno: i32) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use crate::tests::*;
+
+    /// The class names of one message in two encodings: a well-formed
+    /// message in the first one's. CRuby's answer is a broken String (see
+    /// `MessageBuf`), so there is nothing to compare with.
+    #[test]
+    fn message_of_two_encodings() {
+        run_test_no_result_check(
+            r##"
+        def msg
+          yield
+        rescue TypeError => e
+          e.message
+        end
+        euc = Object.const_set("Ａあ".encode("EUC-JP"), Class.new { def to_str() = $ret })
+        utf8 = Object.const_set("Ｂい", Class.new { def to_str() = $ret })
+        emoji = Object.const_set("Ｃ😀", Class.new)
+        [
+          [euc, utf8, "Ａあ", "Ｂい", "EUC-JP"], [utf8, euc, "Ｂい", "Ａあ", "UTF-8"],
+          [euc, emoji, "Ａあ", "Ｃ?", "EUC-JP"],
+        ].each do |from, to, a, b, enc|
+          $ret = to.new
+          m = msg { "a" + from.new }
+          expected = "can't convert #{a} to String (#{a}#to_str gives #{b})".encode(enc)
+          raise [m, m.encoding].inspect unless m == expected && m.encoding == expected.encoding
+        end
+        "##,
+        );
+    }
+
+    #[test]
+    fn message_buf_conversion() {
+        use crate::value::Encoding;
+        let globals = crate::Globals::new_test();
+        let utf16 = [0x42, 0x30, 0x41, 0x00]; // "あA"
+        // What is not ASCII compatible cannot give a message its encoding.
+        let mut buf = super::MessageBuf::default();
+        buf.push_ascii("name ");
+        buf.push(&globals.store, &utf16, Encoding::Utf16Le);
+        assert_eq!(buf.into_message(), ("name あA".to_string(), None));
+        // Nor does it change the one the message has.
+        let mut buf = super::MessageBuf::default();
+        buf.push(&globals.store, b"\xa4\xa2", Encoding::EucJp(0));
+        buf.push(&globals.store, &utf16, Encoding::Utf16Le);
+        let (_, raw) = buf.into_message();
+        assert_eq!(
+            raw,
+            Some((b"\xa4\xa2\xa4\xa2A".to_vec(), Encoding::EucJp(0)))
+        );
+    }
 
     #[test]
     fn error() {

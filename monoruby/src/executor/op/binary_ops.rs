@@ -200,7 +200,8 @@ pub(crate) fn try_coerce_and_apply_bit(
                     let err = MonorubyErr::typeerr(format!(
                         "{} can't be coerced into Integer",
                         rhs.coerce_failed_name(&globals.store),
-                    ));
+                    ))
+                    .quoting(&globals.store, rhs);
                     vm.set_error(err);
                     None
                 }

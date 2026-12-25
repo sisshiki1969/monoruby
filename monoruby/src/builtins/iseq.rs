@@ -330,7 +330,8 @@ fn iseq_of(
         return Err(MonorubyErr::typeerr(format!(
             "wrong argument type {} (expected Proc/Method/UnboundMethod)",
             target.get_real_class_name(&globals.store)
-        )));
+        ))
+        .quoting(&globals.store, target));
     };
     // A method made of a block (`define_method`) is that block.
     let func_id = globals.store[func_id].proc_method_body().unwrap_or(func_id);

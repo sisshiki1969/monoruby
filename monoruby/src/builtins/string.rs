@@ -9433,6 +9433,7 @@ fn bytesplice(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
             "wrong argument type {} (expected Range)",
             v.builtin_class_name(&globals.store)
         ))
+        .quoting(&globals.store, v)
     };
     let (start, splice_len) = if range_form {
         let arg0 = lfp.arg(0);
@@ -14425,10 +14426,14 @@ fn normalize_form(
         }
     }
     let shown = vm.obj_as_string(globals, form)?;
-    Err(MonorubyErr::argumenterr(format!(
-        "Invalid normalization form {}.",
-        String::from_utf8_lossy(shown.as_rstring_inner().as_bytes())
-    )))
+    let shown = shown.as_rstring_inner();
+    Err(MonorubyErr::argumenterr("").showing(
+        &globals.store,
+        "Invalid normalization form ",
+        shown.as_bytes(),
+        shown.encoding(),
+        ".",
+    ))
 }
 
 /// The encodings Unicode normalization applies to (CRuby's
