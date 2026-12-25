@@ -396,6 +396,11 @@ pub(crate) const GLOBALS_CLASS_OBJECTS: usize =
 /// ..]`, read by the JIT's inline `Module#===` for a class target.
 pub(crate) const GLOBALS_CLASS_DISPLAYS: usize =
     std::mem::offset_of!(Globals, store.classes.displays) + MONOVEC_PTR;
+/// Offset (from `&Globals`) of the data pointer of the table of
+/// [`NativeTargets`] (`ClassInfoTable::native_targets`), one 8-byte word per
+/// `ClassId`.
+pub(crate) const GLOBALS_NATIVE_TARGETS: usize =
+    std::mem::offset_of!(Globals, store.classes.native_targets) + MONOVEC_PTR;
 /// Offset of the first class id in a class display (after its length).
 pub(crate) const CLASS_DISPLAY_IDS: usize = 4;
 

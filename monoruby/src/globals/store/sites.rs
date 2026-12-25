@@ -696,6 +696,14 @@ pub(crate) struct MegamorphicSite {
     /// The classes the site's class-set guard was last compiled with, in
     /// guard order.
     set_members: Vec<CachedClass>,
+    /// The tables of answers of a `respond_to?` site
+    /// (`Store::respond_to_cache`), one per question: a site inlined into
+    /// several callers may ask about a name each of them passes.
+    /// Heap-leaked, like the caches.
+    respond_to: Vec<(
+        (IdentId, bool),
+        std::ptr::NonNull<crate::codegen::runtime::GenericSendCache>,
+    )>,
 }
 
 impl MegamorphicSite {
@@ -737,6 +745,34 @@ impl Store {
             site.caches.push((key, cache));
             cache
         });
+        cache.as_ptr() as u64
+    }
+
+    ///
+    /// The table with what `respond_to?(name, include_all)` at *callid*
+    /// answers for the classes seen there (`runtime::jit_respond_to`), by
+    /// address. Allocated on the first compile that reads it and never
+    /// freed.
+    ///
+    pub(crate) fn respond_to_cache(
+        &self,
+        callid: CallSiteId,
+        name: IdentId,
+        include_all: bool,
+    ) -> u64 {
+        let mut sites = self.megamorphic_sites.borrow_mut();
+        let tables = &mut sites.entry(callid).or_default().respond_to;
+        let question = (name, include_all);
+        let cache = match tables.iter().find(|(q, _)| *q == question) {
+            Some((_, cache)) => *cache,
+            None => {
+                let cache = std::ptr::NonNull::from(Box::leak(Box::new(
+                    crate::codegen::runtime::GenericSendCache::new(None),
+                )));
+                tables.push((question, cache));
+                cache
+            }
+        };
         cache.as_ptr() as u64
     }
 

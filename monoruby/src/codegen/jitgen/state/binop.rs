@@ -1156,7 +1156,8 @@ impl AbstractState {
     }
 
     ///
-    /// `subject.is_a?(class)` (`AsmInst::KindOfConst`) with the answer left
+    /// `subject.is_a?(class)`, or `instance_of?` with *exact*
+    /// (`AsmInst::KindOfConst`), with the answer left
     /// in the condition flags for the branch that follows; `dst` is the
     /// branch's temp. The block-terminator protocol of
     /// [`Self::gen_cmp_integer_flags`].
@@ -1169,6 +1170,7 @@ impl AbstractState {
         class: ClassId,
         imm: ImmediateIsA,
         depth: Option<u32>,
+        exact: bool,
     ) -> CondFlags {
         let (reg, _) = self.gp_ensure(ir, subject, &[]);
         self.gp_regfile.invalidate(dst);
@@ -1180,6 +1182,7 @@ impl AbstractState {
             class,
             imm,
             depth,
+            exact,
             flags: true,
         });
         self.def_C(dst, Value::nil());

@@ -413,13 +413,14 @@ impl GenericSendCache {
 
     ///
     /// Enter *fid* as the target of the class with id *class*, resolved
-    /// under the class version *version*.
+    /// under the class version *version* (in a table of `respond_to?`
+    /// answers, the answer: [`jit_respond_to`]).
     ///
     /// If that takes the entry of another class that is still valid, the
     /// table first looks for a multiplier under which the two, and every
     /// other valid entry, stay apart.
     ///
-    fn enter(&mut self, class: u32, version: u32, fid: FuncId) {
+    fn enter(&mut self, class: u32, version: u32, fid: u32) {
         let mut way = &mut self.ways[Self::index(self.multiplier, class)];
         if way.class != 0
             && way.class != class
@@ -432,7 +433,7 @@ impl GenericSendCache {
         *way = GenericSendWay {
             class,
             version,
-            fid: fid.get(),
+            fid,
             // This execution counts as one, like a hit of the probe. A
             // class that displaced another starts over.
             hits: if way.class == class {
@@ -583,9 +584,67 @@ pub(crate) extern "C" fn jit_generic_send_check(
     // depends on the frame (tag 0: a `super`, a protected method in a
     // shared table), have no entry: they come back here each time.
     if tag == key.u32() || tag == BIGNUM_CLASS.u32() {
-        cache.enter(key.u32(), version, fid);
+        cache.enter(key.u32(), version, fid.get());
     }
     fid.get() as u64
+}
+
+///
+/// Whether *recv*, a heap value, calls the any-receiver builtin of name
+/// *bit* (`InlineTable::native_target_name`), for a receiver whose class
+/// does not say so yet (`AsmInst::GuardNativeTarget`): 1 or 0. A yes is
+/// noted in the class (`NativeTargets`), so that the compiled test passes
+/// from then on; a no is not, and the site leaves for the interpreter.
+///
+/// Only for a scope with no refinement active, like the code that calls
+/// it. Runs no Ruby code.
+///
+pub(crate) extern "C" fn jit_native_target(globals: &mut Globals, recv: Value, bit: u32) -> u64 {
+    let version = Globals::class_version();
+    let class = recv.class();
+    let store = &mut globals.store;
+    let name = store.inline_info.native_target_name(bit);
+    let native = store
+        .lookup_method(class, name, RefinementSetId::EMPTY, version)
+        .filter(|entry| entry.is_public())
+        .and_then(|entry| entry.func_id())
+        .is_some_and(|fid| store.inline_info.native_target_bit(name, fid) == Some(bit));
+    if native {
+        store.set_native_target(class, version, bit);
+    }
+    native as u64
+}
+
+///
+/// `recv.respond_to?(name, include_all)` as a bool, for a receiver whose
+/// class has no answer in *cache* yet (`AsmInst::RespondTo`), or `None` when
+/// the class alone does not decide it: it has a `respond_to?` of its own, or
+/// a `respond_to_missing?` that has to be run
+/// (`crate::builtins::class_responds_to`). An answer is entered in the
+/// table, in the place of the target of a generic send.
+///
+/// Only for a scope with no refinement active, like the code that calls
+/// it. Runs no Ruby code.
+///
+pub(crate) extern "C" fn jit_respond_to(
+    globals: &mut Globals,
+    recv: Value,
+    cache: &mut GenericSendCache,
+    name: IdentId,
+    include_all: bool,
+) -> Option<Value> {
+    let version = Globals::class_version();
+    let answer = |class| {
+        crate::builtins::class_responds_to(&globals.store, class, name, include_all, version)
+    };
+    // What the compiled probe keys the table with (`get_class`), which does
+    // not tell `true` from `false`.
+    let key = recv.class_for_ic();
+    let res = answer(recv.class())?;
+    if key != CachedClass::BOOL || answer(TRUE_CLASS) == answer(FALSE_CLASS) {
+        cache.enter(key.u32(), version, Value::bool(res).id() as u32);
+    }
+    Some(Value::bool(res))
 }
 
 ///
@@ -4959,7 +5018,7 @@ mod tests {
             let mut cache = GenericSendCache::new(None);
             for round in 1..=3 {
                 for &class in &classes {
-                    cache.enter(class, 1, FuncId::new(class + 1000));
+                    cache.enter(class, 1, class + 1000);
                     assert_eq!(send_cache_entry(&cache, class).unwrap().hits, round);
                 }
             }
@@ -4978,14 +5037,14 @@ mod tests {
         let mut cache = GenericSendCache::new(None);
         for _ in 0..3 {
             for class in (600..700).step_by(2) {
-                cache.enter(class, 1, FuncId::new(class));
+                cache.enter(class, 1, class);
                 assert_eq!(send_cache_entry(&cache, class).unwrap().fid, class);
             }
         }
         assert_eq!(cache.failures, GENERIC_SEND_SPREAD_FAILURES);
         let multiplier = cache.multiplier;
         for class in 1000..1100 {
-            cache.enter(class, 1, FuncId::new(class));
+            cache.enter(class, 1, class);
         }
         assert_eq!(cache.multiplier, multiplier);
     }
@@ -4996,12 +5055,12 @@ mod tests {
     fn generic_send_cache_spreads_among_stale_entries() {
         let mut cache = GenericSendCache::new(None);
         for class in (600..680).step_by(2) {
-            cache.enter(class, 1, FuncId::new(class));
+            cache.enter(class, 1, class);
         }
         cache.failures = 0;
         let live: Vec<u32> = (700..732).step_by(2).collect();
         for &class in &live {
-            cache.enter(class, 2, FuncId::new(class));
+            cache.enter(class, 2, class);
         }
         for &class in &live {
             let way = send_cache_entry(&cache, class).unwrap();

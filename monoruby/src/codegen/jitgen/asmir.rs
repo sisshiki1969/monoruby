@@ -365,6 +365,7 @@ fn keeps_self_ivar_base(inst: &AsmInst) -> bool {
             | AsmInst::NumericToFpr(..)
             | AsmInst::GuardClass(..)
             | AsmInst::GuardClassIn(..)
+            | AsmInst::GuardNativeTarget { .. }
             | AsmInst::GuardFrozen { .. }
             | AsmInst::LoadIVarInline { .. }
             | AsmInst::StoreIVarInline { .. }
@@ -792,7 +793,8 @@ impl AsmIr {
                 | AsmInst::GuardClassIn(GP::Rdi, ..)
                 | AsmInst::BrClassNe(GP::Rdi, ..)
                 | AsmInst::BrClassNotIn(GP::Rdi, ..)
-                | AsmInst::ClassInToBool(GP::Rdi, ..) => (true, false),
+                | AsmInst::ClassInToBool(GP::Rdi, ..)
+                | AsmInst::GuardNativeTarget { .. } => (true, false),
                 // An inline ivar access addresses through rdi and writes
                 // only its destination (and scratch other than rdi); a
                 // store's write barrier may call out, which does not.
@@ -3098,6 +3100,11 @@ pub(super) enum AsmInst {
     /// The heap half reads everything at run time, so an `include` after
     /// compile is seen without a recompile; the baked assumptions are that
     /// `class.===` is the builtin and *imm*, which the emitter records.
+    /// With *exact* the question is `instance_of?` instead: *class* has to
+    /// be the last entry of the display, which is the class the value was
+    /// made of whether it has a singleton class or not. Only for a class
+    /// with a *depth*, and with an *imm* that answers the same question.
+    ///
     /// Clobbers rax and rcx (x9–x11 on aarch64); *reg* must be neither.
     ///
     KindOfConst {
@@ -3105,7 +3112,45 @@ pub(super) enum AsmInst {
         class: ClassId,
         imm: ImmediateIsA,
         depth: Option<u32>,
+        exact: bool,
         flags: bool,
+    },
+    ///
+    /// Deopt unless the value in rdi calls the any-receiver builtin of name
+    /// *bit* (`InlineTable::native_target_bit`) by that name, whatever its
+    /// class: the one guard of a call site that has seen several classes
+    /// and one builtin (`JitContext::native_target_call`).
+    ///
+    /// An immediate passes: that the classes immediates have call the
+    /// builtin is the emitter's to check and to record, and the code runs
+    /// behind a class version guard. A heap value's class id selects a word
+    /// of `ClassInfoTable::native_targets`, which has the class version it
+    /// was filled in at and a bit per name. A bit that is not there is asked
+    /// for out of line (`runtime::jit_native_target`), saving and restoring
+    /// *using_fpr* around the C call.
+    ///
+    /// Keeps rdi; clobbers rax and rcx (x9-x11 on aarch64), and whatever a C
+    /// call does.
+    ///
+    GuardNativeTarget {
+        bit: u32,
+        using_fpr: UsingFpr,
+        deopt: AsmDeopt,
+    },
+    ///
+    /// `rax <- Value::bool(rdi.respond_to?(name, include_all))` by the
+    /// receiver's class, from the site's table of answers (*cache*, a
+    /// `runtime::GenericSendCache` by address, with an answer in the place
+    /// of a target). A class that is not in it, or not as of this class
+    /// version, is asked about by `runtime::jit_respond_to`; deopt when it
+    /// cannot tell without running Ruby code.
+    ///
+    RespondTo {
+        cache: u64,
+        name: IdentId,
+        include_all: bool,
+        using_fpr: UsingFpr,
+        deopt: AsmDeopt,
     },
     ///
     /// `rax <- Value::bool(class(reg) ∈ classes)`: the class-membership

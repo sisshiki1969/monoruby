@@ -21,10 +21,6 @@ class Rational
     self
   end
 
-  def frozen?
-    true
-  end
-
   def finite?
     true
   end

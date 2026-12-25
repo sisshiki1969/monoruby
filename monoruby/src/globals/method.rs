@@ -355,7 +355,12 @@ impl Globals {
         if let Some(info) = inline {
             self.store.inline_info.add_inline(func_id, info);
             if any_receiver {
-                self.store.inline_info.set_any_receiver(func_id, address);
+                let names = std::iter::once(&name).chain(aliases);
+                self.store.inline_info.set_any_receiver(
+                    func_id,
+                    address,
+                    names.map(|name| IdentId::get_id(name)),
+                );
             }
         }
         if let Some(method) = serves {

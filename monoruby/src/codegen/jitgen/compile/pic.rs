@@ -313,8 +313,12 @@ impl<'a> JitContext<'a> {
             args,
             pos_num,
             dst,
+            name: Some(name),
             ..
-        } = self.store[callid];
+        } = self.store[callid]
+        else {
+            unreachable!("`pic_groups` takes named calls only")
+        };
 
         // One class-version guard dominates the whole chain: the arms are
         // mutually exclusive, so at most one call executes under it.
@@ -447,6 +451,16 @@ impl<'a> JitContext<'a> {
                     group.classes[0]
                 }
             };
+            // Every class of the arm calls the target through this body, so
+            // each is an assumption of the unit: `compile_method_call`
+            // records `recv_class` alone.
+            for &class in &group.classes {
+                if class != recv_class
+                    && let Some((func_id, visibility)) = self.jit_check_call(class, Some(name))
+                {
+                    self.assume_call(class, name, func_id, visibility);
+                }
+            }
             // Specialization is suppressed inside an arm (see
             // `JitContext::in_dispatch_arm`), and every other way out of
             // `compile_method_call` was hoisted into `pic_groups`, so the arm

@@ -261,6 +261,7 @@ mod name_errors_singleton_fstring;
 mod nameerr_lazy_class_uncaught_throw;
 mod native_ext;
 mod native_iterator_heap_outer;
+mod native_target_guard;
 mod negative_count_messages;
 mod nested_float_loop;
 mod nil_eqq_string_new_set_alias;

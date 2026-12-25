@@ -2494,8 +2494,10 @@ impl Codegen {
                 class,
                 imm,
                 depth,
+                exact,
                 flags,
             } => {
+                assert!(!exact || depth.is_some());
                 let r = reg.a64().0;
                 let rax = GP::Rax.a64().0;
                 assert!(r != rax && r != 9 && r != 10 && r != 11);
@@ -2579,8 +2581,14 @@ impl Codegen {
                             ldr w9, [x11];                 // its length
                             cmp x9, #(depth + 1);
                         );
-                        // Too short: lower, so the flags say "is not".
-                        self.jit.bcond_label(monoasm::Cond::Lo, &exit);
+                        // Too short (or, for the exact class, of another
+                        // length): not equal, so the flags say "is not".
+                        let other = if exact {
+                            monoasm::Cond::Ne
+                        } else {
+                            monoasm::Cond::Lo
+                        };
+                        self.jit.bcond_label(other, &exit);
                         monoasm_arm64!(&mut self.jit,
                             ldr w9, [x11, #(CLASS_DISPLAY_IDS as u32 + 4 * depth)];
                             cmp x9, x10;

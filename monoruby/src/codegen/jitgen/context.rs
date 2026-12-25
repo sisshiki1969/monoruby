@@ -4431,6 +4431,48 @@ impl<'a> JitContext<'a> {
         self.assume_resolution_under(class, name, RefinementSetId::EMPTY, func_id);
     }
 
+    /// [`assume_funcall_resolution`](Self::assume_funcall_resolution) where
+    /// the visibility of the method matters too (`respond_to?`).
+    pub(crate) fn assume_funcall_method(
+        &self,
+        class: CachedClass,
+        name: IdentId,
+        func_id: FuncId,
+        visibility: Visibility,
+    ) {
+        self.assume_entry(InlineCacheEntry {
+            recv_class: class,
+            name: Some(name),
+            refinements: RefinementSetId::EMPTY,
+            func_id: Some(func_id),
+            super_of: None,
+            visibility: Some(visibility),
+            // The method's own, whoever asks.
+            caller: None,
+        });
+    }
+
+    /// Record that this unit's code assumes a call of `name` with a
+    /// receiver of `class` calls `func_id`, which has `visibility` for the
+    /// frame the call is in.
+    pub(super) fn assume_call(
+        &self,
+        class: CachedClass,
+        name: IdentId,
+        func_id: FuncId,
+        visibility: Visibility,
+    ) {
+        self.assume_entry(InlineCacheEntry {
+            recv_class: class,
+            name: Some(name),
+            refinements: self.refinements(),
+            func_id: Some(func_id),
+            super_of: None,
+            visibility: Some(visibility),
+            caller: Some(self.self_class()),
+        });
+    }
+
     fn assume_resolution_under(
         &self,
         class: CachedClass,
@@ -4447,6 +4489,10 @@ impl<'a> JitContext<'a> {
             visibility: None,
             caller: None,
         };
+        self.assume_entry(entry);
+    }
+
+    fn assume_entry(&self, entry: InlineCacheEntry) {
         let mut extra = self.deps.inline_cache_extra.borrow_mut();
         if !extra.contains(&entry) {
             extra.push(entry);

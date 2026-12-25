@@ -204,6 +204,8 @@ impl Codegen {
             | AsmInst::SplicedExitLanding { .. }
             | AsmInst::Yield { .. }
             | AsmInst::GuardSendResolvable { .. }
+            | AsmInst::GuardNativeTarget { .. }
+            | AsmInst::RespondTo { .. }
             | AsmInst::GenericSend { .. }
             | AsmInst::MethodRetSpecialized { .. }
             | AsmInst::BlockBreakSpecialized { .. }
@@ -803,8 +805,9 @@ impl Codegen {
                 class,
                 imm,
                 depth,
+                exact,
                 flags,
-            } => self.kind_of_const(reg, class, imm, depth, flags),
+            } => self.kind_of_const(reg, class, imm, depth, exact, flags),
             // The `GuardClassIn` chain with a boolean in rax instead of a
             // side exit: a hit on any candidate is `true`, falling off the
             // end is `false`.

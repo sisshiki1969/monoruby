@@ -253,9 +253,11 @@ impl Codegen {
         class: ClassId,
         imm: ImmediateIsA,
         depth: Option<u32>,
+        exact: bool,
         flags: bool,
     ) {
         assert!(!matches!(reg, GP::Rax | GP::Rcx));
+        assert!(!exact || depth.is_some());
         let heap = self.jit.label();
         let hit = self.jit.label();
         let miss = self.jit.label();
@@ -326,7 +328,13 @@ impl Codegen {
                     movq rcx, [r12 + (GLOBALS_CLASS_DISPLAYS)];
                     movq rcx, [rcx + rax * 8];
                     cmpl [rcx], (len);
-                    jb   exit;
+                );
+                if exact {
+                    monoasm!( &mut self.jit, jne exit; );
+                } else {
+                    monoasm!( &mut self.jit, jb  exit; );
+                }
+                monoasm!( &mut self.jit,
                     cmpl [rcx + (at)], (class_id);
                 );
             }
