@@ -4372,7 +4372,15 @@ impl Store {
         module: Module,
         name: IdentId,
     ) -> Option<(MethodTableEntry, MethodPlace)> {
-        let entry = self.search_method(module.superclass()?, name)?;
+        let next = module.superclass()?;
+        // The chain of a module ends with the modules it includes; the
+        // `Object` it is linked to is not one of its ancestors
+        // (`search_method_from`).
+        let within_module = self.get_module(self_class).is_module();
+        if within_module && !next.is_iclass() {
+            return None;
+        }
+        let entry = self.search_method_from(next, name, &[], within_module)?;
         entry.func_id()?;
         let owner = entry.owner();
         let mut nth = 0;

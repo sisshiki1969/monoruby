@@ -401,3 +401,28 @@ fn super_method_goes_down_a_repeated_body() {
         "#,
     );
 }
+
+/// The chain of an UnboundMethod taken from a module is the module's own:
+/// `Object` and `Kernel` are not in it.
+#[test]
+fn super_method_of_a_module_s_method() {
+    run_test_with_prelude(
+        r##"
+        [Kernel.instance_method(:method), m.instance_method(:method), m.instance_method(:a),
+         n.instance_method(:a), n.instance_method(:b), pre.instance_method(:a),
+         k.new.method(:method), 1.method(:method), Kernel.method(:method)].map do |x|
+          r = []
+          while x = x.super_method
+            r << [[Kernel, m, n, pre].index(x.owner), x.name]
+          end
+          r
+        end
+        "##,
+        r#"
+        m = Module.new { def method(x) = super; def a = 1 }
+        n = Module.new { include m; def a = 2; def b = 3 }
+        pre = Module.new { prepend m; def a = 4 }
+        k = Class.new { include n }
+        "#,
+    );
+}
