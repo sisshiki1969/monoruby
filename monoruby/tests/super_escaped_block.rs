@@ -113,7 +113,14 @@ fn defined_super_in_a_proc_that_was_returned() {
     run_test_with_prelude(
         r##"
         o = se_def([:a, :c]) { proc { [defined?(super), defined?(super()) && super()] } }
-        [o.a.call, o.c.call]
+        # With nothing but the question in the block.
+        q = [
+          se_def([:c, :a]) { proc { defined?(super) } },
+          se_def([:c, :a]) { proc { defined?(super()) } },
+          se_def([:c, :a]) { proc { defined?([super]) ? 1 : 0 } },
+          se_def([:c, :a]) { proc { defined?(super.size) } },
+        ]
+        [o.a.call, o.c.call, q.map { |s| [s.a.call, s.c.call] }]
         "##,
         PRELUDE,
     );

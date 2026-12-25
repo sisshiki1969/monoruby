@@ -5,6 +5,7 @@ impl<'a> BytecodeGen<'a> {
         let dst = self.push().into();
         match &node.kind {
             NodeKind::Super(..) => {
+                self.mark_super();
                 self.emit(BytecodeInst::DefinedSuper { dst }, node.loc);
             }
             NodeKind::Yield(..) => {

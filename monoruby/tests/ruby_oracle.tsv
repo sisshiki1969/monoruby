@@ -4695,6 +4695,7 @@
 9159d88484c2031918c16abaf79380b8	[[:TOTAL, :FREE], true, true, true, true, true, false, false]	def cos_drop(n) = n.times { Complex(_1, 2) }\n        c = ObjectSpace.co
 916d6060500f3effbd0ea33470148e8c	[13504500, [10, 105, 20000000000000000000000000000000000000000, 10000000000000000000000000000000000000100, 20000000000000000000000000000000000000002, 10000000000000000000000000000000000000101, 14, 107, 200000000000000000000000000000000000000000000000000000000000000000000000000000000, 100000000000000000000000000000000000000000000000000000000000000000000000000000100, 18, 109, -16, 92, -20000000000000000000000000000000000000000, -9999999999999999999999999999999999999900]]	class Integer\n          def dbl; self * 2; end\n          def add5(x); s
 916decbdd46e4041ed778c025220b8d6	[true, false, false, true]	__a = [];__a << (File.identical?("Cargo.toml", "Cargo.toml"));__a << (File.ident
+9185ad7a60830e7d8888553b68f00514	[["super", [:A]], [nil, nil], [["super", nil], ["super", nil], [1, 0], [nil, nil]]]	class SeA\n          def a(*x) = [:A, *x]\n          def b(*x) = [:Ab, *x
 918db2281354f39c63d6e971a2025831	[[3, 8], [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10, 3, 4, 5, 6, 7, 8, 9, 10, 11]]	def f\n                7.times {\n                    9.times { |x|\n 
 9190ae6f089eda791c3f2130a7c18ac9	["inherited:D", "block"]	$res = []\n        class D\n          def self.inherited(sub)\n           
 91a940e70434d209998f6bb225fa836b	["19:in 'Object#f2000'", "20:in 'Object#f2000'", "21:in 'Object#f2000'", "22:in 'Object#f2000'", "23:in 'Object#f2000'", "24:in 'Object#f2000'", "26:in 'Object#f2000'", "30:in 'Object#f2000'", "32:in 'Object#f2000'", "32:in 'Object#f2000'", "33:in 'Object#f2000'", "34:in 'Object#f2000'"]	$strip = ->(l) { l.sub(/\\A.*:(\\d+:in )/, '\\1') }\n        class B2000J\n 
@@ -6545,7 +6546,6 @@ c91801e4ce439788cd99f4e3ce3955b9	["HCbi", true]	class HCbi < Hash; end\n        
 c91f59d9c6f3c25a80fb3d74809d4a41	[0]	r = []\n        $_ = "a1"\n        3.times { |i| r << i if /a#{i + 1}/o }
 c920c837a40fe8db1cc70a621e714dba	false	binding.local_variable_defined?(:_0)
 c921f6a9c5e6eeda528ca1e442fc5581	[[1, 2, {}], [7, nil, {x: 5}], "wrong number of arguments (given 1, expected 2)", [1, 2]]	class Foo\n              attr_reader :a, :b, :k\n              def in
-c92b661398cdb647e3dbb2199bab9641	[["super", [:A]], [nil, nil]]	class SeA\n          def a(*x) = [:A, *x]\n          def b(*x) = [:Ab, *x
 c92be7c8455335ce95725c16875fb8ea	[[1, 2], [1, nil], 5, "struct size differs"]	S = Struct.new(:a, :b)\n            K = Struct.new(:x, keyword_init:
 c94177f85fe7dad07021481f76c8acc6	[[[[:A], "x"], "x"], [[[:Ab], "xy"], "xy"], [[[:A], "x"], "x"]]	class SeA\n          def a(*x) = [:A, *x]\n          def b(*x) = [:Ab, *x
 c951489b07a2c303c3b2a936741436aa	{1 => :amount, "m" => :unit}	M = Data.define(:amount, :unit)\nM.new(1, "m").to_h { |k, v| [v, k] }
