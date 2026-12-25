@@ -5,6 +5,7 @@ use crate::ext::BlockingCall;
 use crate::value::coerce::CInt;
 use jitgen::{AbstractState, JitContext};
 use libffi::middle::{Arg, Cif, CodePtr, Ret, Type};
+use monoruby_ext_sys::MrLayer;
 use smallvec::SmallVec;
 use crate::codegen::jitgen::deopt_log::DeoptCause;
 
@@ -518,9 +519,18 @@ fn fiddle_call_inner(
     // SAFETY: `c_args` outlives the call below, and `cif` was built from the
     // same type codes the arguments were marshalled with.
     // `___call` has no descriptor, so no string-return folding.
-    let result = with_callback_context(vm, globals, || unsafe {
-        call_with_cif(&cif, func, &ffi_args, ret_type_code, false)
-    })?;
+    let result = unsafe {
+        call_with_cif(
+            vm,
+            globals,
+            &cif,
+            func,
+            &ffi_args,
+            ret_type_code,
+            false,
+            true,
+        )
+    }?;
 
     // Keep c_args alive until here
     drop(ffi_args);
@@ -542,9 +552,17 @@ fn fiddle_call_inner(
 ///
 /// SAFETY: the caller must keep the `CArg` storage that `ffi_args` points into
 /// alive until this returns, and `cif` must have been built from the same type
-/// codes the arguments were marshalled with.
-unsafe fn call_raw(cif: &Cif, func: CodePtr, ffi_args: &[Arg], ret_type_code: i64) -> Result<i64> {
-    Ok(match ret_type_code {
+/// codes the arguments were marshalled with. `made` is told of the buffer
+/// before the call: the C function can be left by an exception
+/// ([`call_with_cif`]), and nothing here may need dropping then.
+unsafe fn call_raw(
+    cif: &Cif,
+    func: CodePtr,
+    ffi_args: &[Arg],
+    ret_type_code: i64,
+    made: *mut *mut c_void,
+) -> i64 {
+    match ret_type_code {
         // For void, call with i64 return and discard.
         TYPE_VOID => {
             let _: i64 = unsafe { cif.call(func, &ffi_args) };
@@ -570,16 +588,13 @@ unsafe fn call_raw(cif: &Cif, func: CodePtr, ffi_args: &[Arg], ret_type_code: i6
             if buf.is_null() {
                 std::alloc::handle_alloc_error(std::alloc::Layout::new::<LongDouble>());
             }
+            // Volatile: read after the call has been left.
+            made.write_volatile(buf as *mut c_void);
             cif.call_return_into(func, ffi_args, Ret::new(&mut *buf));
             buf as i64
         },
-        _ => {
-            return Err(MonorubyErr::runtimeerr(format!(
-                "Fiddle: unsupported return type code {}",
-                ret_type_code
-            )));
-        }
-    })
+        _ => unreachable!("`cif` was made for another return type"),
+    }
 }
 
 /// Box a raw result from [`call_raw`] as the Ruby value its type code means.
@@ -614,18 +629,119 @@ unsafe fn bits_to_value(cif: &Cif, bits: i64, ret_type_code: i64, ret_as_string:
     }
 }
 
-/// Call and box in one step, for the ordinary inline path.
+unsafe extern "C" {
+    // csrc/landing.c
+    fn monoruby_land(
+        f: unsafe extern "C" fn(*mut c_void),
+        arg: *mut c_void,
+        landing: *mut *mut c_void,
+    ) -> i32;
+    fn monoruby_leap(landing: *mut c_void) -> !;
+}
+
+/// [`call_raw`] for a function that may raise, from inside `call`. Whether it
+/// did, in which case the call has been left and there is no answer.
+///
+/// SAFETY: as [`call_raw`], and `call` is the running one.
+#[inline(never)]
+unsafe fn call_raising(
+    call: &FiddleCall,
+    cif: &Cif,
+    func: CodePtr,
+    ffi_args: &[Arg],
+    ret_type_code: i64,
+) -> (i64, bool) {
+    struct RawCall<'a> {
+        cif: &'a Cif,
+        func: CodePtr,
+        ffi_args: &'a [Arg<'a>],
+        ret_type_code: i64,
+        made: *mut c_void,
+        res: i64,
+    }
+    unsafe extern "C" fn run(raw: *mut c_void) {
+        let raw = raw.cast::<RawCall>();
+        // SAFETY: the `RawCall` below.
+        unsafe {
+            (*raw).res = call_raw(
+                (*raw).cif,
+                (*raw).func,
+                (*raw).ffi_args,
+                (*raw).ret_type_code,
+                &raw mut (*raw).made,
+            );
+        }
+    }
+    let mut raw = RawCall {
+        cif,
+        func,
+        ffi_args,
+        ret_type_code,
+        made: std::ptr::null_mut(),
+        res: 0,
+    };
+    // SAFETY: the caller's contract. What a leap skips are C frames, and
+    // `run`'s and `call_raw`'s, which have nothing to drop.
+    let left =
+        unsafe { monoruby_land(run, (&raw mut raw).cast(), call.landing.as_ptr()) } != 0;
+    if left {
+        // SAFETY: null, or the buffer that nobody will read now.
+        unsafe { libc::free(raw.made) };
+    }
+    (raw.res, left)
+}
+
+/// Call and box in one step, for the ordinary inline path, which holds the
+/// GVL: closures may call back into Ruby on this thread meanwhile, and what
+/// one raised is raised once the call returns.
+///
+/// With `raises` a C function that raises itself (one of a C-API extension)
+/// is left at once, for here ([`landing_layer`]). It is not for every call,
+/// since it costs a small one about a tenth more: CRuby's Fiddle releases
+/// the GVL, without which nothing may raise, unless told `need_gvl: true`.
 ///
 /// SAFETY: as [`call_raw`].
+#[inline(always)]
 unsafe fn call_with_cif(
+    vm: &mut Executor,
+    globals: &mut Globals,
     cif: &Cif,
     func: CodePtr,
     ffi_args: &[Arg],
     ret_type_code: i64,
     ret_as_string: bool,
+    raises: bool,
 ) -> Result<Value> {
-    let bits = unsafe { call_raw(cif, func, ffi_args, ret_type_code)? };
-    Ok(unsafe { bits_to_value(cif, bits, ret_type_code, ret_as_string) })
+    // A C-API extension's function called back through `foreign_ctx` roots
+    // its values here until this call returns.
+    let temp_base = vm.temp_len();
+    let this = FiddleCall::new(vm, globals, None);
+    let outer = this.enter(vm);
+    // SAFETY: the caller's contract.
+    let (bits, left) = unsafe {
+        if raises {
+            call_raising(&this, cif, func, ffi_args, ret_type_code)
+        } else {
+            let mut made = std::ptr::null_mut();
+            let bits = call_raw(cif, func, ffi_args, ret_type_code, &raw mut made);
+            (bits, false)
+        }
+    };
+    save_errno();
+    let err = this.leave(vm, outer);
+    vm.temp_clear(temp_base);
+    if left {
+        let raised = vm.take_error();
+        // A callback's was raised first, and would have left the C function
+        // then if it could.
+        return Err(err.unwrap_or(raised));
+    }
+    // SAFETY: what the call has just returned.
+    let val = unsafe { bits_to_value(cif, bits, ret_type_code, ret_as_string) };
+    match err {
+        Some(err) => Err(err),
+        None => Ok(val),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -669,16 +785,19 @@ struct PreparedFn {
     /// call blocking sends it through `scheduler::run_foreign`, much like
     /// `File#flock`.
     blocking: bool,
+    /// The function may raise ([`call_with_cif`]).
+    raises: bool,
 }
 
 /// Flags accepted as `___prepare`'s fourth argument.
 ///
 /// A bitmask rather than a run of booleans: these are call-site properties a
 /// binding knows at attach time, and there will be more of them.
-/// Kept in sync with `gem/ffi_c.rb` and `gem/sqlite3/sqlite3_native.rb`.
+/// Kept in sync with `stdlib/fiddle.rb` and `gem/ffi_c.rb`.
 const PREPARE_RETURN_STRING: i64 = 1;
 const PREPARE_BLOCKING: i64 = 2;
-const PREPARE_KNOWN_FLAGS: i64 = PREPARE_RETURN_STRING | PREPARE_BLOCKING;
+const PREPARE_RAISES: i64 = 4;
+const PREPARE_KNOWN_FLAGS: i64 = PREPARE_RETURN_STRING | PREPARE_BLOCKING | PREPARE_RAISES;
 
 /// A prepared call packaged to run without the GVL.
 ///
@@ -710,9 +829,10 @@ impl FfiWorkerCall {
         let ffi_args: SmallVec<[Arg; PREPARED_INLINE_ARGS]> =
             self.args.iter().map(|ca| ca.as_libffi_arg()).collect();
         // SAFETY: `self.args` outlives `ffi_args`, and the CIF was built from
-        // the codes those arguments were marshalled with. The return code was
-        // validated by `___prepare`, so `call_raw` cannot take its error arm.
-        let res = unsafe { call_raw(&pf.cif, pf.ptr, &ffi_args, pf.ret_code).unwrap_or(0) };
+        // the codes those arguments were marshalled with.
+        let mut made = std::ptr::null_mut();
+        let res =
+            unsafe { call_raw(&pf.cif, pf.ptr, &ffi_args, pf.ret_code, &raw mut made) };
         save_errno();
         res
     }
@@ -806,6 +926,7 @@ fn fiddle_prepare(
     }
     let ret_as_string = flags & PREPARE_RETURN_STRING != 0;
     let blocking = flags & PREPARE_BLOCKING != 0;
+    let raises = flags & PREPARE_RAISES != 0;
     // Only a pointer return can be read back as a string, and both facades
     // spell `:string` as VOIDP. Refusing anything else here keeps `___invoke`
     // from having to decide what a "string" of some other width would mean.
@@ -836,6 +957,7 @@ fn fiddle_prepare(
         ret_code,
         ret_as_string,
         blocking,
+        raises,
     });
 
     Ok(Value::integer(Box::leak(prepared) as *mut PreparedFn as i64))
@@ -894,7 +1016,7 @@ fn invoke_prepared(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result
             site: pf as *const PreparedFn,
             args: c_args,
         };
-        // As in `with_callback_context`.
+        // As in `call_with_cif`.
         let temp_base = vm.temp_len();
         let bits = crate::scheduler::run_foreign(vm, globals, None, || call.run());
         vm.temp_clear(temp_base);
@@ -910,9 +1032,18 @@ fn invoke_prepared(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result
 
     // SAFETY: `c_args` is still alive, and the CIF was built from the same
     // type codes these arguments were marshalled with.
-    let result = with_callback_context(vm, globals, || unsafe {
-        call_with_cif(&pf.cif, pf.ptr, &ffi_args, pf.ret_code, pf.ret_as_string)
-    })?;
+    let result = unsafe {
+        call_with_cif(
+            vm,
+            globals,
+            &pf.cif,
+            pf.ptr,
+            &ffi_args,
+            pf.ret_code,
+            pf.ret_as_string,
+            pf.raises,
+        )
+    }?;
 
     // Keep the CArg storage alive until the call has returned.
     drop(ffi_args);
@@ -1597,7 +1728,7 @@ fn fiddle_word_to_value(
 // APIs (`qsort`, libvips' `vips_argument_map`) do, or a method of an
 // extension (#2608: a closure's address handed to a C function of another
 // gem). Each such call registers the `Executor` and `Globals` it runs on
-// as its fiber's callback target for its duration (`with_callback_context`,
+// as its fiber's callback target for its duration (`call_with_cif`,
 // `ext::enter`), innermost last.
 //
 // A region that releases the GVL (a function declared blocking, an
@@ -1639,6 +1770,9 @@ struct FiddleCall {
     target: CallbackTarget,
     /// For an extension's call that released the GVL: which.
     blocking: Option<BlockingCall>,
+    /// Where an exception leaves the C function to: `monoruby_land`'s
+    /// (null: this call was not said to raise, or has released the GVL).
+    landing: std::cell::Cell<*mut c_void>,
 }
 
 /// The calls into C a fiber is inside.
@@ -1742,15 +1876,6 @@ fn save_errno() {
     LAST_ERRNO.with(|c| c.set(e));
 }
 
-/// Saves `errno` when it goes out of scope.
-struct SaveErrno;
-
-impl Drop for SaveErrno {
-    fn drop(&mut self) {
-        save_errno();
-    }
-}
-
 /// ### Fiddle.___last_errno -> Integer
 #[monoruby_builtin]
 fn fiddle_last_errno(_: &mut Executor, _: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
@@ -1822,6 +1947,52 @@ pub(crate) fn callback_context() -> Option<(*mut Executor, *mut Globals, u64)> {
     Some((target.vm, target.globals, serial))
 }
 
+/// The innermost call into C, when an extension's method made it (its
+/// `MrContext`'s `vm` word) and not Fiddle.
+pub(crate) fn extension_target() -> Option<*const CallbackTarget> {
+    let target: *const CallbackTarget = callback_target()?;
+    running_fiddle_call().is_none().then_some(target)
+}
+
+/// The innermost call into C, when Fiddle made it, or it is one that
+/// released the GVL.
+fn running_fiddle_call() -> Option<&'static FiddleCall> {
+    let target = callback_target()?;
+    // SAFETY: as in `callback_target`.
+    let call = unsafe { (*target.vm).callback_scope.fiddle.as_ref() }?;
+    std::ptr::eq(&call.target, target).then_some(call)
+}
+
+/// The machine-stack address of what the innermost call into C has
+/// registered, which is above all the frames of the C code it runs, and the
+/// interpreter's `Globals`.
+pub(crate) fn innermost_call() -> Option<(usize, *mut Globals)> {
+    let target = callback_target()?;
+    Some((std::ptr::from_ref(target).addr(), target.globals))
+}
+
+/// The innermost call into C as one more layer, when Fiddle made it and it
+/// is one that may raise: what an exception raised in its C function leaves it by
+/// (`MrApi::running_layer`).
+pub(crate) fn landing_layer() -> Option<*const MrLayer> {
+    unsafe extern "C" fn cur() -> *mut c_void {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn set_cur(_: *mut c_void) {}
+    unsafe extern "C" fn leave() {
+        let call = running_fiddle_call().expect("`landing_layer` has just found it");
+        // SAFETY: `monoruby_land` is running, and the frames up to it are
+        // C's and those `call_with_cif` allows for.
+        unsafe { monoruby_leap(call.landing.get()) }
+    }
+    static LANDING: MrLayer = MrLayer {
+        cur,
+        set_cur,
+        leave,
+    };
+    (!running_fiddle_call()?.landing.get().is_null()).then_some(&raw const LANDING)
+}
+
 /// Have `f(data)` run when the call into C that [`callback_context`]
 /// tells of returns (`MrApi::foreign_return`). False outside one.
 pub(crate) fn on_foreign_return(f: unsafe extern "C" fn(*mut c_void), data: *mut c_void) -> bool {
@@ -1842,6 +2013,7 @@ impl FiddleCall {
                 globals: globals as *mut _,
             },
             blocking,
+            landing: std::cell::Cell::new(std::ptr::null_mut()),
         }
     }
 
@@ -1875,35 +2047,9 @@ impl FiddleCall {
     }
 }
 
-/// Run a foreign call during which closures may call back into Ruby on this
-/// thread, and raise what a callback raised once it returns.
-fn with_callback_context(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    call: impl FnOnce() -> Result<Value>,
-) -> Result<Value> {
-    // A C-API extension's function called back through `foreign_ctx` roots
-    // its values here until this call returns.
-    let temp_base = vm.temp_len();
-    let this = FiddleCall::new(vm, globals, None);
-    let outer = this.enter(vm);
-    let res = {
-        // Dropped right after the call: a guard rather than a statement
-        // after `call()`, which would move the `Result` once more.
-        let _errno = SaveErrno;
-        call()
-    };
-    let err = this.leave(vm, outer);
-    vm.temp_clear(temp_base);
-    match err {
-        Some(err) => Err(err),
-        None => res,
-    }
-}
-
-/// As [`with_callback_context`], for `call`, which releases the GVL for the
-/// C code it runs: callbacks made from there take it back
-/// ([`call_with_gvl`]).
+/// Run a foreign call as [`call_with_cif`] does, but by `call`, which
+/// releases the GVL for the C code it runs: callbacks made from there take
+/// it back ([`call_with_gvl`]).
 pub(crate) fn with_blocking_context(
     vm: &mut Executor,
     globals: &mut Globals,

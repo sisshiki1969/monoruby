@@ -732,6 +732,10 @@ module Fiddle
     # The ABI and the name the function was made with.
     attr_reader :abi, :name
 
+    # A `Fiddle.___prepare` flag (kept in sync with src/builtins/fiddle.rs).
+    PREPARE_RAISES = 4
+    private_constant :PREPARE_RAISES
+
     def initialize(ptr, args_type, ret_type, abi = DEFAULT_ABI, name: nil, need_gvl: false)
       @ptr            = ptr.respond_to?(:to_i) ? ptr.to_i : Integer(ptr)
       @argument_types = args_type.map { |t| resolve_type(t) }
@@ -751,7 +755,7 @@ module Fiddle
       # using the general `___call` path.
       if @ptr != 0 && !variadic
         begin
-          @prepared = Fiddle.___prepare(@ptr, @argument_types, @return_type)
+          @prepared = Fiddle.___prepare(@ptr, @argument_types, @return_type, need_gvl ? PREPARE_RAISES : 0)
         rescue ArgumentError, RuntimeError
           @prepared = nil
         end
@@ -761,7 +765,8 @@ module Fiddle
       @abi            = abi
       @name           = name
       # Every call holds the GVL here (which is what lets a callback run
-      # on the calling thread); the flag is only kept.
+      # on the calling thread); what the flag adds is that the function may
+      # raise.
       @need_gvl       = need_gvl
       @is_variadic    = variadic ? true : false
       # A Fiddle::Closure goes with its code when it is collected, so the

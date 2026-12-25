@@ -673,8 +673,8 @@ fn fiddle_prepare_rejects_bad_flags_and_null_target() {
               raise "expected an ArgumentError for a NULL target"
             rescue ArgumentError
             end
-            # the two defined flags, together, are accepted
-            raise "valid flags" unless Fiddle.___prepare(abs, [TY_INT], TY_VOIDP, 1 | 2) != 0
+            # the defined flags, together, are accepted
+            raise "valid flags" unless Fiddle.___prepare(abs, [TY_INT], TY_VOIDP, 1 | 2 | 4) != 0
             :ok
             "#
     ));

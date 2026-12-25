@@ -103,6 +103,9 @@ pub(crate) struct ExtState {
     /// The size functions of the payload kinds that have one, keyed by the
     /// address of the kind's [`MrNativeOps`] ([`MrApi::native_set_size`]).
     native_sizes: fxhash::FxHashMap<usize, NativeSizeFn>,
+    /// The copies of the C API layer in the extensions loaded, one each
+    /// ([`MrApi::layer_register`]).
+    layers: Vec<*const MrLayer>,
 }
 
 type NativeSizeFn = unsafe extern "C" fn(*mut c_void) -> usize;
@@ -1044,6 +1047,9 @@ pub(crate) static MR_API: MrApi = MrApi {
     call_with_gvl: mr_call_with_gvl,
     native_set_size: mr_native_set_size,
     foreign_return: mr_foreign_return,
+    foreign_block: mr_foreign_block,
+    layer_register: mr_layer_register,
+    running_layer: mr_running_layer,
 };
 
 // ---- regexp (ruby/re.h) ----------------------------------------------
@@ -3277,6 +3283,62 @@ unsafe extern "C" fn mr_foreign_return(
     } else {
         -1
     }
+}
+
+/// See [`MrApi::foreign_block`].
+unsafe extern "C" fn mr_foreign_block() -> MrValue {
+    let Some(target) = crate::builtins::fiddle::extension_target() else {
+        return MR_UNDEF;
+    };
+    // SAFETY: an extension's call registers the `vm` word of its own
+    // `MrContext` (`enter`), which is alive until that call returns.
+    let frame = unsafe {
+        (*target
+            .byte_sub(std::mem::offset_of!(MrContext, vm))
+            .cast::<MrContext>())
+        .frame
+    };
+    if frame.is_null() {
+        return MR_UNDEF;
+    }
+    // SAFETY: the reverse of `make_ctx`'s `as_ptr`.
+    let lfp = unsafe { Lfp::new(frame as *mut u8) };
+    lfp.block().map_or(MR_UNDEF, |bh| bh.get().id())
+}
+
+/// See [`MrApi::layer_register`].
+unsafe extern "C" fn mr_layer_register(ctx: *mut MrContext, layer: *const MrLayer) {
+    // SAFETY: the table's contract.
+    let (_, globals) = unsafe { parts(ctx) };
+    // Again when an `Init_` that raised is run another time.
+    if !globals.ext.layers.contains(&layer) {
+        globals.ext.layers.push(layer);
+    }
+}
+
+/// See [`MrApi::running_layer`].
+///
+/// Every layer knows its own innermost frame, but not whether that frame
+/// belongs to the call that is running: it may lie further out, or on
+/// another fiber's stack. All that runs since the innermost call into C was
+/// made lies between `sp` and what that call registered (`ext::enter`,
+/// `FiddleCall`), both on this machine stack, so the frame is the lowest
+/// one in there, and there are none of the interpreter's own below it.
+unsafe extern "C" fn mr_running_layer(sp: *const c_void) -> *const MrLayer {
+    let Some((target, globals)) = crate::builtins::fiddle::innermost_call() else {
+        return std::ptr::null();
+    };
+    let inside = sp.addr()..target;
+    // SAFETY: the interpreter of the running call, which does not touch it
+    // until it returns; and extensions are never unloaded.
+    unsafe { &(*globals).ext.layers }
+        .iter()
+        .map(|&layer| (unsafe { ((*layer).cur)() }.addr(), layer))
+        .filter(|(cur, _)| inside.contains(cur))
+        .min_by_key(|(cur, _)| *cur)
+        .map(|(_, layer)| layer)
+        .or_else(crate::builtins::fiddle::landing_layer)
+        .unwrap_or(std::ptr::null())
 }
 
 /// See [`MrApi::obj_alloc`].

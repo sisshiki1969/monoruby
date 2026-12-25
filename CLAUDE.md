@@ -102,6 +102,8 @@ monoruby/                   # Workspace root
 │   │   │   ├── array.rs, string.rs, hash.rs, numeric/, …
 │   │   │   └── …
 │   │   └── tests.rs        # Test harness helpers
+│   ├── csrc/landing.c      # The interpreter's one piece of C: the `_setjmp` an exception
+│   │                       #   leaves a Fiddle call to (doc/c_api.md §3.33)
 │   └── build.rs            # Build script (sets up library path file)
 │
 ├── monoruby_attr/          # Proc-macro crate (#[monoruby_builtin], etc.)
