@@ -449,6 +449,18 @@ impl BytecodePtr {
         Self(std::ptr::NonNull::new(ptr).unwrap())
     }
 
+    /// The pc a native function gets when no bytecode calls it: the
+    /// invokers, which enter a function from Rust, have no call site to
+    /// name. It is in no ISeq's bytecode, so a reader that range-validates
+    /// the pc of a call site takes it for none.
+    pub(crate) fn no_call_site() -> Self {
+        #[repr(align(16))]
+        struct Word([u64; 2]);
+        const _: () = assert!(std::mem::size_of::<Word>() == std::mem::size_of::<Bytecode>());
+        static NO_CALL_SITE: Word = Word([0; 2]);
+        Self(std::ptr::NonNull::from(&NO_CALL_SITE.0).cast())
+    }
+
     /// Reconstruct from a raw address (e.g. a cont-frame slot). Returns
     /// `None` for null. The caller must range-validate the result
     /// against an ISeq's bytecode span before dereferencing.
