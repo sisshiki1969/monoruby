@@ -2834,8 +2834,8 @@ impl<'a> BytecodeGen<'a> {
 // Error handling.
 //
 impl<'a> BytecodeGen<'a> {
-    fn syntax_error(&self, msg: impl Into<String>, loc: Loc) -> MonorubyErr {
-        MonorubyErr::syntax(msg.into(), loc, self.sourceinfo.clone(), self.func_id)
+    fn syntax_error(&self, msg: &str, loc: Loc) -> MonorubyErr {
+        MonorubyErr::compile_error(msg, loc, self.sourceinfo.clone())
     }
 
     fn regexp_literal_error(&self, msg: &str, loc: Loc) -> MonorubyErr {

@@ -1176,11 +1176,17 @@ fn queue_exception_report(globals: &mut Globals, thread: Thread) {
                 // the thread's exit hook (`render_exception_report`).
                 // Its bytes as they are, whatever its encoding (#2246).
                 let head = err.get_error_message_bytes(&globals.store);
-                let frames: Vec<String> = err
-                    .trace
-                    .iter()
-                    .map(|entry| globals.store.trace_entry_location(entry))
-                    .collect();
+                // A backtrace of Strings the object was given stands for
+                // the captured one, as in the report at the end of a program.
+                let given = err
+                    .original
+                    .and_then(|obj| crate::globals::backtrace_strings(&globals.store, obj));
+                let frames: Vec<String> = given.unwrap_or_else(|| {
+                    err.trace
+                        .iter()
+                        .map(|entry| globals.store.trace_entry_location(entry))
+                        .collect()
+                });
                 match frames.split_first() {
                     None => head,
                     Some((first, rest)) => {

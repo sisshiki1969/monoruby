@@ -844,9 +844,7 @@ impl<'a> BytecodeGen<'a> {
             }
         } else {
             if let Some(else_) = else_ {
-                return Err(
-                    self.syntax_error("else without rescue is useless. (SyntaxError)", else_.loc)
-                );
+                return Err(self.syntax_error("else without rescue is useless", else_.loc));
             }
             // no rescue branch.
             if let Some(deref!(ensure)) = &ensure {
