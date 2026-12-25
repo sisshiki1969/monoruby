@@ -4163,7 +4163,11 @@ unsafe extern "C" fn mr_call_super(
         set_err(vm, MonorubyErr::runtimeerr("super called outside of method"));
         return MR_UNDEF;
     };
-    let Some(super_fid) = globals.store.check_super(recv.class(), fid, name) else {
+    // A C function sees no refinement.
+    let super_fid = globals
+        .store
+        .check_super(recv.class(), fid, name, RefinementSetId::EMPTY);
+    let Some(super_fid) = super_fid else {
         set_err(vm, MonorubyErr::super_method_not_found(&globals.store, name, recv));
         return MR_UNDEF;
     };

@@ -16,7 +16,7 @@
   `invoke_method_object_func`(`Executor::invoked_func`)
 - `monoruby/src/value/rvalue/method.rs` — `MethodPlace`
 - `monoruby/src/builtins/method.rs` — `resolve_super_entry`(`super_method`)
-- `monoruby/src/globals/store/class.rs` — `body_entry` /
+- `monoruby/src/globals/store/class.rs` — `SuperPosition` / `body_entry` /
   `find_method_position` / `method_position_at` / `first_method_position` /
   `super_method_from` / `super_method_entry` /
   `walk_super_positions` / `super_occurrences` / `check_super` /
@@ -340,12 +340,45 @@ super の解決結果はコールサイトのインラインキャッシュに
 `defined?(super)` (`defined_super`) も同じ `super_target` を使い、実行時
 セマンティクスと一致させている。
 
+### 5.1 refinement(#3111)
+
+`super` もメソッド呼び出しと同じく、**`super` が書かれたスコープ**で有効な
+refinement を見る。検索は `search_method_from` に refinement の集合を渡すだけで、
+各位置の直前でその位置のクラスの refinement を調べる。集合は VM では
+`Executor::site_refinements`、JIT では `JitStackFrame::refinements` で、
+JIT のものは `InlineCacheEntry::refinements` に記録され、クラスバージョンの
+修復時に同じ集合で再確認される。集合はサイトごとに決まるので、インライン
+キャッシュの条件(§5 の `cacheable`)は変わらない。
+
+refinement のメソッドの中の `super` は「その refinement が隠したメソッド」を
+指す。チェーン上の位置は `SuperPosition`(モジュールと、そこを refine する
+refinement)で表し、検索は次のモジュールではなく**同じモジュール**から始める
+(`SuperPosition::search_start`)。その位置の refinement のうち、自分とそれより
+先に調べられるものは飛ばす。
+
+- クラス本体が prepend を持つ場合、チェーンにはそのクラスが 2 回現れる
+  (先頭と origin)。refinement は先頭の直前だけにある
+  (`takes_refinements`)。prepend されたモジュールの `super` が refinement に
+  戻ることはない。
+- 本体が refinement にあるかどうかは、FuncId の owner に refinement が
+  含まれるかで分かる(`is_in_refinement`)。refinement を使わないプログラムでは
+  `RefinementTable::is_active` の 1 回の検査で終わる。
+- `defined?(super)` は、refinement だけが定義するメソッドを数えない(CRuby と
+  同じ)。
+- C 拡張の `rb_call_super` は refinement を見ない。
+
+CRuby と意図的に変えた点が 2 つある。どちらも CRuby が位置を失う場合である。
+
+- **モジュールの refinement**: refine されたモジュールのメソッドを refinement の
+  `super` から呼ぶと、CRuby ではその中の `super` が「スーパーメソッドなし」に
+  なる。monoruby はレシーバのチェーンの続きを検索する。
+- **`super_method`**: refinement のメソッドの `super_method` は、CRuby では
+  自分自身を返し続ける。monoruby は隠されたメソッドを返す。
+
 ---
 
 ## 6. 既知の限界
 
-- **refinement**: `using` が有効なスコープに書かれた `super` は、
-  スーパークラスを refine したメソッドを見ない(CRuby は見る)。
 - **可視性シャドウの staleness**: `public :derp` はシャドウエントリに
   継承先の FuncId をコピーするため、その後に継承元が再定義されると
   シャドウが旧本体をディスパッチする(CRuby の ZSUPER エントリは委譲なので

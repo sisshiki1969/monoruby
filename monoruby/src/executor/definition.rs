@@ -194,7 +194,7 @@ impl Executor {
         Self::frame_site_refinements(globals, self.cfp.and_then(|c| c.prev()))
     }
 
-    pub(super) fn frame_site_refinements(globals: &Globals, cfp: Option<Cfp>) -> RefinementSetId {
+    pub(crate) fn frame_site_refinements(globals: &Globals, cfp: Option<Cfp>) -> RefinementSetId {
         let Some(cfp) = cfp else {
             return RefinementSetId::EMPTY;
         };
