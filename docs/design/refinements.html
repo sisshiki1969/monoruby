@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-ab3e6f5b.js";
+            window.path_to_searchindex_js = "../searchindex-1589f4f7.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -805,6 +805,18 @@ execution activates a <em>different</em> refinement (<code>Module.new { using ma
 <code>enter_classdef</code> re-seeds its cell on every entry. (A) remains the faithful
 model if the set is ever wanted per frame, where the default definee and the
 visibility are (<code>doc/cref.md</code>).</p>
+<p>The body of a <code>refine</code> block owns a cell too (<code>Executor::begin_refine_block</code>):
+the refinement is active in it, and in the blocks written in it, which may be
+called long after <code>refine</code> has returned (<code>define_method(:m) { .. }</code>). The cell
+is that of the block and not of the scope around it, where the refinement is
+not active. <code>restamp_refinement_methods</code> widens it, with the methods of the
+refinement, when a sibling refinement is made.</p>
+<p>Only what is <em>written</em> in the refinement is stamped. An <code>alias</code>, a visibility
+change and <code>define_method(name, method)</code> put a body into its method table that
+belongs to another method, which goes on seeing what it saw where it was
+written (#3114). <code>import_methods</code> shares the module’s bodies as well, but they
+have to see the refinement; until they are copied, the module’s own methods see
+it too (#3119).</p>
 
                     </main>
 

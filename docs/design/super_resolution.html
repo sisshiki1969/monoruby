@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-ab3e6f5b.js";
+            window.path_to_searchindex_js = "../searchindex-1589f4f7.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -391,7 +391,11 @@ send / specialized send / yield / specialized yield の 4 箇所すべてで発�
 <li>
 <p>メソッドフレームを特定する。ブロック内の super は外側メソッドに属するため、
 <code>lfp.outermost()</code>(proc-method 境界で停止する外側連鎖)でメソッド LFP を
-求め、その LFP を実行している CFP まで下る。</p>
+求め、その LFP を実行している CFP まで下る。ブロックが Fiber で動いていて
+そこに無ければ、resume した側の Fiber へ辿る(#3113)。メソッドがもう
+return したか別スレッドで動いているときはフレームが無い。<code>super</code> の先が
+フレームによらない本体(<code>super_is_static</code>)なら最初の出現とし、それ以外は
+決められない(#3120)。</p>
 </li>
 <li>
 <p>そのフレームが何によって入られたかを <code>entered_by</code> で復号する:</p>
