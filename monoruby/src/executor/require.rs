@@ -393,6 +393,9 @@ impl Executor {
             // The debug gem's instruction sequences, which its debug.so
             // provides only on CRuby (`monoruby_hooks/debug_session.rb`).
             ("/debug/session.rb", "monoruby_hooks/debug_session.rb"),
+            // irb's `RubyVM::InstructionSequence`
+            // (`monoruby_hooks/irb.rb`).
+            ("/irb/ruby-lex.rb", "monoruby_hooks/irb.rb"),
             // `gem install` takes a gem's source variant over the one
             // precompiled for CRuby (`monoruby_hooks/rubygems_resolver.rb`),
             // and so does Bundler among the variants a lockfile holds

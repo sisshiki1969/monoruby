@@ -17,11 +17,14 @@
 # the header of `prism/translation/ripper.rb`), so a subclass that counts
 # on those sees fewer callbacks than under CRuby, and `#lineno` /
 # `#column` answer the initial position rather than nil before `#parse`.
+# The syntax errors among the elements of `Ripper::Lexer#scan`, which the
+# gem omits, are added by `ripper/lexer_errors.rb`.
 
 require "prism"
 require "prism/translation/ripper"
 require "prism/translation/ripper/sexp"
 require "prism/translation/ripper/lexer"
+require "ripper/lexer_errors"
 
 Ripper = Prism::Translation::Ripper
 

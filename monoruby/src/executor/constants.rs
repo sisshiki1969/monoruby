@@ -754,9 +754,11 @@ impl Executor {
     /// The pc of the constant-reading instruction the current frame is
     /// running, when the frame is a Ruby one in the middle of
     /// `find_constant` (the instruction is found through its site, since
-    /// the frame's pc is not stored anywhere a callee can read).
+    /// the frame's pc is not stored anywhere a callee can read). There may
+    /// be no frame at all: a `-r` library that is not on `$LOAD_PATH`
+    /// looks `Gem` up before the program starts.
     fn const_read_pc(&self, globals: &Globals) -> Option<usize> {
-        let iseq_id = globals.store[self.cfp().lfp().func_id()].is_iseq()?;
+        let iseq_id = globals.store[self.try_cfp()?.lfp().func_id()].is_iseq()?;
         let index = self.const_read_index(globals, iseq_id)?;
         Some(globals.store[iseq_id].get_pc(index).as_ptr() as usize)
     }

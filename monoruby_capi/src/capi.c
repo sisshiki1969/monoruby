@@ -13738,8 +13738,10 @@ TRACEARG_ATTR(object)
 
 /*
  * The frames of the current thread, innermost first: `locations` is
- * `caller_locations(0)` and `frames` one `[self, class, binding, iseq]`
- * per entry of it (`Kernel.__debug_frames`). Both are taken when the
+ * `caller_locations(0)`, but with every frame where it is itself (one of
+ * an `<internal:...>` source is not moved to its caller's line), and
+ * `frames` one `[self, class, binding, iseq]` per entry of it
+ * (`Kernel.__debug_frames`). Both are taken when the
  * inspector is opened, as CRuby collects its bindings then.
  */
 struct rb_debug_inspector_struct {
@@ -13752,7 +13754,7 @@ rb_debug_inspector_open(rb_debug_inspector_func_t func, void *data)
 {
     rb_debug_inspector_t dc;
     dc.frames = BCALLS("__debug_frames", rb_mKernel, 0);
-    dc.locations = BCALLS("caller_locations", rb_mKernel, 1, INT2FIX(0));
+    dc.locations = BCALLS("__inspector_locations", rb_mKernel, 0);
     return func(&dc, data);
 }
 
@@ -13838,6 +13840,6 @@ rb_debug_inspector_frame_depth(const rb_debug_inspector_t *dc, long index)
 VALUE
 rb_debug_inspector_current_depth(void)
 {
-    VALUE locs = BCALLS("caller_locations", rb_mKernel, 1, INT2FIX(0));
+    VALUE locs = BCALLS("__inspector_locations", rb_mKernel, 0);
     return LONG2NUM(RARRAY_LEN(locs));
 }

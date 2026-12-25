@@ -8509,144 +8509,17 @@ fn poll_single_fd(self_val: Value, events: i16, timeout_ms: i32) -> Result<i16> 
 
 /// Parse an `IO#wait` mode Symbol (`:r`, `:read`, `:readable`,
 /// `:w`, `:write`, `:writable`, `:rw`, `:read_write`,
-/// `:readable_writable`, `:p`, `:priority`) into the corresponding
-/// `IO::READABLE`/`WRITABLE`/`PRIORITY` event bits.
+/// `:readable_writable`) into the corresponding
+/// `IO::READABLE`/`WRITABLE` event bits (CRuby's `wait_mode_sym`).
 fn mode_symbol_to_events(name: &str) -> Option<i64> {
     match name {
         "r" | "read" | "readable" => Some(1),
         "w" | "write" | "writable" => Some(4),
-        "p" | "priority" => Some(2),
         "rw" | "read_write" | "readable_writable" => Some(1 | 4),
         _ => None,
     }
 }
 
-///
-/// ### IO#wait
-///
-/// - wait(events, timeout = nil) -> Integer or nil
-/// - wait(timeout = nil, *modes) -> self or nil
-///
-/// If called with an Integer event mask, returns the ready events mask
-/// (or `nil` on timeout). If called with Symbol mode(s) (`:r`, `:w`,
-/// `:rw`, ...) — optionally with a numeric timeout — returns `self`
-/// on ready, `nil` on timeout.
-#[monoruby_builtin]
-fn io_wait(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    lfp: Lfp,
-    _: BytecodePtr,
-    #[rest] args: Array,
-) -> Result<Value> {
-    let self_val = lfp.self_val();
-    if self_val.as_io_inner().is_closed() {
-        return Err(self_val.as_io_inner().closed_error());
-    }
-
-    if args.is_empty() {
-        if let Some(res) = scheduler_io_wait(vm, globals, self_val, 1, None)? {
-            return scheduler_wait_result(globals, self_val, 1, res);
-        }
-        let revents = wait_single_fd_events(vm, globals, self_val, libc::POLLIN as i16, -1)?;
-        return if revents == 0 {
-            Ok(Value::nil())
-        } else {
-            Ok(self_val)
-        };
-    }
-
-    // `wait` supports two shapes:
-    //   * traditional: `wait(events, timeout=nil)` with events an Integer mask.
-    //   * modern:      `wait(timeout=nil, *modes)` where modes are Symbols.
-    // If any argument is a Symbol, use the modern form; otherwise traditional.
-    let has_symbol = args.iter().any(|a| a.try_symbol().is_some());
-
-    let mut events: i64 = 0;
-    let mut timeout: Option<Value> = None;
-
-    if has_symbol {
-        for arg in args.iter().copied() {
-            if let Some(sym) = arg.try_symbol() {
-                let name = sym.get_name();
-                match mode_symbol_to_events(&name) {
-                    Some(bits) => events |= bits,
-                    None => {
-                        return Err(MonorubyErr::argumenterr(format!(
-                            "unsupported mode: {name}"
-                        )));
-                    }
-                }
-            } else {
-                if timeout.is_some() {
-                    return Err(MonorubyErr::argumenterr("timeout given more than once"));
-                }
-                timeout = Some(arg);
-            }
-        }
-    } else {
-        if args.len() > 2 {
-            return Err(MonorubyErr::argumenterr(format!(
-                "wrong number of arguments (given {}, expected 0..2)",
-                args.len()
-            )));
-        }
-        events = args[0].num2long(vm, globals)?;
-        if events <= 0 {
-            return Err(MonorubyErr::argumenterr(
-                "Events must be positive integer!",
-            ));
-        }
-        if args.len() == 2 {
-            timeout = Some(args[1]);
-        }
-    }
-
-    if let Some(res) = scheduler_io_wait(vm, globals, self_val, events, timeout)? {
-        // The symbol form answers the IO or nil; the mask form the
-        // scheduler's mask itself.
-        return if has_symbol {
-            scheduler_wait_result(globals, self_val, events, res)
-        } else {
-            Ok(res)
-        };
-    }
-    let timeout_ms = parse_wait_timeout(vm, globals, timeout)?;
-
-    let revents = wait_single_fd_events(vm, globals, self_val, poll_events_of(events), timeout_ms)?;
-
-    if has_symbol {
-        let ready = (revents & libc::POLLIN as i16) != 0
-            || (revents & libc::POLLOUT as i16) != 0
-            || (revents & libc::POLLPRI as i16) != 0;
-        return if ready {
-            Ok(self_val)
-        } else {
-            Ok(Value::nil())
-        };
-    }
-
-    let mut mask: i64 = 0;
-    if (revents & libc::POLLIN as i16) != 0 {
-        mask |= 1;
-    }
-    if (revents & libc::POLLPRI as i16) != 0 {
-        mask |= 2;
-    }
-    if (revents & libc::POLLOUT as i16) != 0 {
-        mask |= 4;
-    }
-    if mask == 0 {
-        return Ok(Value::nil());
-    }
-    Ok(Value::integer(mask))
-}
-
-///
-/// ### IO#wait_readable
-///
-/// - wait_readable(timeout = nil) -> self or nil
-///
 /// `IO::READABLE` / `WRITABLE` / `PRIORITY` bits of `events` as poll(2)
 /// flags.
 fn poll_events_of(events: i64) -> i16 {
@@ -8692,26 +8565,139 @@ fn scheduler_io_wait(
     Ok(Some(res))
 }
 
-/// `IO#wait_readable` and friends on a scheduler's answer (ext/io/wait's
-/// io_wait_event): nil for a falsy answer, the IO when the answered mask
-/// has the event, false otherwise; an answer that is no Integer is the
-/// TypeError RB_NUM2INT raises.
-fn scheduler_wait_result(globals: &Globals, io: Value, events: i64, res: Value) -> Result<Value> {
-    if !res.as_bool() {
-        return Ok(Value::nil());
+/// The wait itself of `IO#wait` and its relatives (CRuby's
+/// `io_wait_event`): `nil` on a timeout, else the IO (`return_io`) or the
+/// mask of the events that are ready. A fiber scheduler answers in the
+/// place of poll(2); an answer with none of `events` in it is `false`,
+/// and one that is no Integer the TypeError `RB_NUM2INT` raises.
+///
+/// It looks at the descriptor only: what the stream has read ahead is the
+/// caller's to look at ([`IoInner::has_buffered_data`]).
+fn io_wait_event(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    io: Value,
+    events: i64,
+    timeout: Option<Value>,
+    return_io: bool,
+) -> Result<Value> {
+    if let Some(res) = scheduler_io_wait(vm, globals, io, events, timeout)? {
+        if !res.as_bool() {
+            return Ok(Value::nil());
+        }
+        return match res.try_fixnum() {
+            Some(mask) if mask & events != 0 => Ok(if return_io { io } else { res }),
+            Some(_) => Ok(Value::bool(false)),
+            None => Err(MonorubyErr::no_implicit_conversion(
+                &globals.store,
+                res,
+                INTEGER_CLASS,
+            )),
+        };
     }
-    match res.try_fixnum() {
-        Some(mask) if mask & events != 0 => Ok(io),
-        Some(_) => Ok(Value::bool(false)),
-        // RB_NUM2INT on the answer, as ext/io/wait does.
-        None => Err(MonorubyErr::no_implicit_conversion(
-            &globals.store,
-            res,
-            INTEGER_CLASS,
-        )),
+    let timeout_ms = parse_wait_timeout(vm, globals, timeout)?;
+    let revents = wait_single_fd_events(vm, globals, io, poll_events_of(events), timeout_ms)?;
+    if return_io {
+        return Ok(if revents == 0 { Value::nil() } else { io });
     }
+    let mut mask: i64 = 0;
+    if (revents & libc::POLLIN as i16) != 0 {
+        mask |= 1;
+    }
+    if (revents & libc::POLLPRI as i16) != 0 {
+        mask |= 2;
+    }
+    if (revents & libc::POLLOUT as i16) != 0 {
+        mask |= 4;
+    }
+    Ok(if mask == 0 {
+        Value::nil()
+    } else {
+        Value::integer(mask)
+    })
 }
 
+///
+/// ### IO#wait
+///
+/// - wait(events, timeout) -> Integer | false | nil
+/// - wait(*event_or_timeout) -> self | true | false | nil
+///
+/// Two arguments, neither of them a Symbol, are an event mask and a
+/// timeout, and the answer is the mask of the ready events. In any other
+/// shape a Symbol (`:r`, `:w`, `:rw`, ...) adds its events, a non-Symbol
+/// is the timeout, the events default to `IO::READABLE`, and the answer
+/// is the IO. What the stream has read ahead makes it readable whatever
+/// the descriptor says: `true`, or `IO::READABLE` in the mask form.
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/IO/i/wait.html]
+#[monoruby_builtin]
+fn io_wait(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] args: Array,
+) -> Result<Value> {
+    let self_val = lfp.self_val();
+    let return_io = args.len() != 2 || args.iter().any(|a| a.try_symbol().is_some());
+
+    let mut events: i64 = 0;
+    let mut timeout: Option<Value> = None;
+    if return_io {
+        for arg in args.iter().copied() {
+            if let Some(sym) = arg.try_symbol() {
+                let name = sym.get_name();
+                match mode_symbol_to_events(&name) {
+                    Some(bits) => events |= bits,
+                    None => {
+                        return Err(MonorubyErr::argumenterr(format!(
+                            "unsupported mode: {name}"
+                        )));
+                    }
+                }
+            } else if timeout.is_none() {
+                super::kernel::time_interval(vm, globals, arg)?;
+                timeout = Some(arg);
+            } else {
+                return Err(MonorubyErr::argumenterr("timeout given more than once"));
+            }
+        }
+        if events == 0 {
+            events = 1;
+        }
+    } else {
+        events = args[0].num2long(vm, globals)?;
+        if events <= 0 {
+            return Err(MonorubyErr::argumenterr(
+                "Events must be positive integer!",
+            ));
+        }
+        timeout = Some(args[1]);
+    }
+
+    let inner = self_val.as_io_inner();
+    if inner.is_closed() {
+        return Err(inner.closed_error());
+    }
+    if events & 1 != 0 && inner.has_buffered_data() {
+        return Ok(if return_io {
+            Value::bool(true)
+        } else {
+            Value::integer(1)
+        });
+    }
+    io_wait_event(vm, globals, self_val, events, timeout, return_io)
+}
+
+///
+/// ### IO#wait_readable
+///
+/// - wait_readable(timeout = nil) -> self | true | false | nil
+///
+/// `true` at once when the stream has read ahead of its reader.
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/IO/i/wait_readable.html]
 #[monoruby_builtin]
 fn io_wait_readable(
     vm: &mut Executor,
@@ -8721,22 +8707,19 @@ fn io_wait_readable(
     arg0: Option<Value>,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
-    if let Some(res) = scheduler_io_wait(vm, globals, self_val, 1, arg0)? {
-        return scheduler_wait_result(globals, self_val, 1, res);
+    self_val.as_io_inner().ensure_readable()?;
+    if self_val.as_io_inner().has_buffered_data() {
+        return Ok(Value::bool(true));
     }
-    let timeout_ms = parse_wait_timeout(vm, globals, arg0)?;
-    let revents = wait_single_fd_events(vm, globals, self_val, libc::POLLIN as i16, timeout_ms)?;
-    if revents == 0 {
-        return Ok(Value::nil());
-    }
-    Ok(self_val)
+    io_wait_event(vm, globals, self_val, 1, arg0, true)
 }
 
 ///
 /// ### IO#wait_writable
 ///
-/// - wait_writable(timeout = nil) -> self or nil
+/// - wait_writable(timeout = nil) -> self | false | nil
 ///
+/// [https://docs.ruby-lang.org/ja/latest/method/IO/i/wait_writable.html]
 #[monoruby_builtin]
 fn io_wait_writable(
     vm: &mut Executor,
@@ -8746,22 +8729,18 @@ fn io_wait_writable(
     arg0: Option<Value>,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
-    if let Some(res) = scheduler_io_wait(vm, globals, self_val, 4, arg0)? {
-        return scheduler_wait_result(globals, self_val, 4, res);
-    }
-    let timeout_ms = parse_wait_timeout(vm, globals, arg0)?;
-    let revents = wait_single_fd_events(vm, globals, self_val, libc::POLLOUT as i16, timeout_ms)?;
-    if revents == 0 {
-        return Ok(Value::nil());
-    }
-    Ok(self_val)
+    self_val.as_io_inner().ensure_writable()?;
+    io_wait_event(vm, globals, self_val, 4, arg0, true)
 }
 
 ///
 /// ### IO#wait_priority
 ///
-/// - wait_priority(timeout = nil) -> self or nil
+/// - wait_priority(timeout = nil) -> self | true | false | nil
 ///
+/// `true` at once when the stream has read ahead of its reader.
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/IO/i/wait_priority.html]
 #[monoruby_builtin]
 fn io_wait_priority(
     vm: &mut Executor,
@@ -8771,15 +8750,11 @@ fn io_wait_priority(
     arg0: Option<Value>,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
-    if let Some(res) = scheduler_io_wait(vm, globals, self_val, 2, arg0)? {
-        return scheduler_wait_result(globals, self_val, 2, res);
+    self_val.as_io_inner().ensure_readable()?;
+    if self_val.as_io_inner().has_buffered_data() {
+        return Ok(Value::bool(true));
     }
-    let timeout_ms = parse_wait_timeout(vm, globals, arg0)?;
-    let revents = wait_single_fd_events(vm, globals, self_val, libc::POLLPRI as i16, timeout_ms)?;
-    if revents == 0 {
-        return Ok(Value::nil());
-    }
-    Ok(self_val)
+    io_wait_event(vm, globals, self_val, 2, arg0, true)
 }
 
 ///

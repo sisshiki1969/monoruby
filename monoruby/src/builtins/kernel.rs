@@ -1648,6 +1648,10 @@ fn caller(
 /// form, `absolute_path` carries the load-time canonical path (nil
 /// for eval'd sources and `<internal:...>` frames), so
 /// `Location#absolute_path` survives chdir and file removal.
+///
+/// With *raw* true the frames are the ones `Kernel.__debug_frames` has:
+/// none is hidden, and a frame of an `<internal:...>` source is at its own
+/// line, not its caller's. CRuby's debug inspector shows them so.
 #[monoruby_builtin]
 fn caller_frames(
     vm: &mut Executor,
@@ -1655,8 +1659,10 @@ fn caller_frames(
     _: Lfp,
     _: BytecodePtr,
     arg0: Value,
+    raw: Option<Value>,
 ) -> Result<Value> {
     let level = arg0.num2long(vm, globals)?.max(0) as usize + 1;
+    let raw = raw.is_some_and(|raw| raw.as_bool());
     let mut cfp = vm.cfp();
     let mut v = Vec::new();
     let mut inner_cfp: Option<crate::executor::Cfp> = None;
@@ -1674,7 +1680,7 @@ fn caller_frames(
         // skips (the walk's own `__caller_frames` / `__backtrace` among
         // them) are counted as they always were.
         let transparent = is_transparent_native_frame(globals, cfp.lfp().func_id())
-            || (visible >= level && is_hidden_builtin_helper(globals, cfp));
+            || (!raw && visible >= level && is_hidden_frame(globals, cfp));
         if !transparent && {
             let i = visible;
             visible += 1;
@@ -1741,11 +1747,11 @@ fn caller_frames(
                     ))
                 })
             };
-            // A frame of builtins/*.rb, or a native frame called from
-            // one, shows where the Ruby code outside them called in
-            // (see `caller_site_outside_builtins`).
+            // A frame of builtins/*.rb or of an `<internal:...>` source,
+            // or a native frame called from one, shows where the Ruby code
+            // outside them called in (see `caller_site_outside_builtins`).
             let resolved = match resolved {
-                Some(r) if crate::globals::is_builtins_path(&r.0.path) => {
+                Some(r) if !raw && is_unlocated_source(&r.0) => {
                     let start = if globals.store[func_id].is_iseq().is_some() {
                         Some(cfp)
                     } else {
@@ -2087,8 +2093,9 @@ pub(crate) fn native_call_site(
 /// builtins/*.rb defines (C functions in CRuby): at its caller's line, as
 /// a C frame, and past that caller too while it is one of them as well
 /// (CRuby 3.4 and later show their own `<internal:...>` frames so, e.g.
-/// `-e:1:in 'Integer#times'`). `None` when a caller on the way is not a
-/// resolvable iseq frame.
+/// `-e:1:in 'Integer#times'`). A frame of a source the program named
+/// `<internal:...>` itself is shown in the same way. `None` when a caller
+/// on the way is not a resolvable iseq frame.
 ///
 pub(crate) fn caller_site_outside_builtins(
     globals: &Globals,
@@ -2096,12 +2103,48 @@ pub(crate) fn caller_site_outside_builtins(
 ) -> Option<(crate::ast::Loc, crate::ast::SourceInfoRef)> {
     for _ in 0..65536usize {
         let (loc, source) = native_call_site(globals, cfp)?;
-        if !crate::globals::is_builtins_path(&source.path) {
+        if !is_unlocated_source(&source) {
             return Some((loc, source));
         }
         cfp = cfp.prev()?;
     }
     None
+}
+
+/// Whether the frames of *source* are shown at the line of the Ruby code
+/// that called in, not at their own.
+fn is_unlocated_source(source: &crate::ast::SourceInfoRef) -> bool {
+    crate::globals::is_builtins_path(&source.path)
+        || crate::globals::is_internal_named_path(&source.path)
+}
+
+/// Whether the frame `cfp` is left out of a backtrace: a
+/// [`is_hidden_builtin_helper`], or a frame below the outermost one of the
+/// sources the program named `<internal:...>`.
+fn is_hidden_frame(globals: &Globals, cfp: crate::executor::Cfp) -> bool {
+    is_hidden_builtin_helper(globals, cfp) || is_inside_internal_source(globals, cfp)
+}
+
+/// Whether the frame `cfp`, itself native or of an unlocated source, was
+/// called from a frame of an `<internal:...>` source with no other Ruby
+/// frame between them. CRuby keeps one such frame, the outermost (see
+/// [`crate::globals::is_internal_named_path`]).
+fn is_inside_internal_source(globals: &Globals, cfp: crate::executor::Cfp) -> bool {
+    let source_of = |cfp: crate::executor::Cfp| {
+        let iseq = globals.store[cfp.lfp().func_id()].is_iseq()?;
+        Some(&globals.store[iseq].sourceinfo)
+    };
+    let mut cfp = cfp;
+    while source_of(cfp).is_none_or(is_unlocated_source) {
+        let Some(prev) = cfp.prev() else {
+            return false;
+        };
+        cfp = prev;
+        if source_of(cfp).is_some_and(|s| crate::globals::is_internal_named_path(&s.path)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether the frame `cfp` is a `__`-named native helper called from
@@ -2177,6 +2220,10 @@ pub(crate) fn push_builtin_trace(
         return;
     }
     match site {
+        // Its caller takes its place when that is unwound.
+        Some((_, source)) if is_unlocated_source(&source) => {
+            err.push_internal_trace_with_self(fid, vm.cfp().lfp().self_val())
+        }
         Some((loc, source)) => {
             err.push_trace_with_self(loc, source, fid, vm.cfp().lfp().self_val())
         }
@@ -2271,7 +2318,7 @@ fn walk_backtrace(
         // skips (the walk's own `__caller_frames` / `__backtrace` among
         // them) are counted as they always were.
         let transparent = is_transparent_native_frame(globals, cfp.lfp().func_id())
-            || (visible >= level && is_hidden_builtin_helper(globals, cfp));
+            || (visible >= level && is_hidden_frame(globals, cfp));
         if visible >= max_frames + level {
             break;
         }
@@ -2329,9 +2376,10 @@ fn walk_backtrace(
                     })
                     .unwrap_or_else(|| info.get_location());
                 let mut enc = crate::globals::path_encoding(&info.sourceinfo);
-                // A frame of builtins/*.rb shows where the Ruby code
-                // outside them called in (see `caller_site_outside_builtins`).
-                let loc = match crate::globals::is_builtins_path(&info.sourceinfo.path)
+                // A frame of builtins/*.rb or of an `<internal:...>` source
+                // shows where the Ruby code outside them called in (see
+                // `caller_site_outside_builtins`).
+                let loc = match is_unlocated_source(&info.sourceinfo)
                     .then(|| caller_site_outside_builtins(globals, cfp))
                     .flatten()
                 {

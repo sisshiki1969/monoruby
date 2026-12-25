@@ -42,6 +42,14 @@ pub(super) fn init(globals: &mut Globals, kernel: ClassId) {
         builtin_sig("__iseq_params", ISEQ_PARAMS_SIG).class_method(),
     );
     globals.define_builtin(kernel, builtin_sig("__iseq_of", ISEQ_OF_SIG).class_method());
+    globals.define_builtin(
+        kernel,
+        builtin_sig("__iseq_script_lines", ISEQ_SCRIPT_LINES_SIG).class_method(),
+    );
+    globals.define_builtin(
+        kernel,
+        builtin_sig("__check_syntax", CHECK_SYNTAX_SIG).class_method(),
+    );
 }
 
 /// Whether the body *iseq* can be handed out: not the runtime's own
@@ -339,4 +347,69 @@ fn iseq_of(
         Some(iseq) if is_visible(globals, iseq) => Value::integer(iseq.get() as i64),
         _ => Value::nil(),
     })
+}
+
+///
+/// `Kernel.__iseq_script_lines(id)`: the lines of the whole source the
+/// body *id* was compiled from (CRuby's
+/// `RubyVM::InstructionSequence#script_lines`), nil for one of the core's
+/// own.
+///
+#[monoruby_builtin]
+fn iseq_script_lines(
+    _: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let iseq = checked(globals, arg0)?;
+    let source = &globals.store[iseq].sourceinfo;
+    if crate::globals::is_internal_source(source) {
+        return Ok(Value::nil());
+    }
+    // CRuby splits at the newlines and keeps what follows the last one,
+    // so a source that ends in a newline has an empty line at its end.
+    let code = source.original_code();
+    let mut lines: Vec<_> = code
+        .split_inclusive('\n')
+        .map(Value::string_from_str)
+        .collect();
+    if code.is_empty() || code.ends_with('\n') {
+        lines.push(Value::string_from_str(""));
+    }
+    Ok(Value::array_from_vec(lines))
+}
+
+///
+/// `Kernel.__check_syntax(source, path, line)`: parse *source* as a program
+/// of its own, with nothing compiled and nothing run. Raises its
+/// SyntaxError, prints its warnings, answers nil.
+///
+/// What `RubyVM::InstructionSequence.compile` is to a program that only
+/// asks whether a source is complete (`monoruby_hooks/irb.rb`). An `eval`
+/// would leave a compiled body behind for each question: bodies are never
+/// freed.
+///
+#[monoruby_builtin]
+fn check_syntax(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    source: Value,
+    path: Value,
+    line: i64,
+) -> Result<Value> {
+    let encoding = super::eval_src_encoding(source);
+    let code = super::eval_source_bytes(vm, globals, source)?;
+    let path = super::eval_file_name(vm, globals, path)?;
+    let parsed =
+        crate::parser::parse_program_eval(code, path, None, line.saturating_sub(1), encoding);
+    let warnings = match &parsed {
+        Ok(parsed) => parsed.warnings.clone(),
+        Err(_) => crate::parser::take_error_warnings(),
+    };
+    globals.store.compile_warnings.extend(warnings);
+    vm.flush_compile_warnings_with(globals, parsed.map(|_| Value::nil()))
 }
