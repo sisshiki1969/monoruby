@@ -3120,7 +3120,7 @@ unsafe extern "C" fn mr_call_builtin(
     }
     // `**{}` passes nothing at all.
     let kw = kw.filter(|h| !h.is_empty());
-    match vm.invoke_func_inner(globals, fid, recv, &args, block_handler(block), kw) {
+    match vm.invoke_func_named(globals, fid, id, recv, &args, block_handler(block), kw) {
         Ok(v) => v.id(),
         Err(e) => {
             set_err(vm, e);

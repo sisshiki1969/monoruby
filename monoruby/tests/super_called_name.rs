@@ -325,3 +325,104 @@ fn a_repeated_body_with_another_between() {
         "#,
     );
 }
+
+/// A `def` that a class defines again under another name, from an
+/// UnboundMethod or a Method: its `super` looks for the name it was
+/// written with, from the class it was called in.
+#[test]
+fn a_def_given_another_name() {
+    run_test_with_prelude(
+        r##"
+        k = c.new
+        r = [[k.b, k.a, k.send(:b), k.method(:b).call, c.instance_method(:b).bind_call(k), [k].map(&:b)]]
+        [a_def.new.tap { |x| x.define_singleton_method(:b, x.method(:a)) },
+         a_def.new.tap { |x| x.define_singleton_method(:b, a_def.instance_method(:a)) }].each do |x|
+          m = x.method(:b)
+          r << [x.b, x.a, m.name, m.original_name, m.call]
+        end
+        r << [same.new.a, same.new.to_s]
+        x = low.new
+        r << [x.a, x.b, x.z, x.send(:z), x.send(:b), x.method(:b).call, x.method(:z).call, [x].map(&:z)]
+        r
+        "##,
+        r#"
+        base = Class.new { def a = [:base]; def b = [:base_b]; def z = [:base_z]; def to_s = "base" }
+        a_def = Class.new(base) { def a = [:def] + super }
+        c = Class.new(a_def) { define_method(:b, instance_method(:a)) }
+        same = Class.new(a_def) do
+          define_method(:a, a_def.instance_method(:a))
+          define_method(:to_s) { super() + "S" }
+        end
+        body = proc { |*x| [:p] + super(*x) }
+        mid = Class.new(base) { define_method(:a, &body); define_method(:b, &body) }
+        low = Class.new(mid) do
+          define_method(:z, instance_method(:b))
+          define_method(:b, instance_method(:a))
+        end
+        "#,
+    );
+}
+
+/// `super_method` of a body that is in the chain more than once: each step
+/// is one entry down, and a call of the Method runs `super` from there.
+#[test]
+fn super_method_goes_down_a_repeated_body() {
+    run_test_with_prelude(
+        r##"
+        r = [o.a]
+        m = o.method(:a)
+        while m
+          r << [m.call, m.unbind.bind(o).call, m.to_proc.call, m.unbind.bind_call(o)]
+          m = m.super_method
+        end
+        [c.new.method(:b), low.new.method(:a)].each do |m|
+          names = [c, a_def, base, low, mid, twice]
+          while m
+            r << [m.name, m.original_name, names.index(m.owner), m.call]
+            m = m.super_method
+          end
+        end
+        u = low.instance_method(:a)
+        while u
+          r << [u.bind(low.new).call, u.bind_call(low.new)]
+          u = u.super_method
+        end
+        r
+        "##,
+        r#"
+        base = Class.new { def a = [:base]; def b = [:base_b] }
+        by_def = -> { Module.new { def a = [1] + super } }
+        o = base.new.extend(by_def.()).extend(by_def.())
+        a_def = Class.new(base) { def a = [:def] + super }
+        c = Class.new(a_def) { define_method(:b, instance_method(:a)) }
+        twice = Module.new { def a = [:twice] + super }
+        mid = Class.new(base) { include twice }
+        low = Class.new(mid) { prepend twice; def a = [:low] + super }
+        "#,
+    );
+}
+
+/// The chain of an UnboundMethod taken from a module is the module's own:
+/// `Object` and `Kernel` are not in it.
+#[test]
+fn super_method_of_a_module_s_method() {
+    run_test_with_prelude(
+        r##"
+        [Kernel.instance_method(:method), m.instance_method(:method), m.instance_method(:a),
+         n.instance_method(:a), n.instance_method(:b), pre.instance_method(:a),
+         k.new.method(:method), 1.method(:method), Kernel.method(:method)].map do |x|
+          r = []
+          while x = x.super_method
+            r << [[Kernel, m, n, pre].index(x.owner), x.name]
+          end
+          r
+        end
+        "##,
+        r#"
+        m = Module.new { def method(x) = super; def a = 1 }
+        n = Module.new { include m; def a = 2; def b = 3 }
+        pre = Module.new { prepend m; def a = 4 }
+        k = Class.new { include n }
+        "#,
+    );
+}

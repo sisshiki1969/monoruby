@@ -713,7 +713,8 @@ pub(crate) fn method_to_proc_body(
             kw,
         );
     }
-    vm.invoke_func_inner(globals, func_id, receiver, &args, bh, kw)
+    let found = (method.lookup_name(&globals.store), method.place());
+    vm.invoke_method_object_func(globals, func_id, found, receiver, &args, bh, kw)
 }
 
 impl Funcs {
@@ -931,6 +932,12 @@ struct FuncExt {
     ty: FuncType,
     /// class id which this function belongs to.
     owner: Vec<ClassId>,
+    /// The names `define_method` gave this function, taken from a Method or
+    /// UnboundMethod, besides its own. Each is a method of the class it was
+    /// defined in, where `super` starts from
+    /// (`ClassInfoTable::super_occurrences`). An alias is not one: it
+    /// belongs to the class it was made from.
+    other_names: Vec<IdentId>,
     /// `DestLabel` of entry site.
     entry: Option<DestLabel>,
     /// parameter information of this function.
@@ -1111,6 +1118,7 @@ impl FuncInfo {
                 name,
                 ty,
                 owner: vec![],
+                other_names: Vec::new(),
                 entry: None,
                 params,
                 effect,
@@ -1321,6 +1329,21 @@ impl FuncInfo {
     /// `NoMethodError`).
     pub(crate) fn set_name(&mut self, name: IdentId) {
         self.ext.name = Some(name);
+    }
+
+    /// The names this function was defined under: its own, and those
+    /// `define_method` gave it (`FuncExt::other_names`).
+    pub(crate) fn names(&self) -> impl Iterator<Item = IdentId> + '_ {
+        self.ext
+            .name
+            .into_iter()
+            .chain(self.ext.other_names.iter().copied())
+    }
+
+    pub(crate) fn add_other_name(&mut self, name: IdentId) {
+        if !self.names().any(|n| n == name) {
+            self.ext.other_names.push(name);
+        }
     }
 
     ///

@@ -6199,9 +6199,15 @@ pub(crate) fn send(
     // Ruby 4.0 has it honour.
     let set = vm.caller_refinements(globals);
     match vm.find_method_in(globals, receiver, method, true, set) {
-        Ok(func_id) => {
-            vm.invoke_func_inner(globals, func_id, receiver, &args[1..], lfp.block(), kw)
-        }
+        Ok(func_id) => vm.invoke_func_named(
+            globals,
+            func_id,
+            method,
+            receiver,
+            &args[1..],
+            lfp.block(),
+            kw,
+        ),
         // `send` is a function call whatever receiver it was written
         // with (`rb_f_send`: `CALL_FCALL`), which is what the
         // NoMethodError's `private_call?` then says.
@@ -7552,6 +7558,8 @@ fn define_singleton_method(
     // `name`, so it must be set or it panics. Mirror the decoration
     // that `Module#define_method` performs.
     let block_fid_to_decorate: Option<FuncId>;
+    // As in `Module#define_method`: what `super` in the method searches for.
+    let mut original_name = name;
     let func_id = if let Some(method) = arg1 {
         if let Some(proc) = method.is_proc() {
             let fid = globals.define_proc_method(proc);
@@ -7561,10 +7569,12 @@ fn define_singleton_method(
             fid
         } else if let Some(m) = method.is_method() {
             super::module::validate_bind_target(globals, m.owner(), class_id)?;
+            original_name = m.original_name(&globals.store);
             block_fid_to_decorate = None;
             m.func_id()
         } else if let Some(m) = method.is_umethod() {
             super::module::validate_bind_target(globals, m.owner(), class_id)?;
+            original_name = m.original_name(&globals.store);
             block_fid_to_decorate = None;
             m.func_id()
         } else {
@@ -7584,7 +7594,14 @@ fn define_singleton_method(
     } else {
         return Err(MonorubyErr::wrong_number_of_arg(2, 1));
     };
-    vm.add_public_method(globals, class_id, name, func_id)?;
+    vm.add_method_with_original(
+        globals,
+        class_id,
+        name,
+        func_id,
+        Visibility::Public,
+        original_name,
+    )?;
     if block_fid_to_decorate.is_some() {
         globals.store.coverage.method_defined(func_id, class_id, name);
     }

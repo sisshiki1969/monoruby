@@ -302,6 +302,20 @@ impl Value {
         self.num2long_slow(vm, globals)
     }
 
+    ///
+    /// CRuby's `NUM2INT`: [`Self::num2long`], and a RangeError for what does
+    /// not fit in an `int`.
+    ///
+    pub(crate) fn num2int(&self, vm: &mut Executor, globals: &mut Globals) -> Result<i32> {
+        let i = self.num2long(vm, globals)?;
+        i32::try_from(i).map_err(|_| {
+            MonorubyErr::rangeerr(format!(
+                "integer {i} too {} to convert to 'int'",
+                if i < 0 { "small" } else { "big" },
+            ))
+        })
+    }
+
     #[inline(never)]
     fn num2long_slow(&self, vm: &mut Executor, globals: &mut Globals) -> Result<i64> {
         if let Some(f) = self.try_float() {

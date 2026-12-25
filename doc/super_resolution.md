@@ -12,10 +12,13 @@
 - `monoruby/src/codegen/runtime.rs` — `entered_by` / `entered_by_operator` /
   `method_position` / `super_target` / `find_super` / `defined_super` /
   `find_method`
-- `monoruby/src/executor/invoke.rs` — `invoke_func` /
+- `monoruby/src/executor/invoke.rs` — `invoke_func` / `invoke_func_named` /
   `invoke_method_object_func`(`Executor::invoked_func`)
+- `monoruby/src/value/rvalue/method.rs` — `MethodPlace`
+- `monoruby/src/builtins/method.rs` — `resolve_super_entry`(`super_method`)
 - `monoruby/src/globals/store/class.rs` — `body_entry` /
-  `find_method_position` / `proc_method_position` / `super_method_from` /
+  `find_method_position` / `method_position_at` / `first_method_position` /
+  `super_method_from` / `super_method_entry` /
   `walk_super_positions` / `super_occurrences` / `check_super` /
   `check_super_from_any` / `definition_class` /
   `change_method_visibility_for_class`
@@ -211,12 +214,16 @@ send 系オペコード(`bytecodegen/encode.rs`):
 ## 4. 解決アルゴリズム(`super_target`)
 
 ほとんどのメソッドでは、本体の FuncId とレシーバのクラスだけで super の行き先が
-決まる(`check_super`、結果はキャッシュできる)。決まらないのは次の 2 種類で、
+決まる(`check_super`、結果はキャッシュできる)。決まらないのは次の 3 種類で、
 このときだけ「**フレームがどのエントリからディスパッチされたか**」を求める
 (`runtime.rs::method_position`):
 
 - `define_method` の本体(1.1。どの名前で呼ばれたかで変わる)
 - チェーンに 2 回以上現れる本体(1.3。どの出現かで変わる)
+- `define_method(name, unbound_method)` などで別の名前でも登録された `def`
+  (#3098)。登録先のクラスも位置になるので、1.3 と同じく出現が 2 つある。
+  本体の別名は `FuncExt::other_names` にあり、`super_occurrences` はそれらの
+  名前での出現も数える
 
 `method_position` の答えは CRuby の cme の 2 つのフィールドにあたる:
 
@@ -242,14 +249,15 @@ struct MethodPosition {
      エントリ(`find_method_position`)。JIT は `send(:name, ..)` を対象への
      直接の呼び出しに変えるので、`send` のコールサイトからは送られた名前を読む
      (`called_name`)。`Method#call` / `===` / `[]` も同様で、レシーバの
-     Method オブジェクトから FuncId を読む(`called_method_object`)。
+     Method オブジェクトから名前と位置を読む(`called_method_object`)。
    - **super(32/33)**: 呼び出し元フレームの `MethodPosition` を再帰的に求め、
      その位置の直後から同じ名前を引いて当たったエントリ。1.3 の連鎖も、別の本体を
      挟む連鎖(`X(mod3) → Y(mod2) → X(mod1)`)も、これで正しい位置になる。
-   - **それ以外**: `Executor::invoked_func` がこのフレームのものなら(次項)
-     その FuncId のエントリ。そうでなく PC が演算子の命令なら
-     (`entered_by_operator`)、演算子の名前で send と同じに引く。どちらでも
-     なければ、invoker が `def` をその名前で呼んだと見て、焼き付け名で引く。
+   - **それ以外**: `Executor::invoked_func` がこのフレームのものなら(次項)、
+     記録された位置、名前、FuncId のうち分かるもので引く。そうでなく PC が
+     演算子の命令なら(`entered_by_operator`)、演算子の名前で send と同じに
+     引く。どちらでもなければ invoker が `def` を呼んだと見て、その FuncId の
+     最初の出現(`first_method_position`)とする。
 3. 見つけたエントリが**本当にこのフレームの本体へディスパッチするか**を
    `body_entry` で検証する:
    - `entry.func_id == 実行中 FuncId`、または
@@ -267,15 +275,25 @@ struct MethodPosition {
 
 invoker(`send` / `Method#call` / Rust 側の `invoke_method_*`)で入ったフレームは
 コールサイト PC を持たない。そこで invoker 側が「いまどの FuncId を、どの CFP から
-ディスパッチしているか」を退避・復元付きで記録する。FuncId が名前以上のことを
-語る場合だけでよい:
+ディスパッチしているか」を退避・復元付きで記録する(`InvokedFunc`)。経路ごとに
+分かることが違う:
 
-- `define_method` のラッパー(`invoke_func`)。1 つの define_method に 1 つ
-  あるので、エントリがそのまま決まる。`"#{obj}"` の `to_s`、`coerce`、
-  `&:sym`、ネイティブメソッドからのコールバックなど、すべての経路が
-  `invoke_func` を通る。
-- Method オブジェクトの呼び出し(`invoke_method_object_func`)。その名前で
-  レシーバのクラスから引いたものとは限らない(`super_method`、`bind_call`)。
+- 名前による一般の呼び出し(`invoke_func_named`。`send`、`invoke_method_*`)は
+  **呼んだ名前**も記録する。
+- `define_method` のラッパーは、`invoke_func` が(まだ記録がなければ)FuncId だけを
+  記録する。1 つの define_method に 1 つあるので、エントリがそのまま決まる。
+  `"#{obj}"` の `to_s`、`coerce`、`&:sym`、ネイティブメソッドからのコールバック
+  など、すべての経路が `invoke_func` を通る。
+- Method オブジェクトの呼び出し(`invoke_method_object_func`)は、名前に加えて
+  **見つかった位置**(`MethodPlace`)を記録する。その名前でレシーバのクラスから
+  引いたものとは限らない(`super_method`、`bind_call`)。
+
+`MethodPlace` は「レシーバのクラスの祖先チェーンで、クラスまたはモジュール
+`owner` の `nth` 番目の出現」である。同じモジュールはチェーンに 2 回入り得る
+(クラスに `prepend`、スーパークラスに `include`)ので `owner` だけでは足りない。
+Method / UnboundMethod が持ち、`super_method` はそこから 1 つ先のエントリと
+位置を求める(`super_method_entry`)。`bind` / `bind_call` は、CRuby と同じく
+最初の出現とする。
 
 記録した CFP が、フレームの 1 つ下の CFP と一致すれば、そのディスパッチがこの
 フレームに入ったものである。ラッパーの `proc.func_id()` が実行中の本体と一致する
@@ -326,12 +344,8 @@ super の解決結果はコールサイトのインラインキャッシュに
 
 ## 6. 既知の限界
 
-- **Method オブジェクトの位置**: Method オブジェクトは FuncId を持つが、
-  チェーン上の位置を持たない。チェーンに 2 回以上現れる `def` の本体を
-  `Method#call` で呼ぶと、どの出現か分からず 4.3 になる。
-- **`define_method(name, unbound_method)`**: `def` の本体を別の名前で登録した
-  エントリの位置は、CRuby では登録先のクラスだが、monoruby は本体と元の名前から
-  元のクラスを位置とする(キャッシュできる場合の判定による)。
+- **refinement**: `using` が有効なスコープに書かれた `super` は、
+  スーパークラスを refine したメソッドを見ない(CRuby は見る)。
 - **可視性シャドウの staleness**: `public :derp` はシャドウエントリに
   継承先の FuncId をコピーするため、その後に継承元が再定義されると
   シャドウが旧本体をディスパッチする(CRuby の ZSUPER エントリは委譲なので
