@@ -96,6 +96,7 @@ mod deadlock;
 mod def_scope;
 mod deferred_def;
 mod deferred_unwind;
+mod defined_operand;
 mod define_method_arity;
 mod delegator;
 mod digest;

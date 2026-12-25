@@ -1415,21 +1415,6 @@ impl MonorubyErr {
         )
     }
 
-    pub(crate) fn unsupported_node(
-        expr: &Node,
-        sourceinfo: SourceInfoRef,
-        func_id: FuncId,
-    ) -> MonorubyErr {
-        let msg = format!("unsupported nodekind {:?}", expr.kind);
-        MonorubyErr::new_with_loc(
-            MonorubyErrKind::Unimplemented,
-            msg,
-            expr.loc,
-            sourceinfo,
-            func_id,
-        )
-    }
-
     pub(crate) fn syntax(
         msg: String,
         loc: Loc,
