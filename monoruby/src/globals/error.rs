@@ -1177,7 +1177,7 @@ impl MonorubyErr {
             return None;
         }
         let path = match self.payload {
-            Some((path, SYNTAX_PATH_PAYLOAD | COMPILE_ERROR_PAYLOAD)) => path,
+            Some((path, SYNTAX_PATH_PAYLOAD)) => path,
             _ => store.get_ivar(self.original?, IdentId::get_id("@path"))?,
         };
         Some(path.is_rstring()?.as_bytes().to_vec())
@@ -1458,10 +1458,11 @@ impl MonorubyErr {
     pub(crate) fn regexp_literal(msg: &str, loc: Loc, source: SourceInfoRef) -> MonorubyErr {
         let message = Self::message_at(msg, loc, &source);
         let mut err = MonorubyErr::new(MonorubyErrKind::Syntax, String::from_utf8_lossy(&message));
-        if message.is_ascii() {
+        // CRuby formats it with no encoding given, so only a regexp that is
+        // not ASCII, appended to a name that is, brings its own.
+        let name = &message[..message.len() - msg.len()];
+        if msg.is_ascii() || !name.is_ascii() {
             err.raw_message = Some((message, crate::value::Encoding::Ascii8));
-        } else if std::str::from_utf8(&message).is_err() {
-            err.raw_message = Some((message, source.path_encoding()));
         }
         err.payload = Some((
             crate::globals::source_path_value(&source),

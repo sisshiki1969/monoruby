@@ -147,6 +147,7 @@
 042531956d7a960e0bfee8fa3360dc99	["ASCII-8BIT", true]	begin\n              begin\n                File.stat("/missing\\xE3E4
 043685fae181d98bae58427806ebafb6	[true, false, 1, true, true, [1, 3], [3, 1], [nil, nil], [5, 5]]	__a = [];__a << ([1, 2, 3].all?(Integer) { |x| false });__a << ([1, 2, 3].any?(S
 044076512bb7513e712f132ac825e216	[[0], 1, 2, 3, 0]	def probe(a, obj)\n              i = 0\n              until a[i]\n    
+044d97a6cc934b830bd63a939281eeab	[["ASCII-8BIT", "/\\xFF.rb:1: invalid character property name {foo}: /\\\\p{foo}/"], ["ASCII-8BIT", "/\\xFF.rb:1: invalid character property name {foo}: /\\xE3\\x81\\x82\\\\p{foo}/"]]	require "tmpdir"\n        Dir.mktmpdir do |d|\n          file = File.join
 0450309ba6608915a161d31a0317403a	["abc", "KwStr", 42, "UTF-8"]	class KwStr < String\n          attr_reader :opt\n          def initializ
 0459d7cb4f158e142736bf52fff36347	[Hash, {x: 1}, false]	sub = Class.new(Hash)\n            o = sub.new\n            o[:x] = 1
 046110996c8a0ca3802aa257c29bd814	["class variable", true]	class DefCV\n              @@v = 1\n              def t; [defined?(@@
@@ -507,6 +508,7 @@
 0e25ec2f0a510af53301f8cc220f8ed1	3	def false.baz; 3; end\n            false.baz\n            
 0e277bae0cfb8d9381736b25326ac6fe	[[:a], nil]	def m\n              /(?<a>foo)/ =~ "nope"\n              [local_vari
 0e2814f69edd60f8733dadc4d3710860	[[:invalid_byte_sequence, [97], [0, 216], [98, 0], [98, 0]], [:invalid_byte_sequence, [97], [216, 0], [0], [0]], [[0, 216, 97], nil, true], [[216, 0], [0], false], [[0, 216], nil, true]]	__a = [];__a << (\n              c = Encoding::Converter.new("UTF-16LE", "ISO-885
+0e32de00ef33c20e8e4ee094ea677c47	[["ASCII-8BIT", "a:3: invalid character property name {foo}: /\\\\p{foo}/"], ["UTF-8", "a:3: invalid character property name {foo}: /\\xE3\\x81\\x82\\\\p{foo}/"], ["ASCII-8BIT", "\\xE3\\x81\\x82:3: invalid character property name {foo}: /\\\\p{foo}/"], ["ASCII-8BIT", "\\xE3\\x81\\x82:3: invalid character property name {foo}: /\\xE3\\x81\\x82\\\\p{foo}/"]]	[["a", "/\\\\p{foo}/"], ["a", "/\\u3042\\\\p{foo}/"], ["\\u3042", "/\\\\p{foo}/
 0e5447f7fa6694982cbd2be768915e01	[606, [0, 2, 2, 6], [[394, 394], -395, [:missing, :nope, [396]], 794, 32586, 32985, ArgumentError, :none, 32985, [:redefined, 3], FrozenError, [5, 5]], 32985]	class NameDispatch\n          attr_reader :log\n          def initialize 
 0e54a426c81dbbf91db0373ac6572904	["qy", "sx", 2]	def sapp(s, a)\n          s.<<(*a)\n        end\n        def papp(o)\n     
 0e56d42fa329cec66eaa8a31dadafef0	[true, true]	def m; proc{|x| x}; end; p = m; [p.dup.eql?(p), p.dup.hash == p.hash]

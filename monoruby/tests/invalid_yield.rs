@@ -115,6 +115,41 @@ fn raise_with_a_given_backtrace() {
     );
 }
 
+/// A regexp literal that does not compile has the same position, in the bytes
+/// of the source's name, and is BINARY unless the regexp alone is not ASCII.
+#[test]
+fn regexp_literal_message() {
+    run_test_once(
+        r##"
+        [["a", "/\\p{foo}/"], ["a", "/\u3042\\p{foo}/"], ["\u3042", "/\\p{foo}/"], ["\u3042", "/\u3042\\p{foo}/"]].map do |name, code|
+          eval(code, nil, name, 3)
+        rescue SyntaxError => e
+          [e.message.encoding.to_s, e.message.b]
+        end
+        "##,
+    );
+}
+
+/// macOS has no such file name.
+#[test]
+#[cfg(target_os = "linux")]
+fn regexp_literal_in_a_file_whose_name_is_not_utf8() {
+    run_test_once(
+        r##"
+        require "tmpdir"
+        Dir.mktmpdir do |d|
+          file = File.join(d, "\xFF.rb".b)
+          ["/\\p{foo}/", "/\u3042\\p{foo}/"].map do |code|
+            File.binwrite(file, code)
+            load file
+          rescue SyntaxError => e
+            [e.message.encoding.to_s, e.message.b.delete_prefix(d.b)]
+          end
+        end
+        "##,
+    );
+}
+
 /// The report of one that ends the program.
 #[test]
 fn uncaught() {
