@@ -586,7 +586,7 @@ mark が erubi で 291 → 5）。
   この選択を表し、bail の統計には含めない。キャプチャを得る照合、
   開始位置の指定（0 以外）、短い入力の選択は変えない。
   ec39aee2 では `\s+\d` のプリフィルタは 2 バイトの組で候補を絞る。
-  `MONORUBY_REGEXP_JIT_VERIFY=trace` で答えを naraku と照合し、
+- `MONORUBY_REGEXP_JIT_VERIFY=trace` で答えを naraku と照合し、
   直接呼び出しの一致・不一致・bail の初回を標準エラーに出す。
   計測例は `monoruby benchmark/regexp_predicate.rb anchored`。
   前方探索は `benchmark/regexp_prefilter.rb` と `benchmark/regexp_ws.rb`
@@ -715,6 +715,28 @@ Rust 側の `String#__strscan_match`:
 
 計測と経緯は 2026-09 の yjit-bench 調査による。
 
+### 3.7 反復検索での照合状態の寿命
+
+ブロックなしの `scan`、テンプレートを使う `gsub`、正規表現による
+`split` のフィールド収集に `nk_match_iter` を利用する。
+`MatchStorage` は呼び出し側のスタックに置き、初期化してから
+`MatchIter::drop` が破棄するまで、排他的に借用して移動を防ぐ。
+プログラムのロックは破棄の後に解放する。別の照合が使っている場合は
+通常経路に戻る。ブロックを呼ぶ前に走査を終了し、同じ正規表現の
+再入を妨げない。各照合の deadline は呼び出しごとに設定する。
+
+対象はテキストとして扱える 128 バイト以上の入力。
+`ByteRun`、バイト列専用のエンジン、短い入力は従来の経路を使う。
+x86-64 では JIT のウォームアップを妨げないよう、JIT またはその長い
+探索が無効になった場合と、先頭近くに文字クラスの反復を持つ
+コンパイル済みのキャプチャ付きパターンに絞る。
+
+開始位置は従来どおり Ruby 側のループが管理する。空一致、または
+`\K` で試行位置と報告された開始位置が異なる一致を得たら、以後の
+検索はイテレータを破棄してから従来の位置指定で行う。
+`split` が末尾の空一致を使い切ったときは `$~` を消し、limit により
+打ち切ったときは最後のマッチを残す。
+
 ---
 
 ## 4. エンジンとエンコーディングの相互作用
@@ -754,7 +776,7 @@ Rust 側の `String#__strscan_match`:
 | `Regexp#match?` の `MatchData` 回避 | あり（`rb_reg_match_p`） | あり（`match_pred`）。CRuby より広く `Array#grep` / `Enumerable#grep` も使う |
 | `MatchData` オブジェクトの再利用 | `rb_reg_search0` が backref スロットの busy でない `MatchData` を再利用 | `gsub` + ブロックの走査だけは、取り出されていない `MatchData` を次の一致に使い回す（`walk_owned`）。ほかは**常に新規確保**。`SmallVec<[Span; 2]>` の inline 容量、コピー無しの CoW haystack スナップショットで緩和 |
 | `onig_region` の再利用 | 照合ごとに再利用 | `scan` / `split` / `sub` / `gsub` / `slice!` などはスレッドごとのプールから借りる（`ScratchRegion`）。StringScanner のプリミティブも専用のスレッドローカル `Region` を使い回す。`captures_from_pos`（`Regexp#match` など）は照合ごとに `Region`（`SmallVec`、グループ 3 つまではスタック上）を作る。naraku は呼び出しごとに照合状態を管理する |
-| リテラル接頭辞の最適探索 / `ONIG_OPTION_FIND_NOT_EMPTY` | 使う | 使わない。ブロックの呼び出しをまたぐ走査は手動。ブロックなしの走査は下記の条件で `nk_match_iter` に照合状態を保持させる |
+| リテラル接頭辞の最適探索 / `ONIG_OPTION_FIND_NOT_EMPTY` | 使う | 使わない。ブロックの呼び出しをまたぐ走査は手動。ブロックなしの走査は §3.7 の条件で `nk_match_iter` に照合状態を保持させる |
 | `Regexp.timeout` | 強制（ReDoS 中断） | 同じ。naraku の割り込み点（`interrupt_check`）がスレッドローカルの deadline を見て、`Regexp::TimeoutError` を上げる |
 | 照合の線形時間保証（match cache） | あり（3.2 以降）。`onig_check_linear_time` が分類 | naraku の memoization。CRuby より広く線形になる（再帰しない部分式呼び出し、先読み内の捕獲、入れ子の大きい有界反復も `Regexp.linear_time?` が true） |
 | `Regexp#==` / `#hash` | `hash` はエンコーディングフラグを無視、`==` は無視しない | 同じ非対称を写す: `==` は `REGEXP_EQ_OPTION_MASK`（m / i / x）+ `declared_encoding`、`hash` はソース + マスクのみ |
@@ -795,25 +817,3 @@ Rust 側の `String#__strscan_match`:
 | [`../bop_redefinition.md`](../bop_redefinition.md) | `Regexp#===` が表に無い理由の背景 |
 | [`../lir.md`](../lir.md) / [`../arch_difference.md`](../arch_difference.md) | `ConcatRegexp` マクロ命令 |
 | [`../threads.md`](../threads.md) / [`../refinements.md`](../refinements.md) | 実行コンテキストごとの `$~` / `$_`、LEP 走査の再利用 |
-
-### 反復検索での照合状態の寿命
-
-ブロックなしの `scan`、テンプレートを使う `gsub`、正規表現による
-`split` のフィールド収集に `nk_match_iter` を利用する。
-`MatchStorage` は呼び出し側のスタックに置き、初期化してから
-`MatchIter::drop` が破棄するまで、排他的に借用して移動を防ぐ。
-プログラムのロックは破棄の後に解放する。別の照合が使っている場合は
-通常経路に戻る。ブロックを呼ぶ前に走査を終了し、同じ正規表現の
-再入を妨げない。各照合の deadline は呼び出しごとに設定する。
-
-対象はテキストとして扱える 128 バイト以上の入力。
-`ByteRun`、バイト列専用のエンジン、短い入力は従来の経路を使う。
-x86-64 では JIT のウォームアップを妨げないよう、JIT またはその長い
-探索が無効になった場合と、先頭近くに文字クラスの反復を持つ
-コンパイル済みのキャプチャ付きパターンに絞る。
-
-開始位置は従来どおり Ruby 側のループが管理する。空一致、または
-`\K` で試行位置と報告された開始位置が異なる一致を得たら、以後の
-検索はイテレータを破棄してから従来の位置指定で行う。
-`split` が末尾の空一致を使い切ったときは `$~` を消し、limit により
-打ち切ったときは最後のマッチを残す。
