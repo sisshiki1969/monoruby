@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-6f9797d8.js";
+            window.path_to_searchindex_js = "searchindex-fba92646.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -6791,10 +6791,34 @@ GC の後の最初の呼び出しだけが全ページのビットを消し(<cod
 <li>フレームは <code>"IMEMO"</code>(<code>"imemo_type":"env"</code>)、共有バッファの隠れた根は <code>"class"</code> のない
 <code>"STRING"</code> / <code>"ARRAY"</code> の行になる。<code>full: true</code> なら空きセルも <code>"NONE"</code> の行になる。</li>
 <li><code>"shape_id"</code> と <code>"SHAPE"</code> の行はない(シェイプがない。<code>dump_shapes</code> は
-NotImplementedError)。<code>"file"</code> / <code>"line"</code> / <code>"generation"</code> は割り当ての記録がないので
-出ない。そのため <code>since:</code> を渡すと、割り当てを記録していない CRuby と同じく、
-オブジェクトの行は出ない。</li>
+NotImplementedError)。<code>"file"</code> / <code>"line"</code> / <code>"method"</code> / <code>"generation"</code> は、割り当てが
+記録されたオブジェクト(§6.12)の行にだけある。<code>since:</code> はその世代で選ぶので、記録の
+ないオブジェクトの行は出ない(CRuby と同じ)。</li>
 </ul>
+<h3 id="612-割り当ての記録objectspacetrace_object_allocations-alloc_tracers"><a class="header" href="#612-割り当ての記録objectspacetrace_object_allocations-alloc_tracers">6.12 割り当ての記録(<code>ObjectSpace.trace_object_allocations</code>, <code>alloc_trace.rs</code>)</a></h3>
+<p>記録中に作られたオブジェクトごとに、ファイルと行、メソッド、世代(<code>GC.count</code>)が残る。</p>
+<ul>
+<li><strong>どこで割り当てたか</strong>は、割り当てる側からは渡されない。記録中はインタプリタだけで
+動かし(TracePoint の trace mode と同じ。<code>Store::trace_level</code> の <code>TRACE_ALLOC</code>,
+<code>doc/tracepoint.md</code> §4.5)、各命令の前のスタブ(<code>gen_alloc_step</code>)が「このフレームは
+この命令にいる」を <code>Places</code> に書く。JIT のインライン割り当ては、記録中は存在しない。</li>
+<li><code>Places</code> はフレームのアドレスで引く表(4096 個)。1 個だけだと、<code>"#{obj}"</code> のように
+命令の途中で Ruby のメソッド(<code>to_s</code>)を呼んでから割り当てる場合に、位置が上書きされて
+失われる。</li>
+<li><code>RValue::pack</code> は、割り当ての後に <code>Allocator::trace</code> があるかを見る。普段の負担は
+このロードと分岐だけ。記録中は実行中の <code>Executor</code>(<code>fiddle::running_executor</code>)の
+フレームをたどり、最初の「プログラムのフレーム」(ネイティブでも <code>builtins/*.rb</code> でも
+ない)の命令と、いちばん内側のメソッドを残す。行番号や名前に直すのは、尋ねられたとき。</li>
+<li>記録は 1 個 24 バイトで、ページごとの表に置く。GC がマークを終えた後、死んだセルの
+記録を消す(<code>retain_marked</code>)ので、再利用されたセルに前のオブジェクトの記録が残る
+ことはない。</li>
+<li><code>_start</code> / <code>_stop</code> は数える(<code>TraceHooks::alloc_tracers</code>)。止めても記録は残り、
+<code>_clear</code> かオブジェクトの死で消える。</li>
+</ul>
+<p>CRuby 4.0.9 と違うのはメソッドの名前で、monoruby のバックトレースにあるフレームに
+従う。<code>Object.new</code> は <code>Class#new</code>(CRuby 4.0 では呼び出し元のメソッド)、演算子の命令が
+作った Float や Bignum は呼び出し元のメソッドになる。また、すべての要素が定数の
+複数行の Array リテラルは一度に複製されるので、中の String の行はリテラルの先頭になる。</p>
 <hr>
 <h2 id="7-書き込みバリア"><a class="header" href="#7-書き込みバリア">7. 書き込みバリア</a></h2>
 <p>world 停止型・非移動なので、必要なのは <strong>old→young 辺を remembered set に記録する
