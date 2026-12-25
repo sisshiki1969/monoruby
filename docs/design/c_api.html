@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-c8e4ece9.js";
+            window.path_to_searchindex_js = "../searchindex-fc945a23.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -418,7 +418,7 @@ callback が NULL なら自分のブロックをそのまま渡す。</p>
 <h3 id="39-rb_call_super-と-struct"><a class="header" href="#39-rb_call_super-と-struct">3.9 <code>rb_call_super</code> と Struct</a></h3>
 <p><code>rb_call_super</code> は新しい ABI 項目 <code>call_super</code>: コンテキストのフレーム
 （この C メソッド自身の lfp）の <code>FuncId</code> と名前、<code>self</code> のクラスから
-<code>Store::check_super</code> で次の定義を引き、<code>invoke_func_named</code> で呼ぶ。
+<code>Store::check_super</code> で次の定義を引き、<code>invoke_func_inner</code> で呼ぶ。
 ブロックは呼び出し元のものを渡す（CRuby の <code>rb_call_super</code> と同じ）。
 メソッドの外（<code>Init_</code>）では RuntimeError。</p>
 <p><code>rb_struct_define</code> / <code>rb_struct_define_under</code> は <code>Struct.new</code> に、
@@ -2105,7 +2105,7 @@ Ractor ローカル記憶域は本物にした。<code>rb_ractor_local_storage_v
 探し、そこから上で最初の組み込み（<code>builtin_method_from</code>）を答える。
 <code>owner</code> がレシーバ自身なら特異クラスの祖先から（<code>Time.at</code>、
 <code>GC.start</code>、<code>Kernel.format</code>）。答えはクラスバージョンでメモ化する。</li>
-<li>起動は <code>invoke_func_named</code>（可視性は見ない。private な組み込みも
+<li>起動は <code>invoke_func_inner</code>（可視性は見ない。private な組み込みも
 CRuby の C 関数と同じく呼べる）。</li>
 <li>CRuby でもメソッドを呼ぶもの（<code>rb_funcall</code> 系、<code>rb_equal</code>、<code>rb_inspect</code>、
 <code>rb_obj_as_string</code>、<code>rb_io_write</code>、<code>rb_check_convert_type</code>、<code>Warning.warn</code>、

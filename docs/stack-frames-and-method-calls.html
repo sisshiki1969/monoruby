@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-c8e4ece9.js";
+            window.path_to_searchindex_js = "searchindex-fc945a23.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -193,7 +193,7 @@
 <h2 id="lexical-scope-cref"><a class="header" href="#lexical-scope-cref">Lexical scope (CREF)</a></h2>
 <p>Where <code>def</code>, constant lookup, and visibility land is decided by monoruby’s CREF model — a compact 16-byte <code>Cref</code> struct kept on a VM-wide stack, distinguishing the <em>definition</em> context (used by <code>def</code>) from the <em>lexical</em> context (used by <code>module</code>/<code>class</code> nesting and unqualified constants). This is monoruby’s counterpart to CRuby’s per-frame <code>rb_cref_t</code> chain; <a href="design/cref.html"><code>doc/cref.md</code></a> contrasts the two models in depth, including how <code>class_eval</code> / <code>instance_eval</code> / <code>Kernel#eval</code> push their scopes.</p>
 <h2 id="super-resolution"><a class="header" href="#super-resolution"><code>super</code> resolution</a></h2>
-<p>CRuby frames carry a callable-method-entry that tells <code>super</code> both the method name to search and where in the ancestor chain to continue. monoruby frames carry only a <code>FuncId</code>, so <code>super</code> <strong>reconstructs</strong> that information from the caller pc saved in the continuation frame: it recovers the call site’s opcode and call-site info, derives the originally-called name (correct across <code>alias</code> and multi-name <code>define_method</code>), and counts how many times the running body occurs in the ancestor chain so a method aliased into several places supers past the right occurrence. See <a href="design/super_resolution.html"><code>doc/super_resolution.md</code></a>.</p>
+<p>CRuby frames carry a callable-method-entry that tells <code>super</code> both the method name to search and where in the ancestor chain to continue. monoruby frames carry only a <code>FuncId</code>, so <code>super</code> <strong>reconstructs</strong> that information from the caller pc saved in the continuation frame: it recovers the call site’s opcode and call-site info, and from them the method entry the frame was dispatched through: the entry the called name finds from the receiver’s class (correct across <code>alias</code> and multi-name <code>define_method</code>), or, for a frame entered by another <code>super</code>, the entry that <code>super</code> found from the position of its own frame. A body that occurs several times in the ancestor chain so supers past the right occurrence. See <a href="design/super_resolution.html"><code>doc/super_resolution.md</code></a>.</p>
 <h2 id="further-reading"><a class="header" href="#further-reading">Further reading</a></h2>
 <ul>
 <li><a href="design/stack_frame.html"><code>doc/stack_frame.md</code></a> — exact slot offsets, pre-call vs post-prologue layouts</li>

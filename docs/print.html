@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-c8e4ece9.js";
+            window.path_to_searchindex_js = "searchindex-fc945a23.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -1765,7 +1765,7 @@ Native machine code
 <h2 id="lexical-scope-cref"><a class="header" href="#lexical-scope-cref">Lexical scope (CREF)</a></h2>
 <p>Where <code>def</code>, constant lookup, and visibility land is decided by monoruby’s CREF model — a compact 16-byte <code>Cref</code> struct kept on a VM-wide stack, distinguishing the <em>definition</em> context (used by <code>def</code>) from the <em>lexical</em> context (used by <code>module</code>/<code>class</code> nesting and unqualified constants). This is monoruby’s counterpart to CRuby’s per-frame <code>rb_cref_t</code> chain; <a href="#cref--class-reference--constant-reference"><code>doc/cref.md</code></a> contrasts the two models in depth, including how <code>class_eval</code> / <code>instance_eval</code> / <code>Kernel#eval</code> push their scopes.</p>
 <h2 id="super-resolution"><a class="header" href="#super-resolution"><code>super</code> resolution</a></h2>
-<p>CRuby frames carry a callable-method-entry that tells <code>super</code> both the method name to search and where in the ancestor chain to continue. monoruby frames carry only a <code>FuncId</code>, so <code>super</code> <strong>reconstructs</strong> that information from the caller pc saved in the continuation frame: it recovers the call site’s opcode and call-site info, derives the originally-called name (correct across <code>alias</code> and multi-name <code>define_method</code>), and counts how many times the running body occurs in the ancestor chain so a method aliased into several places supers past the right occurrence. See <a href="#super-のメソッド名解決と呼び出し元-pc-を用いた実装"><code>doc/super_resolution.md</code></a>.</p>
+<p>CRuby frames carry a callable-method-entry that tells <code>super</code> both the method name to search and where in the ancestor chain to continue. monoruby frames carry only a <code>FuncId</code>, so <code>super</code> <strong>reconstructs</strong> that information from the caller pc saved in the continuation frame: it recovers the call site’s opcode and call-site info, and from them the method entry the frame was dispatched through: the entry the called name finds from the receiver’s class (correct across <code>alias</code> and multi-name <code>define_method</code>), or, for a frame entered by another <code>super</code>, the entry that <code>super</code> found from the position of its own frame. A body that occurs several times in the ancestor chain so supers past the right occurrence. See <a href="#super-のメソッド名解決と呼び出し元-pc-を用いた実装"><code>doc/super_resolution.md</code></a>.</p>
 <h2 id="further-reading-3"><a class="header" href="#further-reading-3">Further reading</a></h2>
 <ul>
 <li><a href="#stack-layout-for-the-bytecode-interpreter--jited-code"><code>doc/stack_frame.md</code></a> — exact slot offsets, pre-call vs post-prologue layouts</li>
@@ -11411,11 +11411,15 @@ source never mentions the constant — yields the empty binding.</p>
 <strong>呼び出し元 PC(cont-frame スロット)から復元</strong>する。本書はその機構を説明する。</p>
 <p>対象ソース:</p>
 <ul>
-<li><code>monoruby/src/codegen/runtime.rs</code> — <code>entered_by</code> / <code>super_run</code> /
-<code>super_resolution</code> / <code>find_super</code> / <code>defined_super</code> / <code>find_method</code></li>
+<li><code>monoruby/src/codegen/runtime.rs</code> — <code>entered_by</code> / <code>entered_by_operator</code> /
+<code>method_position</code> / <code>super_target</code> / <code>find_super</code> / <code>defined_super</code> /
+<code>find_method</code></li>
+<li><code>monoruby/src/executor/invoke.rs</code> — <code>invoke_func</code> /
+<code>invoke_method_object_func</code>(<code>Executor::invoked_func</code>)</li>
 <li><code>monoruby/src/globals/store/class.rs</code> — <code>body_entry</code> /
+<code>find_method_position</code> / <code>proc_method_position</code> / <code>super_method_from</code> /
 <code>walk_super_positions</code> / <code>super_occurrences</code> / <code>check_super</code> /
-<code>check_super_at</code> / <code>definition_class</code> /
+<code>check_super_from_any</code> / <code>definition_class</code> /
 <code>change_method_visibility_for_class</code></li>
 <li><code>monoruby/src/globals/store.rs</code> — <code>MethodTableEntry</code></li>
 <li><code>monoruby/src/codegen/jitgen/compile/method_call.rs</code> — JIT 側の
@@ -11550,7 +11554,9 @@ send / specialized send / yield / specialized yield の 4 箇所すべてで発�
 <code>Invokers::method_at_site</code> が<strong>演算子の</strong> PC(VM / JIT がヘルパー呼び出し前に
 <code>Executor::site_pc</code> へ書いたもの)を cont-frame として積む。send 系の
 オペコードではないので <code>entered_by</code> は <code>None</code> のままだが、<code>Kernel#caller</code> と
-バックトレースは演算子の行を読める(#1982)。</li>
+バックトレースは演算子の行を読める(#1982)。<code>super</code> の解決は、この PC から
+<code>entered_by_operator</code> で演算子のコールサイト(名前は <code>-</code> や <code>-@</code>)を読む
+(#3094)。</li>
 </ol>
 <h3 id="32-読み出しと検証"><a class="header" href="#32-読み出しと検証">3.2 読み出しと検証</a></h3>
 <p>読み手(<code>Kernel#caller</code> と本機構)は共通のパターンで検証する
@@ -11578,19 +11584,54 @@ send / specialized send / yield / specialized yield の 4 箇所すべてで発�
 検証に失敗した場合(invoker 境界など)は <code>None</code> を返し、後述の
 フォールバックに落ちる。</p>
 <hr>
-<h2 id="4-解決アルゴリズムfind_super"><a class="header" href="#4-解決アルゴリズムfind_super">4. 解決アルゴリズム(<code>find_super</code>)</a></h2>
-<p><code>super</code> 実行時、ランタイムは次の 2 つを復元する
-(<code>runtime.rs::super_resolution</code>)。</p>
-<h3 id="41-呼び出し名の復元--original_name-への写像"><a class="header" href="#41-呼び出し名の復元--original_name-への写像">4.1 呼び出し名の復元 → original_name への写像</a></h3>
+<h2 id="4-解決アルゴリズムsuper_target"><a class="header" href="#4-解決アルゴリズムsuper_target">4. 解決アルゴリズム(<code>super_target</code>)</a></h2>
+<p>ほとんどのメソッドでは、本体の FuncId とレシーバのクラスだけで super の行き先が
+決まる(<code>check_super</code>、結果はキャッシュできる)。決まらないのは次の 2 種類で、
+このときだけ「<strong>フレームがどのエントリからディスパッチされたか</strong>」を求める
+(<code>runtime.rs::method_position</code>):</p>
+<ul>
+<li><code>define_method</code> の本体(1.1。どの名前で呼ばれたかで変わる)</li>
+<li>チェーンに 2 回以上現れる本体(1.3。どの出現かで変わる)</li>
+</ul>
+<p><code>method_position</code> の答えは CRuby の cme の 2 つのフィールドにあたる:</p>
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>struct MethodPosition {
+    name: IdentId,          // エントリの original_name = super の検索名
+    module: Option&lt;Module&gt;, // エントリのチェーン上の位置 = 検索の起点
+}
+<span class="boring">}</span></code></pre>
+<p>位置まで分かれば、super の行き先は「<code>module</code> の直後から <code>name</code> を引く」
+(<code>super_method_from</code>)だけである。同じ本体が見つかっても(1.3)それが正解なので、
+特別扱いは要らない。</p>
+<h3 id="41-エントリの求め方"><a class="header" href="#41-エントリの求め方">4.1 エントリの求め方</a></h3>
 <ol>
-<li>メソッドフレームを特定する。ブロック内の super は外側メソッドに属するため、
+<li>
+<p>メソッドフレームを特定する。ブロック内の super は外側メソッドに属するため、
 <code>lfp.outermost()</code>(proc-method 境界で停止する外側連鎖)でメソッド LFP を
-求め、その LFP を実行している CFP まで下る。</li>
-<li>そのフレームの cont-frame スロットを <code>entered_by</code> で復号し、通常 send
-(opcode 30/31)なら CallSiteId → <code>CallSiteInfo::name</code> =
-<strong>呼ばれた名前</strong> を得る。</li>
-<li>呼ばれた名前をレシーバクラスのメソッドテーブルで引き、
-<strong>そのエントリが本当にこのフレームの本体へディスパッチするか</strong>検証する:
+求め、その LFP を実行している CFP まで下る。</p>
+</li>
+<li>
+<p>そのフレームが何によって入られたかを <code>entered_by</code> で復号する:</p>
+<ul>
+<li><strong>通常 send(opcode 30/31)</strong>: CallSiteId → <code>CallSiteInfo::name</code> =
+<strong>呼ばれた名前</strong>。レシーバクラスのチェーンを先頭から引き、最初に当たった
+エントリ(<code>find_method_position</code>)。JIT は <code>send(:name, ..)</code> を対象への
+直接の呼び出しに変えるので、<code>send</code> のコールサイトからは送られた名前を読む
+(<code>called_name</code>)。<code>Method#call</code> / <code>===</code> / <code>[]</code> も同様で、レシーバの
+Method オブジェクトから FuncId を読む(<code>called_method_object</code>)。</li>
+<li><strong>super(32/33)</strong>: 呼び出し元フレームの <code>MethodPosition</code> を再帰的に求め、
+その位置の直後から同じ名前を引いて当たったエントリ。1.3 の連鎖も、別の本体を
+挟む連鎖(<code>X(mod3) → Y(mod2) → X(mod1)</code>)も、これで正しい位置になる。</li>
+<li><strong>それ以外</strong>: <code>Executor::invoked_func</code> がこのフレームのものなら(次項)
+その FuncId のエントリ。そうでなく PC が演算子の命令なら
+(<code>entered_by_operator</code>)、演算子の名前で send と同じに引く。どちらでも
+なければ、invoker が <code>def</code> をその名前で呼んだと見て、焼き付け名で引く。</li>
+</ul>
+</li>
+<li>
+<p>見つけたエントリが<strong>本当にこのフレームの本体へディスパッチするか</strong>を
+<code>body_entry</code> で検証する:</p>
 <ul>
 <li><code>entry.func_id == 実行中 FuncId</code>、または</li>
 <li>エントリが proc-method ラッパー(<code>FuncKind::Proc</code>)で
@@ -11598,62 +11639,32 @@ send / specialized send / yield / specialized yield の 4 箇所すべてで発�
 (define_method はラッパー FuncId を登録するが、実行フレームには
 ブロック本体の FuncId が乗るため)。</li>
 </ul>
+<p><code>visibility_shadow</code> エントリは読み飛ばす(1.4)。owner 登録の有無では判定
+できない(同じクラスへの <code>alias_method</code> が owner を汚染するため)。
+alias のエントリなら、位置は alias を書いたクラスではなく作り元のクラス
+(<code>alias_of</code>、1.2)である。</p>
 </li>
-<li>検証に通れば <strong><code>entry.original_name</code></strong> を検索名とする。これで
-define_method 複数名(1.1: original_name = 各インストール名)と
-alias(1.2: original_name = 元定義名)の両方が CRuby と一致する。</li>
-<li>コールサイト PC が無い場合(invoker 境界)は、<code>Executor::invoked_as</code>
-—— <code>send</code> / <code>Method#call</code> / <code>UnboundMethod#bind_call</code> / Rust 側の
-<code>invoke_method_*</code> が「いま何という名前でディスパッチしているか」を
-退避・復元付きで記録するフィールド —— を代わりに読む。読んだ名前は
-3 と同じ検証(そのエントリが本当にこの本体へディスパッチするか)を
-通すので、古い名前が残っていても誤用されない。</li>
-<li>それでも復元できない場合のみ <code>FuncInfo::name()</code>(焼き付け名)に
-フォールバックする。</li>
 </ol>
-<h3 id="42-出現インデックスoccurrenceの復元"><a class="header" href="#42-出現インデックスoccurrenceの復元">4.2 出現インデックス(occurrence)の復元</a></h3>
-<p>同じ本体がチェーンに複数回現れるケース(1.3)のために、
-「このフレームはその本体の<strong>何番目の出現</strong>か」を数える
-(<code>runtime.rs::super_run</code>):</p>
-<pre><code>k = 1, cfp = メソッドフレーム
-loop:
-  entered_by(cfp) が super オペコード(32/33)で、かつ
-  呼び出し元フレームが 同じ本体(method_func_id 一致)を
-  同じレシーバ(self 一致)で実行している
-    → k += 1 して呼び出し元へ(super 連鎖の 1 ホップ)
-  通常 send → 連鎖の底。 (k, そのコールサイト, exact=true)
-  別本体からの super → (k, なし, exact=true)
-  復号失敗 → (k, なし, exact=false)
-</code></pre>
-<p>super 連鎖であることをオペコードで確認するのが重要で、単なる再帰呼び出し
-(<code>obj.a</code> を a の中から呼ぶ)は連鎖を切る。再帰はディスパッチをチェーン先頭から
-やり直すので、出現カウントもリセットされるのが正しい。</p>
-<h3 id="43-チェーン検索check_super_at"><a class="header" href="#43-チェーン検索check_super_at">4.3 チェーン検索(<code>check_super_at</code>)</a></h3>
-<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
-</span><span class="boring">fn main() {
-</span>check_super_at(self_class, current_fid, name, occurrence: Option&lt;usize&gt;)
-<span class="boring">}</span></code></pre>
-<p>チェーンを歩き(<code>walk_super_positions</code>)、<strong>定義位置</strong>を <code>body_entry</code> で
-判定する:</p>
-<blockquote>
-<p>クラス/モジュール m の<strong>自身の</strong>メソッドテーブルが <code>name</code> を実行中本体へ
-ディスパッチする(直接、または proc-method ラッパー経由)。ただし
-<code>visibility_shadow</code> エントリは除外。そのエントリが上のクラス D の定義から
-作った alias なら、位置は m ではなく D。</p>
-</blockquote>
+<h3 id="42-executorinvoked_func"><a class="header" href="#42-executorinvoked_func">4.2 <code>Executor::invoked_func</code></a></h3>
+<p>invoker(<code>send</code> / <code>Method#call</code> / Rust 側の <code>invoke_method_*</code>)で入ったフレームは
+コールサイト PC を持たない。そこで invoker 側が「いまどの FuncId を、どの CFP から
+ディスパッチしているか」を退避・復元付きで記録する。FuncId が名前以上のことを
+語る場合だけでよい:</p>
 <ul>
-<li>名前で引く(FuncId の登録位置全部ではなく)ことで alias 登録先(1.2)を
-位置から除外する。</li>
-<li>同じ名前の alias(1.2 の後半)は、歩く途中で見つけた alias の作り元 D を
-覚えておき、D に着いたところを位置とする。D 自身のエントリも本体を
-指していれば 1 つの位置として数える。</li>
-<li><code>visibility_shadow</code> の除外が 1.4 に対応する。owner 登録の有無では判定
-できない(同じクラスへの <code>alias_method</code> が owner を汚染するため)。</li>
+<li><code>define_method</code> のラッパー(<code>invoke_func</code>)。1 つの define_method に 1 つ
+あるので、エントリがそのまま決まる。<code>"#{obj}"</code> の <code>to_s</code>、<code>coerce</code>、
+<code>&amp;:sym</code>、ネイティブメソッドからのコールバックなど、すべての経路が
+<code>invoke_func</code> を通る。</li>
+<li>Method オブジェクトの呼び出し(<code>invoke_method_object_func</code>)。その名前で
+レシーバのクラスから引いたものとは限らない(<code>super_method</code>、<code>bind_call</code>)。</li>
 </ul>
-<p><code>occurrence = Some(k)</code> なら <strong>k 番目</strong>の定義位置から先を検索し、見つかった
-ものを(<strong>同一 FuncId でも</strong>)返す — これが 1.3 の「同じ本体へ super する」
-挙動である。<code>None</code>(復号失敗時)なら従来のヒューリスティック
-「同一 FuncId が見つかったら次の出現まで歩き続ける」で前進を保証する。</p>
+<p>記録した CFP が、フレームの 1 つ下の CFP と一致すれば、そのディスパッチがこの
+フレームに入ったものである。ラッパーの <code>proc.func_id()</code> が実行中の本体と一致する
+ことも確かめるので、古い記録が残っていても誤用されない。</p>
+<h3 id="43-エントリが分からない場合check_super_from_any"><a class="header" href="#43-エントリが分からない場合check_super_from_any">4.3 エントリが分からない場合(<code>check_super_from_any</code>)</a></h3>
+<p>チェーンを歩き(<code>walk_super_positions</code>)、名前が実行中本体へディスパッチする
+モジュールを <code>body_entry</code> で探し、その直後から引く。見つかったものが同じ FuncId
+なら次の出現まで歩き続ける(前進を保証するが、正しいホップを飛ばすことがある)。</p>
 <p>名前ベースの位置が 1 つも見つからない場合(stale な可視性シャドウが
 差し替え済みの旧本体をディスパッチした場合など)は、#890 以前の
 <strong>owner 登録ベースの走査</strong>にフォールバックし、それも失敗したら
@@ -11683,25 +11694,22 @@ VM がキャッシュを温めない(タグ 0)ため再コンパイルが収束�
 <li>コンパイル時/キャッシュ更新用の <code>check_super</code>(3 引数版)は、出現数 &gt; 1
 なら <code>None</code> を返して辞退する。</li>
 </ul>
-<p><code>defined?(super)</code> (<code>defined_super</code>) も同じ <code>super_resolution</code> +
-<code>check_super_at</code> を使い、実行時セマンティクスと一致させている。</p>
+<p><code>defined?(super)</code> (<code>defined_super</code>) も同じ <code>super_target</code> を使い、実行時
+セマンティクスと一致させている。</p>
 <hr>
 <h2 id="6-既知の限界"><a class="header" href="#6-既知の限界">6. 既知の限界</a></h2>
 <ul>
-<li><strong>invoker 境界</strong>: <code>Method#call</code> / <code>send</code> / Fiber などで入ったフレームは
-cont-frame スロットが無効である。<strong>呼び出し名</strong>は <code>invoked_as</code>
-(§4.1-5)で復元できるので <code>send</code> / <code>Method#call</code> /
-<code>UnboundMethod#bind_call</code> は CRuby と一致するが、<strong>出現カウント</strong>は
-依然フォールバック(<code>exact=false</code> → 旧ヒューリスティック)になる。
-名前を持たない経路(Fiber の再開など)は焼き付け名のままである。</li>
+<li><strong>Method オブジェクトの位置</strong>: Method オブジェクトは FuncId を持つが、
+チェーン上の位置を持たない。チェーンに 2 回以上現れる <code>def</code> の本体を
+<code>Method#call</code> で呼ぶと、どの出現か分からず 4.3 になる。</li>
+<li><strong><code>define_method(name, unbound_method)</code></strong>: <code>def</code> の本体を別の名前で登録した
+エントリの位置は、CRuby では登録先のクラスだが、monoruby は本体と元の名前から
+元のクラスを位置とする(キャッシュできる場合の判定による)。</li>
 <li><strong>可視性シャドウの staleness</strong>: <code>public :derp</code> はシャドウエントリに
 継承先の FuncId をコピーするため、その後に継承元が再定義されると
 シャドウが旧本体をディスパッチする(CRuby の ZSUPER エントリは委譲なので
 この問題がない)。可視性を再宣言すればスーパークラス解決で再同期される。
 super 解決側は owner-walk フォールバックで旧本体からでも前進できる。</li>
-<li>出現カウントは「連続する super 連鎖」を前提にしており、途中に
-invoker 境界が挟まると <code>exact=false</code> となり旧ヒューリスティックに
-切り替わる(過小カウントによる無限 super ループを防ぐため)。</li>
 </ul>
 <h2 id="7-関連-pr"><a class="header" href="#7-関連-pr">7. 関連 PR</a></h2>
 <ul>
@@ -14913,7 +14921,7 @@ callback が NULL なら自分のブロックをそのまま渡す。</p>
 <h3 id="39-rb_call_super-と-struct"><a class="header" href="#39-rb_call_super-と-struct">3.9 <code>rb_call_super</code> と Struct</a></h3>
 <p><code>rb_call_super</code> は新しい ABI 項目 <code>call_super</code>: コンテキストのフレーム
 （この C メソッド自身の lfp）の <code>FuncId</code> と名前、<code>self</code> のクラスから
-<code>Store::check_super</code> で次の定義を引き、<code>invoke_func_named</code> で呼ぶ。
+<code>Store::check_super</code> で次の定義を引き、<code>invoke_func_inner</code> で呼ぶ。
 ブロックは呼び出し元のものを渡す（CRuby の <code>rb_call_super</code> と同じ）。
 メソッドの外（<code>Init_</code>）では RuntimeError。</p>
 <p><code>rb_struct_define</code> / <code>rb_struct_define_under</code> は <code>Struct.new</code> に、
@@ -16600,7 +16608,7 @@ Ractor ローカル記憶域は本物にした。<code>rb_ractor_local_storage_v
 探し、そこから上で最初の組み込み（<code>builtin_method_from</code>）を答える。
 <code>owner</code> がレシーバ自身なら特異クラスの祖先から（<code>Time.at</code>、
 <code>GC.start</code>、<code>Kernel.format</code>）。答えはクラスバージョンでメモ化する。</li>
-<li>起動は <code>invoke_func_named</code>（可視性は見ない。private な組み込みも
+<li>起動は <code>invoke_func_inner</code>（可視性は見ない。private な組み込みも
 CRuby の C 関数と同じく呼べる）。</li>
 <li>CRuby でもメソッドを呼ぶもの（<code>rb_funcall</code> 系、<code>rb_equal</code>、<code>rb_inspect</code>、
 <code>rb_obj_as_string</code>、<code>rb_io_write</code>、<code>rb_check_convert_type</code>、<code>Warning.warn</code>、
