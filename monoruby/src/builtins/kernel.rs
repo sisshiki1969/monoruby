@@ -7675,14 +7675,9 @@ fn to_s(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
     Ok(any_to_s(globals, lfp.self_val()))
 }
 
-/// CRuby's `rb_any_to_s`: `"#<ClassName:0x…>"`, built with `rb_sprintf`,
-/// which tags an all-ASCII result ASCII-8BIT (#1494).
+/// CRuby's `rb_any_to_s`: `"#<ClassName:0x…>"`.
 fn any_to_s(globals: &Globals, v: Value) -> Value {
-    Value::string_sprintf(format!(
-        "#<{}:0x{:016x}>",
-        v.get_real_class_name(&globals.store),
-        v.id()
-    ))
+    Value::string_from_inner(globals.store.any_to_s(v, ">"))
 }
 
 ///
@@ -7968,21 +7963,17 @@ fn inspect(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
         },
     };
 
-    let class_name = globals
-        .store
-        .get_class_name(self_val.real_class(&globals.store).id());
-    let open = format!("#<{}:0x{:016x}", class_name, self_val.id());
     if chosen.is_empty() {
-        // `rb_any_to_s`.
-        return Ok(Value::string_sprintf(open + ">"));
+        return Ok(any_to_s(globals, self_val));
     }
+    let open = globals.store.any_to_s(self_val, "");
     // CRuby's `inspect_obj`: each value through `rb_inspect` — its own
     // `#inspect`, dispatched, and escaped where the result encoding
     // cannot show the answer — under `rb_exec_recursive`, so an object
     // reached again from one of its own instance variables is `#<A:0x…
     // ...>`.
     use crate::builtins::encoding::{InspectBuf, inspect_resenc, rb_inspect_in};
-    let recursive = Value::string_sprintf(format!("{open} ...>"));
+    let recursive = Value::string_from_inner(globals.store.any_to_s(self_val, " ...>"));
     // The values are the ones the object held when `inspect` began
     // (`rb_ivar_foreach_buffered`), whatever an `#inspect` along the way
     // removes — so they are rooted here rather than through the object.
@@ -7995,7 +7986,7 @@ fn inspect(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
             || {
                 let resenc = inspect_resenc(globals);
                 let mut buf = InspectBuf::new("");
-                buf.append_str(&globals.store, &open)?;
+                buf.append(&globals.store, &open)?;
                 for (i, (name, val)) in chosen.iter().enumerate() {
                     buf.cat(if i == 0 { " " } else { ", " });
                     buf.append_str(&globals.store, &format!("{name}="))?;

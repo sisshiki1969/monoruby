@@ -834,7 +834,7 @@ impl Executor {
     /// CRuby's `rb_obj_as_string`: a String is its own answer, anything
     /// else is asked for its `to_s`, and a `to_s` that answers something
     /// else than a String is replaced by the default `#<Class:0x…>`
-    /// rendering (`rb_any_to_s`, a BINARY String).
+    /// rendering (`rb_any_to_s`).
     pub(crate) fn obj_as_string(&mut self, globals: &mut Globals, v: Value) -> Result<Value> {
         if v.is_rstring_inner().is_some() {
             return Ok(v);
@@ -857,12 +857,7 @@ impl Executor {
         if s.is_rstring_inner().is_some() {
             return Ok(s);
         }
-        // A class name that is not ASCII makes it a UTF-8 String.
-        Ok(Value::string_sprintf(format!(
-            "#<{}:0x{:016x}>",
-            v.get_real_class_name(&globals.store),
-            v.id()
-        )))
+        Ok(Value::string_from_inner(globals.store.any_to_s(v, ">")))
     }
 
     ///

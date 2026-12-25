@@ -425,31 +425,31 @@ fn source_loc_suffix(store: &Store, func_id: FuncId, is_mm: bool) -> String {
 ///
 /// Mirrors `method_inspect` in CRuby's `proc.c`:
 /// `#<Method: RecvClass(DefiningModule)#name(sig) file:line>`, with the
-/// `.`-separator / receiver-inspect forms for singleton methods.
-fn method_inspect_str(
-    store: &Store,
+/// `.`-separator / receiver-inspect forms for singleton methods. The
+/// receiver and the classes are asked for their `inspect` (`rb_inspect`),
+/// and only a class shown beside the receiver's is by its `to_s`.
+fn method_inspect_value(
+    vm: &mut Executor,
+    globals: &mut Globals,
     label: &str,
     recv: Option<Value>,
     owner: ClassId,
-    name: &str,
+    names: (IdentId, Option<IdentId>),
     func_id: FuncId,
     is_mm: bool,
-) -> String {
-    let (owner_part, sharp) = match recv {
+) -> Result<Value> {
+    use super::encoding::{InspectBuf, inspect_resenc, rb_inspect};
+    let mut buf = InspectBuf::new(label);
+    let store = &globals.store;
+    let owner_mod = store[owner].get_module();
+    // What is shown in front of the separator, and in parentheses.
+    let (shown, beside, sharp) = match recv {
         // UnboundMethod: just the defining module.
-        None => (store.get_class_name(owner), "#"),
+        None => (owner_mod.as_val(), None, "#"),
         Some(recv) => {
-            let owner_mod = store[owner].get_module();
             if let Some(v) = owner_mod.is_singleton() {
                 // A genuine singleton method (`def obj.m` / `def Cls.m`).
-                if recv.id() == v.id() {
-                    (v.inspect(store), ".")
-                } else {
-                    (
-                        format!("{}({})", recv.inspect(store), v.inspect(store)),
-                        ".",
-                    )
-                }
+                (recv, (recv.id() != v.id()).then_some(v), ".")
             } else {
                 let recv_mod = store[recv.class()].get_module();
                 let disp = match recv_mod.is_singleton() {
@@ -471,23 +471,57 @@ fn method_inspect_str(
                     None if recv_mod.is_extension() => recv_mod.get_real_class(),
                     _ => recv_mod,
                 };
-                let mut s = store.get_class_name(disp.id());
                 // The defining module is named beside the receiver's
                 // class when the method was found above it.
-                if owner != disp.id() && recv.is_kind_of(store, owner) {
-                    s = format!("{}({})", s, store.get_class_name(owner));
-                }
-                (s, "#")
+                let beside = owner != disp.id() && recv.is_kind_of(store, owner);
+                (disp.as_val(), beside.then(|| owner_mod.as_val()), "#")
             }
         }
     };
-    let sig = if is_mm {
-        "(*)".to_string()
+    let shown = rb_inspect(vm, globals, shown)?;
+    buf.append(&globals.store, shown.as_rstring_inner())?;
+    if let Some(beside) = beside {
+        buf.cat("(");
+        if sharp == "." {
+            let beside = rb_inspect(vm, globals, beside)?;
+            buf.append(&globals.store, beside.as_rstring_inner())?;
+        } else {
+            let beside = vm.obj_as_string(globals, beside)?;
+            let beside = beside.as_rstring_inner();
+            // `QUOTE`: text in the result encoding stays as it is.
+            // (`quote_unprintable` keeps only what is UTF-8.)
+            if beside.encoding() == inspect_resenc(globals)
+                && beside.is_valid_encoding()
+                && !beside.as_bytes().iter().any(|b| b.is_ascii_control())
+            {
+                buf.append(&globals.store, beside)?;
+            } else {
+                let quoted = super::module::quote_unprintable(&globals.store, beside);
+                buf.append_str(&globals.store, &quoted)?;
+            }
+        }
+        buf.cat(")");
+    }
+    buf.cat(sharp);
+    // CRuby's `name(original)` form: a method reached under another name
+    // than its original definition (`alias_method`, or `define_method`
+    // from a Method / UnboundMethod) shows both.
+    let (name, original) = names;
+    let store = &globals.store;
+    buf.append(store, &super::symbol::symbol_string_inner(name))?;
+    if let Some(original) = original {
+        buf.cat("(");
+        buf.append(store, &super::symbol::symbol_string_inner(original))?;
+        buf.cat(")");
+    }
+    if is_mm {
+        buf.cat("(*)");
     } else {
-        super::proc::signature_string(store, func_id)
-    };
-    let loc = source_loc_suffix(store, func_id, is_mm);
-    format!("#<{label}: {owner_part}{sharp}{name}{sig}{loc}>")
+        buf.append_str(store, &super::proc::signature_string(store, func_id))?;
+    }
+    buf.append_str(store, &source_loc_suffix(store, func_id, is_mm))?;
+    buf.cat(">");
+    Ok(buf.into_value())
 }
 
 ///
@@ -498,39 +532,38 @@ fn method_inspect_str(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Method/i/inspect.html]
 #[monoruby_builtin]
-fn inspect(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn inspect(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let self_val = lfp.self_val();
     let method = self_val.as_method();
     let store = &globals.store;
-    let name = match method.method_missing_name() {
-        Some(t) => t.to_string(),
-        None => display_name(
-            store,
-            method.lookup_name(store),
-            method.original_name(store),
-        ),
-    };
-    let s = method_inspect_str(
-        store,
-        "Method",
-        (!named_by_owner(store, self_val)).then(|| method.receiver()),
+    let names = shown_names(
+        method.method_missing_name(),
+        method.lookup_name(store),
+        method.original_name(store),
+    );
+    let recv = (!named_by_owner(store, self_val)).then(|| method.receiver());
+    method_inspect_value(
+        vm,
+        globals,
+        "#<Method: ",
+        recv,
         method.owner(),
-        &name,
+        names,
         method.func_id(),
         method.method_missing_name().is_some(),
-    );
-    Ok(Value::string_sprintf(s))
+    )
 }
 
-/// CRuby's `#<Method: …#name(original)>` form: when a method was
-/// reached under a different name than its original definition
-/// (`alias_method` / `define_method` from a Method/UnboundMethod), the
-/// original name is shown in parentheses; otherwise just the name.
-fn display_name(_store: &Store, lookup: IdentId, original: IdentId) -> String {
-    if lookup != original {
-        format!("{lookup}({original})")
-    } else {
-        lookup.to_string()
+/// The name a method is shown by, and its original one when that is
+/// another.
+fn shown_names(
+    missing: Option<IdentId>,
+    lookup: IdentId,
+    original: IdentId,
+) -> (IdentId, Option<IdentId>) {
+    match missing {
+        Some(name) => (name, None),
+        None => (lookup, (lookup != original).then_some(original)),
     }
 }
 
@@ -542,28 +575,25 @@ fn display_name(_store: &Store, lookup: IdentId, original: IdentId) -> String {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/UnboundMethod/i/inspect.html]
 #[monoruby_builtin]
-fn uinspect(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn uinspect(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let self_val = lfp.self_val();
     let method = self_val.as_umethod();
     let store = &globals.store;
-    let name = match method.method_missing_name() {
-        Some(t) => t.to_string(),
-        None => display_name(
-            store,
-            method.lookup_name(store),
-            method.original_name(store),
-        ),
-    };
-    let s = method_inspect_str(
-        store,
-        "UnboundMethod",
+    let names = shown_names(
+        method.method_missing_name(),
+        method.lookup_name(store),
+        method.original_name(store),
+    );
+    method_inspect_value(
+        vm,
+        globals,
+        "#<UnboundMethod: ",
         None,
         method.owner(),
-        &name,
+        names,
         method.func_id(),
         method.method_missing_name().is_some(),
-    );
-    Ok(Value::string_sprintf(s))
+    )
 }
 
 ///
