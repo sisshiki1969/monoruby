@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-9b8d83c4.js";
+            window.path_to_searchindex_js = "searchindex-d63e1543.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -6758,6 +6758,26 @@ iclass はモジュールの表を指すだけなので、セルしか数えな�
 <li>C 拡張のオブジェクトは型の <code>dsize</code> に聞く(ABI の <code>native_set_size</code>、<code>doc/c_api.md</code>
 §3.33)。拡張のコードを呼ぶので、ヒープの走査中ではなく走査の後に聞く。</li>
 <li>セルが 40 バイト刻みの CRuby とは、値そのものは一致しない。</li>
+</ul>
+<h3 id="610-参照objectspacereachable_objects_from-allocatorcollect_marked"><a class="header" href="#610-参照objectspacereachable_objects_from-allocatorcollect_marked">6.10 参照(<code>ObjectSpace.reachable_objects_from</code>, <code>Allocator::collect_marked</code>)</a></h3>
+<p>objspace の <code>reachable_objects_from</code> は、そのオブジェクトから直接たどれるオブジェクトを
+答える。参照の一覧を型ごとに書く代わりに、マークフェーズのコードをそのまま使う。</p>
+<ul>
+<li><code>Allocator::collect_marked(visit)</code> は sweep を終わらせ、<code>visit</code>(ふつうは
+<code>mark_children</code> 1 回)を走らせて、<strong>マークキューに積まれたものを走査せずに取り出す</strong>。
+マークビットがあるので 1 つのオブジェクトは 1 度しか出ない。</li>
+<li>マークビットは「保留中の sweep」と「次の GC」のためのもので、sweep が終われば空いている。
+GC の後の最初の呼び出しだけが全ページのビットを消し(<code>marks_clear</code>)、以後は自分が立てた
+ビットだけを戻すので、全オブジェクトについて呼んでも O(参照の数) で済む。</li>
+<li>GC の辺に加えて、<code>references_of</code> がクラス(先頭)と、<code>Store</code> にあるクラスの持ち物
+(定数、クラス変数、<code>define_method</code> のブロック)を足す。Integer と Float は CRuby と同じく
+何も答えない。</li>
+<li>プログラムに渡さないもの(フレーム、共有バッファの隠れた根、iclass、Queue の中の配列など。
+<code>each_object</code> が隠すものと同じ判定、<code>is_internal</code> / <code>internal_state</code>)は
+<code>ObjectSpace::InternalObjectWrapper</code> に包む。包んだものを渡せば、その先もたどれる。</li>
+<li><code>reachable_objects_from_root</code> は <code>Root</code> のマークを種類ごとに分けて走らせる(<code>"vm"</code>、
+<code>"global_tbl"</code>、<code>"machine_context"</code>)。Symbol はヒープのオブジェクトではないので、CRuby の
+<code>"global_symbols"</code> はない。</li>
 </ul>
 <hr>
 <h2 id="7-書き込みバリア"><a class="header" href="#7-書き込みバリア">7. 書き込みバリア</a></h2>
