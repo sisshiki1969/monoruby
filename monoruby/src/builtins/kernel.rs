@@ -6196,7 +6196,7 @@ pub(crate) fn send(
     let set = vm.caller_refinements(globals);
     match vm.find_method_in(globals, receiver, method, true, set) {
         Ok(func_id) => {
-            vm.invoke_func_named(globals, func_id, method, receiver, &args[1..], lfp.block(), kw)
+            vm.invoke_func_inner(globals, func_id, receiver, &args[1..], lfp.block(), kw)
         }
         // `send` is a function call whatever receiver it was written
         // with (`rb_f_send`: `CALL_FCALL`), which is what the

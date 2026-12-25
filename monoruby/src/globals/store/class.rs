@@ -4257,6 +4257,82 @@ impl Store {
         None
     }
 
+    /// Where a method call on a receiver of *class_id* starts its search.
+    pub(crate) fn method_search_start(&self, class_id: ClassId) -> Module {
+        self.get_module(method_class(class_id))
+    }
+
+    /// What `super` calls from a method of *module* (a module of the
+    /// receiver's ancestor chain) with the original name *name*.
+    pub(crate) fn super_method_from(&self, module: Module, name: IdentId) -> Option<FuncId> {
+        self.search_method(module.superclass()?, name)?.func_id()
+    }
+
+    ///
+    /// The entry that *name* finds from *module* up the chain, given that it
+    /// runs the method body *body* (`None` if it does not): its original
+    /// name, and the module of the chain it belongs to for `super`.
+    ///
+    /// As in `walk_super_positions`, an entry that only re-declares
+    /// visibility is looked through, and an alias belongs to the class it
+    /// was made from.
+    ///
+    pub(crate) fn find_method_position(
+        &self,
+        module: Module,
+        name: IdentId,
+        body: FuncId,
+    ) -> Option<(IdentId, Module)> {
+        let mut module = Some(module);
+        while let Some(m) = module {
+            if !m.has_origin()
+                && let Some(entry) = self[m.id()].methods.get(&name)
+                && !entry.is_visibility_shadow()
+            {
+                let alias_of = self.body_entry(m.id(), name, body)?;
+                let position = match alias_of {
+                    None => m,
+                    Some(from) => {
+                        let mut above = m.superclass()?;
+                        while above.has_origin() || above.id() != from {
+                            above = above.superclass()?;
+                        }
+                        above
+                    }
+                };
+                return Some((entry.original_name(), position));
+            }
+            module = m.superclass();
+        }
+        None
+    }
+
+    ///
+    /// Where the method *func_id*, which `define_method` made for *name*, is
+    /// in the ancestor chain of *self_class*. `None` if nothing there has it
+    /// under that name (any more).
+    ///
+    pub(crate) fn proc_method_position(
+        &self,
+        self_class: ClassId,
+        name: IdentId,
+        func_id: FuncId,
+    ) -> Option<Module> {
+        let mut module = Some(self.method_search_start(self_class));
+        while let Some(m) = module {
+            if !m.has_origin()
+                && let Some(entry) = self[m.id()].methods.get(&name)
+                && !entry.is_visibility_shadow()
+                && !entry.is_alias()
+                && entry.func_id() == Some(func_id)
+            {
+                return Some(m);
+            }
+            module = m.superclass();
+        }
+        None
+    }
+
     ///
     /// The class whose own method table holds the definition that *name*
     /// resolves to from *class_id*: the class an alias made of it now
@@ -4289,7 +4365,7 @@ impl Store {
     /// bytecode, or one module both prepended and included), and each
     /// occurrence must resolve `super` to a different target. Cached /
     /// compile-time resolvers must decline in that case; the runtime resolves
-    /// per call via `check_super_at` with the frame's occurrence index.
+    /// per call from the frame's own position (`runtime::super_target`).
     ///
     pub(crate) fn super_occurrences(
         &self,
@@ -4311,8 +4387,8 @@ impl Store {
     /// Frame-independent (cacheable) variant: returns `None` when the method
     /// body occupies more than one position in the chain, because the correct
     /// target then depends on which occurrence the calling frame is executing
-    /// (see `super_occurrences`) — the runtime resolves those via
-    /// `check_super_at`.
+    /// (see `super_occurrences`) — the runtime resolves those from the
+    /// frame's position (`runtime::super_target`).
     ///
     pub(crate) fn check_super(
         &self,
@@ -4323,55 +4399,36 @@ impl Store {
         if self.super_occurrences(self_class, current_func_id, name) > 1 {
             return None;
         }
-        self.check_super_at(self_class, current_func_id, name, None)
+        self.check_super_from_any(self_class, current_func_id, name)
     }
 
     ///
-    /// Check whether a super method for *current_func_id* exists in the ancestor chain.
+    /// Check whether a super method for *current_func_id* exists in the ancestor chain,
+    /// for a frame whose own position in it is not known.
     ///
     /// Walks the ancestor chain of *self_class* to find the modules where the
     /// current method is registered, then searches for the method *name*
-    /// starting from the superclass of the matched position.
+    /// starting from the superclass of the matched position. If that is
+    /// *current_func_id* again — a duplicate position of the same body in
+    /// the chain — it goes on to the next position: that guarantees
+    /// progress, but may skip a legitimate hop.
     ///
-    /// `occurrence`:
-    /// - `Some(k)` — positional resolution: the calling frame is the k-th
-    ///   consecutive super-linked frame executing this method body, so search
-    ///   from the k-th matched position's superclass. The result may be
-    ///   *current_func_id* itself — that is the legitimate next occurrence of
-    ///   the same body in the chain (e.g. a chain of anonymous modules built
-    ///   from one `def`).
-    /// - `None` — the frame's occurrence could not be determined: fall back to
-    ///   the legacy heuristic that skips a same-func_id hit and keeps walking
-    ///   to the next matched position (guarantees progress, may skip a
-    ///   legitimate duplicate hop).
-    ///
-    pub(crate) fn check_super_at(
+    pub(crate) fn check_super_from_any(
         &self,
         self_class: ClassId,
         current_func_id: FuncId,
         name: IdentId,
-        occurrence: Option<usize>,
     ) -> Option<FuncId> {
-        let mut matched = 0usize;
+        let mut matched = false;
         let found = self.walk_super_positions(self_class, name, current_func_id, |m| {
-            matched += 1;
-            if occurrence.is_none_or(|k| matched >= k)
-                && let Some(super_module) = m.superclass()
-                && let Some(entry) = self.search_method(super_module, name)
-                && let Some(super_fid) = entry.func_id()
-                && (occurrence.is_some() || super_fid != current_func_id)
-            {
-                return Some(super_fid);
-            }
-            // Legacy mode found the same func_id: a duplicate position of
-            // the same body in the chain — keep walking to the next
-            // occurrence.
-            None
+            matched = true;
+            self.super_method_from(m, name)
+                .filter(|super_fid| *super_fid != current_func_id)
         });
         if found.is_some() {
             return found;
         }
-        if matched == 0 {
+        if !matched {
             // No name-based position matched. This happens when the *entry*
             // that dispatched the frame no longer maps the name to the body —
             // e.g. a visibility shadow whose copied func_id went stale after
