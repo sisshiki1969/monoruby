@@ -1141,6 +1141,51 @@ impl RValue {
     }
 
     ///
+    /// The bytes of the object: its cell and the memory outside of it that
+    /// goes with it when it dies (`release_owned`, whose list of types this
+    /// follows). What it shares with others is not its own: the buffer of a
+    /// String or an Array view is counted at the hidden root, the captured
+    /// frame of a Proc at the frame.
+    ///
+    /// The tables of a class are in the [`Store`], and the size of the C
+    /// data of an extension's object only the extension knows:
+    /// `Globals::memsize_of` adds those.
+    ///
+    pub(crate) fn memsize(&self) -> usize {
+        // SAFETY: each arm reads the union variant of the object's type.
+        let payload = unsafe {
+            match self.ty() {
+                ObjTy::BIGNUM => self.kind.bignum.memsize(),
+                ObjTy::STRING => self.kind.string.memsize(),
+                ObjTy::ARRAY => self.kind.array.memsize(),
+                ObjTy::EXCEPTION => self.kind.exception.memsize(),
+                ObjTy::HASH => hash::body_memsize(self.header.ty_flags(), &self.kind.hash),
+                ObjTy::REGEXP => self.kind.regexp.memsize(),
+                ObjTy::FIBER => self.kind.fiber.memsize(),
+                ObjTy::THREAD => self.kind.thread.memsize(),
+                ObjTy::ENUMERATOR => self.kind.enumerator.memsize(),
+                ObjTy::IO => self.kind.io.memsize(),
+                ObjTy::IO_BUFFER => self.kind.io_buffer.memsize(),
+                ObjTy::ARGF => self.kind.argf.memsize(),
+                ObjTy::WEAKMAP => self.kind.weakmap.memsize(),
+                ObjTy::CONVERTER => self.kind.converter.memsize(),
+                ObjTy::NATIVE => std::mem::size_of_val(&**self.kind.native),
+                ObjTy::FRAME => self.kind.frame.len * std::mem::size_of::<u64>(),
+                ObjTy::RATIONAL => self.kind.rational.memsize(),
+                ObjTy::STRUCT => self.kind.struct_inner.memsize(),
+                ObjTy::MATCHDATA => self.kind.matchdata.memsize(),
+                ObjTy::ARITHMETIC_SEQUENCE => self.kind.arithmetic_sequence.memsize(),
+                _ => 0,
+            }
+        };
+        let ivars = match &self.var_table {
+            Some(table) => std::mem::size_of_val(&**table) + table.memsize(),
+            None => 0,
+        };
+        std::mem::size_of::<RValue>() + ivars + payload
+    }
+
+    ///
     /// [`alloc::GCBox::release`] for a cell that may own memory outside
     /// itself: drop the payload by its type, and the ivar table.
     ///

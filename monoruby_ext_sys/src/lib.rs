@@ -915,6 +915,15 @@ pub struct MrApi {
         region_f: Option<MrBlockingFn>,
         region: *mut *mut c_void,
     ) -> c_int,
+    /// Say how large the payloads of the kind `ops` are
+    /// (`ObjectSpace.memsize_of`): `size` is given one and answers its
+    /// bytes. It must neither call into the interpreter nor `longjmp`.
+    /// Objects of a kind without one are counted by their cell alone.
+    pub native_set_size: unsafe extern "C" fn(
+        ctx: *mut MrContext,
+        ops: *const MrNativeOps,
+        size: unsafe extern "C" fn(data: *mut c_void) -> usize,
+    ),
 }
 
 /// Set in [`MrIoState::mode`] next to the FMODE_* bits for an IO object

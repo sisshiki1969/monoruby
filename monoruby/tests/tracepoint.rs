@@ -1872,8 +1872,9 @@ fn objspace_allocation_info_without_tracing() {
 
 #[test]
 fn objspace_stubs() {
-    // Stubs (#1951): what is compared is that each function is there, takes
-    // CRuby's arguments and answers with the same kind of value.
+    // Many are stubs (#1951): what is compared is that each function is
+    // there, takes CRuby's arguments and answers with the same kind of
+    // value. `tests/objspace.rs` has the ones that are not.
     run_test_once(
         r##"
         require "objspace"

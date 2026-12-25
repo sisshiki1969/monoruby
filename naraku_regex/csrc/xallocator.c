@@ -8,8 +8,12 @@
 static ptrdiff_t heap_bytes = 0;
 static void (*heap_hook)(ptrdiff_t delta) = NULL;
 
+/* What this thread allocated, less what it freed. */
+static __thread ptrdiff_t thread_bytes = 0;
+
 static void account(ptrdiff_t delta) {
   if (delta == 0) return;
+  thread_bytes += delta;
   __atomic_fetch_add(&heap_bytes, delta, __ATOMIC_RELAXED);
   void (*hook)(ptrdiff_t) = __atomic_load_n(&heap_hook, __ATOMIC_RELAXED);
   if (hook != NULL) hook(delta);
@@ -38,6 +42,10 @@ void naraku_regex_xfree(void* ptr, size_t size) {
 size_t naraku_regex_heap_bytes(void) {
   ptrdiff_t bytes = __atomic_load_n(&heap_bytes, __ATOMIC_RELAXED);
   return bytes < 0 ? 0 : (size_t)bytes;
+}
+
+ptrdiff_t naraku_regex_thread_heap_bytes(void) {
+  return thread_bytes;
 }
 
 size_t naraku_regex_set_heap_hook(void (*hook)(ptrdiff_t delta)) {

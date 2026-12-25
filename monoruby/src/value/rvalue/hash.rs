@@ -3581,5 +3581,24 @@ fn representation_changed() -> MonorubyErr {
     MonorubyErr::runtimeerr("hash representation was changed during iteration")
 }
 
+/// The bytes of the map and the default value of a Hash; none while its
+/// pairs are in the cell.
+pub(super) fn body_memsize(flags: u8, body: &HashBody) -> usize {
+    if !flags_is_boxed(flags) {
+        return 0;
+    }
+    // SAFETY: the flags byte says which variant is live.
+    let boxed = unsafe { &body.boxed };
+    let default = match &boxed.default {
+        Some(_) => std::mem::size_of::<HashDefault>(),
+        None => 0,
+    };
+    default
+        + match &boxed.content {
+            HashContent::Map(map) => std::mem::size_of_val(&**map) + map.memsize(),
+            HashContent::IdentMap(map) => std::mem::size_of_val(&**map) + map.memsize(),
+        }
+}
+
 #[cfg(test)]
 mod tests;

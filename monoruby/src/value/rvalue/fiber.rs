@@ -825,3 +825,15 @@ impl Fiber {
         }
     }
 }
+
+impl FiberInner {
+    /// The bytes of the fiber's context, and what its stack counts for
+    /// while it holds one (most of the mapping is never touched).
+    pub(super) fn memsize(&self) -> usize {
+        let handle = match &self.handle {
+            FiberHandle::Owned(_) => std::mem::size_of::<Executor>(),
+            FiberHandle::Root(_) => 0,
+        };
+        handle + self.stack.as_ref().map_or(0, |_| stack::HELD_STACK_WEIGHT as usize)
+    }
+}

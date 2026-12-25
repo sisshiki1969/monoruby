@@ -501,6 +501,28 @@ GC には何も足していない。
 - Symbol はすべて即値なので `T_SYMBOL` はなく、`count_symbols` では全部が static になる。
 - `TOTAL` は `GC.stat(:heap_available_slots)` と同じ、使用中のページのセル数。
 
+### 6.9 オブジェクトのサイズ(`ObjectSpace.memsize_of`, `RValue::memsize`)
+
+objspace の `memsize_of` / `memsize_of_all` / `count_objects_size` が答えるバイト数は、
+「セルの 64 バイト + そのオブジェクトが死ぬときに一緒に解放される外部メモリ」。
+`RValue::memsize` の型の並びは `release_owned` と同じで、外部メモリを持つ型を足すときは
+両方に書く。
+
+- 大きさは各 payload の `memsize`(`value/rvalue/*.rs`)がバッファの容量から計算する。普段の
+  割り当てには何も足していない。
+- **共有しているものは数えない**。String / Array のビューはセルだけで、バッファは隠れた根の
+  もの。Proc / Binding が捕まえたフレームも、フレームのセル(`T_IMEMO`)のもの。
+  `memsize_of_all` は引数がなければ隠れた根も足すので、合計から抜けない。引数があれば、
+  プログラムに見えない根は足さない。
+- クラスのメソッド表や定数表は `Store` の `ClassInfo` にあるので `Globals::memsize_of` が足す。
+  iclass はモジュールの表を指すだけなので、セルしか数えない。
+- 正規表現はコンパイル時に naraku が確保したバイト数(`Regex::memsize`。スレッドごとの
+  カウンタの差)。後から付くマッチの状態と JIT のコードは入らない。同じソースの Regexp が
+  プログラムを共有していても、それぞれに数える。
+- C 拡張のオブジェクトは型の `dsize` に聞く(ABI の `native_set_size`、`doc/c_api.md`
+  §3.33)。拡張のコードを呼ぶので、ヒープの走査中ではなく走査の後に聞く。
+- セルが 40 バイト刻みの CRuby とは、値そのものは一致しない。
+
 ---
 
 ## 7. 書き込みバリア

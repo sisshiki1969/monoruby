@@ -82,3 +82,10 @@ impl ExceptionInner {
         format!("{} ({:?})", self.message, self.kind)
     }
 }
+
+impl ExceptionInner {
+    /// The bytes of the message and the trace, with the boxes they are in.
+    pub(super) fn memsize(&self) -> usize {
+        std::mem::size_of::<Self>() + self.0.memsize()
+    }
+}

@@ -192,3 +192,11 @@ pub(crate) fn clear_dead(alloc: &mut crate::alloc::Allocator<RValue>, prune: boo
         });
     });
 }
+
+impl WeakMapInner {
+    /// The bytes of the pairs.
+    pub(super) fn memsize(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.entries.capacity() * std::mem::size_of::<(Value, Value)>()
+    }
+}

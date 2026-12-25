@@ -26,6 +26,14 @@ p t { D.x_of(nil) }
 p t { D.x_of(D::Counter.new) }
 p D.has_alloc?(D::Point), D.has_alloc?(D::Point3), D.has_alloc?(D::Nope)
 
+# ObjectSpace.memsize_of asks the type's dsize; a type without one, and an
+# untyped object, are the bare object
+require "objspace"
+size = ObjectSpace.method(:memsize_of)
+ctr = D::Counter.wrap(3)
+p size.(pt) - size.(ctr), size.(D::Point3.new(5, 6, :three)) == size.(pt)
+p ObjectSpace.memsize_of_all(D::Point) >= size.(pt)
+
 # allocate without initialize, then the payload is read
 raw = D::Point.allocate
 p [raw.x, raw.y, raw.label]

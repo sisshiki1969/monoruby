@@ -217,6 +217,11 @@ impl<K, V, E, G, R, S> RubyMap<K, V, E, G, R, S> {
         self.core.capacity()
     }
 
+    /// The bytes of the map's buffers: its entries and its hash table.
+    pub fn memsize(&self) -> usize {
+        self.core.memsize()
+    }
+
     /// Return a reference to the map's `BuildHasher`.
     pub fn hasher(&self) -> &S {
         &self.hash_builder

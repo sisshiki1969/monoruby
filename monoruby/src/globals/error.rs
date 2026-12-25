@@ -175,6 +175,15 @@ pub struct MonorubyErr {
 // `Result<Value>` in registers is what the box is for.
 const _: () = assert!(std::mem::size_of::<Result<Value>>() == 16);
 
+impl MonorubyErr {
+    /// The bytes of the error's box, message and trace.
+    pub(crate) fn memsize(&self) -> usize {
+        std::mem::size_of::<ErrorBody>()
+            + self.body.message.capacity()
+            + self.body.trace.capacity() * std::mem::size_of::<TraceEntry>()
+    }
+}
+
 impl std::ops::Deref for MonorubyErr {
     type Target = ErrorBody;
     #[inline(always)]

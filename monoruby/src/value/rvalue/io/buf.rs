@@ -121,6 +121,11 @@ impl<T: std::fmt::Debug> std::fmt::Debug for IoReader<T> {
 }
 
 impl<T> IoReader<T> {
+    /// The bytes of the buffer.
+    pub(in crate::value) fn memsize(&self) -> usize {
+        self.buf.len()
+    }
+
     pub(crate) fn new(inner: T) -> Self {
         Self {
             inner,
@@ -289,6 +294,13 @@ pub(crate) struct WriteBuf {
     tty: bool,
     /// The write converter, once a write has gone through it.
     conv: Option<Box<WriteConv>>,
+}
+
+impl WriteBuf {
+    /// The bytes of the buffer, and of the converter in front of it.
+    pub(in crate::value) fn memsize(&self) -> usize {
+        self.buf.capacity() + self.conv.as_ref().map_or(0, |_| std::mem::size_of::<WriteConv>())
+    }
 }
 
 impl std::fmt::Debug for WriteBuf {
@@ -468,6 +480,13 @@ fn write_direct(
 pub(crate) struct IoWriter<T> {
     inner: T,
     buf: WriteBuf,
+}
+
+impl<T> IoWriter<T> {
+    /// The bytes of the buffer.
+    pub(in crate::value) fn memsize(&self) -> usize {
+        self.buf.memsize()
+    }
 }
 
 impl<T: std::fmt::Debug> std::fmt::Debug for IoWriter<T> {

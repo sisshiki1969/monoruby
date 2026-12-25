@@ -344,6 +344,8 @@ pub struct Regex {
     /// matched without the engine while the subject reads ASCII (in an
     /// ASCII-compatible encoding).
     byte_run: Option<ByteRun>,
+    /// The C heap the compiled program takes ([`Regex::memsize`]).
+    program_size: usize,
     matcher: Matcher,
 }
 
@@ -386,6 +388,8 @@ impl Regex {
         option: u32,
         encoding: OnigmoEncoding,
     ) -> Result<Self, OnigmoError> {
+        // SAFETY: reads a thread-local.
+        let heap_before = unsafe { naraku_regex_thread_heap_bytes() };
         let enc = encoding.naraku();
         let mut options = default_pattern_options();
         options.parser_options.ignore_case = option & ONIG_OPTION_IGNORECASE != 0;
@@ -470,9 +474,26 @@ impl Regex {
                 } else {
                     None
                 },
+                program_size: (naraku_regex_thread_heap_bytes() - heap_before).max(0) as usize,
                 matcher: Matcher::new(program),
             })
         }
+    }
+
+    /// The bytes this regex takes outside of itself, as it was compiled:
+    /// the program, the pattern and the group names. The state of its
+    /// matches and the machine code of a hot one come later and are not in
+    /// it.
+    pub fn memsize(&self) -> usize {
+        let names: usize = self
+            .names
+            .iter()
+            .map(|(name, groups)| name.capacity() + groups.capacity() * std::mem::size_of::<u32>())
+            .sum();
+        self.program_size
+            + self.pattern.capacity()
+            + self.names.capacity() * std::mem::size_of::<(Vec<u8>, Vec<u32>)>()
+            + names
     }
 
     /// Diagnostics for this pattern in CRuby's wording, e.g. `character

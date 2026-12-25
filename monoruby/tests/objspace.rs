@@ -1,7 +1,7 @@
-//! `ObjectSpace.count_objects` and objspace's `count_symbols` and
-//! `count_tdata_objects`. The numbers are of monoruby's own heap, so what
-//! is compared with CRuby is what they grow by when a program makes a
-//! hundred objects of a kind.
+//! `ObjectSpace.count_objects` and objspace's counts and sizes. The numbers
+//! are of monoruby's own heap, so what is compared with CRuby is what they
+//! grow by when a program makes some objects of a kind, and that the size
+//! of an object covers what is in it.
 
 use monoruby::tests::*;
 
@@ -139,6 +139,156 @@ fn count_symbols_total() {
         sum = ->(c) { c[:mortal_dynamic_symbol] + c[:immortal_symbol] }
         [before.keys, sum.(after) - sum.(before) >= 10, keep.size,
          after[:immortal_symbol] == after[:immortal_dynamic_symbol] + after[:immortal_static_symbol]]
+        "##,
+    );
+}
+
+/// The size of an object covers the memory it owns outside of its cell, at
+/// least the bytes its contents take; an immediate has none, and a view of
+/// another object's buffer does not count it.
+#[test]
+fn memsize_of_what_an_object_owns() {
+    run_test_once(
+        r##"
+        require "objspace"
+        size = ObjectSpace.method(:memsize_of)
+        err = ->(&b) { (b.call; :ok) rescue [$!.class.to_s, $!.message] }
+        ivars = Object.new
+        100.times { ivars.instance_variable_set("@ms#{_1}", 1) }
+        many = Class.new { 100.times { |i| define_method("ms#{i}") {} } }
+        consts = Module.new { 100.times { |i| const_set("MS#{i}", i) } }
+        wide = Struct.new(*(0...100).map { :"ms#{_1}" })
+        weak = ObjectSpace::WeakMap.new
+        keys = Array.new(200) { "k#{_1}" }
+        keys.each { weak[_1] = _1 }
+        file = File.open("/etc/passwd")
+        file.getc
+        big_str, big_ary = "a" * 10_000, Array.new(10_000)
+        owned = [
+          [ivars, 800], ["a" * 5000, 5000], [String.new(capacity: 5000), 5000],
+          [Array.new(1000), 8000], [(1..1000).to_h { [_1, 1] }, 16000], [(1..1000).to_h { [_1, 1] }.compare_by_identity, 16000],
+          [Set.new(1..1000), 8000], [2**80000, 10000], [wide.new, 800], [many, 800], [consts, 800],
+          [Regexp.new("(a|b)*" * 200), 1200], [weak, 1600], [IO::Buffer.new(3000), 3000], [file, 200],
+          [/#{"(a)" * 50}/.match("a" * 50), 400],
+        ]
+        res = [
+          [nil, true, false, 1, -1, :ms, 1.5, 0.0].map(&size),
+          owned.map { |obj, bytes| size.(obj) >= bytes },
+          [Object.new, BasicObject.new, "a", [], [1], {}, 1e300 * 1.5, 2**64, 1i, 1r, 1..2, proc {}, 1.method(:+), Time.now, binding,
+           RuntimeError.new, Thread.current, Fiber.new {}, [].each, 1.step(3), $stdout, ARGF, Thread::Mutex.new, Random.new(1),
+           Encoding::Converter.new("UTF-8", "EUC-JP", crlf_newline: true)].map { size.(_1) > 0 },
+          size.(big_str[1000..]) < 1000, size.(big_ary[0, 9000]) < 1000, size.(big_str) >= 0,
+          err.() { size.() }, err.() { size.(1, 2) }, size.arity,
+        ]
+        file.close
+        res
+        "##,
+    );
+}
+
+/// `memsize_of_all` sums the objects of a class, or all of them with the
+/// buffers that Strings share.
+#[test]
+fn memsize_of_all_the_objects() {
+    run_test_once(
+        r##"
+        require "objspace"
+        all = ObjectSpace.method(:memsize_of_all)
+        err = ->(&b) { (b.call; :ok) rescue [$!.class.to_s, $!.message] }
+        ms_class = Class.new { def initialize = 100.times { instance_variable_set("@m#{_1}", 1) } }
+        ms_class.new
+        GC.start
+        GC.disable
+        none = all.(ms_class) # the one above may still be there
+        one = ms_class.new
+        grown = all.(ms_class) - none
+        before = all.()
+        root = "a" * 1_000_000
+        view = root[100_000..]
+        shared = all.() - before
+        GC.enable
+        res = [
+          grown == ObjectSpace.memsize_of(one), shared.between?(1_000_000, 1_200_000), view.size,
+          all.(String) > 1000, all.(Comparable) >= all.(String), all.(Module) >= all.(Class),
+          all.() > all.(BasicObject) - 1000, all.(Class.new),
+          err.() { all.(nil) }, err.() { all.(3) }, err.() { all.(1, 2) }, all.arity,
+        ]
+        "##,
+    );
+}
+
+/// The bytes by type: `TOTAL`, last, is their sum.
+#[test]
+fn count_objects_size_by_type() {
+    run_test_once(
+        r##"
+        require "objspace"
+        o = ObjectSpace
+        err = ->(&b) { (b.call; :ok) rescue [$!.class.to_s, $!.message] }
+        o.count_objects_size
+        GC.start
+        GC.disable
+        before = o.count_objects_size
+        str = "a" * 1_000_000
+        ary = Array.new(100_000)
+        set = Set.new(1..10_000)
+        after = o.count_objects_size
+        GC.enable
+        grown = ->(t) { after[t] - before[t] }
+        h = { x: 5, TOTAL: "t" }
+        [grown.(:T_STRING) >= 1_000_000, grown.(:T_ARRAY) >= 800_000, grown.(:T_DATA) >= 80_000,
+         after.keys.last, after[:TOTAL] == after.values.sum - after[:TOTAL], after.values.all?(&:positive?),
+         after.keys - o.count_objects.keys, after.key?(:FREE),
+         o.count_objects_size(h).equal?(h), h.keys.first(2), h[:x], h[:TOTAL] == "t",
+         err.() { o.count_objects_size(nil) }, err.() { o.count_objects_size({}.freeze) }, o.method(:count_objects_size).arity,
+         [str, ary, set].map(&:size)]
+        "##,
+    );
+}
+
+/// Objects in the states the test above leaves out: a pipe to a process, a
+/// stream with characters pushed back or closed, a class with class
+/// variables and one with refinements, a Hash with a default, a Rational
+/// of big parts.
+#[test]
+fn memsize_of_less_common_states() {
+    run_test_once(
+        r##"
+        require "objspace"
+        size = ObjectSpace.method(:memsize_of)
+        pipe = IO.popen(["cat"], "r+")
+        pipe.write("ms\n")
+        pipe.close_write
+        pipe.getc
+        reader = File.open("/etc/passwd", "rt")
+        reader.ungetc("x" * 300)
+        utf16, feed = IO.pipe
+        utf16.binmode
+        utf16.set_encoding("UTF-16:UTF-8")
+        feed.binmode
+        feed.write("\xFE\xFF\0m\0s".b)
+        feed.close
+        utf16.getc
+        writer = File.open(File::NULL, "w:UTF-16")
+        writer.write("abc")
+        closed = File.open("/etc/passwd").tap(&:close)
+        cvars = Class.new { 50.times { class_variable_set("@@ms#{_1}", 1) } }
+        refined = Module.new { refine(String) { def ms = 1 } }
+        ran = Fiber.new { Fiber.yield }
+        ran.resume
+        conv = Encoding::Converter.new("UTF-8", "US-ASCII", undef: :replace)
+        conv.replacement = "!" * 100
+        raised = (raise "m" * 1000 rescue $!)
+        slice = IO::Buffer.new(1000).slice(0, 10)
+        waiting = Thread.new { Thread.stop }
+        Thread.pass until waiting.stop?
+        res = [pipe, reader, utf16, writer, closed, cvars, refined, ran, Fiber.current, conv, raised, slice, waiting,
+               Rational(10**100, 3), $stdin, 1.step(by: 2, to: 9), ObjectSpace::WeakKeyMap.new,
+               Hash.new(5), /a/.match("a")].map { size.(_1) > 0 }
+        res << (ObjectSpace.memsize_of_all(IO) > 0)
+        waiting.kill.join
+        [pipe, reader, utf16, writer].each(&:close)
+        res
         "##,
     );
 }

@@ -721,3 +721,18 @@ fn div_ceil_bigint(a: &BigInt, b: &BigInt) -> BigInt {
         q
     }
 }
+
+impl RationalInner {
+    /// The bytes of the parts that do not fit in an `i64`.
+    pub(super) fn memsize(&self) -> usize {
+        [&self.num, &self.den]
+            .into_iter()
+            .map(|part| match part {
+                IntegerRepr::Small(_) => 0,
+                IntegerRepr::Big(b) => {
+                    std::mem::size_of::<BigInt>() + super::bignum::bigint_memsize(b)
+                }
+            })
+            .sum()
+    }
+}

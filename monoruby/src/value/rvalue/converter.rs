@@ -387,3 +387,14 @@ impl ConverterInner {
         self.iso_state = state;
     }
 }
+
+impl ConverterInner {
+    /// The bytes of the converter's buffers, and its own.
+    pub(super) fn memsize(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.replacement.as_ref().map_or(0, |(s, _)| s.capacity())
+            + self.pending.capacity()
+            + self.pending_out.capacity()
+            + self.readagain.capacity()
+    }
+}

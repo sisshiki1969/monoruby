@@ -5211,6 +5211,16 @@ impl RStringInner {
         unsafe { self.content.owned.capacity() }
     }
 
+    /// The bytes of the buffer the String owns: none for an inline one, nor
+    /// for a view, whose buffer is its root's.
+    pub(super) fn memsize(&self) -> usize {
+        if self.owned_spilled() {
+            self.owned_capacity()
+        } else {
+            0
+        }
+    }
+
     pub(crate) fn owned_spilled(&self) -> bool {
         // SAFETY: tag-discriminated; `owned` is the live variant.
         !self.content.is_shared() && unsafe { self.content.owned.spilled() }

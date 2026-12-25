@@ -34,6 +34,15 @@ impl StructInner {
     pub(super) fn owns_buffer(&self) -> bool {
         self.0.spilled()
     }
+
+    /// The bytes of the slots that are not in the cell.
+    pub(super) fn memsize(&self) -> usize {
+        if self.0.spilled() {
+            self.0.capacity() * std::mem::size_of::<Value>()
+        } else {
+            0
+        }
+    }
 }
 
 impl alloc::GC<RValue> for StructInner {

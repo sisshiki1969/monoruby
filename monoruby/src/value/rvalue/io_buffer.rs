@@ -278,3 +278,16 @@ impl IoBufferInner {
         }
     }
 }
+
+impl IoBufferInner {
+    /// The bytes of the buffer, when it is this object's own: the memory of
+    /// a String and the parent of a slice are theirs, a mapped file is the
+    /// kernel's.
+    pub(super) fn memsize(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + match &self.storage {
+                BufStorage::Owned(buf) => buf.capacity(),
+                _ => 0,
+            }
+    }
+}

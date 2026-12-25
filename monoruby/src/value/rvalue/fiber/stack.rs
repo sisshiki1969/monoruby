@@ -36,7 +36,7 @@ fn guard_size() -> usize {
 /// suspended in a shallow frame has touched (an Enumerator after its
 /// first `next` holds 4 KB of its stack on x86-64 Linux) and as much
 /// again for what the kernel keeps per mapping.
-const HELD_STACK_WEIGHT: isize = 8 * 1024;
+pub(super) const HELD_STACK_WEIGHT: isize = 8 * 1024;
 
 /// How many free stacks the pool can keep; one given back beyond that is
 /// unmapped. A program that drops its fibers suspended needs as many

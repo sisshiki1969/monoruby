@@ -1796,10 +1796,20 @@ ArgumentError。同じスペックで 1,388 例通過・82 例でプロセスが
 構造体型を作り、`:long_double` は 10 進の数字列で Rust 側とやりとりして
 Ruby 側で BigDecimal にする。Ruby が作っていないスレッドからのコールバックは
 Ruby のスレッドに渡して走らせる（`doc/threads.md` §12.7、5,020 例）。通らない
-のは `ObjectSpace.memsize_of`（10 例、#1951: スタブなのでオブジェクトごとの
-大きさの違いが出ない）。`Fiddle::Function` には `to_i` / `name` / `abi` /
-`need_gvl?` / `to_proc` と `name:` / `need_gvl:` キーワードを足した
-（#2598）。`gem_tests/tests/gems/ffi.rs` が CRuby の本物の ffi と比べる。
+のは `ObjectSpace.memsize_of`（10 例: 代替実装のオブジェクトは Ruby の
+オブジェクトで、フィールドがセルの 64 バイトに収まるので、`Object.new` より
+大きくならない。本物の `ffi_c` をビルドして使えば通る）。
+`Fiddle::Function` には `to_i` / `name` / `abi` / `need_gvl?` / `to_proc` と
+`name:` / `need_gvl:` キーワードを足した（#2598）。`gem_tests/tests/gems/ffi.rs` が CRuby の本物の ffi と比べる。
+
+- **`rb_data_type_t` の `dsize` が呼ばれるようになった**（#1951）。
+  `ObjectSpace.memsize_of` / `memsize_of_all` / `count_objects_size` は、
+  層の `struct capi_data` の大きさに `dsize` の答えを足す。
+  `MrNativeOps` に欄を足すと ABI が変わるので、`MrApi` の末尾の
+  `native_set_size` で「この種類の payload の大きさを答える関数」を
+  拡張の読み込み時に登録する（古い monoruby では登録しないだけ）。
+  `dsize` のない型と untyped の Data はセルと `struct capi_data` だけ。
+  本物の `ffi_c` のスペックの `memsize_of` の 10 例はこれで通る。
 
 ### 3.34 スレッドごとの状態は TLS のポインタ 1 個の先に（#2623）
 
