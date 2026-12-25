@@ -6873,14 +6873,20 @@ fn slice_bang_walks_bytes_when_the_receiver_is_broken() {
 
 #[test]
 fn uminus_deduplicates_through_the_fstring_table() {
-    // `-str` interns a plain String; a subclass, or one carrying
-    // instance variables, gets a fresh frozen copy instead (and the
-    // copy leaves the ivars behind, as `str_new_frozen` does).
+    // `-str` interns a String by its content alone: the instance
+    // variables and the singleton class of an unfrozen receiver are left
+    // behind (#3064), and a frozen one that has either answers itself. A
+    // subclass instance gets a fresh frozen copy.
     run_tests(&[
         r#"x = -"hello".dup; y = -"hello".dup; [x.frozen?, x.equal?(y), x]"#,
         r#"f = "w".freeze; (-f).equal?(f)"#,
         r#"["hi".dedup.frozen?, "hi".dedup == "hi"]"#,
         r#"iv = "z".dup; iv.instance_variable_set(:@a, 1); c = -iv; [c.frozen?, c.instance_variables, c.equal?(iv), c]"#,
+        r#"iv = "z-iv".dup; iv.instance_variable_set(:@a, 1); c = -iv; [c.equal?(-"z-iv".dup), iv.dedup.equal?(c), iv.instance_variables]"#,
+        r#"iv = "z-iv".dup; iv.instance_variable_set(:@a, 1); iv.freeze; [(-iv).equal?(iv), (-iv).equal?(-"z-iv".dup)]"#,
+        r#"s = "z-sing".dup; def s.q = 1; c = -s; [c.equal?(-"z-sing".dup), c.singleton_methods, (c.singleton_class rescue $!.class.to_s)]"#,
+        r#"s = "z-sing".dup; def s.q = 1; s.freeze; [(-s).equal?(s), (-s).q]"#,
+        r#"class MyStrW < String; end; s = MyStrW.new("z-sing"); def s.q = 1; c = -s; [c.class.to_s, c.singleton_methods, c.frozen?, c.equal?(-"z-sing".dup)]"#,
         r#"class MyStrU < String; end; m = MyStrU.new("q"); n = -m; [n.class.to_s, n.frozen?, n.equal?(m), n]"#,
         r#"class MyStrV < String; end; m = MyStrV.new("q").freeze; (-m).equal?(m)"#,
         r#"e = -"".dup; [e.frozen?, e.encoding.to_s]"#,

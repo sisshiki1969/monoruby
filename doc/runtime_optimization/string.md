@@ -234,10 +234,11 @@ CRuby の `rb_fstring` と同じく、frozen リテラル、`-str`、Hash の St
 fstring はヘッダフラグのビット 5 `FSTR_BIT`（`Header::is_fstr`）を
 持つ。これが CRuby の `RSTRING_FSTR` にあたり、「frozen かつ特異クラスを
 作れない」（`singleton_class` / `extend` / `def s.x` は `TypeError: can't
-define singleton`）を意味する。テーブルを通らずに同じ扱いになる `Symbol#name`、
-`Module#name` の String も、このビットだけを立てる。ビットは
-`NEWBORN_FLAG_MASK` の外にあるので、`dup` / `clone` したものは普通の String に
-なる。`Store::is_fstring` はこのビットを読むだけで、テーブルは引かない。
+define singleton`）を意味する。`Symbol#name` と `Module#name` もテーブルの
+fstring を答え、`Globals::symbol_names` とクラスがそれぞれ握る（#3064。例外は
+`set_temporary_name` で付けた名前で、CRuby と同じく fstring ではない frozen な
+String になる）。ビットは `NEWBORN_FLAG_MASK` の外にあるので、`dup` / `clone`
+したものは普通の String になる。`Store::is_fstring` はこのビットを読むだけで、テーブルは引かない。
 
 エントリは内容の 64 ビット Fx ハッシュを一緒に持ち、ハッシュは 1 回の操作で 1 度
 だけ計算する。ハッシュが同じ 2 つの内容は、内容の比較で見分ける別々のエントリに
@@ -628,8 +629,10 @@ inline（≤ 3 ペア）Hash のキーとして許され、リテラルキーも
   端点はバイトで反復）を再現する。
 
 `-@` / `dedup` は Rust の `string_uminus` で、素の String は fstring テーブルを
-通して重複排除する（§3.1、§3.5）。サブクラスのインスタンスとインスタンス変数を
-持つものは対象外で、frozen ならそれ自身、そうでなければ frozen な複製を返す。
+通して重複排除する（§3.1、§3.5）。unfrozen なレシーバのインスタンス変数と特異
+クラスは無視し、内容だけで引く。それらを持つ frozen な String はそれ自身を返す。
+サブクラスのインスタンスは対象外で、frozen ならそれ自身、そうでなければ frozen な
+複製を返す。
 
 ---
 

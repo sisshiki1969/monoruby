@@ -11083,9 +11083,12 @@ fn string_has_ivar(globals: &Globals, v: Value) -> bool {
 /// table (`rvalue::fstring`), so two equal Strings answer the *same*
 /// frozen object, for as long as something holds it. A frozen receiver
 /// that nothing equal precedes becomes the fstring itself; of an unfrozen
-/// one a copy does. A subclass instance, or one carrying instance
-/// variables, does not enter the table (CRuby's `rb_fstring` wants a bare String) and just gets a frozen copy
-/// — or itself, when it is frozen already.
+/// one a copy does. The copy leaves the instance variables and the
+/// singleton class of the receiver behind, so only its content counts;
+/// a frozen receiver that has either is answered as it is (CRuby's
+/// `rb_fstring` wants a bare String). An instance of a subclass never
+/// enters the table: it answers itself when it is frozen, and a frozen
+/// copy otherwise.
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/=2d=40.html]
 #[monoruby_builtin]
@@ -11096,25 +11099,29 @@ fn string_uminus(
     _: BytecodePtr,
 ) -> Result<Value> {
     let self_ = lfp.self_val();
-    if self_.class() != STRING_CLASS || string_has_ivar(globals, self_) {
-        if self_.is_frozen() {
-            return Ok(self_);
-        }
-        // A fresh String, not a `dup`: CRuby's `str_new_frozen` carries
-        // the bytes and the class over but leaves the instance
-        // variables behind.
-        let mut copy = Value::string_from_inner(self_.as_rstring_inner().clone());
-        if self_.class() != STRING_CLASS {
-            copy.change_class_fresh(self_.class());
-        }
-        copy.set_frozen();
-        return Ok(copy);
-    }
     if self_.is_frozen() {
-        return Ok(fstring::register(self_));
+        return Ok(
+            if self_.class() == STRING_CLASS && !string_has_ivar(globals, self_) {
+                fstring::register(self_)
+            } else {
+                self_
+            },
+        );
     }
     let inner = self_.as_rstring_inner();
-    Ok(fstring::fstr(inner.as_bytes(), inner.encoding()))
+    let class = match self_.class() {
+        STRING_CLASS => STRING_CLASS,
+        _ => self_.real_class(&globals.store).id(),
+    };
+    if class == STRING_CLASS {
+        return Ok(fstring::fstr(inner.as_bytes(), inner.encoding()));
+    }
+    // A fresh String, not a `dup`: the bytes and the class are carried
+    // over, the instance variables left behind.
+    let mut copy = Value::string_from_inner(inner.clone());
+    copy.change_class_fresh(class);
+    copy.set_frozen();
+    Ok(copy)
 }
 
 ///

@@ -3708,11 +3708,17 @@ pub(crate) fn class_name_value(globals: &mut Globals, class_id: ClassId) -> Opti
             RStringInner::from_encoding(path.as_bytes(), enc)
         }
     };
-    // The class path is an fstring (`rb_fstring` in `build_const_path`),
-    // with a spare byte, so that its substrings can share its buffer
-    // (`RStringInner::fstring_copy`).
-    let mut val = Value::string_from_inner(path.fstring_copy());
-    val.set_fstring();
+    let val = if globals.store[class_id].is_name_explicit_temporary() {
+        // The name `set_temporary_name` was given is the one that is not
+        // an fstring: CRuby keeps a frozen copy of the argument.
+        let mut val = Value::string_from_inner(path);
+        val.set_frozen();
+        val
+    } else {
+        // The class path is an fstring (`rb_fstring` in
+        // `build_const_path`).
+        fstring::fstr(path.as_bytes(), path.encoding())
+    };
     globals.store[class_id].set_cached_name_value(val);
     Some(val)
 }

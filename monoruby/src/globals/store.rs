@@ -645,11 +645,9 @@ impl Store {
     ///
     /// *obj* is an fstring (CRuby's `RSTRING_FSTR`): the one String of
     /// its content (`rvalue::fstring`) — a frozen string literal, `-str`,
-    /// a `"lit".freeze`, a Hash's copy of a String key — or one of the
-    /// Strings made as such without going through the table
-    /// (`Symbol#name`, `Module#name`). Such
-    /// a String is shared by everything that names the same content, so
-    /// it cannot be given a singleton class: `rb_singleton_class` raises
+    /// a `"lit".freeze`, a Hash's copy of a String key, a `Symbol#name`,
+    /// a `Module#name`. Such a String is shared by everything that names
+    /// the same content, so it cannot be given a singleton class: `rb_singleton_class` raises
     /// TypeError for it, where any other frozen String gets a (frozen)
     /// one. The answer is a header bit (`Header::is_fstr`).
     ///
