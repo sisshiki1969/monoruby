@@ -822,3 +822,51 @@ fn abi_builtin_entry_edges() {
         assert_eq!(Value::from_u64(r).as_hash().len(), 1);
     }
 }
+
+/// The pc a native function gets: the call site's from bytecode, and
+/// `BytecodePtr::no_call_site` when Rust enters it (it was whatever the
+/// register held, 0 included, for which `mr_block_to_proc` raises).
+#[test]
+fn a_native_entered_from_rust_has_no_call_site() {
+    thread_local! {
+        static SEEN: std::cell::RefCell<Vec<BytecodePtr>> = const { std::cell::RefCell::new(vec![]) };
+    }
+    #[monoruby_builtin]
+    fn record_pc(_: &mut Executor, _: &mut Globals, _: Lfp, pc: BytecodePtr) -> Result<Value> {
+        SEEN.with(|seen| seen.borrow_mut().push(pc));
+        Ok(Value::nil())
+    }
+    let mut globals = Globals::new_test();
+    globals.define_builtin(
+        OBJECT_CLASS,
+        crate::globals::builtin("record_pc", record_pc, 0)
+            .rest()
+            .kw_rest(),
+    );
+    globals.define_builtin(
+        OBJECT_CLASS,
+        crate::globals::builtin("record_pc1", record_pc, 1),
+    );
+    let mut seen = |code: &str| {
+        globals.run(code, std::path::Path::new(".")).unwrap();
+        SEEN.with(|seen| std::mem::take(&mut *seen.borrow_mut()))
+    };
+    let none = BytecodePtr::no_call_site();
+    let direct = seen("record_pc; record_pc(1, a: 2); record_pc1(1)");
+    assert_eq!(3, direct.len());
+    assert!(direct.iter().all(|pc| *pc != none));
+    // A method invoker, with and without arguments to rearrange, a block
+    // invoker, and a Fiber's.
+    let from_rust = seen(
+        r#"
+        o = Object.new
+        [:record_pc, :record_pc1].each { |m| Object.instance_method(m).bind_call(o, 1) }
+        Object.instance_method(:record_pc).bind_call(o, 1, a: 2)
+        o.method(:record_pc1).to_proc.call(1)
+        Hash.new(&o.method(:record_pc))[1]
+        Fiber.new(&o.method(:record_pc1)).resume(1)
+        "#,
+    );
+    assert_eq!(6, from_rust.len());
+    assert!(from_rust.iter().all(|pc| *pc == none), "{from_rust:?}");
+}

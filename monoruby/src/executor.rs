@@ -295,6 +295,23 @@ impl HookSite {
     }
 }
 
+/// Something to remember about a call into C until it returns
+/// (`Executor::callback_notes`).
+#[derive(Debug)]
+pub(crate) enum CallbackNote {
+    /// What a Ruby callable raised (or threw, or broke out with) while the
+    /// C code was calling it through a function pointer (a
+    /// `Fiddle::Closure`). The C frames in between cannot be unwound, so
+    /// the error waits here for the call to return, which raises it.
+    Error(MonorubyErr),
+    /// The number given to the call when C code asked for the context to
+    /// call Ruby through (`builtins::fiddle::callback_context`).
+    Serial(u64),
+    /// What C code wants run when the call returns
+    /// (`builtins::fiddle::on_foreign_return`).
+    Return(unsafe extern "C" fn(*mut std::ffi::c_void), *mut std::ffi::c_void),
+}
+
 /// Where a match about to be saved as `$~` came from: the Regexp that
 /// found it, or a substring search for a String pattern (`"abc".sub("b",
 /// "x")`), which CRuby records without a Regexp.
@@ -597,14 +614,12 @@ pub struct Executor {
     ///
     held_errors: Vec<MonorubyErr>,
     ///
-    /// What a Ruby callable raised (or threw, or broke out with) while C
-    /// code was calling it through a function pointer (a
-    /// `Fiddle::Closure`), each with the call into C it happened under
-    /// (`builtins::fiddle::CallbackTarget`, by address). The C frames in
-    /// between cannot be unwound, so the error waits here until that call
-    /// returns, which raises it. Innermost last. Marked like `exception`.
+    /// What is remembered about the calls into C this fiber is inside
+    /// until they return, each with its call
+    /// (`builtins::fiddle::CallbackTarget`, by address). Innermost last.
+    /// Marked like `exception`.
     ///
-    callback_errors: Vec<(usize, MonorubyErr)>,
+    callback_notes: Vec<(usize, CallbackNote)>,
     ///
     /// The calls into C this fiber is inside (`builtins::fiddle`).
     ///
@@ -720,7 +735,7 @@ impl std::default::Default for Executor {
             deferred_unwind: vec![],
             deferred_top_lfp: None,
             held_errors: vec![],
-            callback_errors: vec![],
+            callback_notes: vec![],
             callback_scope: crate::builtins::fiddle::CallbackScope::NONE,
             current_fiber: None,
             fiber_locals: None,
@@ -812,8 +827,10 @@ impl alloc::GC<RValue> for Executor {
         for err in &self.held_errors {
             err.mark(alloc);
         }
-        for (_, err) in &self.callback_errors {
-            err.mark(alloc);
+        for (_, note) in &self.callback_notes {
+            if let CallbackNote::Error(err) = note {
+                err.mark(alloc);
+            }
         }
         for arg in &self.trace_args {
             arg.mark(alloc);

@@ -859,6 +859,9 @@ impl JitModule {
     ///
     /// Invoke the function.
     ///
+    /// There is no call site here: a with-pc builtin gets
+    /// `BytecodePtr::no_call_site`.
+    ///
     /// ### in
     /// - r15: &FuncData
     ///
@@ -873,6 +876,7 @@ impl JitModule {
         self.push_frame();
         self.set_lfp();
         monoasm! { &mut self.jit,
+            movq rcx, (BytecodePtr::no_call_site().as_ptr());
             // r15 : &FuncData
             // set pc
             movq r13, [r15 + (FUNCDATA_PC)];
@@ -901,6 +905,7 @@ impl JitModule {
         monoasm! { &mut self.jit,
             // set lfp
             movq [rsp - (RSP_CFP + CFP_LFP)], r14;
+            movq rcx, (BytecodePtr::no_call_site().as_ptr());
             // r15 : &FuncData
             // set pc
             movq r13, [r15 + (FUNCDATA_PC)];

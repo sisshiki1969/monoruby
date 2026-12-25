@@ -774,7 +774,7 @@ FFI と拡張は `native::run_foreign`。
   割り込みは poll point に届き、別の区間に入ることもでき、fiber を切り替えて
   もよい。手放し直す直前に `deliver_pending_now` を行う(走っている間に
   積まれた割り込みには ubf が使われていない)。例外は C のフレームを
-  巻き戻せないので `Executor::callback_errors` に置き、区間が終わったところで
+  巻き戻せないので `Executor::callback_notes` に置き、区間が終わったところで
   `run_foreign` が上げる(`doc/c_api.md` §3.33)。
 - **Ruby が作ったのではないスレッドからのコールバック**(#2599): `REGION` が
   無く、Ruby を走らせる実行環境も無い。FFI のコールバックなら、本物の

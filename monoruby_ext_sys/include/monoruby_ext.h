@@ -297,9 +297,10 @@ struct MrApi {
     MrValue (*obj_alloc)(MrContext *, MrValue klass);                     /* rb_obj_alloc */
     /* The calling OS thread, for C code entered with no context: 0 not a
      * thread of the interpreter; 1 a Ruby thread with nothing to call back
-     * through; 2 a Ruby thread inside a Fiddle call holding the GVL, with
-     * *out a context valid until that call returns and *serial a number
-     * that differs between two such calls. Either pointer may be NULL. */
+     * through; 2 a Ruby thread inside a call into C (Fiddle's, or a method
+     * of another extension) holding the GVL, with *out a context valid
+     * until that call returns and *serial a number that differs between
+     * two such calls. Either pointer may be NULL. */
     int     (*foreign_ctx)(MrContext *out, uint64_t *serial);
     /* rb_thread_call_with_gvl: from the function of a blocking call of this
      * thread (call_blocking's, or a Fiddle function declared blocking), take
@@ -316,6 +317,11 @@ struct MrApi {
      * interpreter nor longjmp. Objects of a kind without one are counted by
      * their cell alone. */
     void    (*native_set_size)(MrContext *ctx, const MrNativeOps *ops, size_t (*size)(void *data));
+    /* Have f(data) run when the call into C that foreign_ctx tells of on
+     * this thread returns, on this thread and with the context still valid.
+     * f must not raise. -1 (f is never run) where foreign_ctx does not
+     * answer 2, else 0. */
+    int     (*foreign_return)(void (*f)(void *data), void *data);
 };
 
 /* Onigmo's entry points as linked into monoruby, types erased: regex_t *

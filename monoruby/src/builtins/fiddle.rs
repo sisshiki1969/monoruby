@@ -1343,7 +1343,7 @@ fn fiddle_write_bytes(
     bytes_val: Value,
 ) -> Result<Value> {
     let ptr = arg0.expect_integer(globals)? as *mut u8;
-    let src = bytes_val.as_rstring_inner();
+    let src = bytes_val.expect_bytes(globals)?;
     if ptr.is_null() {
         return Err(MonorubyErr::runtimeerr(
             "Fiddle.___write_bytes: NULL pointer",
@@ -1398,6 +1398,129 @@ fn fiddle_free(
         unsafe { libc::free(ptr) };
     }
     Ok(Value::nil())
+}
+
+// ---------------------------------------------------------------------------
+// Blocks: C memory that a `Fiddle::Pointer` frees
+// ---------------------------------------------------------------------------
+
+/// The payload of a `Fiddle::BlockHandle`: C memory and the function that
+/// frees it, which runs when the handle is collected, as CRuby's
+/// `Fiddle::Pointer` calls its `freefunc`. The `size` bytes weigh on the
+/// malloc-driven GC trigger while the handle has them.
+struct FiddleBlock {
+    ptr: std::cell::Cell<*mut libc::c_void>,
+    size: usize,
+    free: unsafe extern "C" fn(*mut libc::c_void),
+}
+
+impl FiddleBlock {
+    /// Give the memory up: from here on the handle frees nothing. False if
+    /// it already had.
+    fn disown(&self) -> bool {
+        let owned = !self.ptr.replace(std::ptr::null_mut()).is_null();
+        if owned {
+            alloc::count_external_memory(-(self.size as isize));
+        }
+        owned
+    }
+}
+
+impl Drop for FiddleBlock {
+    fn drop(&mut self) {
+        let ptr = self.ptr.get();
+        if self.disown() {
+            // SAFETY: whoever made the pointer named `free` as the function
+            // that frees the memory at `ptr`, and it has not been called:
+            // the handle still had the memory.
+            unsafe { (self.free)(ptr) };
+        }
+    }
+}
+
+impl NativeData for FiddleBlock {
+    fn mark(&self, _: &mut alloc::Allocator<RValue>) {}
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// A class `init` defines under `Fiddle`.
+fn fiddle_class(globals: &Globals, name: &str) -> ClassId {
+    globals
+        .store
+        .get_constant_noautoload(OBJECT_CLASS, IdentId::get_id("Fiddle"))
+        .and_then(|f| {
+            globals
+                .store
+                .get_constant_noautoload(f.as_class_id(), IdentId::get_id(name))
+        })
+        .map(|c| c.as_class_id())
+        .unwrap_or(OBJECT_CLASS)
+}
+
+/// ### Fiddle.___block_new(ptr, size, free) -> BlockHandle
+///
+/// A handle that calls the C function at `free` with `ptr` when it is
+/// collected, unless `___block_disown` was called on it. `size` is only
+/// counted.
+#[monoruby_builtin]
+fn fiddle_block_new(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    ptr: Value,
+    size: Value,
+    free: Value,
+) -> Result<Value> {
+    let ptr = integer_arg_to_i64(globals, ptr)? as usize as *mut libc::c_void;
+    let size = size.expect_integer(globals)?.max(0) as usize;
+    let free = integer_arg_to_i64(globals, free)? as usize;
+    if free == 0 {
+        return Err(MonorubyErr::runtimeerr(
+            "Fiddle.___block_new: NULL function",
+        ));
+    }
+    // SAFETY: the caller of this low-level primitive passes the address of
+    // a C function that takes a pointer; it is not NULL.
+    let free =
+        unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut libc::c_void)>(free) };
+    if !ptr.is_null() {
+        alloc::count_external_memory(size as isize);
+    }
+    Ok(Value::new_native(
+        fiddle_class(globals, "BlockHandle"),
+        Box::new(FiddleBlock {
+            ptr: std::cell::Cell::new(ptr),
+            size,
+            free,
+        }),
+    ))
+}
+
+/// ### Fiddle.___block_disown(handle) -> bool
+///
+/// Take the memory from the handle, so that it does not free it. False if
+/// it had been taken before.
+#[monoruby_builtin]
+fn fiddle_block_disown(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    v: Value,
+) -> Result<Value> {
+    let Some(block) = v.try_native::<FiddleBlock>() else {
+        return Err(MonorubyErr::typeerr(format!(
+            "wrong argument type {} (expected Fiddle::BlockHandle)",
+            v.get_real_class_name(&globals.store)
+        )));
+    };
+    Ok(Value::bool(block.disown()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1457,11 +1580,9 @@ pub(crate) struct CallbackTarget {
     globals: *mut Globals,
 }
 
-/// A foreign call Fiddle made, or a call that released the GVL: its
-/// target, and a number naming the call (see `callback_context`).
+/// A foreign call Fiddle made, or a call that released the GVL.
 struct FiddleCall {
     target: CallbackTarget,
-    serial: u64,
     /// For an extension's call that released the GVL: which.
     blocking: Option<BlockingCall>,
 }
@@ -1490,6 +1611,7 @@ thread_local! {
     /// yet or no longer, or the thread has released the GVL).
     static RUNNING: std::cell::Cell<*mut Executor> =
         const { std::cell::Cell::new(std::ptr::null_mut()) };
+    /// The last number `callback_context` gave out.
     static CALLBACK_SERIAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// `errno` as the last foreign call of this thread left it
     /// (`Fiddle.last_error`, `FFI.errno`): by the time Ruby code asks, the
@@ -1625,32 +1747,46 @@ fn fiddle_set_last_errno(
 }
 
 /// The interpreter this thread may call back into, when it is inside a
-/// foreign call that holds the GVL, and a number naming that call. For C
-/// code Fiddle called that is not one of Fiddle's own closures: a
-/// function of a C-API extension (`MrApi::foreign_ctx`).
+/// call into C that holds the GVL, and a number naming that call. For C
+/// code that is not one of Fiddle's own closures: a function of a C-API
+/// extension that Fiddle or a method of another extension (#3086) called
+/// through a pointer (`MrApi::foreign_ctx`).
+///
+/// The number is given out here, the first time it is asked for, so that
+/// the calls nobody asks about, nearly all, do not pay for one.
 pub(crate) fn callback_context() -> Option<(*mut Executor, *mut Globals, u64)> {
-    // SAFETY: the executor running on this thread (`RUNNING`), and a
-    // foreign call its fiber is inside (`with_callback_context`), whose
-    // record lives until it returns.
-    unsafe {
-        let vm = RUNNING.with(|c| c.get()).as_ref()?;
-        vm.callback_scope.fiddle.as_ref()
-    }
-    .map(|c| (c.target.vm, c.target.globals, c.serial))
+    let target = callback_target()?;
+    let call = target as *const CallbackTarget as usize;
+    // SAFETY: the caller of the call into C holds the executor exclusively
+    // and does not touch it until it returns.
+    let serial = unsafe { &mut *target.vm }.callback_serial(call, || {
+        CALLBACK_SERIAL.with(|s| {
+            s.set(s.get() + 1);
+            s.get()
+        })
+    });
+    Some((target.vm, target.globals, serial))
+}
+
+/// Have `f(data)` run when the call into C that [`callback_context`]
+/// tells of returns (`MrApi::foreign_return`). False outside one.
+pub(crate) fn on_foreign_return(f: unsafe extern "C" fn(*mut c_void), data: *mut c_void) -> bool {
+    let Some(target) = callback_target() else {
+        return false;
+    };
+    let call = target as *const CallbackTarget as usize;
+    // SAFETY: as in `callback_context`.
+    unsafe { &mut *target.vm }.note_callback_return(call, f, data);
+    true
 }
 
 impl FiddleCall {
     fn new(vm: &mut Executor, globals: &mut Globals, blocking: Option<BlockingCall>) -> Self {
-        let serial = CALLBACK_SERIAL.with(|s| {
-            s.set(s.get() + 1);
-            s.get()
-        });
         Self {
             target: CallbackTarget {
                 vm: vm as *mut _,
                 globals: globals as *mut _,
             },
-            serial,
             blocking,
         }
     }
@@ -1677,7 +1813,7 @@ impl FiddleCall {
     #[inline(always)]
     fn leave(&self, vm: &mut Executor, outer: CallbackScope) -> Option<MonorubyErr> {
         vm.callback_scope = outer;
-        if vm.has_callback_error() {
+        if vm.has_callback_notes() {
             vm.take_callback_error(&self.target as *const CallbackTarget as usize)
         } else {
             None
@@ -2098,16 +2234,7 @@ fn fiddle_closure_new(
     // outlives what it points to.
     let data_ref: &'static ClosureData = unsafe { &*(&*data as *const ClosureData) };
     let closure = libffi::middle::Closure::new(cif, closure_handler, data_ref);
-    let class_id = globals
-        .store
-        .get_constant_noautoload(OBJECT_CLASS, IdentId::get_id("Fiddle"))
-        .and_then(|f| {
-            globals
-                .store
-                .get_constant_noautoload(f.as_class_id(), IdentId::get_id("ClosureHandle"))
-        })
-        .map(|c| c.as_class_id())
-        .unwrap_or(OBJECT_CLASS);
+    let class_id = fiddle_class(globals, "ClosureHandle");
     Ok(Value::new_native(
         class_id,
         Box::new(FiddleClosure {
@@ -2191,6 +2318,16 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(
         fiddle,
         builtin_sig("___closure_free", FIDDLE_CLOSURE_FREE_SIG).module_function(),
+    );
+    // C memory freed with the object that holds it.
+    globals.define_class("BlockHandle", object, fiddle);
+    globals.define_builtin(
+        fiddle,
+        builtin_sig("___block_new", FIDDLE_BLOCK_NEW_SIG).module_function(),
+    );
+    globals.define_builtin(
+        fiddle,
+        builtin_sig("___block_disown", FIDDLE_BLOCK_DISOWN_SIG).module_function(),
     );
     // Prepared calls: build the CIF once, then invoke with the arguments
     // passed positionally (no Array, no per-call ffi_prep_cif).

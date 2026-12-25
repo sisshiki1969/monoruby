@@ -137,37 +137,33 @@ module Fiddle
     attr_accessor :size
 
     def initialize(addr, size = 0, freefunc = nil)
-      @ptr  = addr.respond_to?(:to_i) ? addr.to_i : 0
+      @ptr  = Integer(addr)
       @size = size
-      @free = freefunc
+      # What the address was taken from is held, as in CRuby: its memory
+      # goes with it (a Pointer that has a `freefunc`, say).
+      @__owner = addr unless addr.is_a?(Integer)
+      self.free = freefunc if freefunc
     end
 
     class << self
       # Memory to hand to a C function that fills it in
-      # (`glGetShaderInfoLog(id, 4096, length, buffer)`), zero-filled, as
-      # CRuby's `Fiddle::Pointer.malloc`.
+      # (`glGetShaderInfoLog(id, 4096, length, buffer)`), zero-filled.
       #
-      # Where that one hands the block to the GC with a `freefunc` to
-      # release it, this allocates a GC-owned block instead — an
-      # `IO::Buffer`, whose bytes are released when it is swept and which
-      # counts toward the collection trigger while it lives. monoruby
-      # runs finalizers only at exit, so a raw `malloc` here would leak
-      # every block a caller never freed by hand, which is most of them.
-      # `freefunc` is therefore remembered (`#free`) but never called:
-      # nothing else owns this memory. The block form still releases
-      # eagerly, and that is the form to prefer.
+      # As in CRuby, the block is freed with the pointer only when there is
+      # a `freefunc` to do it with. Without one it is the caller's to free:
+      # its address may have gone anywhere, into a struct above all
+      # (fiddle/struct.rb's `CStructEntity.malloc` makes the struct from the
+      # address and drops this pointer) (#3073). The block form frees it on
+      # the way out, so it needs the function.
       def malloc(size, freefunc = nil)
         size = size.to_i
         raise ArgumentError, "negative size: #{size}" if size < 0
-
-        backing = size.zero? ? nil : ::IO::Buffer.__alloc(size)
-        address = backing ? backing.__address.to_i : 0
-        if backing && address == 0
-          raise Fiddle::DLError, "Fiddle::Pointer.malloc(#{size}) failed"
+        if block_given? && freefunc.nil?
+          raise ArgumentError, "a free function must be supplied to Fiddle::Pointer.malloc when it is called with a block"
         end
 
-        ptr = new(address, size, freefunc)
-        ptr.__send__(:_own, backing)
+        # `Fiddle.malloc(0)` may answer NULL, and this may not.
+        ptr = new(Fiddle.malloc(size.zero? ? 1 : size), size, freefunc)
         return ptr unless block_given?
 
         begin
@@ -211,28 +207,37 @@ module Fiddle
       alias_method :[], :to_ptr
     end
 
-    # The `freefunc` this pointer was made with, as CRuby names it: the
-    # accessor, not the act of freeing (that is `#call_free`).
-    attr_accessor :free
+    # The function that frees the memory, called when the pointer is
+    # collected or by `#call_free`; nil if there is none.
+    def free
+      @__free && Function.new(@__free, [Types::VOIDP], Types::VOID)
+    end
 
-    # Gives up memory this pointer owns — the `malloc` block form on the
-    # way out, or a caller done with it early. What was allocated here is
-    # the GC's to release, so this drops the last reference to it and
-    # NULLs the address, which turns a use-after-free into a read of 0
-    # rather than a read of somebody else's memory. On a pointer that
-    # owns nothing (a `to_ptr`, an address from a C function) it only
-    # marks the pointer freed.
+    def free=(freefunc)
+      # The memory is the new function's to free now, not the old one's.
+      Fiddle.___block_disown(@__block) if @__block
+      # The function itself is held next to its address (a Fiddle::Closure
+      # is collected with its code).
+      @__freefunc = freefunc
+      address = freefunc ? Integer(freefunc) : 0
+      @__free = (address unless address == 0)
+      @__block = (Fiddle.___block_new(@ptr, @size, @__free) if @__free && !@__freed)
+    end
+
+    # Frees the memory now rather than when the pointer is collected. Does
+    # nothing without a function to do it with, or a second time.
     def call_free
-      return nil if @freed
+      return nil unless @__block && @ptr != 0
 
-      @freed = true
-      @owner = nil
-      @ptr = 0
+      @__freed = true
+      if Fiddle.___block_disown(@__block)
+        Fiddle.___call(@__free, [@ptr], [Types::VOIDP], Types::VOID)
+      end
       nil
     end
 
     def freed?
-      !!@freed
+      !!@__freed
     end
 
     # -- address accessors ---------------------------------------------------
@@ -241,6 +246,7 @@ module Fiddle
       @ptr
     end
     alias address to_i
+    alias to_int to_i
 
     def to_ptr
       self
@@ -277,6 +283,7 @@ module Fiddle
     private_constant :BYTE_TYPE
 
     def [](offset, len = nil)
+      raise DLError, "NULL pointer dereference" if @ptr == 0
       if len
         Fiddle.___read_bytes(@ptr + offset, len)
       else
@@ -286,9 +293,20 @@ module Fiddle
 
     # -- memory write --------------------------------------------------------
 
-    def []=(offset, len_or_str, str = nil)
-      bytes = str.nil? ? len_or_str : str
-      Fiddle.___write_bytes(@ptr + offset, bytes)
+    # `ptr[offset] = byte`, or `ptr[offset, len] = src` for `len` bytes of a
+    # String or of the memory at an address, as CRuby's.
+    def []=(offset, len, src = (one_byte = true; nil))
+      raise DLError, "NULL pointer dereference" if @ptr == 0
+      if one_byte
+        Fiddle.___write(@ptr + offset, Fiddle::Types::UCHAR, len)
+      elsif src.is_a?(String)
+        # CRuby copies `len` bytes whatever the String's size is, its NUL
+        # and what comes after it included: here that is NULs.
+        bytes = src.bytesize == len ? src : src.byteslice(0, len).b.ljust(len, "\0")
+        Fiddle.___write_bytes(@ptr + offset, bytes)
+      else
+        Fiddle.___write_bytes(@ptr + offset, Fiddle.___read_bytes(Integer(src), len))
+      end
     end
 
     # -- typed reads ---------------------------------------------------------
@@ -392,11 +410,10 @@ module Fiddle
 
     private
 
-    # The object whose memory @ptr points into: an IO::Buffer from
-    # `malloc`, the String itself from `to_ptr`. Held so the address
-    # stays valid for as long as the pointer does.
+    # The object whose memory @ptr points into (the String of `to_ptr`).
+    # Held so the address stays valid for as long as the pointer does.
     def _own(owner)
-      @owner = owner
+      @__owner = owner
       self
     end
   end
@@ -520,6 +537,9 @@ module Fiddle
       # on the calling thread); the flag is only kept.
       @need_gvl       = need_gvl
       @is_variadic    = variadic ? true : false
+      # A Fiddle::Closure goes with its code when it is collected, so the
+      # function holds it, by the name CRuby gives it (#3073).
+      @closure        = ptr
     end
 
     def call(*args)

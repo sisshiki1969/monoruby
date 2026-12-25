@@ -61,11 +61,9 @@ fn fiddle_string_is_nul_terminated() {
 
 // `Fiddle::Pointer.malloc` / `Fiddle::Pointer[]`, the two ways a
 // caller gets memory to hand to C: a fresh block, and a String's own
-// bytes. The block a `malloc` returns is owned by the GC here rather
-// than by a `freefunc`, so what this pins down is that it is
-// zero-filled, readable and writable through the pointer, and
-// released by the block form -- and that `[]` really aliases the
-// String, rather than copying it.
+// bytes. The block a `malloc` returns is zero-filled, readable and
+// writable through the pointer, and released by the block form; `[]`
+// really aliases the String, rather than copying it.
 #[test]
 fn fiddle_pointer_malloc_and_to_ptr() {
     run_test_no_result_check(
@@ -79,16 +77,15 @@ fn fiddle_pointer_malloc_and_to_ptr() {
             buf[0, 5] = "hello"
             raise "roundtrip" unless buf[0, 5] == "hello"
 
-            # The block form owns the memory and gives it up on the way out.
+            # The block form frees the memory on the way out.
             inner = nil
-            value = Fiddle::Pointer.malloc(8) do |p|
+            value = Fiddle::Pointer.malloc(8, Fiddle::RUBY_FREE) do |p|
               inner = p
               p[0, 3] = "abc"
               p[0, 3]
             end
             raise "block value" unless value == "abc"
             raise "freed?" unless inner.freed?
-            raise "nulled" unless inner.null?
 
             # `[]` points into the String itself: what C writes there, Ruby reads.
             str = "abcdef".b
@@ -745,9 +742,9 @@ fn fiddle_function_returns_pointer() {
     ));
 }
 
-// fiddle's memory is held by an `IO::Buffer`, which is the stand-in's own
-// business: no warning that the class is experimental, and the warning is
-// still there for a program that uses the class.
+// Memory from fiddle does not warn that `IO::Buffer` is experimental (it
+// was held by one, and ffi's still is), and the warning is still there for
+// a program that uses the class.
 #[test]
 fn fiddle_memory_does_not_warn() {
     run_test_no_result_check(

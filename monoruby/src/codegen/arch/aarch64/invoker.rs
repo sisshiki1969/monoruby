@@ -170,6 +170,8 @@ impl JitModule {
         // set_lfp
             sub x(LFP.0), sp, #(RSP_LOCAL_FRAME as u32);
             stur x(LFP.0), [sp, #(-((RSP_CFP + CFP_LFP) as i32))];
+        // no call site for a with-pc builtin
+            mov x3, (BytecodePtr::no_call_site().as_ptr() as u64);
         // pc = funcdata.pc; call funcdata.codeptr
             ldr x(PC.0), [x(fdata.0), #(FUNCDATA_PC as u32)];
             ldr x10, [x(fdata.0), #(FUNCDATA_CODEPTR as u32)];
@@ -484,6 +486,7 @@ impl JitModule {
             str x10, [x11];
             str x11, [x(EXEC.0), #(EXECUTOR_CFP as u32)];
             stur x(LFP.0), [sp, #(-((RSP_CFP + CFP_LFP) as i32))];
+            mov x3, (BytecodePtr::no_call_site().as_ptr() as u64);
             ldr x(PC.0), [x9, #(FUNCDATA_PC as u32)];
             ldr x10, [x9, #(FUNCDATA_CODEPTR as u32)];
             blr x10;

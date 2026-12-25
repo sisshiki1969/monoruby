@@ -52,34 +52,76 @@ impl Executor {
         self.exception = None
     }
 
-    /// Whether any call into C that this executor is inside has an error
-    /// of a callback waiting (`callback_errors`): the one test a call
-    /// makes when it returns.
+    /// Whether anything is remembered about any call into C that this
+    /// executor is inside (`callback_notes`): the one test a call makes
+    /// when it returns.
     #[inline(always)]
-    pub(crate) fn has_callback_error(&self) -> bool {
-        !self.callback_errors.is_empty()
+    pub(crate) fn has_callback_notes(&self) -> bool {
+        !self.callback_notes.is_empty()
+    }
+
+    /// What is remembered about the call into C `call`, which is the
+    /// innermost one.
+    fn notes_of(&self, call: usize) -> impl Iterator<Item = &CallbackNote> {
+        self.callback_notes
+            .iter()
+            .rev()
+            .take_while(move |(c, _)| *c == call)
+            .map(|(_, note)| note)
     }
 
     /// Whether a callback made under the call into C `call` has failed.
     pub(crate) fn callback_failed(&self, call: usize) -> bool {
-        self.callback_errors.last().is_some_and(|(c, _)| *c == call)
+        self.notes_of(call)
+            .any(|note| matches!(note, CallbackNote::Error(_)))
     }
 
     /// A callback made under the call into C `call` failed with `err`.
     pub(crate) fn stash_callback_error(&mut self, call: usize, err: MonorubyErr) {
-        self.callback_errors.push((call, err));
+        self.callback_notes.push((call, CallbackNote::Error(err)));
     }
 
-    /// The error of a callback made under the call into C `call`, which
-    /// has returned.
+    /// The number of the innermost call into C, `call`: `new`, unless it
+    /// has been given one before.
+    pub(crate) fn callback_serial(&mut self, call: usize, new: impl FnOnce() -> u64) -> u64 {
+        let known = self.notes_of(call).find_map(|note| match note {
+            CallbackNote::Serial(n) => Some(*n),
+            _ => None,
+        });
+        known.unwrap_or_else(|| {
+            let n = new();
+            self.callback_notes.push((call, CallbackNote::Serial(n)));
+            n
+        })
+    }
+
+    /// Have `f(data)` run when the innermost call into C, `call`, returns.
+    pub(crate) fn note_callback_return(
+        &mut self,
+        call: usize,
+        f: unsafe extern "C" fn(*mut std::ffi::c_void),
+        data: *mut std::ffi::c_void,
+    ) {
+        self.callback_notes
+            .push((call, CallbackNote::Return(f, data)));
+    }
+
+    /// Forget the call into C `call`, which has returned. The error of a
+    /// callback made under it, if one failed.
     #[cold]
     #[inline(never)]
     pub(crate) fn take_callback_error(&mut self, call: usize) -> Option<MonorubyErr> {
-        if self.callback_failed(call) {
-            self.callback_errors.pop().map(|(_, err)| err)
-        } else {
-            None
+        let mut res = None;
+        while let Some((_, note)) = self.callback_notes.pop_if(|(c, _)| *c == call) {
+            match note {
+                CallbackNote::Error(err) => res = Some(err),
+                CallbackNote::Serial(_) => {}
+                // SAFETY: the function and its argument are what C code
+                // handed over for this (`MrApi::foreign_return`).
+                CallbackNote::Return(f, data) => unsafe { f(data) },
+            }
         }
+        res
     }
 
     /// The exception currently being handled (`$!`), fiber-local.
