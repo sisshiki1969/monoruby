@@ -249,6 +249,7 @@ impl Matcher {
         start: usize,
         search: Search,
         captures: *mut usize,
+        predicate: bool,
     ) -> Option<Option<usize>> {
         let len = heystack.len();
         let anchored = match search {
@@ -265,6 +266,9 @@ impl Matcher {
             return None;
         }
         let code = self.jit_code()?;
+        if predicate && start == 0 && code.prefer_engine(heystack) {
+            return None;
+        }
         let mut costly = false;
         let outcome = if anchored {
             code.match_at(heystack, start, captures)
@@ -381,7 +385,7 @@ impl Matcher {
         captures: *mut usize,
     ) -> Result<Option<usize>, OnigmoError> {
         #[cfg(target_arch = "x86_64")]
-        if let Some(found) = self.run_jit(heystack, start, search, captures) {
+        if let Some(found) = self.run_jit(heystack, start, search, captures, false) {
             return Ok(found);
         }
         self.run_engine(heystack, start, search, captures)
@@ -463,9 +467,13 @@ impl Matcher {
             let search = Search::Forward {
                 last: heystack.len(),
             };
-            if let Some(found) =
-                self.run_jit(heystack, start, search, caps.as_mut_ptr() as *mut usize)
-            {
+            if let Some(found) = self.run_jit(
+                heystack,
+                start,
+                search,
+                caps.as_mut_ptr() as *mut usize,
+                true,
+            ) {
                 return Ok(found.is_some());
             }
         }
@@ -618,7 +626,7 @@ impl PredicateSite<'_> {
         jit_config().verify
     }
 
-    /// Called on a bail or for every direct result in verify mode.
+    /// Called on a bail, an intentional handoff (-3), or every direct result in verify mode.
     /// No JIT retry. The caller scopes the deadline.
     pub fn finish(&self, subject: &[u8], result: i64) -> Result<bool, OnigmoError> {
         if result == -1 {
@@ -661,6 +669,15 @@ impl Matcher {
         &self,
     ) -> Option<unsafe extern "C" fn(&Matcher, *const u8, usize) -> i64> {
         self.jit_compile(true).map(|c| c.predicate)
+    }
+
+    /// Check a full class prefix, only on compiled anchored predicates.
+    pub(crate) unsafe extern "C" fn predicate_run_prefix(&self, ptr: *const u8, len: usize) -> i64 {
+        // SAFETY: the same published-code and subject lifetime guarantees
+        // as predicate_long. The predicate has not entered its large frame.
+        let code = unsafe { &*self.jit.code.load(Ordering::Acquire) };
+        let s = unsafe { std::slice::from_raw_parts(ptr, len) };
+        code.prefer_engine(s) as i64
     }
 
     /// Tail call from the predicate for long, unanchored searches.

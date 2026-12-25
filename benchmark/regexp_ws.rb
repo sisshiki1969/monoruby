@@ -1,6 +1,6 @@
 # A search that stops at many false candidates: /\s+\d/ over words, the
-# only digit at the end. naraku's prefilter for it is a weak Teddy (51
-# literals, one byte of fingerprint), which the regexp JIT goes around.
+# only digit at the end. Naraku now filters two adjacent sets, where
+# the old single-byte Teddy had to verify 51 literals.
 # USAGE: monoruby benchmark/regexp_ws.rb [BYTES]
 # Prints the time of one match? in ns, three times. The Regexp is a
 # literal at the call, so that the caller's JIT code can inline it.

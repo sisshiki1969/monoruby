@@ -10,7 +10,8 @@ use crate::matcher::Matcher;
 use std::mem::size_of;
 
 /// Arguments: the owner, the first byte of a live ASCII slice and its
-/// length. Return 1/0 for yes/no, -1 to restart in Naraku, -2 if disabled.
+/// length. Return 1/0 for yes/no, -1 to restart in Naraku, -2 if disabled,
+/// -3 for a deliberate Naraku search (no failed speculation).
 pub(super) type Predicate = unsafe extern "C" fn(&Matcher, *const u8, usize) -> i64;
 
 // Null caps skips group stores and undo records. Only Ctx and one word
@@ -22,7 +23,12 @@ const _: () = assert!(FRAME % 16 == 8 && FRAME > 8192 && FRAME < 12288);
 /// Includes both return addresses.
 pub(crate) const STACK_BYTES: i32 = FRAME + 16;
 
-pub(super) fn emit(jit: &mut JitMemory, entry: DestLabel, filter: &Filter) -> DestLabel {
+pub(super) fn emit(
+    jit: &mut JitMemory,
+    entry: DestLabel,
+    filter: &Filter,
+    probe: Option<&RunProbe>,
+) -> DestLabel {
     let predicate = jit.label();
     let short = jit.label();
     let init = jit.label();
@@ -33,6 +39,55 @@ pub(super) fn emit(jit: &mut JitMemory, entry: DestLabel, filter: &Filter) -> De
     let long_runs = Matcher::LONG_RUNS;
     let long_off = Matcher::LONG_OFF;
     jit.bind_label(predicate.clone());
+    if let Some(probe) = probe {
+        // Only the Ruby JIT calls this entry, after its seven-bit guard.
+        // Route before charging the call to the JIT's bailout profile.
+        let normal = jit.label();
+        let table = jit.label();
+        monoasm! { &mut *jit,
+            cmpq rdx, (RUN_THRESHOLD);
+            jb normal;
+            lea r10, [rip + table];
+            movzxb rax, [rsi];
+            cmpb [r10 + rax], 0;
+        }
+        if probe.anchored {
+            // Keep cheap failures inline. For the rest of the prefix,
+            // use the existing class mask. Preserve all three arguments
+            // and align the SysV stack before the call.
+            for pos in 1..RUN_PREFIX {
+                monoasm! { &mut *jit,
+                    je normal;
+                    movzxb rax, [rsi + (pos)];
+                    cmpb [r10 + rax], 0;
+                }
+            }
+            monoasm! { &mut *jit,
+                je normal;
+                subq rsp, 24;
+                movq [rsp], rdi;
+                movq [rsp + 8], rsi;
+                movq [rsp + 16], rdx;
+                movq rax, (Matcher::predicate_run_prefix);
+                call rax;
+                movq rdi, [rsp];
+                movq rsi, [rsp + 8];
+                movq rdx, [rsp + 16];
+                addq rsp, 24;
+                testq rax, rax;
+                je normal;
+            }
+        } else {
+            monoasm! { &mut *jit, jne normal; }
+        }
+        monoasm! { &mut *jit,
+            movq rax, (-3);
+            ret;
+        }
+        jit.bind_label(table);
+        jit.emit(&probe.table.map(u8::from)[..128]);
+        jit.bind_label(normal);
+    }
     monoasm! { &mut *jit,
         cmpq rdx, (TINY_SEARCH);
         jbe  short;
