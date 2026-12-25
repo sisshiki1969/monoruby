@@ -233,7 +233,8 @@ impl Store {
     /// `Comparable.instance_method(:to_s)` finds nothing although a call
     /// of `to_s` inside one of `Comparable`'s methods would (#1966). A
     /// refinement comes before the class or module it refines, so its
-    /// search goes on there.
+    /// search goes on there, unless it undefined the method; a visibility
+    /// it gave to a method of that class holds for what is found (#3121).
     ///
     pub(crate) fn check_instance_method(
         &self,
@@ -241,15 +242,55 @@ impl Store {
         name: IdentId,
         set: RefinementSetId,
     ) -> Option<MethodTableEntry> {
+        if let Some(refined) = self[class_id].refined_class() {
+            return self.method_of_refinement(class_id, name, |set| {
+                self.check_instance_method(refined, name, set)
+            });
+        }
         let Some(module) = self[class_id].try_get_module().filter(|m| m.is_module()) else {
             return self.check_method_with_refinements(class_id, name, set);
         };
-        let found =
-            self.classes
-                .search_method_from(module, None, name, self.refinements.entries(set), true);
+        self.classes
+            .search_method_from(module, None, name, self.refinements.entries(set), true)
+    }
+
+    ///
+    /// The method *name* that `private :name` or `alias` in the body of
+    /// *class_id* is about. In a `refine` block that is the refinement's own,
+    /// else the one of the refined class (#3121).
+    ///
+    pub(crate) fn method_for_body(
+        &self,
+        class_id: ClassId,
+        name: IdentId,
+    ) -> Option<MethodTableEntry> {
         match self[class_id].refined_class() {
-            Some(refined) if found.is_none() => self.check_instance_method(refined, name, set),
-            _ => found,
+            Some(refined) => self.method_of_refinement(class_id, name, |set| {
+                self.check_method_with_refinements(refined, name, set)
+            }),
+            None => self.check_method_with_refinements(class_id, name, RefinementSetId::EMPTY),
+        }
+        .filter(|entry| entry.func_id().is_some())
+    }
+
+    ///
+    /// *name* in *refinement*'s own table, else what *in_refined* finds in
+    /// the class refined, where no refinement is active: with the visibility
+    /// the refinement gave it, if it did.
+    ///
+    fn method_of_refinement(
+        &self,
+        refinement: ClassId,
+        name: IdentId,
+        in_refined: impl FnOnce(RefinementSetId) -> Option<MethodTableEntry>,
+    ) -> Option<MethodTableEntry> {
+        match self.classes.own_method_entry(refinement, name) {
+            Some(own) if own.is_visibility_shadow() => {
+                Some(in_refined(RefinementSetId::EMPTY)?.redeclared_by(own))
+            }
+            // `undef` leaves an entry without a function.
+            Some(own) => own.func_id().map(|_| own.clone()),
+            None => in_refined(RefinementSetId::EMPTY),
         }
     }
 

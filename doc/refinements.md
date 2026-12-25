@@ -524,6 +524,19 @@ and taking the global basic-op cliff. With `refined_names` it is neither:
   *caller's* set: the same `nearest_ruby_frame` walk the eval builtins now
   use, then that frame's set id. Only reached with the gate on. (Called by
   the Ruby-written core they see no refinement — §6.10.)
+- **`private :m` in a `refine` block**, for a method of the class refined
+  (#3121), leaves the same kind of entry in the refinement as in a subclass
+  that does it to an inherited method: a visibility without a body
+  (`MethodTableEntry::is_visibility_shadow`). `search_method_from` takes the
+  visibility from it and goes on to the class, so the body is what the class
+  defines at the time of the call. `private`, `alias` and `module_function`
+  find the method through `Store::method_for_body`: in the refinement's own
+  table, then in the class refined. The questions about the refinement
+  itself (`instance_method`, `method_defined?`, `instance_methods` and
+  theirs) go on to the class in the same way. CRuby 4.0.9 has the rule, but
+  not everywhere the code for it: `Object#method` of such a method never
+  returns, and a call reaches a bogus NotImplementedError when a prepended
+  module supplies the body.
 
 ### 6.10 Whose lookup is it — call site, Ruby-level funcall, or funcall
 

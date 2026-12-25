@@ -627,23 +627,25 @@ impl Globals {
         // Inside a refinement, `alias new old` names the *refined
         // class's* method: the refinement module itself only holds what
         // the `refine` block has defined so far.
+        let Some(source) = self.store.method_for_body(class_id, old_name) else {
+            return Err(MonorubyErr::method_name_error(
+                &self.store,
+                old_name,
+                class_id,
+                None,
+            ));
+        };
         let source_class = match self.store[class_id].refined_class() {
-            Some(refined) if !self.store[class_id].has_own_method(old_name) => refined,
+            Some(refined) if !self.store.defines(class_id, old_name) => refined,
             _ => class_id,
         };
-        let (func_id, visibility, _) = self
-            .find_method_for_class(source_class, old_name, RefinementSetId::EMPTY)
-            .map_err(|_| MonorubyErr::method_name_error(&self.store, old_name, class_id, None))?;
         // The alias inherits the *source* method's original definition
         // name, so chained aliases all report the root: `Method#name`
         // is the alias, `#original_name` the original.
         let original_name = if twin {
             new_name
         } else {
-            self.store
-                .search_method_by_class_id(source_class, old_name)
-                .map(|e| e.original_name())
-                .unwrap_or(old_name)
+            source.original_name()
         };
         // Special "always-private" method names: aliasing TO one of these
         // forces the alias to be private regardless of the source method's
@@ -651,9 +653,9 @@ impl Globals {
         let forced_visibility = if is_always_private_method(new_name) {
             Visibility::Private
         } else {
-            visibility
+            source.visibility()
         };
-        // Not found by the walk only where `find_method_for_class`
+        // Not found by the walk only where `method_for_body`
         // answered from outside the chain; the alias then stands for
         // itself.
         let alias_of = self
@@ -663,7 +665,7 @@ impl Globals {
         self.add_method_with_original(
             class_id,
             new_name,
-            func_id,
+            source.func_id().unwrap(),
             forced_visibility,
             original_name,
             Some(alias_of),
