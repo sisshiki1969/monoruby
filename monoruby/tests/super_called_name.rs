@@ -426,3 +426,56 @@ fn super_method_of_a_module_s_method() {
         "#,
     );
 }
+
+/// `super` in a block that runs in a fiber: the method around the block is
+/// in the fiber that resumed it (#3113).
+#[test]
+fn super_in_a_fiber() {
+    run_test_with_prelude(
+        r##"
+        [t.new.a, t.new.b, two.new.a.next, two.new.a.to_a, two.new.b, u.new.a, u.new.b,
+         u.new.method(:b).call, u.new.send(:b), v.new.b, x.new.a, Fiber.new { u.new.b }.resume]
+        "##,
+        r#"
+        a = Class.new { def a = [:A]; def b = [:B] }
+        s = Class.new(a) do
+          body = proc { [:S] + super() }
+          define_method(:a, &body)
+          define_method(:b, &body)
+        end
+        t = Class.new(s) { def a = Fiber.new { super() }.resume; def b = Fiber.new { super() }.resume }
+        two = Class.new(s) do
+          def a = Enumerator.new { |y| y << super() }
+          def b = Fiber.new { Fiber.new { [1].map { super() } }.resume }.resume
+        end
+        u = Class.new(a) do
+          body = proc { [:U] + Fiber.new { super() }.resume }
+          define_method(:a, &body)
+          define_method(:b, &body)
+        end
+        v = Class.new(u) { def b = Fiber.new { [:V] + super() }.resume }
+        mk = -> { Module.new { def a = [:M] + Fiber.new { super() }.resume } }
+        x = Class.new(a) { include mk.(); include mk.() }
+        "#,
+    );
+}
+
+/// The method around the block has returned, or runs on another thread. A
+/// `def` that is in the ancestor chain once needs no frame.
+#[test]
+fn super_without_the_method_s_frame() {
+    run_test_with_prelude(
+        r##"
+        [c.new.a, c.new.b.call, c.new.b.call]
+        "##,
+        r#"
+        a = Class.new { def a = [:A]; def b = [:B] }
+        s = Class.new(a) do
+          body = proc { [:S] + super() }
+          define_method(:a, &body)
+          define_method(:b, &body)
+        end
+        c = Class.new(s) { def a = Thread.new { super() }.value; def b = proc { super() } }
+        "#,
+    );
+}

@@ -61,6 +61,12 @@ pub(crate) struct RefinementTable {
     /// and simply decline the names in here, so a program refining
     /// `String#blank?` pays nothing on `Array#each`.
     refined_names: HashSet<IdentId>,
+    /// The bodies `Refinement#import_methods` took from a module. The
+    /// refinement and the module share them, so that they see the
+    /// refinements in both (CRuby makes copies).
+    imported: HashSet<FuncId>,
+    /// The bodies of the `refine` blocks run for each refinement.
+    blocks: HashMap<ClassId, Vec<ISeqId>>,
     /// False until the first `Module#refine` call. While false, every
     /// resolution path takes exactly the code it takes today.
     active: bool,
@@ -72,6 +78,8 @@ impl RefinementTable {
             sets: vec![vec![]],
             index: HashMap::default(),
             refined_names: HashSet::default(),
+            imported: HashSet::default(),
+            blocks: HashMap::default(),
             active: false,
         }
     }
@@ -94,6 +102,29 @@ impl RefinementTable {
     pub(crate) fn add_refined_name(&mut self, name: IdentId) {
         self.active = true;
         self.refined_names.insert(name);
+    }
+
+    /// Record that `Refinement#import_methods` took the body *func_id*.
+    pub(crate) fn add_imported(&mut self, func_id: FuncId) {
+        self.imported.insert(func_id);
+    }
+
+    /// Whether `Refinement#import_methods` took the body *func_id*.
+    pub(crate) fn is_imported(&self, func_id: FuncId) -> bool {
+        self.imported.contains(&func_id)
+    }
+
+    /// Record that *block* is the body of a `refine` block of *refinement*.
+    pub(crate) fn add_block(&mut self, refinement: ClassId, block: ISeqId) {
+        let blocks = self.blocks.entry(refinement).or_default();
+        if !blocks.contains(&block) {
+            blocks.push(block);
+        }
+    }
+
+    /// The bodies of the `refine` blocks of *refinement*.
+    pub(crate) fn blocks(&self, refinement: ClassId) -> &[ISeqId] {
+        self.blocks.get(&refinement).map_or(&[], |blocks| blocks)
     }
 
     /// Mark the process as hosting refinements even before any method has
