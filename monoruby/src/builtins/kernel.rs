@@ -8458,7 +8458,7 @@ fn singleton_class(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    // A pooled String (a deduplicated `"..."` literal under
+    // An fstring (a deduplicated `"..."` literal under
     // frozen-string-literal, `-str`) can never be given a singleton
     // class: `Store::get_singleton` refuses it. Any other frozen String
     // gets a frozen one, as in CRuby.

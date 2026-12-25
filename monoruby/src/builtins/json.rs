@@ -1223,7 +1223,7 @@ impl<'a> Parser<'a> {
             )?));
         }
         if is_name || self.config.freeze {
-            return Ok(globals.store.intern_frozen_str(bytes, Encoding::UTF8));
+            return Ok(fstring::fstr(bytes, Encoding::UTF8));
         }
         Ok(utf8_string(bytes))
     }

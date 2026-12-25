@@ -3971,7 +3971,7 @@ pub(super) extern "C" fn singleton_define_method(
     // special singletons nil / true / false, which accept singleton methods
     // (they are defined on NilClass / TrueClass / FalseClass) despite being
     // frozen.
-    // A pooled String has no singleton class at all, which is a TypeError
+    // An fstring has no singleton class at all, which is a TypeError
     // (`get_singleton` below), not the FrozenError of a frozen receiver.
     if !obj.is_special_singleton()
         && !globals.store.is_fstring(obj)

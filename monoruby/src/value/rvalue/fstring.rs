@@ -3,16 +3,19 @@
 //! CRuby keeps one String per content (`rb_fstring`): `-str`, a frozen
 //! string literal, and the copy a Hash makes of an unfrozen String key
 //! (`rb_hash_key_str`) all answer it, so `h.keys[0].equal?(-"k")`. This
-//! is that table: content → the fstring of that content.
+//! is that table: content (bytes and encoding) → the fstring of that
+//! content.
 //!
-//! The table is *weak*. The Strings a program names in its source or
-//! asks for with `-str` are also held by `Store::frozen_str_pool`, which
-//! roots them; a Hash key copy must not be rooted — a program that
-//! stores a million distinct keys and drops the Hash would keep every
-//! one of them. So the collector does not trace this table: an entry is
+//! The table is *weak*: the collector does not trace it. An entry is
 //! found by content while its String is alive and taken out when the
 //! String's cell is freed (`RValue::release_owned`, the way CRuby's
-//! `rb_str_free` deletes from its table).
+//! `rb_str_free` deletes from its table). Whoever wants an fstring to
+//! stay has to hold it like any other object: a literal is held by the
+//! bytecode that names it (`Store::push_literal`), while what a program
+//! makes as it runs — `-str`, a Hash key, a key of a JSON object — goes
+//! when the program lets go of it. (Such Strings were rooted by a pool
+//! of their own once, and a process that parsed JSON keyed by ids grew
+//! for as long as it ran: #3063.)
 //!
 //! An entry may name a String nothing references any more. Until a
 //! collection finds it dead, handing it out again is sound: an fstring
@@ -21,9 +24,10 @@
 //! (`Allocator::lazy_sweep_step`), so Ruby code runs between the mark
 //! that condemned the String and the sweep that frees it, and a String
 //! handed out in between would be freed under its new holder. Such an
-//! entry is treated as absent (`alloc::is_unswept_garbage`) and
-//! replaced; the sweep that frees the old String leaves the new entry
-//! alone, since `forget` removes only an entry naming the cell it frees.
+//! entry is treated as absent (`alloc::is_unswept_garbage`), and an
+//! entry for a new String goes in next to it; `forget` removes only the
+//! entry naming the cell it is given, so the sweep that frees the old
+//! String leaves the new one alone.
 //!
 //! `forget` finds the entry by hashing the String's content, so an
 //! fstring this table holds must own its bytes: a view's root may be
@@ -36,38 +40,24 @@
 //! call `forget`) there: nothing may allocate while it holds the table's
 //! borrow.
 //!
-//! The key is the 64-bit hash of the content, computed once per
-//! operation and never hashed again. Two contents with one hash share a
-//! slot the first of them keeps: the other is still an fstring (the
-//! header bit), just not one a later lookup finds.
+//! An entry keeps the 64-bit hash of its content, computed once per
+//! operation and never again. Two contents with one hash are two
+//! entries, told apart by comparing the contents.
 
 use super::*;
 use crate::vm::FSTRINGS;
-use std::hash::{BuildHasherDefault, Hash, Hasher};
+use hashbrown::HashTable;
+use std::convert::Infallible;
+use std::hash::{Hash, Hasher};
 
-/// The keys are hashes already.
-#[derive(Default)]
-pub(crate) struct PassThrough(u64);
+/// The hash of the content and the fstring of that content, as a raw
+/// cell (not a root).
+type Entry = (u64, Value);
 
-impl Hasher for PassThrough {
-    fn write(&mut self, _: &[u8]) {
-        unreachable!("the fstring table is keyed by u64")
-    }
-
-    fn write_u64(&mut self, n: u64) {
-        self.0 = n;
-    }
-
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-
-/// Content hash → the fstring of that content, as a raw cell (not a
-/// root).
+/// The live fstrings, by content.
 #[derive(Default)]
 pub(crate) struct FstringTable {
-    table: std::collections::HashMap<u64, Value, BuildHasherDefault<PassThrough>>,
+    table: HashTable<Entry, (), (), Infallible>,
 }
 
 fn content_hash(bytes: &[u8], enc: Encoding) -> u64 {
@@ -80,6 +70,7 @@ fn content_hash(bytes: &[u8], enc: Encoding) -> u64 {
     h ^ (h >> 32)
 }
 
+#[inline]
 fn has_content(v: Value, bytes: &[u8], enc: Encoding) -> bool {
     let s = v.as_rstring_inner();
     s.encoding() == enc && s.as_bytes() == bytes
@@ -91,33 +82,26 @@ fn is_dead(v: Value) -> bool {
     crate::alloc::is_unswept_garbage(v.rvalue())
 }
 
-fn lookup_hashed(hash: u64, bytes: &[u8], enc: Encoding) -> Option<Value> {
+#[inline]
+fn lookup(hash: u64, bytes: &[u8], enc: Encoding) -> Option<Value> {
     FSTRINGS.with_borrow(|t| {
-        t.table
-            .get(&hash)
-            .copied()
-            .filter(|v| !is_dead(*v) && has_content(*v, bytes, enc))
+        let Ok(found) = t.table.find(
+            hash,
+            |(h, v), _, _| Ok(*h == hash && !is_dead(*v) && has_content(*v, bytes, enc)),
+            &mut (),
+            &mut (),
+        );
+        found.map(|(_, v)| *v)
     })
 }
 
-fn insert_hashed(hash: u64, v: Value) {
+/// Enter `v`, whose content `lookup` has not found.
+fn insert(hash: u64, v: Value) {
     debug_assert!(v.rvalue().is_fstr());
     debug_assert!(!v.as_rstring_inner().is_shared(), "an fstring must own its bytes");
     FSTRINGS.with_borrow_mut(|t| {
-        t.table
-            .entry(hash)
-            .and_modify(|e| {
-                if is_dead(*e) {
-                    *e = v
-                }
-            })
-            .or_insert(v);
+        t.table.insert_unique(hash, (hash, v), |(h, _)| *h);
     });
-}
-
-/// The fstring of `(bytes, enc)`, if one is alive.
-pub(crate) fn lookup(bytes: &[u8], enc: Encoding) -> Option<Value> {
-    lookup_hashed(content_hash(bytes, enc), bytes, enc)
 }
 
 /// The fstring of `(bytes, enc)`: the one that is alive, or the String
@@ -126,26 +110,47 @@ pub(crate) fn lookup(bytes: &[u8], enc: Encoding) -> Option<Value> {
 ///
 /// `make` runs outside the table's borrow: it allocates, and an
 /// allocation may sweep, which drops dead fstrings and so calls `forget`
-/// on the table. A sweep only takes entries out, so the slot the probe
-/// found empty (or dead) is still free for `make`'s String afterwards,
-/// and a slot another live content holds is still held.
+/// on the table. A sweep only takes entries out, so what `lookup` did not
+/// find is still not there afterwards.
 pub(crate) fn intern(bytes: &[u8], enc: Encoding, make: impl FnOnce() -> Value) -> Value {
     let hash = content_hash(bytes, enc);
-    if let Some(v) = lookup_hashed(hash, bytes, enc) {
+    if let Some(v) = lookup(hash, bytes, enc) {
         return v;
     }
     let v = make();
-    debug_assert!(v.rvalue().is_fstr());
-    // Another live content with this hash keeps the slot.
-    insert_hashed(hash, v);
+    insert(hash, v);
     v
 }
 
-/// Record `v` — a frozen bare String with the fstring bit set, whose
-/// content `lookup` has just not found.
-pub(crate) fn insert(v: Value) {
-    let s = v.as_rstring_inner();
-    insert_hashed(content_hash(s.as_bytes(), s.encoding()), v);
+/// The fstring of `(bytes, enc)` (`rb_fstring_new`), made if there is
+/// none. Nothing but the caller holds it.
+pub(crate) fn fstr(bytes: &[u8], enc: Encoding) -> Value {
+    intern(bytes, enc, || {
+        // With a spare byte, so that its substrings can share its buffer
+        // (`RStringInner::fstring_copy`).
+        let inner = RStringInner::from_encoding_scanned(bytes, enc).fstring_copy();
+        let mut v = Value::string_from_inner(inner);
+        v.set_fstring();
+        v
+    })
+}
+
+/// The fstring of the content of `s`, a frozen, bare String: when there
+/// is none yet, `s` itself becomes it instead of a copy, as CRuby's
+/// `rb_fstring` registers an already frozen receiver.
+pub(crate) fn register(mut s: Value) -> Value {
+    debug_assert!(s.is_frozen());
+    let inner = s.as_rstring_inner();
+    let hash = content_hash(inner.as_bytes(), inner.encoding());
+    if let Some(v) = lookup(hash, inner.as_bytes(), inner.encoding()) {
+        return v;
+    }
+    // An fstring owns its bytes (#2559): a view is made independent
+    // first, as CRuby's `str_make_independent`.
+    s.as_rstring_inner_mut().detach();
+    s.set_fstring();
+    insert(hash, s);
+    s
 }
 
 /// `cell`, an fstring, is being freed: it stops being findable. A
@@ -158,11 +163,14 @@ pub(crate) fn forget(cell: &RValue) {
     let hash = content_hash(s.as_bytes(), s.encoding());
     let _ = FSTRINGS.try_with(|t| {
         let mut t = t.borrow_mut();
-        if t.table
-            .get(&hash)
-            .is_some_and(|v| std::ptr::eq(v.rvalue(), cell))
-        {
-            t.table.remove(&hash);
+        let Ok(found) = t.table.find_entry(
+            hash,
+            |(_, v), _, _| Ok(std::ptr::eq(v.rvalue(), cell)),
+            &mut (),
+            &mut (),
+        );
+        if let Ok(entry) = found {
+            entry.remove();
         }
     });
 }
@@ -176,6 +184,7 @@ pub(crate) fn len() -> usize {
 #[cfg(test)]
 mod tests {
     use crate::tests::*;
+    use crate::value::Encoding;
 
     #[test]
     fn key_copies_leave_the_table_when_they_are_collected() {
@@ -260,6 +269,120 @@ mod tests {
             s = big[100, 120].freeze
             t = -s
             [t.equal?(s), (-(("v" * 20) + ("v" * 100))).equal?(t), t[3, 50]]
+            "##,
+        );
+    }
+
+    #[test]
+    fn run_time_fstrings_are_collected() {
+        // #3063: `-str`, the keys of a parsed JSON object and what
+        // `Marshal.load(freeze: true)` answers were rooted for good.
+        let before = super::len();
+        let res = run_test_no_result_check(
+            r##"
+            require "json"
+            n = 5_000
+            a = Array.new(n) { |i| -"run-time-#{i}" }
+            b = Array.new(n) { |i| "run-time-frozen-#{i}".freeze.then { |s| -s } }
+            c = Array.new(n) { |i| JSON.parse(%({"run-time-json-#{i}": 1})) }
+            d = Marshal.load(Marshal.dump(Array.new(n) { |i| "run-time-marshal-#{i}" }), freeze: true)
+            [
+              a[7].equal?(-"run-time-7"),
+              b[7].equal?(-"run-time-frozen-7"),
+              c[7].keys[0].equal?(-"run-time-json-7"),
+              d[7].equal?(-"run-time-marshal-7"),
+            ].all?
+            "##,
+        );
+        assert!(res.as_bool());
+        let held = super::len() - before;
+        assert!(held >= 20_000, "held {held}");
+        run_test_no_result_check("GC.start; GC.start; nil");
+        let left = super::len().saturating_sub(before);
+        assert!(left < 3_000, "{left} of {held} entries survived");
+    }
+
+    #[test]
+    fn literals_are_held_by_the_bytecode() {
+        // The table does not keep a literal alive, so every place that
+        // names one has to: each of these is evaluated before and after
+        // a collection, between which nothing else references it, and
+        // the cells a wrongly freed one would leave are used again.
+        run_test_once(
+            r##"
+            src = <<~'RUBY'
+              # frozen_string_literal: true
+              def lit_plain = "lit-held-plain"
+              def lit_bytes = "lit-held-ÿ"
+              def lit_array = ["lit-held-elem", 1]
+              def lit_hash = { "lit-held-key" => "lit-held-value" }
+              def lit_hash_dyn(x) = { "lit-held-dynkey" => x }
+              def lit_interp(x) = "lit-held-head#{x}lit-held-tail"
+            RUBY
+            eval(src)
+            eval(<<~'RUBY')
+              def lit_freeze = "lit-held-freeze".freeze
+              def lit_when(x)
+                case x
+                when "lit-held-when" then 1
+                when Integer then 2
+                end
+              end
+            RUBY
+            subject = ["lit-held", "when"].join("-")
+            all = -> {
+              [
+                lit_plain, lit_bytes, lit_array, lit_hash, lit_hash_dyn(1), lit_interp(2),
+                lit_freeze, lit_when(subject), lit_when(3),
+              ]
+            }
+            res = []
+            res << all.()
+            ids = [lit_plain, lit_freeze, lit_array[0], lit_hash.keys[0], lit_hash_dyn(1).keys[0]].map(&:object_id)
+            3.times do |round|
+              GC.start
+              junk = Array.new(20_000) { |i| -"lit-junk-#{round}-#{i}" }
+              res << all.() << junk.size
+              junk = nil
+            end
+            res << (ids == [lit_plain, lit_freeze, lit_array[0], lit_hash.keys[0], lit_hash_dyn(1).keys[0]].map(&:object_id))
+            res << lit_plain.equal?(-["lit-held", "plain"].join("-"))
+            res
+            "##,
+        );
+    }
+
+    #[test]
+    fn contents_with_one_hash_are_two_fstrings() {
+        // Two 16-byte contents that Fx, a word at a time, hashes alike:
+        // the second word makes up for the difference in the first.
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let content = |w1: u64| {
+            let w2 = w1.wrapping_mul(K).rotate_left(5) ^ 0x0123_4567_89ab_cdef;
+            [w1.to_le_bytes(), w2.to_le_bytes()].concat()
+        };
+        let (a, b) = (content(1), content(2));
+        assert_ne!(a, b);
+        let enc = Encoding::Ascii8;
+        assert_eq!(super::content_hash(&a, enc), super::content_hash(&b, enc));
+        // Each is told from the other by its bytes, and is found again.
+        run_test_once(
+            r##"
+            content = ->(w1) {
+              h = (w1 * 0x517cc1b727220a95) & 0xffff_ffff_ffff_ffff
+              [w1, (((h << 5) | (h >> 59)) & 0xffff_ffff_ffff_ffff) ^ 0x0123456789abcdef].pack("Q<2")
+            }
+            res = []
+            3.times do
+              x, y, z = [1, 2, 3].map { |i| -content.(i) }
+              res << [x, y, z] << [x, y, z].each_with_index.map { |s, i| s.equal?(-content.(i + 1)) }
+              x = nil
+              GC.start
+              res << y.equal?(-content.(2)) << z.equal?(-content.(3)) << (-content.(1) == content.(1))
+              y = z = nil
+              GC.start
+            end
+            res
             "##,
         );
     }

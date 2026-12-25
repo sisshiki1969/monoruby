@@ -6872,7 +6872,7 @@ fn slice_bang_walks_bytes_when_the_receiver_is_broken() {
 }
 
 #[test]
-fn uminus_deduplicates_through_the_frozen_pool() {
+fn uminus_deduplicates_through_the_fstring_table() {
     // `-str` interns a plain String; a subclass, or one carrying
     // instance variables, gets a fresh frozen copy instead (and the
     // copy leaves the ivars behind, as `str_new_frozen` does).
@@ -6885,9 +6885,9 @@ fn uminus_deduplicates_through_the_frozen_pool() {
         r#"class MyStrV < String; end; m = MyStrV.new("q").freeze; (-m).equal?(m)"#,
         r#"e = -"".dup; [e.frozen?, e.encoding.to_s]"#,
         r#"b = -"\xff".b; [b.frozen?, b.encoding.to_s, b.bytes]"#,
-        // A frozen, bare receiver not pooled yet is pooled itself, not
-        // copied (`rb_fstring` registers it), and equal strings then
-        // resolve to it. Each run needs a name never pooled before.
+        // A frozen, bare receiver without an fstring becomes it, not a
+        // copy (`rb_fstring` registers it), and equal strings then
+        // resolve to it. Each run needs a name never interned before.
         r#"k = "pool-self-#{$uminus_seq = ($uminus_seq || 0) + 1}"; a = k.dup.freeze; [(-a).equal?(a), (-a.dup).equal?(a), (-k.dup).equal?(a)]"#,
         r#"k = "mut-#{$uminus_seq = ($uminus_seq || 0) + 1}"; f = k.dup; g = -f; f << "!"; [g == k, f == k + "!", g.frozen?, f.frozen?, (-k.dup).equal?(g)]"#,
         r#"k = "enc-#{$uminus_seq = ($uminus_seq || 0) + 1}"; x = k.dup.force_encoding("ASCII-8BIT").freeze; y = k.dup.freeze; [(-x).equal?(x), (-y).equal?(y), (-x).equal?(-y)]"#,

@@ -11055,10 +11055,12 @@ fn parse_bigint(s: &str, radix: u32) -> BigInt {
 }
 
 /// True when this String carries any instance variable — CRuby's
-/// `FL_EXIVAR`, which keeps a string out of the frozen-string pool.
-/// `ivar_names` on `String` is empty unless some String somewhere was
-/// given one, so the common case costs nothing.
+/// `FL_EXIVAR`, which keeps a string out of the fstring table.
+/// A String without a table for them, as nearly every one is, has none.
 fn string_has_ivar(globals: &Globals, v: Value) -> bool {
+    if !v.rvalue().has_var_table() {
+        return false;
+    }
     let names: Vec<IdentId> = globals.store[STRING_CLASS]
         .ivar_names()
         .map(|(name, _)| *name)
@@ -11077,12 +11079,12 @@ fn string_has_ivar(globals: &Globals, v: Value) -> bool {
 ///
 /// - dedup -> String
 ///
-/// `rb_str_uminus`: the receiver is deduplicated through the
-/// frozen-string pool, so two equal Strings answer the *same* frozen
-/// object. A frozen receiver that nothing equal precedes becomes the
-/// pooled object itself; an unfrozen one is copied into the pool. A
-/// subclass instance, or one carrying instance variables, is not poolable
-/// (CRuby's `rb_fstring` wants a bare String) and just gets a frozen copy
+/// `rb_str_uminus`: the receiver is deduplicated through the fstring
+/// table (`rvalue::fstring`), so two equal Strings answer the *same*
+/// frozen object, for as long as something holds it. A frozen receiver
+/// that nothing equal precedes becomes the fstring itself; of an unfrozen
+/// one a copy does. A subclass instance, or one carrying instance
+/// variables, does not enter the table (CRuby's `rb_fstring` wants a bare String) and just gets a frozen copy
 /// — or itself, when it is frozen already.
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/=2d=40.html]
@@ -11108,12 +11110,11 @@ fn string_uminus(
         copy.set_frozen();
         return Ok(copy);
     }
-    let inner = self_.as_rstring_inner();
-    let (bytes, enc) = (inner.as_bytes(), inner.encoding());
     if self_.is_frozen() {
-        return Ok(globals.store.intern_frozen_string(self_, bytes, enc));
+        return Ok(fstring::register(self_));
     }
-    Ok(globals.store.intern_frozen_str(bytes, enc))
+    let inner = self_.as_rstring_inner();
+    Ok(fstring::fstr(inner.as_bytes(), inner.encoding()))
 }
 
 ///

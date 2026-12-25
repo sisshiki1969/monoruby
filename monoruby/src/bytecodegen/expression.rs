@@ -1138,8 +1138,7 @@ impl<'a> BytecodeGen<'a> {
                     // below, it is the interned frozen `""` rather than a
                     // copy allocated on every evaluation.
                     let enc = self.source_encoding();
-                    let v = self.store.intern_frozen_str(b"", enc);
-                    self.emit(BytecodeInst::FrozenLiteral(r, v), Loc::default());
+                    self.emit_fstring(r, fstring::fstr(b"", enc), Loc::default());
                 }
                 for expr in nodes {
                     // A literal fragment of an interpolation is only ever
@@ -2158,7 +2157,7 @@ impl<'a> BytecodeGen<'a> {
                 let enc = self.source_encoding();
                 let v = self.static_hash_key(&k, enc);
                 let dst: BcReg = self.push().into();
-                self.emit(BytecodeInst::FrozenLiteral(dst, v), Loc::default());
+                self.emit_fstring(dst, v, Loc::default());
                 Ok(())
             }
             _ => {
@@ -2205,15 +2204,16 @@ impl<'a> BytecodeGen<'a> {
 
     /// The key `Value` of a static pair: a String key is the interned
     /// frozen string, the same object on every evaluation (CRuby's
-    /// `fstring` for a literal key).
+    /// `fstring` for a literal key). The caller roots it: as a literal of
+    /// its own (`emit_fstring`) or within the template that holds it.
     pub(super) fn static_hash_key(&mut self, node: &Node, enc: crate::value::Encoding) -> Value {
         match &node.kind {
-            NodeKind::String(s) => self.store.intern_frozen_str(s.as_bytes(), enc),
-            NodeKind::Bytes(b) => self.store.intern_frozen_str(b, enc),
+            NodeKind::String(s) => fstring::fstr(s.as_bytes(), enc),
+            NodeKind::Bytes(b) => fstring::fstr(b, enc),
             NodeKind::EncodedString(b, name) => {
                 let enc = crate::value::Encoding::try_from_str(name)
                     .unwrap_or(crate::value::Encoding::UTF8);
-                self.store.intern_frozen_str(b, enc)
+                fstring::fstr(b, enc)
             }
             _ => Value::from_const_ast(node, enc),
         }
@@ -2242,7 +2242,7 @@ impl<'a> BytecodeGen<'a> {
                     _ => return Value::from_const_ast(node, enc),
                 };
                 if self.frozen_string_literal() {
-                    let v = self.store.intern_frozen_str(bytes, enc);
+                    let v = fstring::fstr(bytes, enc);
                     self.record_literal_origin(v, node.loc);
                     v
                 } else {

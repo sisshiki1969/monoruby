@@ -2103,9 +2103,17 @@ impl<'a> BytecodeGen<'a> {
         enc: crate::value::Encoding,
         loc: Loc,
     ) {
-        let v = self.store.intern_frozen_str(bytes, enc);
+        let v = fstring::fstr(bytes, enc);
         self.record_literal_origin(v, loc);
-        self.emit(BytecodeInst::FrozenLiteral(dst, v), Loc::default());
+        self.emit_fstring(dst, v, Loc::default());
+    }
+
+    /// Emit the fstring `v` as a literal. The table it comes from
+    /// (`rvalue::fstring`) does not keep it alive; the bytecode that names
+    /// it does, through `Store::push_literal`.
+    fn emit_fstring(&mut self, dst: BcReg, v: Value, loc: Loc) {
+        self.store.push_literal(v);
+        self.emit(BytecodeInst::FrozenLiteral(dst, v), loc);
     }
 
     /// Under `--debug-frozen-string-literal`, remember where a
