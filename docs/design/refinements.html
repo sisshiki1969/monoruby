@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-1589f4f7.js";
+            window.path_to_searchindex_js = "../searchindex-25e9309d.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -618,6 +618,19 @@ chain (§3.7).
 <em>caller’s</em> set: the same <code>nearest_ruby_frame</code> walk the eval builtins now
 use, then that frame’s set id. Only reached with the gate on. (Called by
 the Ruby-written core they see no refinement — §6.10.)</li>
+<li><strong><code>private :m</code> in a <code>refine</code> block</strong>, for a method of the class refined
+(#3121), leaves the same kind of entry in the refinement as in a subclass
+that does it to an inherited method: a visibility without a body
+(<code>MethodTableEntry::is_visibility_shadow</code>). <code>search_method_from</code> takes the
+visibility from it and goes on to the class, so the body is what the class
+defines at the time of the call. <code>private</code>, <code>alias</code> and <code>module_function</code>
+find the method through <code>Store::method_for_body</code>: in the refinement’s own
+table, then in the class refined. The questions about the refinement
+itself (<code>instance_method</code>, <code>method_defined?</code>, <code>instance_methods</code> and
+theirs) go on to the class in the same way. CRuby 4.0.9 has the rule, but
+not everywhere the code for it: <code>Object#method</code> of such a method never
+returns, and a call reaches a bogus NotImplementedError when a prepended
+module supplies the body.</li>
 </ul>
 <h3 id="610-whose-lookup-is-it--call-site-ruby-level-funcall-or-funcall"><a class="header" href="#610-whose-lookup-is-it--call-site-ruby-level-funcall-or-funcall">6.10 Whose lookup is it — call site, Ruby-level funcall, or funcall</a></h3>
 <p>A refinement reaches the call sites <em>written</em> in the scope that activated
