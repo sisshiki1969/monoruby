@@ -3,6 +3,7 @@ use crate::value::coerce::CInt;
 use std::{
     fs::File,
     io::{Seek, SeekFrom},
+    os::fd::{FromRawFd, OwnedFd},
 };
 
 //
@@ -1447,7 +1448,7 @@ pub(super) fn open_kw_hash(
 pub(super) fn oflags_from_mode_string(mode: &str) -> Result<(i64, bool)> {
     super::io::check_mode_null_byte(mode)?;
     let base = mode.split(':').next().unwrap_or("");
-    let invalid = || MonorubyErr::argumenterr(format!("invalid access mode {base}"));
+    let invalid = || MonorubyErr::argumenterr(format!("invalid access mode {mode}"));
     let mut it = base.chars();
     let first = it.next();
     let mut oflags: i64 = match first {
@@ -1457,10 +1458,11 @@ pub(super) fn oflags_from_mode_string(mode: &str) -> Result<(i64, bool)> {
         _ => return Err(invalid()),
     };
     let mut binmode = false;
+    let mut textmode = false;
     for c in it {
         match c {
             'b' => binmode = true,
-            't' => {}
+            't' => textmode = true,
             '+' => {
                 oflags = (oflags & !(libc::O_ACCMODE as i64)) | libc::O_RDWR as i64;
             }
@@ -1473,7 +1475,61 @@ pub(super) fn oflags_from_mode_string(mode: &str) -> Result<(i64, bool)> {
             _ => return Err(invalid()),
         }
     }
+    if binmode && textmode {
+        return Err(invalid());
+    }
     Ok((oflags, binmode))
+}
+
+/// CRuby's `rb_sysopen`: open(2) of `path` (which holds no NUL byte) with
+/// `O_CLOEXEC` added to `oflags`; `perm` is for a file it creates.
+pub(super) fn sysopen(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    path: (&[u8], crate::value::Encoding),
+    oflags: i32,
+    perm: u32,
+) -> Result<OwnedFd> {
+    let cpath = std::ffi::CString::new(path.0)
+        .map_err(|_| MonorubyErr::argumenterr("path name contains null byte"))?;
+    let flags = oflags | libc::O_CLOEXEC;
+    // A FIFO's open(2) blocks in the kernel until the peer end appears;
+    // opening it with the GVL held would stop every other thread. Detect
+    // the FIFO up front and run the blocking open with the GVL released
+    // (doc/threads.md §9). A TOCTOU miss here just falls back to
+    // the inline open.
+    let is_fifo = std::fs::metadata(bytes_to_pathbuf(path.0))
+        .map(|m| std::os::unix::fs::FileTypeExt::is_fifo(&m.file_type()))
+        .unwrap_or(false);
+    let (fd, err) = if is_fifo {
+        let comp = crate::native_pool::run_blocking(
+            vm,
+            globals,
+            crate::native_pool::NativeOp::Open {
+                path: cpath,
+                flags,
+                mode: perm,
+            },
+        )?;
+        (
+            comp.ret as i32,
+            std::io::Error::from_raw_os_error(comp.errno),
+        )
+    } else {
+        // SAFETY: open(2) with a NUL-terminated path.
+        let fd = unsafe { libc::open(cpath.as_ptr(), flags, perm as libc::c_uint) };
+        (fd, std::io::Error::last_os_error())
+    };
+    if fd < 0 {
+        return Err(MonorubyErr::errno_with_path(
+            &globals.store,
+            &err,
+            "rb_sysopen",
+            path,
+        ));
+    }
+    // SAFETY: `fd` is a fresh descriptor from open(2), owned by nothing else.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 ///
@@ -1540,9 +1596,6 @@ fn file_init(
     // either of which lets a collection free it.
     let path_enc = path_rs.encoding();
     let path = String::from_utf8_lossy(&path_bytes).to_string();
-    // NUL bytes were rejected by to_path_rstring, so this cannot fail.
-    let cpath = std::ffi::CString::new(path_bytes.clone())
-        .map_err(|_| MonorubyErr::argumenterr("path name contains null byte"))?;
     // `rb_io_extract_modeenc` reads the conversion options before
     // anything is opened, so a bad `invalid:` / `undef:` / `replace:` is
     // reported even for a path that does not exist.
@@ -1563,7 +1616,7 @@ fn file_init(
         if m.is_str().is_none()
             && let Some(n) = m.check_to_int(vm, globals)?
         {
-            let n = n.coerce_to_int_i64(vm, globals)?;
+            let n = n.num2cint(vm, globals, CInt::Int)?;
             Ok((n, false, mode_string_from_flags(n)))
         } else {
             let s = m.coerce_to_string(vm, globals)?;
@@ -1617,57 +1670,17 @@ fn file_init(
         ));
     }
     let perm: i64 = match pos_perm.or(kw_perm) {
-        Some(p) => p.num2long(vm, globals)?,
+        Some(p) => p.num2cint(vm, globals, CInt::UInt)?,
         None => 0o666,
     };
-    let open_flags = (oflags as i32) | libc::O_CLOEXEC;
-    // A FIFO's open(2) blocks in the kernel until the peer end appears;
-    // opening it with the GVL held would stop every other thread. Detect
-    // the FIFO up front and run the blocking open with the GVL released
-    // (doc/threads.md §9). A TOCTOU miss here just falls back to
-    // the previous inline behavior.
-    let is_fifo = std::fs::metadata(bytes_to_pathbuf(&path_bytes))
-        .map(|m| std::os::unix::fs::FileTypeExt::is_fifo(&m.file_type()))
-        .unwrap_or(false);
-    let file = if is_fifo {
-        let comp = crate::native_pool::run_blocking(
-            vm,
-            globals,
-            crate::native_pool::NativeOp::Open {
-                path: cpath,
-                flags: open_flags,
-                mode: perm as u32,
-            },
-        )?;
-        if comp.ret < 0 {
-            let err = std::io::Error::from_raw_os_error(comp.errno);
-            return Err(MonorubyErr::errno_with_path(
-                &globals.store,
-                &err,
-                "rb_sysopen",
-                (path_bytes.as_slice(), path_enc),
-            ));
-        }
-        // SAFETY: `ret` is a fresh fd from the worker's open(2); ownership
-        // transfers to the File here.
-        unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(comp.ret as i32) }
-    } else {
-        // SAFETY: open(2) with a NUL-terminated path; the returned fd (when
-        // valid) is owned by the File constructed below.
-        let fd = unsafe { libc::open(cpath.as_ptr(), open_flags, perm as libc::c_uint) };
-        if fd < 0 {
-            let err = std::io::Error::last_os_error();
-            return Err(MonorubyErr::errno_with_path(
-                &globals.store,
-                &err,
-                "rb_sysopen",
-                (path_bytes.as_slice(), path_enc),
-            ));
-        }
-        // SAFETY: `fd` is a fresh descriptor from open(2); ownership
-        // transfers to the File here.
-        unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(fd) }
-    };
+    let oflags = oflags as i32;
+    let file = File::from(sysopen(
+        vm,
+        globals,
+        (&path_bytes, path_enc),
+        oflags,
+        perm as u32,
+    )?);
     *obj.as_io_inner_mut() = IoInner::file(
         file,
         path,
@@ -1678,7 +1691,7 @@ fn file_init(
     // `rb_io_oflags_fmode`: the open flags a C extension reads back from
     // `fptr->mode` (#2132).
     obj.as_io_inner_mut()
-        .set_capi_fmode(fmode_of_oflags(open_flags));
+        .set_capi_fmode(fmode_of_oflags(oflags));
     // The options are the `**opts` Hash alone: a positional Hash was
     // rejected above as a mode or a `perm`.
     super::io::init_io_encodings(

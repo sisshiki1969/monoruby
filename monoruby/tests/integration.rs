@@ -211,6 +211,7 @@ mod interpolation_to_s;
 mod invoked_name;
 mod io_console;
 mod io_read_conversion;
+mod io_sysopen;
 mod ivar_table_growth;
 mod ivar_ty;
 mod jit_int_range;
