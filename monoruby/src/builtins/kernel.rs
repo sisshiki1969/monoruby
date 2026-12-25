@@ -7542,7 +7542,7 @@ fn define_singleton_method(
     if self_val.is_frozen() && !self_val.is_special_singleton() {
         return Err(MonorubyErr::cant_modify_frozen(&globals.store, self_val));
     }
-    let name = super::module::defined_method_name(vm, globals, arg0, arg1, lfp.block(), false)?;
+    let name = super::module::defined_method_name(vm, globals, arg0, arg1, lfp.block())?;
     // For a proc/block body, the runtime LFP carries the *block*'s
     // FuncId. `super` resolution (`find_super`) reads that FuncId's
     // `name`, so it must be set or it panics. Mirror the decoration

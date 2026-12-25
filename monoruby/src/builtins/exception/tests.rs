@@ -1241,6 +1241,40 @@ fn message_with_a_string_not_in_utf8() {
     );
 }
 
+/// `X#to_y` answering another class, and arguments of a wrong class, where
+/// the names are not in UTF-8 (#3084).
+#[test]
+fn conversion_message_with_a_class_name_not_in_utf8() {
+    run_test_once(
+        r##"
+        $VERBOSE = nil
+        require "json"
+        def msg
+          yield
+          "no error"
+        rescue Exception => e
+          m = e.message
+          [e.class.to_s, m.encoding.to_s, m.b.inspect]
+        end
+        klass = Object.const_set("Ａあ".encode("EUC-JP"), Class.new)
+        strs = Object.const_set("Ｂい".encode("EUC-JP"), Class.new { def to_str() = $ret; def to_s() = $ret })
+        nums = Object.const_set("Ｃう".encode("EUC-JP"), Class.new { def to_int() = $ret; def to_r() = $ret })
+        ios = Object.const_set("Ｄえ".encode("EUC-JP"), Class.new { def to_io() = $ret })
+        o = $ret = klass.new
+        [
+          msg { Rational(nums.new) }, msg { Rational(nums.new, 2) }, msg { Rational(1, nums.new) },
+          msg { format("%c", strs.new) }, msg { format("%c", nums.new) }, msg { format("%c", o) },
+          msg { $stdout.putc(nums.new) },
+          msg { Class.new { define_method(:a, o) } }, msg { o.define_singleton_method(:a, o) },
+          msg { o.define_singleton_method(:a, nil) },
+          msg { spawn("true", out: ios.new) }, msg { spawn("true", 1 => ios.new) },
+          msg { JSON.generate({ strs.new => 1 }) }, msg { Encoding.default_external = strs.new },
+          msg { Object.const_get("a::B\xE3\x81") }, msg { Object.const_get("B\xE3\x81::a") },
+        ]
+        "##,
+    );
+}
+
 /// `signm2signo`, shared by `Process.kill`, `trap` and
 /// `SignalException.new`.
 #[test]

@@ -2596,31 +2596,24 @@ fn define_method(
 /// `rb_check_id`, then the checks on the body, and only then a Symbol
 /// made for a name that has none — so a call that is refused makes no
 /// Symbol (CRuby's `rb_mod_define_method_with_visibility`).
-/// *class_name* says whether a body of the wrong type is named by its
-/// class (`define_method`) or as `wrong_argument_type` does.
 pub(super) fn defined_method_name(
     vm: &mut Executor,
     globals: &mut Globals,
     arg0: Value,
     arg1: Option<Value>,
     bh: Option<BlockHandler>,
-    class_name: bool,
 ) -> Result<IdentId> {
     let name = super::kernel::checked_name(vm, globals, arg0)?;
     if let Some(body) = arg1 {
         if body.is_proc().is_none() && body.is_method().is_none() && body.is_umethod().is_none() {
-            return Err(if class_name {
-                // `rb_mod_define_method` names the argument's *class*, so
-                // `nil` reports `NilClass` rather than the
-                // `wrong_argument_type` helper's keyword spelling.
-                MonorubyErr::typeerr(format!(
-                    "wrong argument type {} (expected Proc/Method/UnboundMethod)",
-                    body.get_real_class_name(&globals.store),
-                ))
-                .quoting(&globals.store, body)
-            } else {
-                MonorubyErr::wrong_argument_type(globals, body, "Proc/Method/UnboundMethod")
-            });
+            // `rb_mod_define_method` names the argument's *class*, so
+            // `nil` reports `NilClass` rather than the
+            // `wrong_argument_type` helper's keyword spelling.
+            return Err(MonorubyErr::typeerr(format!(
+                "wrong argument type {} (expected Proc/Method/UnboundMethod)",
+                body.get_real_class_name(&globals.store),
+            ))
+            .quoting_cstr(&globals.store, body));
         }
     } else if bh.is_none() {
         // No body at all: CRuby's `rb_block_lambda` reports the missing
@@ -2655,7 +2648,7 @@ pub(super) fn define_method_in(
     globals.store.class_modify_check(class_id)?;
     // The name accepts Symbol / String and anything `to_str`-convertible
     // (CRuby's `define_method(obj)` with `obj.to_str`).
-    let name = defined_method_name(vm, globals, arg0, arg1, block, true)?;
+    let name = defined_method_name(vm, globals, arg0, arg1, block)?;
     // For proc-based define_method, the runtime LFP has the *block*'s
     // FuncId (the wrapper jumps directly to the block code, only
     // tagging the meta with `PROC_METHOD_MASK`). For `super` to work
@@ -2696,7 +2689,7 @@ pub(super) fn define_method_in(
                 "wrong argument type {} (expected Proc/Method/UnboundMethod)",
                 method.get_real_class_name(&globals.store),
             ))
-            .quoting(&globals.store, method));
+            .quoting_cstr(&globals.store, method));
         }
     } else if let Some(bh) = block {
         let proc = vm.generate_proc(globals, bh, pc)?;

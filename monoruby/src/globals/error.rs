@@ -177,10 +177,14 @@ pub struct MonorubyErr {
 const _: () = assert!(std::mem::size_of::<Result<Value>>() == 16);
 
 ///
-/// A message put together from Strings of several encodings, the way
-/// `rb_sprintf` does it: ASCII text goes into anything, the first text that
-/// is not ASCII gives the message its encoding, and text in another encoding
-/// is converted to it, with a replacement for what does not map.
+/// A message put together from Strings of several encodings: ASCII text goes
+/// into anything, the first text that is not ASCII gives the message its
+/// encoding, and text in another encoding is converted to it, with a
+/// replacement for what does not map.
+///
+/// CRuby agrees as long as the texts share an encoding. Where they do not,
+/// its message holds the bytes of both under one of the two encodings, or
+/// raises Encoding::CompatibilityError when it is read (a NameError's).
 ///
 #[derive(Default)]
 pub(crate) struct MessageBuf {
@@ -2717,6 +2721,55 @@ fn errno_to_name(errno: i32) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use crate::tests::*;
+
+    /// The class names of one message in two encodings: a well-formed
+    /// message in the first one's. CRuby's answer is a broken String (see
+    /// `MessageBuf`), so there is nothing to compare with.
+    #[test]
+    fn message_of_two_encodings() {
+        run_test_no_result_check(
+            r##"
+        def msg
+          yield
+        rescue TypeError => e
+          e.message
+        end
+        euc = Object.const_set("Ａあ".encode("EUC-JP"), Class.new { def to_str() = $ret })
+        utf8 = Object.const_set("Ｂい", Class.new { def to_str() = $ret })
+        emoji = Object.const_set("Ｃ😀", Class.new)
+        [
+          [euc, utf8, "Ａあ", "Ｂい", "EUC-JP"], [utf8, euc, "Ｂい", "Ａあ", "UTF-8"],
+          [euc, emoji, "Ａあ", "Ｃ?", "EUC-JP"],
+        ].each do |from, to, a, b, enc|
+          $ret = to.new
+          m = msg { "a" + from.new }
+          expected = "can't convert #{a} to String (#{a}#to_str gives #{b})".encode(enc)
+          raise [m, m.encoding].inspect unless m == expected && m.encoding == expected.encoding
+        end
+        "##,
+        );
+    }
+
+    #[test]
+    fn message_buf_conversion() {
+        use crate::value::Encoding;
+        let globals = crate::Globals::new_test();
+        let utf16 = [0x42, 0x30, 0x41, 0x00]; // "あA"
+        // What is not ASCII compatible cannot give a message its encoding.
+        let mut buf = super::MessageBuf::default();
+        buf.push_ascii("name ");
+        buf.push(&globals.store, &utf16, Encoding::Utf16Le);
+        assert_eq!(buf.into_message(), ("name あA".to_string(), None));
+        // Nor does it change the one the message has.
+        let mut buf = super::MessageBuf::default();
+        buf.push(&globals.store, b"\xa4\xa2", Encoding::EucJp(0));
+        buf.push(&globals.store, &utf16, Encoding::Utf16Le);
+        let (_, raw) = buf.into_message();
+        assert_eq!(
+            raw,
+            Some((b"\xa4\xa2\xa4\xa2A".to_vec(), Encoding::EucJp(0)))
+        );
+    }
 
     #[test]
     fn error() {
