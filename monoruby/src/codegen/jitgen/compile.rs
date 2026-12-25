@@ -2829,7 +2829,12 @@ impl<'a> JitContext<'a> {
         let mother = self.iseq().mother().0;
         let mother_fid = self.store[mother].func_id();
         let func_name = self.store[mother_fid].name().unwrap();
-        let func_id = self.store.check_super(recv_class.id(), mother_fid, func_name)?;
+        let func_id = self.store.check_super(
+            recv_class.id(),
+            mother_fid,
+            func_name,
+            self.refinements(),
+        )?;
         self.ready(func_id)
     }
 }

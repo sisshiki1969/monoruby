@@ -318,6 +318,11 @@ relative to a cref, and `super` inside a refined method means "the method
 this refinement shadows". Neither is expressible in a position-in-the-real-
 chain model; `super` from a refinement needs its own resolution rule.
 
+> **Implemented** (#3111): a position is now a module of the chain *and*,
+> for a refined method, the refinement (`SuperPosition`), and the search
+> takes the set of the code the `super` is written in. See
+> `doc/super_resolution.md` §5.1.
+
 ---
 
 ## 6. An implementation strategy that keeps the performance
@@ -514,6 +519,7 @@ and taking the global basic-op cliff. With `refined_names` it is neither:
   module and special-case `find_super` when the running body belongs to
   one, instead of trying to express it as a position in the real ancestor
   chain (§3.7).
+  **Done** in #3111, for `super` that reaches a refinement as well.
 - **Reflection** (`send`, `respond_to?`, `Object#method`) resolves with the
   *caller's* set: the same `nearest_ruby_frame` walk the eval builtins now
   use, then that frame's set id. Only reached with the gate on. (Called by

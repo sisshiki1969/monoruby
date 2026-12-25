@@ -728,7 +728,7 @@ struct SuperEntry {
 
 /// Resolve the method `super` would dispatch to from the method
 /// `cur_func_id`, found under `lookup_name` at `place` of `start_class`'s
-/// ancestor chain. `None` when there is no super (top of chain, or
+/// ancestor chain, where *refinements* are active. `None` when there is no super (top of chain, or
 /// the method was `undef`'d in a closer ancestor).
 fn resolve_super_entry(
     store: &Store,
@@ -736,11 +736,12 @@ fn resolve_super_entry(
     place: MethodPlace,
     lookup_name: IdentId,
     cur_func_id: FuncId,
+    refinements: RefinementSetId,
 ) -> Option<SuperEntry> {
-    if let Some((name, module)) =
+    if let Some((name, position)) =
         store.method_position_at(start_class, place, lookup_name, cur_func_id)
     {
-        let (entry, place) = store.super_method_entry(start_class, module, name)?;
+        let (entry, place) = store.super_method_entry(start_class, position, name, refinements)?;
         return Some(SuperEntry {
             func_id: entry.func_id()?,
             place,
@@ -808,7 +809,7 @@ fn resolve_super_entry(
 /// [https://docs.ruby-lang.org/ja/latest/method/Method/i/super_method.html]
 #[monoruby_builtin]
 fn super_method(
-    _: &mut Executor,
+    vm: &mut Executor,
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
@@ -826,6 +827,7 @@ fn super_method(
         method.place(),
         method.lookup_name(store),
         method.func_id(),
+        vm.caller_refinements(globals),
     ) else {
         return Ok(Value::nil());
     };
@@ -907,7 +909,7 @@ fn uowner(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 /// [https://docs.ruby-lang.org/ja/latest/method/UnboundMethod/i/super_method.html]
 #[monoruby_builtin]
 fn usuper_method(
-    _: &mut Executor,
+    vm: &mut Executor,
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
@@ -928,6 +930,7 @@ fn usuper_method(
         method.place(),
         method.lookup_name(store),
         method.func_id(),
+        vm.caller_refinements(globals),
     ) else {
         return Ok(Value::nil());
     };

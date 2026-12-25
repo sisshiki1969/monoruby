@@ -918,8 +918,8 @@ struct MethodPosition {
     /// The entry's original name, which `super` searches for.
     name: IdentId,
     /// Where the entry is in the receiver's ancestor chain: `super`
-    /// searches from the module after it. `None` if that is not known.
-    module: Option<Module>,
+    /// searches from there on. `None` if that is not known.
+    place: Option<SuperPosition>,
 }
 
 /// The method entry the method running in the frame `cfp` was dispatched
@@ -951,13 +951,23 @@ fn method_position(
     let store = &globals.store;
     let body = home.func_id();
     let self_class = home.self_val().class();
-    let position = |(name, module): (IdentId, Module)| MethodPosition {
+    let position = |(name, place): (IdentId, SuperPosition)| MethodPosition {
         name,
-        module: Some(module),
+        place: Some(place),
+    };
+    // The refinements the code that called this method sees.
+    let refinements = |caller: Option<executor::Cfp>| {
+        if !store.refinements().is_active() {
+            return &[][..];
+        }
+        let set = Executor::frame_site_refinements(globals, caller);
+        store.refinements().entries(set)
     };
     let named = |name: IdentId| {
-        let start = store.method_search_start(self_class);
-        store.find_method_position(start, name, body).map(position)
+        let start = (store.method_search_start(self_class), None);
+        store
+            .find_method_position(start, name, body, refinements(cfp.prev()))
+            .map(position)
     };
     let runs_body = |func_id: FuncId| {
         func_id == body
@@ -968,7 +978,7 @@ fn method_position(
         Some(found) => Some(position(found)),
         None => Some(MethodPosition {
             name: store[func_id].name()?,
-            module: None,
+            place: None,
         }),
     };
     let method_object = |func_id: FuncId, name: IdentId, place: MethodPlace| {
@@ -1005,9 +1015,14 @@ fn method_position(
             if caller.lfp().self_val().id() != home.self_val().id() {
                 return None;
             }
-            let MethodPosition { name, module } = method_position(vm, globals, caller)?;
+            let MethodPosition { name, place } = method_position(vm, globals, caller)?;
             store
-                .find_method_position(module?.superclass()?, name, body)
+                .find_method_position(
+                    place?.search_start()?,
+                    name,
+                    body,
+                    refinements(Some(caller)),
+                )
                 .map(position)
         }
         Some((false, callid)) => called(callid).or_else(by_noted),
@@ -1043,7 +1058,10 @@ struct SuperTarget {
 ///   the same test (`compile/method_call.rs`'s ambiguous-super guard).
 /// - a body that is in the ancestor chain more than once: each occurrence
 ///   has another `super`.
-fn super_target(vm: &Executor, globals: &Globals) -> SuperTarget {
+///
+/// *refinements* are those `super` sees: the ones active where it is
+/// written, as for a method call.
+fn super_target(vm: &Executor, globals: &Globals, refinements: RefinementSetId) -> SuperTarget {
     let store = &globals.store;
     let func_id = vm.method_func_id();
     let self_class = vm.cfp().lfp().self_val().class();
@@ -1057,9 +1075,9 @@ fn super_target(vm: &Executor, globals: &Globals) -> SuperTarget {
         method_position(vm, globals, vm.cfp())
     };
     let name = position.as_ref().map_or(name, |p| p.name);
-    let func_id = match position.and_then(|p| p.module) {
-        Some(module) => store.super_method_from(module, name),
-        None => store.check_super_from_any(self_class, func_id, name),
+    let func_id = match position.and_then(|p| p.place) {
+        Some(place) => store.super_method_from(place, name, refinements),
+        None => store.check_super_from_any(self_class, func_id, name, refinements),
     };
     SuperTarget {
         name,
@@ -1136,7 +1154,7 @@ fn find_super(
             "implicit argument passing of super from method defined by define_method() is not supported. Specify all arguments explicitly.",
         ));
     }
-    let target = super_target(vm, globals);
+    let target = super_target(vm, globals, vm.site_refinements(globals));
     match target.func_id {
         Some(func_id) => Ok((func_id, target.cacheable)),
         None => {
@@ -4415,10 +4433,11 @@ fn is_method_defined(
 ///
 /// Check if `super` is callable.
 ///
-/// return "super" if callable, `nil` if not.
+/// return "super" if callable, `nil` if not. As in CRuby, a method that
+/// only a refinement defines does not count.
 ///
 pub(super) extern "C" fn defined_super(vm: &mut Executor, globals: &mut Globals) -> Value {
-    if super_target(vm, globals).func_id.is_some() {
+    if super_target(vm, globals, RefinementSetId::EMPTY).func_id.is_some() {
         defined_frozen_str("super")
     } else {
         Value::nil()

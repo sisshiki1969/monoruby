@@ -215,7 +215,7 @@ impl Store {
         };
         let found =
             self.classes
-                .search_method_from(module, name, self.refinements.entries(set), true);
+                .search_method_from(module, None, name, self.refinements.entries(set), true);
         match self[class_id].refined_class() {
             Some(refined) if found.is_none() => self.check_instance_method(refined, name, set),
             _ => found,

@@ -2,6 +2,42 @@ use std::num::NonZeroU32;
 
 use super::*;
 
+///
+/// Where a method body is in a receiver's ancestor chain, as far as `super`
+/// in it goes.
+///
+#[derive(Clone, Copy)]
+pub(crate) struct SuperPosition {
+    /// The module of the chain it belongs to.
+    module: Module,
+    /// The refinement of that module that defines it. The methods of a
+    /// refinement are ahead of the module's own.
+    refinement: Option<ClassId>,
+}
+
+impl SuperPosition {
+    /// A method of *module* itself.
+    fn own(module: Module) -> Self {
+        Self {
+            module,
+            refinement: None,
+        }
+    }
+
+    ///
+    /// Where the search of `super` starts: the module, and the refinement of
+    /// it to start past (`ClassInfoTable::search_method_from`). From a
+    /// refined method that is the module refined, whose own method the
+    /// refinement hid; from any other, the next module of the chain.
+    ///
+    pub(crate) fn search_start(self) -> Option<(Module, Option<ClassId>)> {
+        match self.refinement {
+            Some(_) => Some((self.module, self.refinement)),
+            None => Some((self.module.superclass()?, None)),
+        }
+    }
+}
+
 mod constants;
 mod instance_var;
 pub(crate) use constants::*;
@@ -1901,7 +1937,7 @@ impl ClassInfoTable {
     /// This fn checks whole superclass chain everytime called.
     ///
     pub(super) fn search_method(&self, module: Module, name: IdentId) -> Option<MethodTableEntry> {
-        self.search_method_from(module, name, &[], false)
+        self.search_method_from(module, None, name, &[], false)
     }
 
     ///
@@ -1939,6 +1975,8 @@ impl ClassInfoTable {
     /// which a two-phase "refinements first, then the chain" search would
     /// get wrong. `refinements` is empty for every scope that activated
     /// nothing, and the loop then costs one `is_empty` test per position.
+    /// *after* is for `super` in a method of the refinement *after*: of the
+    /// refinements of *module*, the search starts past that one.
     ///
     /// *within_module* is the search reflection does on a *module*
     /// (`Module#instance_method`, `undef_method`): the module itself and
@@ -1956,6 +1994,7 @@ impl ClassInfoTable {
     pub(super) fn search_method_from(
         &self,
         mut module: Module,
+        mut after: Option<ClassId>,
         name: IdentId,
         refinements: &[(ClassId, ClassId)],
         within_module: bool,
@@ -1971,10 +2010,8 @@ impl ClassInfoTable {
         let mut shadow: Option<&MethodTableEntry> = None;
         loop {
             if !refinements.is_empty() {
-                // A class may carry several activated refinements; they
-                // are ordered most-recently-activated first.
-                for (_, refinement) in refinements.iter().filter(|(c, _)| *c == module.id()) {
-                    if let Some(entry) = self[*refinement].methods.get(&name)
+                for refinement in self.refinements_at(module, after.take(), refinements) {
+                    if let Some(entry) = self[refinement].methods.get(&name)
                         && entry.func_id.is_some()
                     {
                         let visibility = visi.unwrap_or(entry.visibility);
@@ -2033,6 +2070,42 @@ impl ClassInfoTable {
                 }
             };
         }
+    }
+
+    ///
+    /// The refinements of *refinements* that are ahead of the position
+    /// *module* of an ancestor chain, past *after* if that is one of them. A
+    /// class may carry several activated refinements; they are ordered
+    /// most-recently-activated first.
+    ///
+    fn refinements_at<'a>(
+        &'a self,
+        module: Module,
+        after: Option<ClassId>,
+        refinements: &'a [(ClassId, ClassId)],
+    ) -> impl Iterator<Item = ClassId> + 'a {
+        let class_id = module.id();
+        let after = after.filter(|after| refinements.contains(&(class_id, *after)));
+        refinements
+            .iter()
+            .filter(move |(refined, _)| *refined == class_id)
+            .map(|(_, refinement)| *refinement)
+            .skip_while(move |refinement| after.is_some_and(|after| after != *refinement))
+            .skip(after.is_some() as usize)
+            .filter(move |_| self.takes_refinements(module))
+    }
+
+    ///
+    /// Whether the refinements of the class of *module* are ahead of this
+    /// position of its chain. A class something was prepended to is in its
+    /// own chain twice, at the head and, below the prepended modules, at its
+    /// origin; its refinements are ahead of the head only, so that `super`
+    /// in a prepended module does not come back to them.
+    ///
+    fn takes_refinements(&self, module: Module) -> bool {
+        self.get_module(module.id())
+            .origin()
+            .is_none_or(|origin| origin.get().id() != module.get().id())
     }
 
     /// A method monoruby defines for its own use — `__assert`,
@@ -3864,7 +3937,7 @@ impl Store {
             // the frame, so it can be asked again without one.
             self[func_id]
                 .name()
-                .and_then(|name| self.check_super(recv_class, func_id, name))
+                .and_then(|name| self.check_super(recv_class, func_id, name, refinements))
         } else {
             // A `super` site re-resolves relative to the *executing frame of
             // the owning unit*. Without that frame (a salvage triggered from
@@ -3874,7 +3947,7 @@ impl Store {
             lfp.and_then(|lfp| {
                 let func_id = lfp.method_func_id();
                 let name = self[func_id].name().unwrap();
-                self.check_super(recv_class, func_id, name)
+                self.check_super(recv_class, func_id, name, refinements)
             })
         };
         (func_id, None)
@@ -4215,6 +4288,10 @@ impl Store {
     /// the class it was defined in, whether or not that class still maps
     /// *name* to it (it may have redefined the method since).
     ///
+    /// A method of a refinement is ahead of each position of the class it
+    /// refines, whichever refinements are active where it was called: only
+    /// such a call runs it.
+    ///
     /// This runs for every `super` the inline cache cannot answer, so the
     /// classes aliases were made from are kept without allocating: the
     /// first in a local, the rest (aliases of one body from two classes,
@@ -4226,12 +4303,31 @@ impl Store {
         self_class: ClassId,
         name: IdentId,
         fid: FuncId,
-        mut f: impl FnMut(Module) -> Option<T>,
+        mut f: impl FnMut(SuperPosition) -> Option<T>,
     ) -> Option<T> {
         let mut aliased_from: Option<ClassId> = None;
         let mut more_aliased_from: Vec<ClassId> = Vec::new();
+        let in_refinements = self.is_in_refinement(fid);
         let mut module = Some(self.get_module(method_class(self_class)));
         while let Some(m) = module {
+            if in_refinements {
+                for refinement in self.refinements_with(m, fid) {
+                    match self.body_entry(refinement, name, fid) {
+                        Some(None) => {
+                            let position = SuperPosition {
+                                module: m,
+                                refinement: Some(refinement),
+                            };
+                            if let Some(res) = f(position) {
+                                return Some(res);
+                            }
+                        }
+                        Some(Some(from)) if aliased_from.is_none() => aliased_from = Some(from),
+                        Some(Some(from)) => more_aliased_from.push(from),
+                        None => {}
+                    }
+                }
+            }
             if !m.has_origin() {
                 let id = m.id();
                 let here = match self.body_entry(id, name, fid) {
@@ -4251,7 +4347,7 @@ impl Store {
                         named
                     }
                 };
-                if here && let Some(res) = f(m) {
+                if here && let Some(res) = f(SuperPosition::own(m)) {
                     return Some(res);
                 }
             }
@@ -4260,21 +4356,53 @@ impl Store {
         None
     }
 
+    /// Whether a refinement defines a method with the body *fid*.
+    fn is_in_refinement(&self, fid: FuncId) -> bool {
+        self.refinements().is_active()
+            && self[fid]
+                .owner_class()
+                .iter()
+                .any(|owner| self[*owner].refined_class().is_some())
+    }
+
+    /// The refinements that define a method with the body *fid* and are, when
+    /// active, ahead of the position *module* of an ancestor chain.
+    fn refinements_with(&self, module: Module, fid: FuncId) -> impl Iterator<Item = ClassId> + '_ {
+        self[fid]
+            .owner_class()
+            .iter()
+            .copied()
+            .filter(move |owner| {
+                self[*owner].refined_class() == Some(module.id())
+                    && self.classes.takes_refinements(module)
+            })
+    }
+
     /// Where a method call on a receiver of *class_id* starts its search.
     pub(crate) fn method_search_start(&self, class_id: ClassId) -> Module {
         self.get_module(method_class(class_id))
     }
 
-    /// What `super` calls from a method of *module* (a module of the
-    /// receiver's ancestor chain) with the original name *name*.
-    pub(crate) fn super_method_from(&self, module: Module, name: IdentId) -> Option<FuncId> {
-        self.search_method(module.superclass()?, name)?.func_id()
+    /// What `super` calls from a method at *position* with the original name
+    /// *name*, in code written where *refinements* are active.
+    #[inline]
+    pub(crate) fn super_method_from(
+        &self,
+        position: SuperPosition,
+        name: IdentId,
+        refinements: RefinementSetId,
+    ) -> Option<FuncId> {
+        let (module, after) = position.search_start()?;
+        let refinements = self.refinements().entries(refinements);
+        self.search_method_from(module, after, name, refinements, false)?
+            .func_id()
     }
 
     ///
-    /// The entry that *name* finds from *module* up the chain, given that it
-    /// runs the method body *body* (`None` if it does not): its original
-    /// name, and the module of the chain it belongs to for `super`.
+    /// The entry that *name* finds from *start* (`SuperPosition::search_start`)
+    /// up the chain where *refinements* are active, given that it runs the
+    /// method body *body* (`None` if it does not): its original name, and
+    /// where in the chain it is for `super`.
     ///
     /// As in `walk_super_positions`, an entry that only re-declares
     /// visibility is looked through, and an alias belongs to the class it
@@ -4282,32 +4410,74 @@ impl Store {
     ///
     pub(crate) fn find_method_position(
         &self,
-        module: Module,
+        start: (Module, Option<ClassId>),
         name: IdentId,
         body: FuncId,
-    ) -> Option<(IdentId, Module)> {
+        refinements: &[(ClassId, ClassId)],
+    ) -> Option<(IdentId, SuperPosition)> {
+        let (module, mut after) = start;
         let mut module = Some(module);
         while let Some(m) = module {
+            if !refinements.is_empty()
+                && let Some(refinement) = self
+                    .classes
+                    .refinements_at(m, after.take(), refinements)
+                    .find(|refinement| self.defines(*refinement, name))
+            {
+                let position = match self.body_entry(refinement, name, body)? {
+                    None => SuperPosition {
+                        module: m,
+                        refinement: Some(refinement),
+                    },
+                    // The class refined is itself above the refinement.
+                    Some(from) => SuperPosition::own(Self::ancestor(m, from)?),
+                };
+                let entry = self[refinement].methods.get(&name)?;
+                return Some((entry.original_name(), position));
+            }
             if !m.has_origin()
                 && let Some(entry) = self[m.id()].methods.get(&name)
                 && !entry.is_visibility_shadow()
             {
-                let alias_of = self.body_entry(m.id(), name, body)?;
-                let position = match alias_of {
+                let position = match self.body_entry(m.id(), name, body)? {
                     None => m,
-                    Some(from) => {
-                        let mut above = m.superclass()?;
-                        while above.has_origin() || above.id() != from {
-                            above = above.superclass()?;
-                        }
-                        above
-                    }
+                    Some(from) => Self::ancestor(m.superclass()?, from)?,
                 };
-                return Some((entry.original_name(), position));
+                return Some((entry.original_name(), SuperPosition::own(position)));
             }
             module = m.superclass();
         }
         None
+    }
+
+    /// Whether the method table of *class_id* has a definition of *name*,
+    /// not only a visibility for it.
+    fn defines(&self, class_id: ClassId, name: IdentId) -> bool {
+        self[class_id]
+            .methods
+            .get(&name)
+            .is_some_and(|entry| entry.func_id().is_some() && !entry.is_visibility_shadow())
+    }
+
+    /// The position of the methods of *class_id* in the ancestor chain from
+    /// *module* on.
+    fn ancestor(mut module: Module, class_id: ClassId) -> Option<Module> {
+        while module.has_origin() || module.id() != class_id {
+            module = module.superclass()?;
+        }
+        Some(module)
+    }
+
+    ///
+    /// Whether the methods of *owner*, a class, a module or a refinement, are
+    /// at (or, a refinement's, just ahead of) the position *module* of an
+    /// ancestor chain.
+    ///
+    fn is_place_of(&self, module: Module, owner: ClassId) -> bool {
+        match self[owner].refined_class() {
+            Some(refined) => module.id() == refined && self.classes.takes_refinements(module),
+            None => module.id() == owner && !module.has_origin(),
+        }
     }
 
     ///
@@ -4320,13 +4490,21 @@ impl Store {
         place: MethodPlace,
         name: IdentId,
         body: FuncId,
-    ) -> Option<(IdentId, Module)> {
+    ) -> Option<(IdentId, SuperPosition)> {
+        let refinement = self[place.owner]
+            .refined_class()
+            .map(|refined| (refined, place.owner));
         let mut nth = place.nth;
         let mut module = self.method_search_start(self_class);
         loop {
-            if !module.has_origin() && module.id() == place.owner {
+            if self.is_place_of(module, place.owner) {
                 if nth == 0 {
-                    return self.find_method_position(module, name, body);
+                    return self.find_method_position(
+                        (module, None),
+                        name,
+                        body,
+                        refinement.as_slice(),
+                    );
                 }
                 nth -= 1;
             }
@@ -4343,19 +4521,34 @@ impl Store {
         &self,
         self_class: ClassId,
         func_id: FuncId,
-    ) -> Option<(IdentId, Module)> {
+    ) -> Option<(IdentId, SuperPosition)> {
+        let defined_in = |class_id: ClassId| {
+            self[func_id].names().into_iter().find_map(|name| {
+                let entry = self[class_id].methods.get(&name)?;
+                (!entry.is_visibility_shadow()
+                    && !entry.is_alias()
+                    && entry.func_id() == Some(func_id))
+                .then(|| entry.original_name())
+            })
+        };
+        let in_refinements = self.is_in_refinement(func_id);
         let mut module = Some(self.method_search_start(self_class));
         while let Some(m) = module {
-            if !m.has_origin() {
-                for name in self[func_id].names() {
-                    if let Some(entry) = self[m.id()].methods.get(&name)
-                        && !entry.is_visibility_shadow()
-                        && !entry.is_alias()
-                        && entry.func_id() == Some(func_id)
-                    {
-                        return Some((entry.original_name(), m));
+            if in_refinements {
+                for refinement in self.refinements_with(m, func_id) {
+                    if let Some(name) = defined_in(refinement) {
+                        let position = SuperPosition {
+                            module: m,
+                            refinement: Some(refinement),
+                        };
+                        return Some((name, position));
                     }
                 }
+            }
+            if !m.has_origin()
+                && let Some(name) = defined_in(m.id())
+            {
+                return Some((name, SuperPosition::own(m)));
             }
             module = m.superclass();
         }
@@ -4363,34 +4556,37 @@ impl Store {
     }
 
     ///
-    /// The method that `super` calls from the module *module* of the
-    /// ancestor chain of *self_class* under *name*, and where it is.
+    /// The method that `super` calls from *position* of the ancestor chain
+    /// of *self_class* under *name* where *refinements* are active, and where
+    /// it is.
     ///
     pub(crate) fn super_method_entry(
         &self,
         self_class: ClassId,
-        module: Module,
+        position: SuperPosition,
         name: IdentId,
+        refinements: RefinementSetId,
     ) -> Option<(MethodTableEntry, MethodPlace)> {
-        let next = module.superclass()?;
+        let (next, after) = position.search_start()?;
         // The chain of a module ends with the modules it includes; the
         // `Object` it is linked to is not one of its ancestors
         // (`search_method_from`).
         let within_module = self.get_module(self_class).is_module();
-        if within_module && !next.is_iclass() {
+        if within_module && position.refinement.is_none() && !next.is_iclass() {
             return None;
         }
-        let entry = self.search_method_from(next, name, &[], within_module)?;
+        let refinements = self.refinements().entries(refinements);
+        let entry = self.search_method_from(next, after, name, refinements, within_module)?;
         entry.func_id()?;
         let owner = entry.owner();
+        // How many places of the owner are below the one searched from.
         let mut nth = 0;
         let mut below = Some(self.method_search_start(self_class));
-        while let Some(m) = below {
-            if m.id() == owner && !m.has_origin() {
+        while let Some(m) = below
+            && m.get().id() != next.get().id()
+        {
+            if self.is_place_of(m, owner) {
                 nth += 1;
-            }
-            if m.get().id() == module.get().id() {
-                break;
             }
             below = m.superclass();
         }
@@ -4463,16 +4659,19 @@ impl Store {
     /// (see `super_occurrences`) — the runtime resolves those from the
     /// frame's position (`runtime::super_target`).
     ///
+    /// *refinements* are the ones active in the code that has the `super`.
+    ///
     pub(crate) fn check_super(
         &self,
         self_class: ClassId,
         current_func_id: FuncId,
         name: IdentId,
+        refinements: RefinementSetId,
     ) -> Option<FuncId> {
         if self.super_occurrences(self_class, current_func_id, name) > 1 {
             return None;
         }
-        self.check_super_from_any(self_class, current_func_id, name)
+        self.check_super_from_any(self_class, current_func_id, name, refinements)
     }
 
     ///
@@ -4491,11 +4690,12 @@ impl Store {
         self_class: ClassId,
         current_func_id: FuncId,
         name: IdentId,
+        refinements: RefinementSetId,
     ) -> Option<FuncId> {
         let mut matched = false;
-        let found = self.walk_super_positions(self_class, name, current_func_id, |m| {
+        let found = self.walk_super_positions(self_class, name, current_func_id, |position| {
             matched = true;
-            self.super_method_from(m, name)
+            self.super_method_from(position, name, refinements)
                 .filter(|super_fid| *super_fid != current_func_id)
         });
         if found.is_some() {
@@ -4508,14 +4708,22 @@ impl Store {
             // the inherited method was redefined. Fall back to the legacy
             // owner-registration walk, which tolerates such staleness.
             let owner = self[current_func_id].owner_class();
+            let in_refinements = self.is_in_refinement(current_func_id);
             let mut owner_matched = false;
             let mut module = Some(self.get_module(self_class));
             while let Some(m) = module {
-                if !m.has_origin() && owner.contains(&m.id()) {
+                let refinement = if in_refinements {
+                    self.refinements_with(m, current_func_id).next()
+                } else {
+                    None
+                };
+                if refinement.is_some() || (!m.has_origin() && owner.contains(&m.id())) {
                     owner_matched = true;
-                    if let Some(super_module) = m.superclass()
-                        && let Some(entry) = self.search_method(super_module, name)
-                        && let Some(super_fid) = entry.func_id()
+                    let position = SuperPosition {
+                        module: m,
+                        refinement,
+                    };
+                    if let Some(super_fid) = self.super_method_from(position, name, refinements)
                         && super_fid != current_func_id
                     {
                         return Some(super_fid);

@@ -1795,6 +1795,7 @@ impl Store {
         {
             return self.classes.search_method_from(
                 module,
+                None,
                 name,
                 self.refinements.entries(set),
                 false,
