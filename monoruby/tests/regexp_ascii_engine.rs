@@ -141,3 +141,16 @@ fn regexp_repeated_search_with_captures_and_position_changes() {
     "#,
     );
 }
+
+#[test]
+fn regexp_split_last_empty_match_clears_backref_only_on_exhaustion() {
+    run_test_once(
+        r#"
+        [0, -1, 2, 3].map do |limit|
+          /(seed)/.match("seed")
+          fields = "ab".split(/(b*)/, limit)
+          [fields, $&, $1, $~ && $~.offset(0)]
+        end
+    "#,
+    );
+}

@@ -4205,6 +4205,11 @@ fn split(
             let mut last_null = false;
             loop {
                 if start > len {
+                    // Exhaustion after the last empty match has the
+                    // same effect on $~ as a failed final search.
+                    if backref {
+                        vm.clear_capture_special_variables();
+                    }
                     break;
                 }
                 if !re.walk_spans(subject, start, &mut region, &mut walk)? {
