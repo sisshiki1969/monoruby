@@ -24,6 +24,23 @@ impl SuperPosition {
         }
     }
 
+    /// The two halves as Ruby values, for a frame to keep
+    /// (`Lfp::set_super_entry`).
+    pub(crate) fn to_values(self) -> (Value, Value) {
+        let refinement = self
+            .refinement
+            .map_or(Value::nil(), |id| Value::integer(id.u32() as i64));
+        (self.module.as_val(), refinement)
+    }
+
+    /// The inverse of [`Self::to_values`].
+    pub(crate) fn from_values(module: Value, refinement: Value) -> Option<Self> {
+        Some(Self {
+            module: module.is_class_or_module()?,
+            refinement: refinement.try_fixnum().map(|id| ClassId::new(id as u32)),
+        })
+    }
+
     ///
     /// Where the search of `super` starts: the module, and the refinement of
     /// it to start past (`ClassInfoTable::search_method_from`). From a

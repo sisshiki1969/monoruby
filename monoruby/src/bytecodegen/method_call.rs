@@ -4,6 +4,9 @@ mod arguments;
 
 impl<'a> BytecodeGen<'a> {
     pub(super) fn emit_call(&mut self, callsite: CallSite, loc: Loc) {
+        if matches!(callsite.name, Some(IdentId::EVAL | IdentId::BINDING)) {
+            self.mark_super();
+        }
         self.emit(BytecodeInst::MethodCall(Box::new(callsite)), loc);
         self.emit(BytecodeInst::InlineCache, loc);
     }
@@ -12,8 +15,19 @@ impl<'a> BytecodeGen<'a> {
         // super (any form) forwards the caller's block — the enclosing
         // method uses its block (see `ISeqInfo::uses_block`).
         self.store[self.mother.0].uses_block = true;
+        self.mark_super();
         self.emit(BytecodeInst::Super(Box::new(callsite)), loc);
         self.emit(BytecodeInst::InlineCache, loc);
+    }
+
+    /// This body, and so the ones around it, has a `super`
+    /// (`ISeqInfo::has_super`).
+    pub(super) fn mark_super(&mut self) {
+        let mut iseq = Some(self.iseq_id);
+        while let Some(id) = iseq {
+            self.store[id].has_super = true;
+            iseq = self.store[id].outer;
+        }
     }
 
     pub(super) fn emit_yield(&mut self, callsite: CallSite, loc: Loc) {

@@ -205,6 +205,10 @@ const SVAR_LASTLINE: usize = 1;
 /// Index of the frame's `ScopeWord` inside the `LFP_SVAR` container
 /// Array, for a frame that has both (the Array ends before it otherwise).
 const SVAR_SCOPE: usize = 2;
+/// Index of the method entry the frame was dispatched through, an Array
+/// that `super` in a block of the method reads once the frame is no longer
+/// on the stack (`Lfp::set_super_entry`).
+const SVAR_SUPER: usize = 3;
 
 pub(crate) const EXECUTOR_CFP: i64 = std::mem::offset_of!(Executor, cfp) as _;
 pub(crate) const EXECUTOR_RSP_SAVE: i64 = std::mem::offset_of!(Executor, rsp_save) as _;

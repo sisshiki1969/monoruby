@@ -324,6 +324,7 @@ impl<'a> BytecodeGen<'a> {
                 }
             }
             NodeKind::Super { .. } => {
+                self.mark_super();
                 self.emit(BytecodeInst::DefinedSuper { dst: ret }, node.loc);
             }
             NodeKind::Yield(_) => {

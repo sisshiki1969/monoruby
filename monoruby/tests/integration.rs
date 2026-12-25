@@ -390,6 +390,7 @@ mod strscan;
 mod stub_library_gaps;
 mod sum_funcall_plus;
 mod super_called_name;
+mod super_escaped_block;
 mod super_same_name_alias;
 mod symbol_literal_block;
 mod symbol_name_methods;
