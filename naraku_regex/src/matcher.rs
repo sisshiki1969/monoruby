@@ -724,3 +724,122 @@ impl Matcher {
         }
     }
 }
+
+/// Caller-provided storage, borrowed at a fixed address until the walk ends.
+/// Keeping it on the caller's stack avoids a heap allocation per string.
+pub struct MatchStorage(std::mem::MaybeUninit<nk_match_iter_t>);
+
+impl Default for MatchStorage {
+    fn default() -> Self {
+        Self(std::mem::MaybeUninit::uninit())
+    }
+}
+
+/// A forward walk of one text subject. Iterate only in code that cannot
+/// call back into the same regexp: the program is locked until drop.
+/// The raw pointer also keeps the walk thread-local, like its encoding cache.
+pub struct MatchIter<'a> {
+    iter: *mut nk_match_iter_t,
+    _storage: std::marker::PhantomData<&'a mut MatchStorage>,
+    _held: Held<'a>,
+    groups: usize,
+    done: bool,
+}
+
+impl Regex {
+    /// Leave short strings, byte runs and cheap compiled searches on
+    /// their normal paths. Count cold searches normally so they can warm
+    /// the JIT. Once a long route has been switched off, reuse the VM
+    /// scratch instead of allocating it again for each matching.
+    pub fn prefer_iter(&self, len: usize) -> bool {
+        if len < 128 || self.byte_run.is_some() {
+            return false;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let jit = &self.matcher.jit;
+            if jit.off.load(Ordering::Relaxed) || jit.prefilter_off.load(Ordering::Relaxed) {
+                return true;
+            }
+            let code = jit.code.load(Ordering::Acquire);
+            // SAFETY: a published Code is immutable and lives with self.
+            self.num_captures != 0 && !code.is_null() && unsafe { (*code).run_first }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        true
+    }
+
+    /// A non-reentrant walk for scan, template gsub and split. Use ordinary
+    /// searches for byte runs and when the program is already in use.
+    pub fn match_iter<'a>(
+        &'a self,
+        text: &'a str,
+        storage: &'a mut MatchStorage,
+    ) -> Option<MatchIter<'a>> {
+        if self.byte_run.is_some() {
+            return None;
+        }
+        let busy = &self.matcher.busy;
+        busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()?;
+        let held = Held(busy);
+        let iter = storage.0.as_mut_ptr();
+        let settings: &'static nk_match_settings_t = &SETTINGS;
+        // SAFETY: the lock, the exclusive storage borrow and both shared
+        // borrows last until destroy. The settings are promoted to static
+        // storage. Only the pointer moves, never the initialized C object.
+        unsafe {
+            nk_match_iter_init(
+                iter,
+                self.matcher.program,
+                settings,
+                encoding_cache(),
+                text.as_ptr(),
+                text.len(),
+                nk_span_t {
+                    begin: 0,
+                    end: text.len(),
+                },
+                false,
+            );
+        }
+        Some(MatchIter {
+            iter,
+            _storage: std::marker::PhantomData,
+            _held: held,
+            groups: self.num_captures + 1,
+            done: false,
+        })
+    }
+}
+
+impl MatchIter<'_> {
+    /// Returns the attempted position (before any `\K`). The next call
+    /// starts at the previous end, subject to Naraku's empty-match rules.
+    pub fn next_with_region(&mut self, region: &mut Region) -> Result<Option<usize>, OnigmoError> {
+        if self.done {
+            return Ok(None);
+        }
+        region.prepare(self.groups);
+        let mut m = nk_match_t {
+            captures: region.as_mut_ptr().cast(),
+            tried_at: 0,
+        };
+        let mut matched = false;
+        // SAFETY: the cursor still owns the borrow and the program lock.
+        // Region has one span for the whole match and one for each group.
+        let err = unsafe { nk_match_iter_next(self.iter, &mut m, &mut matched) };
+        self.done = !matched || err != NK_SUCCESS;
+        if err != NK_SUCCESS {
+            return Err(OnigmoError::from_match_error(err));
+        }
+        Ok(matched.then_some(m.tried_at))
+    }
+}
+
+impl Drop for MatchIter<'_> {
+    fn drop(&mut self) {
+        // SAFETY: exactly once after init and before releasing the lock.
+        unsafe { nk_match_iter_destroy(self.iter) };
+    }
+}

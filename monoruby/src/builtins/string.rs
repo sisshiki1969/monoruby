@@ -4198,6 +4198,8 @@ fn split(
                     &view_subject
                 }
             };
+            let mut storage = naraku_regex::MatchStorage::default();
+            let mut walk = re.begin_walk(subject, &mut storage);
             let mut region = crate::value::rvalue::regexp::ScratchRegion::take();
             let mut start = 0usize;
             let mut last_null = false;
@@ -4205,7 +4207,7 @@ fn split(
                 if start > len {
                     break;
                 }
-                if !re.find_spans(subject, start, &mut region)? {
+                if !re.walk_spans(subject, start, &mut region, &mut walk)? {
                     if backref {
                         vm.clear_capture_special_variables();
                     }

@@ -51,6 +51,7 @@ pub use timeout::{DeadlineGuard, deadline, set_deadline, set_timeout};
 use matcher::Matcher;
 #[cfg(target_arch = "x86_64")]
 pub use matcher::PredicateSite;
+pub use matcher::{MatchIter, MatchStorage};
 
 pub mod OnigmoOption {
     pub const None: u32 = crate::ONIG_OPTION_NONE;
