@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-025a57bf.js";
+            window.path_to_searchindex_js = "../searchindex-908c41c3.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -871,7 +871,7 @@ String は fstring でないこと)</li>
 マークで死んだと分かった String を、スイープ前に Ruby コードへ再び渡すと、その後の
 スイープが新しい保持者の下で解放してしまう。<code>alloc::is_unswept_garbage</code>
 (ページの <code>sweep_pending</code> と mark ビットを見る)で、そのエントリは無いものとして
-扱い、差し替える。また、スイープはどの割り当ての中でも走りうる(= 死んだ fstring の
+扱い、新しい String のエントリを別に作る。また、スイープはどの割り当ての中でも走りうる(= 死んだ fstring の
 <code>forget</code> が走る)ので、表の borrow を持ったまま割り当ててはいけない(<code>intern</code> は
 <code>make()</code> を borrow の外で呼ぶ)。</li>
 </ul>
