@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-c386a9a7.js";
+            window.path_to_searchindex_js = "../searchindex-2248ae69.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -631,6 +631,12 @@ theirs) go on to the class in the same way. CRuby 4.0.9 has the rule, but
 not everywhere the code for it: <code>Object#method</code> of such a method never
 returns, and a call reaches a bogus NotImplementedError when a prepended
 module supplies the body.</li>
+<li><strong><code>undef_method :m</code> in a <code>refine</code> block</strong> (#3123) leaves the refinement an
+entry of <code>Visibility::Undefined</code>, at which <code>search_method_from</code> ends as it
+does at a class’s: the class refined does not answer for it. CRuby 4.0.9
+ends a call there, but <code>send</code>, <code>respond_to?</code>, <code>Object#method</code>, <code>&amp;:m</code> and
+<code>defined?</code> still find the class’s method. Here all of them say that there
+is none.</li>
 </ul>
 <h3 id="610-whose-lookup-is-it--call-site-ruby-level-funcall-or-funcall"><a class="header" href="#610-whose-lookup-is-it--call-site-ruby-level-funcall-or-funcall">6.10 Whose lookup is it — call site, Ruby-level funcall, or funcall</a></h3>
 <p>A refinement reaches the call sites <em>written</em> in the scope that activated

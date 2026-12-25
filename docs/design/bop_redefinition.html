@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-c386a9a7.js";
+            window.path_to_searchindex_js = "../searchindex-2248ae69.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -220,15 +220,27 @@
 <h2 id="2-検知"><a class="header" href="#2-検知">2. 検知</a></h2>
 <p>メソッド表を変更する経路すべてに検知点がある。</p>
 <ul>
-<li><strong><code>insert_method</code> / <code>remove_method</code></strong> — <code>def</code> / <code>define_method</code> /
+<li>
+<p><strong><code>insert_method</code> / <code>remove_method</code></strong> — <code>def</code> / <code>define_method</code> /
 <code>alias</code> / <code>import_methods</code> / <code>undef_method</code>（<code>add_empty_method</code> 経由）を
 1 箇所で覆う。refinement のメソッドは refinement モジュール側の
 <code>ClassId</code> に入るので、<code>refined_class()</code> を引いて <code>(refined_class, name)</code>
-で照会する（§5）。</li>
-<li><strong>mixin</strong> — モジュールに後からメソッドが入った場合は <code>insert_method</code> →
+で照会する（§5）。</p>
+</li>
+<li>
+<p><strong>mixin</strong> — モジュールに後からメソッドが入った場合は <code>insert_method</code> →
 <code>check_mixed_in_basic_op(module_id, name)</code>、すでにメソッドを持つモジュール
 が後から差し込まれた場合は <code>append_features</code> / <code>prepend_features</code> →
-<code>check_mixin_basic_ops(module)</code>。</li>
+<code>check_mixin_basic_ops(module)</code>。</p>
+</li>
+<li>
+<p><strong>可視性の変更</strong> — <code>class String; private :==; end</code> も再定義として扱う
+（#3124、CRuby の <code>rb_export_method</code> と同じで、警告も出る）。fast path は
+誰が呼んだかを問わずに答えるので、残しておくと private な演算子が呼べて
+しまう。<code>change_method_visibility_for_class</code> が、クラス自身のエントリの
+可視性が変わったときに組を落とす。継承したメソッドの可視性の変更は
+エントリの挿入なので <code>insert_method</code> が検知する。</p>
+</li>
 </ul>
 <p>mixin で問うのは「モジュールがその名前を定義しているか」ではなく
 「<strong>そのクラスは今もビルトインに解決するか</strong>」である。<code>Comparable</code> は
@@ -378,6 +390,10 @@ C なので再定義の届かないコードが、ここでは届きうる。</p
 <code>&lt;internal:numeric&gt;</code> のループで <code>succ</code> と <code>&lt;</code> を呼ぶ。そのため CRuby では
 <code>Integer#&lt;</code> を再定義すると <code>5.times</code> が <code>[]</code> を返すが、monoruby の
 <code>Integer#times</code> はこの再定義の影響を受けない。CRuby のこの瑕疵は再現しない。</p>
+<p>可視性も同じである。CRuby の C は <code>private :[]=</code> された <code>Array#[]=</code> を関数
+として呼び続けるので、内部ビルトインのフレームからの呼び出しは、private に
+されたのがビルトインのメソッドであるかぎり通す
+（<code>Executor::core_method_for_core</code>。呼び出しが失敗するときにだけ見る）。</p>
 <p>フレーム単位の束縛は「このファイルの演算子は全部ビルトイン束縛」としか
 言えず、ライブラリ自身の帳簿（<code>i += 1</code>）と呼び出し側のための演算（<code>sort</code> の
 <code>&lt;=&gt;</code>）を区別できない。区別は手作業で保っている（<code>EqSearch::new</code> と
