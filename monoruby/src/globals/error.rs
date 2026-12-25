@@ -1420,21 +1420,6 @@ impl MonorubyErr {
         )
     }
 
-    pub(crate) fn unsupported_node(
-        expr: &Node,
-        sourceinfo: SourceInfoRef,
-        func_id: FuncId,
-    ) -> MonorubyErr {
-        let msg = format!("unsupported nodekind {:?}", expr.kind);
-        MonorubyErr::new_with_loc(
-            MonorubyErrKind::Unimplemented,
-            msg,
-            expr.loc,
-            sourceinfo,
-            func_id,
-        )
-    }
-
     /// A SyntaxError the bytecode compiler finds in a source that did
     /// parse (a `yield` outside of a method in an `eval`). CRuby raises
     /// what its own compiler finds with the source's name for the whole

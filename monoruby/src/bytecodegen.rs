@@ -2846,10 +2846,6 @@ impl<'a> BytecodeGen<'a> {
         MonorubyErr::unsupported_lhs(lhs, self.sourceinfo.clone(), self.func_id)
     }
 
-    fn unsupported_node(&self, expr: &Node) -> MonorubyErr {
-        MonorubyErr::unsupported_node(expr, self.sourceinfo.clone(), self.func_id)
-    }
-
     fn escape_from_eval(&self, msg: &str, loc: Loc) -> MonorubyErr {
         MonorubyErr::escape_from_eval(msg, loc, self.sourceinfo.clone(), self.func_id)
     }
