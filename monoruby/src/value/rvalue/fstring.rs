@@ -1,17 +1,18 @@
 //! The fstring table.
 //!
 //! CRuby keeps one String per content (`rb_fstring`): `-str`, a frozen
-//! string literal, and the copy a Hash makes of an unfrozen String key
-//! (`rb_hash_key_str`) all answer it, so `h.keys[0].equal?(-"k")`. This
-//! is that table: content (bytes and encoding) → the fstring of that
-//! content.
+//! string literal, `Symbol#name`, `Module#name`, and the copy a Hash
+//! makes of an unfrozen String key (`rb_hash_key_str`) all answer it, so
+//! `h.keys[0].equal?(-"k")`. This is that table: content (bytes and
+//! encoding) → the fstring of that content.
 //!
 //! The table is *weak*: the collector does not trace it. An entry is
 //! found by content while its String is alive and taken out when the
 //! String's cell is freed (`RValue::release_owned`, the way CRuby's
 //! `rb_str_free` deletes from its table). Whoever wants an fstring to
 //! stay has to hold it like any other object: a literal is held by the
-//! bytecode that names it (`Store::push_literal`), while what a program
+//! bytecode that names it (`Store::push_literal`), a name by its Symbol
+//! (`Globals::symbol_names`) or its class, while what a program
 //! makes as it runs — `-str`, a Hash key, a key of a JSON object — goes
 //! when the program lets go of it. (Such Strings were rooted by a pool
 //! of their own once, and a process that parsed JSON keyed by ids grew
@@ -153,10 +154,8 @@ pub(crate) fn register(mut s: Value) -> Value {
     s
 }
 
-/// `cell`, an fstring, is being freed: it stops being findable. A
-/// String that was made an fstring without this table (`Symbol#name`,
-/// `Module#name`) is simply not found. During the interpreter's
-/// teardown there is no table left to update.
+/// `cell`, an fstring, is being freed: it stops being findable. During
+/// the interpreter's teardown there is no table left to update.
 pub(crate) fn forget(cell: &RValue) {
     // SAFETY: the caller hands in a String cell.
     let s = unsafe { cell.as_rstring() };
@@ -383,6 +382,68 @@ mod tests {
               GC.start
             end
             res
+            "##,
+        );
+    }
+
+    #[test]
+    fn names_are_the_fstrings_of_their_content() {
+        // #3064: `Symbol#name` and `Module#name` answer the table's
+        // String, whichever of the two is made first.
+        run_test_with_prelude(
+            r##"
+            us = "US-ASCII"
+            anon = Class.new
+            anon.const_set(:Inner, Class.new)
+            temp = Class.new
+            temp.set_temporary_name("fake<name>")
+            [
+              :fstring_name_a.name.equal?(-"fstring_name_a".encode(us)),
+              (first = -"fstring_name_b".encode(us); :fstring_name_b.name.equal?(first)),
+              :"fstring_é".name.equal?(-"fstring_é"),
+              :"fstring_é".name.equal?(-"fstring_é".b),
+              :+.name.equal?(-"+".encode(us)),
+              "\xff\xfe".b.to_sym.name.equal?(-"\xff\xfe".b),
+              Comparable.name.equal?(-"Comparable".encode(us)),
+              FstringOuter::Inner.name.equal?(-"FstringOuter::Inner".encode(us)),
+              FstringOuter.name.equal?(:FstringOuter.name),
+              FstringOuter::Été.name.equal?(-"FstringOuter::Été"),
+              anon::Inner.name.equal?(-(+anon::Inner.name)),
+              # The one name that is no fstring.
+              temp.name.equal?(-(+temp.name)),
+              temp.name.equal?(temp.name),
+              temp.name.frozen?,
+              temp.name.singleton_class.frozen?,
+              (:fstring_name_a.name.singleton_class rescue $!.class.to_s),
+            ]
+            "##,
+            r##"
+            module FstringOuter
+              class Inner; end
+              class Été; end
+            end
+            "##,
+        );
+    }
+
+    #[test]
+    fn names_are_held_by_their_symbol_and_class() {
+        run_test_with_prelude(
+            r##"
+            GC.start
+            100.times { |i| -"name-held-filler-#{i}" }
+            GC.start
+            [
+              $name_ids == [:name_held_sym.name.object_id, NameHeldClass.name.object_id],
+              :name_held_sym.name,
+              NameHeldClass.name,
+              :name_held_sym.name.equal?(-"name_held_sym".encode("US-ASCII")),
+              NameHeldClass.name.equal?(-"NameHeldClass".encode("US-ASCII")),
+            ]
+            "##,
+            r##"
+            class NameHeldClass; end
+            $name_ids = [:name_held_sym.name.object_id, NameHeldClass.name.object_id]
             "##,
         );
     }
