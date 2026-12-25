@@ -25,6 +25,7 @@ module Kernel
     require "rubygems"
     gem(gem_name, *requirements)
   end
+  alias gem gem # no "method redefined" for rubygems' own under -w
 end
 
 # error_highlight, deferred as well.

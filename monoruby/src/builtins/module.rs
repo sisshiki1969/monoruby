@@ -162,6 +162,10 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(MODULE_CLASS, builtin_sig("undef_method", UNDEF_METHOD_SIG));
     globals.define_builtin(
         MODULE_CLASS,
+        builtin_sig("__undef_method", UNDEF_METHOD_QUIETLY_SIG).private(),
+    );
+    globals.define_builtin(
+        MODULE_CLASS,
         builtin_sig("method_defined?", METHOD_DEFINED_SIG),
     );
     globals.define_builtin(
@@ -1052,9 +1056,9 @@ pub(super) fn autoload_on(
     // loaded file assigns the constant, that assignment overwrites
     // this entry via `Executor::set_constant`'s recording.
     if let Some(caller) = vm.cfp().prev()
-        && let Some((file, line)) = caller_source_location_with_pc(globals, caller, pc)
+        && let Some(location) = caller_source_location_with_pc(globals, caller, pc)
     {
-        globals.store[class_id].record_constant_location(const_name, file, line);
+        globals.store[class_id].record_constant_location(const_name, location);
     }
     if was_autoload {
         let receiver = globals.store[class_id].get_module().into();
@@ -2314,9 +2318,9 @@ fn const_set(
     // Ruby frame (in which case `const_source_location` will return
     // `[]`, the "C-defined" sentinel).
     if let Some(caller) = vm.cfp().prev()
-        && let Some((file, line)) = caller_source_location_with_pc(globals, caller, pc)
+        && let Some(location) = caller_source_location_with_pc(globals, caller, pc)
     {
-        globals.store[module].record_constant_location(name, file, line);
+        globals.store[module].record_constant_location(name, location);
     }
     let receiver = globals.store[module].get_module().into();
     vm.invoke_method_inner(
@@ -2353,28 +2357,25 @@ fn const_source_location(
     let inherit = arg1.is_none() || arg1.unwrap().as_bool();
     let module = lfp.self_val().as_class();
     let result = with_constant_path(vm, globals, arg0, |_, globals, path| {
-        lookup_constant_with_owner(globals, module, path, inherit)
+        lookup_constant_location(globals, module, path, inherit)
     })?;
     match result {
-        // Constant found and recorded by user code. Return [file, line].
-        Some((owner_id, Some((file, line)))) => {
-            let _ = owner_id;
-            Ok(Value::array_from_vec(vec![
-                Value::string(file),
-                Value::integer(line as i64),
-            ]))
-        }
+        // Constant found and recorded by user code.
+        Some(Some(ConstLoc { source, line })) => Ok(Value::array2(
+            crate::globals::source_path_value(&source),
+            Value::integer(line),
+        )),
         // Constant found but has no recorded location (defined in
         // Rust, e.g. `Object::String`). CRuby returns an empty array
         // here ("[] for C-defined constants").
-        Some((_, None)) => Ok(Value::array_empty()),
+        Some(None) => Ok(Value::array_empty()),
         // Constant not found.
         None => Ok(Value::nil()),
     }
 }
 
 /// Walk the CFP chain starting at `cfp` for the nearest Ruby (iseq)
-/// frame and return the (file, line) source location *of the current
+/// frame and return the source location *of the current
 /// PC* in that frame. Used by `Module#const_set` to record
 /// `const_source_location` for dynamically assigned constants —
 /// `mod.const_set :Foo, 1` must report the line of the `const_set`
@@ -2386,7 +2387,7 @@ fn caller_source_location_with_pc(
     globals: &Globals,
     cfp: Cfp,
     pc: BytecodePtr,
-) -> Option<(String, u32)> {
+) -> Option<ConstLoc> {
     let mut frame = Some(cfp);
     let mut first = true;
     while let Some(c) = frame {
@@ -2399,9 +2400,10 @@ fn caller_source_location_with_pc(
             } else {
                 iseq.loc
             };
-            let line = iseq.sourceinfo.get_line(&loc) as u32;
-            let file = iseq.sourceinfo.file_name().to_string();
-            return Some((file, line));
+            return Some(ConstLoc {
+                source: iseq.sourceinfo.clone(),
+                line: iseq.sourceinfo.get_line(&loc),
+            });
         }
         frame = c.prev();
         first = false;
@@ -2409,16 +2411,16 @@ fn caller_source_location_with_pc(
     None
 }
 
-/// Walk a (possibly scoped) constant path and return the (defining class
-/// id, optional source location) of the resolved constant. Returns
-/// `Ok(None)` when no segment in the path resolves. The path is read as
+/// Walk a (possibly scoped) constant path and return the location of the
+/// resolved constant, `Some(None)` for one without. Returns `Ok(None)`
+/// when no segment in the path resolves. The path is read as
 /// `Module#const_get` reads it (see [`with_constant_path`]).
-fn lookup_constant_with_owner(
+fn lookup_constant_location(
     globals: &mut Globals,
     receiver: Module,
     path: ConstPath,
     inherit: bool,
-) -> Result<Option<(ClassId, Option<(String, u32)>)>> {
+) -> Result<Option<Option<ConstLoc>>> {
     let mut current = if path.start_at_object {
         globals.store[OBJECT_CLASS].get_module()
     } else {
@@ -2433,14 +2435,11 @@ fn lookup_constant_with_owner(
         // First segment honours `inherit`; later segments are looked
         // up directly on the resolved class, matching CRuby's scoped
         // resolution.
-        let owner_with_loc: Option<(ClassId, Option<(String, u32)>)> = if i == 0 && inherit {
+        let owner: Option<ClassId> = if i == 0 && inherit {
             let mut module = current;
             loop {
                 if globals.store[module.id()].has_own_constant(id) {
-                    let loc = globals.store[module.id()]
-                        .get_constant_location(id)
-                        .map(|(f, l)| (f.to_string(), l));
-                    break Some((module.id(), loc));
+                    break Some(module.id());
                 }
                 match module.superclass() {
                     Some(superclass) => module = superclass,
@@ -2448,19 +2447,17 @@ fn lookup_constant_with_owner(
                 }
             }
         } else if globals.store[current.id()].has_own_constant(id) {
-            let loc = globals.store[current.id()]
-                .get_constant_location(id)
-                .map(|(f, l)| (f.to_string(), l));
-            Some((current.id(), loc))
+            Some(current.id())
         } else {
             None
         };
-        let (owner, loc) = match owner_with_loc {
-            Some(p) => p,
-            None => return Ok(None),
+        let Some(owner) = owner else {
+            return Ok(None);
         };
         if Some(i) == last_idx {
-            return Ok(Some((owner, loc)));
+            return Ok(Some(
+                globals.store[owner].get_constant_location(id).cloned(),
+            ));
         }
         // Resolve the value to descend into for the next segment.
         let val = match globals.store.get_constant_noautoload(owner, id) {
@@ -3429,10 +3426,28 @@ fn undef_method(
         globals.store.class_modify_check(class_id)?;
     }
     for name in resolved {
+        vm.warn_undefining_method(globals, class_id, name);
         globals.undef_method_for_class(class_id, name)?;
         vm.invoke_method_undefined(globals, class_id, name)?;
     }
     Ok(lfp.self_val())
+}
+
+/// `rb_undef_method` of the C API: [`undef_method`] without its warnings.
+#[monoruby_builtin]
+fn undef_method_quietly(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    name: Value,
+) -> Result<Value> {
+    let class_id = lfp.self_val().as_class_id();
+    let name = name.expect_symbol_or_to_str(vm, globals)?;
+    globals.store.class_modify_check(class_id)?;
+    globals.undef_method_for_class(class_id, name)?;
+    vm.invoke_method_undefined(globals, class_id, name)?;
+    Ok(Value::nil())
 }
 
 ///
@@ -3471,6 +3486,7 @@ fn remove_method(
         globals.store.class_modify_check(class_id)?;
     }
     for name in resolved {
+        vm.warn_method_removal(globals, name, "removing");
         globals.remove_method(class_id, name)?;
         vm.invoke_method_removed(globals, class_id, name)?;
     }
@@ -4788,6 +4804,7 @@ fn module_function(
             .method_for_body(class_id, name)
             .and_then(|entry| entry.func_id())
             .ok_or_else(|| MonorubyErr::method_name_error(&globals.store, name, class_id, None))?;
+        globals.store[func_id].set_module_function();
         vm.add_singleton_method(globals, class_id, name, func_id, Visibility::Public)?;
         let singleton = globals.store.get_metaclass(class_id).id();
         let original = globals.store[func_id].name().unwrap_or(name);

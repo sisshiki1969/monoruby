@@ -175,7 +175,10 @@ pub(super) extern "C" fn find_method(
     ) {
         return fid.get() as u64;
     }
-    let mut cacheable = true;
+    // A failing `super` may be about this call alone (the `self` of a
+    // block that several classes took by `define_method`), so its site
+    // looks again next time.
+    let mut cacheable = name.is_some();
     let mut by_caller = false;
     let fid = if let Some(func_name) = name {
         let is_func_call = globals[callid].is_func_call();
@@ -1181,9 +1184,16 @@ fn super_target(
     let lfp = vm.cfp().lfp();
     let (home, name) = lfp.enclosing_method(store)?;
     let func_id = home.func_id();
-    let self_class = lfp.self_val().class();
-    let cacheable = super_is_static(store, self_class, func_id);
-    let position = if cacheable {
+    let mut self_class = lfp.self_val().class();
+    let home_class = home.self_val().class();
+    // The `self` of a block may be another object than the method's, and one
+    // that does not have the method.
+    let foreign = self_class != home_class && !store.inherits_method_body(self_class, func_id);
+    if foreign {
+        self_class = home_class;
+    }
+    let is_static = super_is_static(store, self_class, func_id);
+    let position = if is_static {
         None
     } else {
         method_position(vm, globals, vm.cfp())
@@ -1196,7 +1206,7 @@ fn super_target(
     Some(SuperTarget {
         name,
         func_id,
-        cacheable,
+        cacheable: is_static && !foreign,
     })
 }
 
@@ -1251,9 +1261,21 @@ fn called_name(globals: &Globals, callid: CallSiteId, caller: Lfp) -> Option<Ide
 /// would call is: no `method_missing` is asked.
 fn check_super_site(vm: &Executor, globals: &Globals, callid: CallSiteId) -> Result<()> {
     let store = &globals.store;
-    let Some((home, _)) = vm.cfp().lfp().enclosing_method(store) else {
+    let lfp = vm.cfp().lfp();
+    let Some((home, _)) = lfp.enclosing_method(store) else {
         return Err(MonorubyErr::super_outside_of_method());
     };
+    let (self_val, home_class) = (lfp.self_val(), home.self_val().class());
+    if self_val.class() != home_class
+        && let Some(position) = method_place(vm, globals, home)
+        && !self_val.is_kind_of(store, position.module_id())
+    {
+        return Err(MonorubyErr::typeerr(format!(
+            "self has wrong type to call super in this context: {} (expected {})",
+            self_val.get_real_class_name(store),
+            store.get_class_name(store.includer_of(home_class, position)),
+        )));
+    }
     // zsuper (implicit-argument `super`) forwards the frame's
     // arguments by the *definition-time* parameter layout, which is
     // meaningless for a method created by define_method (the block's
@@ -1267,6 +1289,20 @@ fn check_super_site(vm: &Executor, globals: &Globals, callid: CallSiteId) -> Res
         ));
     }
     Ok(())
+}
+
+/// Where the method running in the frame *home*, the current one or one
+/// further out, is among the ancestors of its receiver. `None` if it is not
+/// there (a module's method bound to an object without the module).
+fn method_place(vm: &Executor, globals: &Globals, home: Lfp) -> Option<SuperPosition> {
+    let store = &globals.store;
+    let self_class = home.self_val().class();
+    if super_is_static(store, self_class, home.func_id()) {
+        let (_, place) = store.first_method_position(self_class, home.func_id())?;
+        Some(place)
+    } else {
+        method_position(vm, globals, vm.cfp())?.place
+    }
 }
 
 /// Resolve a `super` dispatch from the current frame. The second element
@@ -1338,9 +1374,11 @@ pub(super) extern "C" fn enter_classdef<'a>(
         let info = &globals.store[iseq];
         // A `class << obj` body raises no `:class` / `:end`, as in CRuby.
         traced = !info.singleton_classdef;
-        let line = info.sourceinfo.get_line(&info.loc) as u32;
-        let file = info.sourceinfo.file_name().to_string();
-        vm.record_pending_const_loc(globals, file, line);
+        let location = ConstLoc {
+            source: info.sourceinfo.clone(),
+            line: info.sourceinfo.get_line(&info.loc),
+        };
+        vm.record_pending_const_loc(globals, location);
     }
     // `:class`. The body's frame does not exist yet: the event is raised
     // on its behalf, and an exception from a hook leaves the definition
@@ -4294,11 +4332,11 @@ pub(super) extern "C" fn undef_method(
             return None;
         }
     };
-    match globals
-        .store
-        .class_modify_check(class_id)
-        .and_then(|_| globals.undef_method_for_class(class_id, method))
-    {
+    let undefined = globals.store.class_modify_check(class_id).and_then(|_| {
+        vm.warn_undefining_method(globals, class_id, method);
+        globals.undef_method_for_class(class_id, method)
+    });
+    match undefined {
         Err(err) => {
             vm.set_error(err);
             None

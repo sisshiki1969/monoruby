@@ -528,6 +528,9 @@ module Kernel
     require "pp"
     pp(*objs)
   end
+  # Said once more, by name as in CRuby's prelude, so that the library's
+  # own `pp` gives no "method redefined" under -w.
+  module_function :pp
 end
 
 module Kernel
@@ -577,4 +580,5 @@ class Binding
     require "irb"
     irb(...)
   end
+  alias irb irb # no "method redefined" for the library's own under -w
 end

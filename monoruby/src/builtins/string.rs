@@ -1279,7 +1279,7 @@ fn match_(
             && let Some(native_enc) = RegexpInner::onigmo_encoding_for(s.encoding())
         {
             let regex = other.coerce_to_regexp_or_string(vm, globals)?;
-            super::regexp::check_match_encoding(&globals.store, &regex, &s)?;
+            super::regexp::prepare_match(vm, globals, &regex, &s)?;
             let res = match regex.captures_bytes_from_pos(
                 s.as_bytes(),
                 self_val,
@@ -1301,7 +1301,7 @@ fn match_(
         // subject whose encoding is UTF-8's bytes under another name
         // (`UTF8-MAC`) reads through the `&str` path, and CRuby refuses a
         // UTF-8 regexp against it all the same (#1562).
-        super::regexp::check_match_encoding(&globals.store, regex, &s)?;
+        super::regexp::prepare_match(vm, globals, regex, &s)?;
         let given = s.regex_view()?;
         let given: &str = &given;
         // Enable zero-copy $~ haystack snapshots (CoW), which also
@@ -1484,7 +1484,7 @@ fn index(
                 INTEGER_CLASS,
             ));
         }
-        check_pattern_encoding_compat(&self_.as_rstring_inner(), arg0, globals)?;
+        check_pattern_encoding_compat(vm, globals, &self_.as_rstring_inner(), arg0)?;
         // String argument: return a copy of the matched substring
         // tagged with the *argument's* encoding, matching CRuby
         // (`"abc".force_encoding("US-ASCII")["bc".force_encoding("BINARY")]`
@@ -1547,7 +1547,8 @@ fn index(
 /// content and has one (#1377), else its `regex_view`, borrowed into
 /// `view`.
 fn slice_subject<'a>(
-    globals: &Globals,
+    vm: &mut Executor,
+    globals: &mut Globals,
     inner: &'a RStringInner,
     re: &RegexpInner,
     regexp_pattern: bool,
@@ -1559,7 +1560,7 @@ fn slice_subject<'a>(
     if regexp_pattern {
         mustnot_broken(inner)?;
     }
-    if let Some(subject) = re.native_subject(inner, &globals.store, regexp_pattern)? {
+    if let Some(subject) = re.native_subject(vm, globals, inner, regexp_pattern)? {
         return Ok(subject);
     }
     let text: &'a str = view.insert(inner.regex_view()?);
@@ -1589,11 +1590,11 @@ fn partition_main(
         return partition_by_string(globals, self_val, sep, from_end);
     };
     let inner = self_val.as_rstring_inner();
-    super::regexp::check_match_encoding(&globals.store, &re, &inner)?;
+    super::regexp::prepare_match(vm, globals, &re, &inner)?;
     // Enable zero-copy `$~` haystack snapshots (CoW).
     vm.set_match_haystack(self_val);
     let mut view = None;
-    let subject = slice_subject(globals, inner, &re, true, &mut view)?;
+    let subject = slice_subject(vm, globals, inner, &re, true, &mut view)?;
     let mut region = crate::value::rvalue::regexp::ScratchRegion::take();
     // `rpartition` wants the match with the greatest begin, which the
     // forward walk finds by restarting one character past each hit.
@@ -1696,14 +1697,14 @@ fn rpartition(
 
 fn string_match_index(
     vm: &mut Executor,
-    globals: &Globals,
+    globals: &mut Globals,
     self_val: Value,
     s: &RStringInner,
     re: &Regexp,
     nth: i64,
 ) -> Result<Value> {
     let mut view = None;
-    let subject = slice_subject(globals, s, re, true, &mut view)?;
+    let subject = slice_subject(vm, globals, s, re, true, &mut view)?;
     let mut region = crate::value::rvalue::regexp::ScratchRegion::take();
     if !re.find_spans(&subject, 0, &mut region)? {
         vm.clear_capture_special_variables();
@@ -1734,7 +1735,7 @@ fn string_match_index(
 
 fn string_match_named(
     vm: &mut Executor,
-    globals: &Globals,
+    globals: &mut Globals,
     self_val: Value,
     s: &RStringInner,
     re: &Regexp,
@@ -1748,7 +1749,7 @@ fn string_match_named(
         )));
     }
     let mut view = None;
-    let subject = slice_subject(globals, s, re, true, &mut view)?;
+    let subject = slice_subject(vm, globals, s, re, true, &mut view)?;
     let mut region = crate::value::rvalue::regexp::ScratchRegion::take();
     if !re.find_spans(&subject, 0, &mut region)? {
         vm.clear_capture_special_variables();
@@ -1920,7 +1921,7 @@ fn index_assign(
         // looked for before the replacement is converted, as
         // `rb_str_aset` does.
         let self_ = lfp.self_val();
-        check_pattern_encoding_compat(self_.as_rstring_inner(), arg0_val, globals)?;
+        check_pattern_encoding_compat(vm, globals, self_.as_rstring_inner(), arg0_val)?;
         let needle_len = needle.len();
         let Some(pos) = char_aligned_search_fwd(self_.as_rstring_inner(), needle, 0) else {
             return Err(MonorubyErr::indexerr("string not matched"));
@@ -2046,7 +2047,7 @@ fn locate_regex_match(
     // A byte-oriented receiver with 8-bit content is walked on its raw
     // bytes (#1377); anything else must be valid UTF-8, as before.
     let text;
-    let subject = match re.native_subject(inner, &globals.store, true)? {
+    let subject = match re.native_subject(vm, globals, inner, true)? {
         Some(subject) => subject,
         None => {
             text = inner.check_utf8()?;
@@ -2852,7 +2853,7 @@ pub(crate) fn string_start_with(
             // A byte-oriented receiver with 8-bit content is walked on
             // its raw bytes (#1377); anything else must be valid UTF-8.
             let text;
-            let subject = match re.native_subject(self_inner, &globals.store, true)? {
+            let subject = match re.native_subject(vm, globals, self_inner, true)? {
                 Some(subject) => subject,
                 None => {
                     text = self_inner.check_utf8()?;
@@ -3051,9 +3052,10 @@ fn check_string_encoding_compat(
 /// non-string non-regexp args, defers all checking to whatever later
 /// call would convert them.
 fn check_pattern_encoding_compat(
+    vm: &mut Executor,
+    globals: &mut Globals,
     self_inner: &RStringInner,
     pattern: Value,
-    globals: &Globals,
 ) -> Result<()> {
     if let Some(arg_inner) = pattern.is_rstring_inner() {
         return check_string_encoding_compat(self_inner, &arg_inner, globals);
@@ -3062,7 +3064,7 @@ fn check_pattern_encoding_compat(
     // a different rule from two Strings meeting (a pinned regexp only
     // matches a subject in its own encoding).
     if let Some(re) = pattern.is_regex() {
-        return super::regexp::check_match_encoding(&globals.store, &re, self_inner);
+        return super::regexp::prepare_match(vm, globals, &re, self_inner);
     }
     Ok(())
 }
@@ -3811,7 +3813,7 @@ fn split(
             // `rb_reg_prepare_enc` first: a broken receiver, then a
             // receiver the regexp cannot match, are refused before any
             // view of the receiver is taken.
-            super::regexp::check_match_encoding(&globals.store, &re, &self_.as_rstring_inner())?;
+            super::regexp::prepare_match(vm, globals, &re, &self_.as_rstring_inner())?;
             // A `Regexp` whose source is empty splits into characters;
             // a single-space source is treated as a literal " " string
             // split (NOT AWK — only a literal String " " is AWK).
@@ -3997,7 +3999,7 @@ fn split(
     // `hay` is those bytes and the fields are cut from them. Every
     // other walk is over the view.
     let native_re = match &sep {
-        SepKind::Re(re, _) => re.native_subject(self_.as_rstring_inner(), &globals.store, true)?,
+        SepKind::Re(re, _) => re.native_subject(vm, globals, self_.as_rstring_inner(), true)?,
         _ => None,
     };
     // The view is only taken when the walk is over it: a UTF-16
@@ -4508,7 +4510,7 @@ fn slice_(
         };
         vm.set_match_haystack(self_);
         let mut view = None;
-        let subject = slice_subject(globals, self_.as_rstring_inner(), &re, true, &mut view)?;
+        let subject = slice_subject(vm, globals, self_.as_rstring_inner(), &re, true, &mut view)?;
         let mut region = crate::value::rvalue::regexp::ScratchRegion::take();
         if !re.find_spans(&subject, 0, &mut region)? {
             vm.clear_capture_special_variables();
@@ -4565,7 +4567,7 @@ fn slice_(
     if arg1.is_none()
         && let Some(needle) = arg0.is_rstring_inner()
     {
-        check_pattern_encoding_compat(self_.as_rstring_inner(), arg0, globals)?;
+        check_pattern_encoding_compat(vm, globals, self_.as_rstring_inner(), arg0)?;
         let Some(pos) = char_aligned_search_fwd(self_.as_rstring_inner(), needle, 0) else {
             return Ok(Value::nil());
         };
@@ -5945,7 +5947,7 @@ fn sub_main_inner(
     // `RegexpError`, not an `Encoding::CompatibilityError` about the
     // two encodings. `gsub_main` and `scan` already run in that order.
     check_string_pattern_valid(arg0)?;
-    check_pattern_encoding_compat(&self_val.as_rstring_inner(), arg0, globals)?;
+    check_pattern_encoding_compat(vm, globals, &self_val.as_rstring_inner(), arg0)?;
     if let Some(arg1) = arg1_opt {
         if let Some(hash) = hash {
             let pattern = quoted_pattern(vm, globals, arg0)?;
@@ -5963,13 +5965,13 @@ fn sub_main_inner(
                 let by = MatchAnswer::Hash(hash);
                 return string_pattern_replace_one_by(vm, globals, self_val, pattern, by, bang);
             }
-            let (subject, view) = pattern_subject(globals, self_val, pattern)?;
+            let (subject, view) = pattern_subject(vm, globals, self_val, pattern)?;
             let res = RegexpInner::replace_one_hash(
                 vm, globals, pattern, &subject, self_val, hash, bang,
             );
             decode_replaced(res, &subject, view)
         } else {
-            let (mapped, _) = pattern_mode(globals, self_val, arg0)?;
+            let (mapped, _) = pattern_mode(vm, globals, self_val, arg0)?;
             if mapped {
                 // The surrogate-space replace cannot settle the encoding
                 // piece by piece; the receiver has 8-bit content, so a
@@ -5994,7 +5996,7 @@ fn sub_main_inner(
             // Borrow after the coercions above (a user `to_str` could
             // mutate the receiver); the replacement loop runs no Ruby,
             // so the borrow stays valid for its duration.
-            let (subject, view) = pattern_subject(globals, self_val, pattern)?;
+            let (subject, view) = pattern_subject(vm, globals, self_val, pattern)?;
             let res = RegexpInner::replace_one(vm, globals, pattern, &subject, self_val, &replace);
             decode_replaced(res, &subject, view)
         }
@@ -6007,7 +6009,7 @@ fn sub_main_inner(
                     let by = MatchAnswer::Block(bh);
                     return string_pattern_replace_one_by(vm, globals, self_val, pattern, by, bang);
                 }
-                let (subject, view) = pattern_subject(globals, self_val, pattern)?;
+                let (subject, view) = pattern_subject(vm, globals, self_val, pattern)?;
                 let res = RegexpInner::replace_one_block(
                     vm,
                     globals,
@@ -6103,7 +6105,8 @@ fn must_ascii_compatible(store: &Store, inner: &RStringInner) -> Result<()> {
 /// surrogate space; `native` when it has a codec and the pattern is a
 /// Regexp, so the walk runs on the raw bytes (#1377).
 fn pattern_mode(
-    globals: &Globals,
+    vm: &mut Executor,
+    globals: &mut Globals,
     self_val: Value,
     pattern: Value,
 ) -> Result<(bool, Option<naraku_regex::OnigmoEncoding>)> {
@@ -6113,7 +6116,7 @@ fn pattern_mode(
     // ASCII regexp as an encoding clash, not as bytes that are no
     // UTF-8.
     if let Some(re) = pattern.is_regex() {
-        super::regexp::check_match_encoding(&globals.store, &re, &inner)?;
+        super::regexp::prepare_match(vm, globals, &re, &inner)?;
     }
     if pattern.is_regex().is_some()
         && let Some(native) = RegexpInner::native_codec_for(&inner)
@@ -6130,7 +6133,8 @@ fn pattern_mode(
 /// the surrogate view it borrows when it is mapped. The receiver's
 /// buffer must not be reallocated while the subject is in use.
 fn pattern_subject(
-    globals: &Globals,
+    vm: &mut Executor,
+    globals: &mut Globals,
     self_val: Value,
     pattern: Value,
 ) -> Result<(Subject<'static>, Option<std::borrow::Cow<'static, str>>)> {
@@ -6149,7 +6153,7 @@ fn pattern_subject(
     if pattern.is_regex().is_some() {
         mustnot_broken(inner)?;
     }
-    match pattern_mode(globals, self_val, pattern)? {
+    match pattern_mode(vm, globals, self_val, pattern)? {
         (_, Some(native)) => Ok((Subject::bytes(inner, native), None)),
         (_, None) => {
             let view = inner.regex_view()?;
@@ -6309,7 +6313,7 @@ fn native_gsub_block_miss(
     let Some(enc) = RegexpInner::onigmo_encoding_for(s.encoding()) else {
         return Ok(false);
     };
-    super::regexp::check_match_encoding(&globals.store, &re, &s)?;
+    super::regexp::prepare_match(vm, globals, &re, &s)?;
     if re.match_pred_bytes(s.as_bytes(), enc, 0)? {
         return Ok(false);
     }
@@ -6675,7 +6679,7 @@ fn gsub_main_inner(
     check_string_pattern_valid(arg0)?;
     // Enable zero-copy $~ haystack snapshots (CoW).
     vm.set_match_haystack(self_val);
-    check_pattern_encoding_compat(&self_val.as_rstring_inner(), arg0, globals)?;
+    check_pattern_encoding_compat(vm, globals, &self_val.as_rstring_inner(), arg0)?;
     let self_enc = self_val.as_rstring_inner().encoding();
     let self_mapped = self_val.as_rstring_inner().needs_byte_mapping();
     if let Some(arg1) = arg1_opt {
@@ -6701,9 +6705,9 @@ fn gsub_main_inner(
             // decide whether it can match in place or needs a frozen
             // snapshot.
             let res = RegexpInner::replace_all_hash(vm, globals, arg0, self_val, hash);
-            decode_replaced_all(res, self_mapped, self_enc, globals, self_val, arg0)
+            decode_replaced_all(vm, globals, res, self_mapped, self_enc, self_val, arg0)
         } else {
-            let (mapped, _) = pattern_mode(globals, self_val, arg0)?;
+            let (mapped, _) = pattern_mode(vm, globals, self_val, arg0)?;
             if mapped {
                 // As in `sub_main`: the surrogate-space replace cannot
                 // settle the encoding piece by piece.
@@ -6719,7 +6723,7 @@ fn gsub_main_inner(
             // Borrow after the coercions (a `to_str` could mutate the
             // receiver); the string-replacement loop runs no Ruby, so
             // the borrow stays valid for its duration.
-            let (subject, view) = pattern_subject(globals, self_val, pattern)?;
+            let (subject, view) = pattern_subject(vm, globals, self_val, pattern)?;
             let res = RegexpInner::replace_all(vm, globals, pattern, &subject, self_val, &replace);
             decode_replaced(res, &subject, view)
         }
@@ -6733,7 +6737,7 @@ fn gsub_main_inner(
                     return string_pattern_replace_all_by(vm, globals, self_val, pattern, by);
                 }
                 let res = RegexpInner::replace_all_block(vm, globals, arg0, self_val, bh);
-                decode_replaced_all(res, self_mapped, self_enc, globals, self_val, arg0)
+                decode_replaced_all(vm, globals, res, self_mapped, self_enc, self_val, arg0)
             }
         }
     }
@@ -6743,15 +6747,16 @@ fn gsub_main_inner(
 /// themselves (`replace_all_block`, `replace_all_hash`): they ran in
 /// surrogate space exactly when [`pattern_mode`] says so.
 fn decode_replaced_all(
+    vm: &mut Executor,
+    globals: &mut Globals,
     res: Result<(RStringInner, bool)>,
     self_mapped: bool,
     self_enc: Encoding,
-    globals: &Globals,
     self_val: Value,
     pattern: Value,
 ) -> Result<(RStringInner, bool)> {
     let (mut res, changed) = res?;
-    if let (true, _) = pattern_mode(globals, self_val, pattern)?
+    if let (true, _) = pattern_mode(vm, globals, self_val, pattern)?
         && self_mapped
         && let Ok(s) = std::str::from_utf8(res.as_bytes())
     {
@@ -6880,7 +6885,7 @@ fn scan_pattern(
     // The encoding check comes before the view: a UTF-16 receiver
     // meets an ASCII regexp as an encoding clash, not as bytes that
     // are no UTF-8.
-    check_pattern_encoding_compat(&self_.as_rstring_inner(), arg0, globals)?;
+    check_pattern_encoding_compat(vm, globals, &self_.as_rstring_inner(), arg0)?;
     // No Ruby runs from here until the first yield (`scan` has converted
     // the block and the pattern), by which time the snapshot is on the
     // temp stack.
@@ -6955,7 +6960,7 @@ fn scan_pattern(
             // SAFETY of the borrow: `subject_val` is frozen, so its buffer
             // is never reallocated; `string_substring(subject_val, …)`
             // only reads.
-            let (subject, _view) = pattern_subject(globals, subject_val, arg0)?;
+            let (subject, _view) = pattern_subject(vm, globals, subject_val, arg0)?;
             let vec = re.scan(vm, subject_val, &subject, MatchOrigin::of(arg0))?;
             Ok(Value::array_from_vec(vec))
         }
@@ -7020,7 +7025,7 @@ fn scan_block_loop(
     // CRuby (`str_mod_check`).
     let inner = subject_val.as_rstring_inner();
     let view;
-    let subject = match re.native_subject(inner, &globals.store, regexp_pattern)? {
+    let subject = match re.native_subject(vm, globals, inner, regexp_pattern)? {
         Some(subject) => subject,
         None => {
             view = inner.regex_view()?;
@@ -7141,7 +7146,7 @@ fn string_match(
     // subject whose encoding is UTF-8's bytes under another name
     // (`UTF8-MAC`) reads through the `&str` path, and CRuby refuses a
     // UTF-8 regexp against it all the same (#1562).
-    super::regexp::check_match_encoding(&globals.store, &re, &s)?;
+    super::regexp::prepare_match(vm, globals, &re, &s)?;
     // A subject in a non-UTF-8 encoding Onigmo has a native codec for
     // (BINARY with 8-bit content, EUC-JP, Shift_JIS, ...) is matched on
     // its raw bytes, so the MatchData's strings and byte offsets are the
@@ -7247,7 +7252,7 @@ fn string_match(
 /// Out-of-range or non-char-boundary positions return nil.
 #[monoruby_builtin]
 fn string_strscan_match(
-    _vm: &mut Executor,
+    vm: &mut Executor,
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
@@ -7317,7 +7322,7 @@ fn string_strscan_match(
     let native_enc = if utf8_view {
         None
     } else if let Some(enc) = RegexpInner::onigmo_encoding_for(s.encoding()) {
-        super::regexp::check_match_encoding(&globals.store, &re, &s)?;
+        super::regexp::prepare_match(vm, globals, &re, &s)?;
         Some(enc)
     } else {
         return Ok(Value::bool(false));
@@ -7331,7 +7336,7 @@ fn string_strscan_match(
     // is what CRuby's `onig_match` from that pointer does (`/./` takes
     // the lone continuation byte).
     let native_enc = if utf8_view && !ascii && !s.check_utf8()?.is_char_boundary(byte_pos) {
-        super::regexp::check_match_encoding(&globals.store, &re, &s)?;
+        super::regexp::prepare_match(vm, globals, &re, &s)?;
         Some(naraku_regex::OnigmoEncoding::UTF8)
     } else {
         native_enc
@@ -7414,7 +7419,7 @@ fn string_match_(
     // subject whose encoding is UTF-8's bytes under another name
     // (`UTF8-MAC`) reads through the `&str` path, and CRuby refuses a
     // UTF-8 regexp against it all the same (#1562).
-    super::regexp::check_match_encoding(&globals.store, &re, &s)?;
+    super::regexp::prepare_match(vm, globals, &re, &s)?;
     // Native byte match for non-UTF-8 subjects with an Onigmo codec (see
     // `String#match`).
     if s.code_range() != CodeRange::SevenBit
@@ -7535,7 +7540,7 @@ fn string_index(
             },
         );
     }
-    check_pattern_encoding_compat(&self_.as_rstring_inner(), arg0, globals)?;
+    check_pattern_encoding_compat(vm, globals, &self_.as_rstring_inner(), arg0)?;
     let re = arg0.coerce_to_regexp_or_string(vm, globals)?;
 
     let char_pos = match given.conv_char_index(char_pos) {
@@ -7550,7 +7555,8 @@ fn string_index(
 
     let inner = self_.as_rstring_inner();
     let mut view = None;
-    let subject = slice_subject(globals, inner, &re, arg0.is_regex().is_some(), &mut view)?;
+    let regexp_pattern = arg0.is_regex().is_some();
+    let subject = slice_subject(vm, globals, inner, &re, regexp_pattern, &mut view)?;
     let byte_pos = subject.byte_offset(char_pos);
     let mut region = crate::value::rvalue::regexp::ScratchRegion::take();
     if !re.find_spans(&subject, byte_pos, &mut region)? {
@@ -7624,7 +7630,7 @@ fn byteindex(
         return Ok(clear_backref_for_regexp(vm, arg0));
     }
     // Only an offset in range reaches the encoding check (#2527).
-    check_pattern_encoding_compat(&given, arg0, globals)?;
+    check_pattern_encoding_compat(vm, globals, &given, arg0)?;
 
     // String needle: plain byte search (CRuby's `rb_memsearch`).
     // Never enters the regex engine, so `$~` is untouched (CRuby only
@@ -7746,7 +7752,7 @@ fn byterindex(
         slen
     };
     // Only an offset in range reaches the encoding check (#2527).
-    check_pattern_encoding_compat(&given, arg0, globals)?;
+    check_pattern_encoding_compat(vm, globals, &given, arg0)?;
     if byte_offset > bytesize {
         // The receiver shrank under the offset's `to_int`: a Regexp
         // search from past the end fails (`rb_reg_search`), a String one
@@ -7968,12 +7974,13 @@ fn string_rindex(
         return string_rindex_string(&given, arg0, pos_arg);
     }
 
-    check_pattern_encoding_compat(&given, arg0, globals)?;
+    check_pattern_encoding_compat(vm, globals, &given, arg0)?;
     let re = arg0.coerce_to_regexp_or_string(vm, globals)?;
 
     let inner = self_.as_rstring_inner();
     let mut view = None;
-    let subject = slice_subject(globals, inner, &re, arg0.is_regex().is_some(), &mut view)?;
+    let regexp_pattern = arg0.is_regex().is_some();
+    let subject = slice_subject(vm, globals, inner, &re, regexp_pattern, &mut view)?;
     let bounds = subject.char_boundaries();
     let char_len = bounds.len();
     let len = subject.len();

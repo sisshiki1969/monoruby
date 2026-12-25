@@ -723,8 +723,11 @@ pub(crate) fn loading_extension(globals: &Globals) -> Option<&Path> {
 /// `const_source_location` answers `[]`.
 fn record_ext_constant(globals: &mut Globals, outer: ClassId, name: IdentId) {
     if let Some(path) = globals.ext.loading.last() {
-        let file = path.to_string_lossy().into_owned();
-        globals.store[outer].record_constant_location(name, file, 0);
+        let location = ConstLoc {
+            source: std::rc::Rc::new(crate::ast::SourceInfo::new(path.as_path(), "")),
+            line: 0,
+        };
+        globals.store[outer].record_constant_location(name, location);
     }
 }
 

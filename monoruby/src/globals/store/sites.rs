@@ -446,7 +446,7 @@ impl Store {
         name: IdentId,
         prefix: Vec<IdentId>,
         toplevel: bool,
-        source_loc: Option<(String, u32)>,
+        source_loc: Option<ConstLoc>,
     ) -> ConstSiteId {
         let info = ConstSiteInfo {
             name,
@@ -530,7 +530,7 @@ pub struct ConstSiteInfo {
     /// Source location captured at compile time, used by
     /// `Module#const_source_location` for stores. `None` for load sites
     /// and for stores whose location is not tracked.
-    pub source_loc: Option<(String, u32)>,
+    pub source_loc: Option<ConstLoc>,
     /// Inline constant cache.
     pub cache: Option<ConstCache>, //(version, base_class, value)
     /// A `const_missing` hook has answered (some segment of) this
