@@ -4,7 +4,7 @@ impl<'a> BytecodeGen<'a> {
     pub(super) fn gen_defined(&mut self, node: Node) -> Result<()> {
         let dst = self.push().into();
         match &node.kind {
-            NodeKind::Super(..) => {
+            NodeKind::Super(..) if !is_unchecked(&node) => {
                 self.mark_super();
                 self.emit(BytecodeInst::DefinedSuper { dst }, node.loc);
             }
@@ -75,17 +75,83 @@ impl<'a> BytecodeGen<'a> {
     /// reference compiled, so claim the slots of the local targets here:
     /// otherwise a block that assigns `x` later
     /// (`defined?(x = 1); [1].each { x = 2 }`) finds no `x` in this frame.
+    /// The assignment may be further in (`defined?((x = 1; y))`,
+    /// `defined?(p(x = 1))`).
     pub(super) fn declare_assignment_targets(&mut self, node: &Node) {
         match &node.kind {
-            NodeKind::MulAssign(lhs, _) => {
+            NodeKind::MulAssign(lhs, rhs) => {
                 for lhs in lhs {
                     self.declare_assignment_target(lhs);
                 }
+                self.declare_all(rhs);
             }
-            NodeKind::AssignOp(_, lhs, _) => self.declare_assignment_target(lhs),
-            NodeKind::BinOp(BinOp::LAnd | BinOp::LOr, _, r) => self.declare_assignment_targets(r),
+            NodeKind::AssignOp(_, lhs, rhs) => {
+                self.declare_assignment_target(lhs);
+                self.declare_assignment_targets(rhs);
+            }
+            NodeKind::BinOp(_, l, r) => {
+                self.declare_assignment_targets(l);
+                self.declare_assignment_targets(r);
+            }
+            NodeKind::UnOp(_, n) | NodeKind::Splat(n) => self.declare_assignment_targets(n),
+            NodeKind::CompStmt(v) | NodeKind::Array(v, ..) => self.declare_all(v),
+            NodeKind::Hash(pairs, splat) => {
+                for (k, v) in pairs {
+                    self.declare_assignment_targets(k);
+                    self.declare_assignment_targets(v);
+                }
+                for (_, n) in splat {
+                    self.declare_assignment_targets(n);
+                }
+            }
+            NodeKind::If { cond, then_, else_ } => {
+                for n in [cond, then_, else_] {
+                    self.declare_assignment_targets(n);
+                }
+            }
+            NodeKind::Begin {
+                body,
+                rescue,
+                else_,
+                ensure,
+            } => {
+                self.declare_assignment_targets(body);
+                for entry in rescue {
+                    self.declare_assignment_targets(&entry.body);
+                }
+                for n in [else_, ensure].into_iter().flatten() {
+                    self.declare_assignment_targets(n);
+                }
+            }
+            NodeKind::Index { base, index } => {
+                self.declare_assignment_targets(base);
+                self.declare_all(index);
+            }
+            NodeKind::MethodCall {
+                receiver, arglist, ..
+            } => {
+                self.declare_assignment_targets(receiver);
+                self.declare_in_args(arglist);
+            }
+            NodeKind::FuncCall { arglist, .. }
+            | NodeKind::Super(Some(arglist))
+            | NodeKind::Yield(arglist) => self.declare_in_args(arglist),
             _ => {}
         }
+    }
+
+    fn declare_all(&mut self, nodes: &[Node]) {
+        for n in nodes {
+            self.declare_assignment_targets(n);
+        }
+    }
+
+    fn declare_in_args(&mut self, args: &ArgList) {
+        self.declare_all(&args.args);
+        for (_, n) in &args.kw_args {
+            self.declare_assignment_targets(n);
+        }
+        self.declare_all(&args.hash_splat);
     }
 
     /// (Only single-target forms reach here: prism rejects a multiple
@@ -100,6 +166,9 @@ impl<'a> BytecodeGen<'a> {
     }
 
     fn check_defined(&mut self, node: Node, nil_label: Label, ret: BcReg, top: bool) -> Result<()> {
+        if is_unchecked(&node) {
+            return Ok(());
+        }
         match node.kind {
             NodeKind::MulAssign(lhs, rhs) => {
                 if lhs.len() == 1 && rhs.len() == 1 {
@@ -285,9 +354,7 @@ impl<'a> BytecodeGen<'a> {
                     },
                     node.loc,
                 );
-                for n in arglist.args {
-                    self.check_defined(n, nil_label, ret, false)?
-                }
+                self.check_defined_args(*arglist, nil_label, ret)?;
             }
             NodeKind::MethodCall {
                 receiver: deref!(r),
@@ -320,16 +387,18 @@ impl<'a> BytecodeGen<'a> {
                 } else {
                     self.check_defined(r, nil_label, ret, false)?;
                 }
-                for n in arglist.args {
-                    self.check_defined(n, nil_label, ret, false)?;
-                }
+                self.check_defined_args(*arglist, nil_label, ret)?;
             }
             NodeKind::Super { .. } => {
                 self.mark_super();
-                self.emit(BytecodeInst::DefinedSuper { dst: ret }, node.loc);
+                self.check_defined_answer(nil_label, node.loc, |dst| {
+                    BytecodeInst::DefinedSuper { dst }
+                });
             }
             NodeKind::Yield(_) => {
-                self.emit(BytecodeInst::DefinedYield { dst: ret }, node.loc);
+                self.check_defined_answer(nil_label, node.loc, |dst| {
+                    BytecodeInst::DefinedYield { dst }
+                });
             }
             NodeKind::Index {
                 base: deref!(b),
@@ -421,22 +490,27 @@ impl<'a> BytecodeGen<'a> {
             }
             NodeKind::GlobalVar(name) => {
                 let name = self.ident(&name);
-                self.check_defined_gvar(name, nil_label, node.loc);
+                self.check_defined_answer(nil_label, node.loc, |dst| {
+                    BytecodeInst::DefinedGvar { dst, name }
+                });
             }
             NodeKind::NthRef(Some(n)) => {
                 let name = self.ident(&format!("${n}"));
-                self.check_defined_gvar(name, nil_label, node.loc);
+                self.check_defined_answer(nil_label, node.loc, |dst| {
+                    BytecodeInst::DefinedGvar { dst, name }
+                });
             }
             NodeKind::BackRef(c) => {
                 let name = self.ident(&format!("${c}"));
-                self.check_defined_gvar(name, nil_label, node.loc);
+                self.check_defined_answer(nil_label, node.loc, |dst| {
+                    BytecodeInst::DefinedGvar { dst, name }
+                });
             }
             NodeKind::ClassVar(name) => {
                 let name = self.ident(&name);
-                self.emit(BytecodeInst::DefinedCvar { dst: ret, name }, node.loc);
-            }
-            NodeKind::Lambda(_) => {
-                return Err(self.unsupported_node(&node));
+                self.check_defined_answer(nil_label, node.loc, |dst| {
+                    BytecodeInst::DefinedCvar { dst, name }
+                });
             }
             _ => {}
         };
@@ -445,20 +519,57 @@ impl<'a> BytecodeGen<'a> {
 }
 
 impl<'a> BytecodeGen<'a> {
-    /// A global variable inside a `defined?` operand (e.g. the argument in
-    /// `defined?(p($x))`): jump to `nil_label` when it is undefined, and
-    /// otherwise leave the answer already in `ret` alone. `DefinedGvar`
-    /// writes "global-variable" or `nil`, so it gets a scratch register of
-    /// its own rather than `ret`.
-    fn check_defined_gvar(&mut self, name: IdentId, nil_label: Label, loc: Loc) {
+    fn check_defined_args(&mut self, args: ArgList, nil_label: Label, ret: BcReg) -> Result<()> {
+        let kw_args = args.kw_args.into_iter().map(|(_, n)| n);
+        for n in args.args.into_iter().chain(kw_args).chain(args.hash_splat) {
+            self.check_defined(n, nil_label, ret, false)?;
+        }
+        Ok(())
+    }
+
+    /// A `super`, a `yield`, a class or a global variable inside a
+    /// `defined?` operand (`defined?(p($x))`, `defined?([super])`): jump to
+    /// `nil_label` when it is undefined, and otherwise leave the answer
+    /// already in `ret`, that of the whole operand, alone. *inst* writes an
+    /// answer of its own ("super") or `nil`, so it gets a scratch register.
+    fn check_defined_answer(
+        &mut self,
+        nil_label: Label,
+        loc: Loc,
+        inst: impl FnOnce(BcReg) -> BytecodeInst,
+    ) {
         let tmp: BcReg = self.push().into();
-        self.emit(BytecodeInst::DefinedGvar { dst: tmp, name }, loc);
+        self.emit(inst(tmp), loc);
         self.emit(BytecodeInst::NilBr(tmp, nil_label), loc);
         self.pop();
     }
 }
 
+/// Whether `defined?` says "expression" for *node* and looks no further into
+/// it: a sequence, a `begin` with a clause, a lambda, a call with a literal
+/// block.
+fn is_unchecked(node: &Node) -> bool {
+    match &node.kind {
+        NodeKind::CompStmt(v) => v.len() > 1,
+        NodeKind::Begin { rescue, ensure, .. } => !rescue.is_empty() || ensure.is_some(),
+        NodeKind::Lambda(_) => true,
+        NodeKind::FuncCall { arglist, .. } | NodeKind::MethodCall { arglist, .. } => {
+            has_literal_block(arglist)
+        }
+        NodeKind::Super(Some(arglist)) => has_literal_block(arglist),
+        _ => false,
+    }
+}
+
+fn has_literal_block(args: &ArgList) -> bool {
+    let block = args.block.as_deref().map(|n| &n.kind);
+    matches!(block, Some(NodeKind::Lambda(b)) if !b.is_lambda)
+}
+
 fn defined_str(node: &Node) -> &'static str {
+    if is_unchecked(node) {
+        return "expression";
+    }
     match &node.kind {
         NodeKind::CoverBranch(..) => "expression",
         NodeKind::Integer(_)
