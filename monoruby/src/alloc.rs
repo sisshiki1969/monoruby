@@ -678,7 +678,7 @@ const PAGES_PER_GC_TRIGGER: u32 = 32;
 /// CRuby's on the same program); a smaller divisor buys less and less time
 /// for steeply more memory.
 const GC_HEAP_FRACTION: u32 = 16;
-const ALLOC_SIZE: usize = PAGE_LEN * GCBOX_SIZE; // 2^18 = 256kb
+pub(crate) const ALLOC_SIZE: usize = PAGE_LEN * GCBOX_SIZE; // 2^18 = 256kb
 const MALLOC_THRESHOLD: usize = 256 * 1024;
 /// Pages the object arena reserves: 64 GiB of address space, about
 /// 1.07 billion objects. Only the pages handed out are ever touched, so a
@@ -1047,6 +1047,9 @@ pub struct Allocator<T: GCBox> {
     /// No mark bit is set and the sweep is finished
     /// ([`Allocator::collect_marked`]); the next collection ends it.
     marks_clear: bool,
+    /// Where the objects were allocated, once that has been recorded
+    /// (`ObjectSpace.trace_object_allocations`).
+    pub(crate) trace: Option<Box<crate::alloc_trace::AllocTrace>>,
     /// Objects promoted to the old generation this cycle (aged and
     /// promoted as `drain_mark_queue` scanned them). `remember_promoted`
     /// classifies them once marking is complete, when every promotion of
@@ -1504,6 +1507,7 @@ impl<T: GCBox> Allocator<T> {
             promoting: false,
             major_mark: false,
             marks_clear: false,
+            trace: None,
             promoted: Vec::new(),
             mark_queue: VecDeque::new(),
             mark_scanning: None,
@@ -1933,6 +1937,17 @@ impl<T: GCBox> Allocator<T> {
         }
     }
 
+    /// Record where the object at *ptr*, just handed out, was allocated, if
+    /// that is wanted.
+    #[inline(always)]
+    pub(crate) fn trace_alloc(&mut self, ptr: *mut T) {
+        if let Some(trace) = &mut self.trace
+            && trace.is_recording()
+        {
+            trace.record(ptr as usize, self.total_gc_counter);
+        }
+    }
+
     pub fn pages_len(&self) -> usize {
         self.pages.len() + 1
     }
@@ -2191,6 +2206,17 @@ impl<T: GCBox> Allocator<T> {
         let mark_elapsed = clock.map(|(_, t)| t.elapsed());
         #[cfg(feature = "prof")]
         let prof_mark = prof_start.elapsed();
+        if let Some(trace) = &mut self.trace {
+            trace.retain_marked(|page| {
+                let page = page as *const Page<T>;
+                // SAFETY: a page a cell was handed out from. It stays in
+                // the heap at least until the sweep of the collection that
+                // finds all of it dead, and that one drops its table here.
+                let page_ref = unsafe { &*page };
+                let first = page_ref.get_first_cell() as usize - page as usize;
+                (first / GCBOX_SIZE, &page_ref.mark_bits[..])
+            });
+        }
         self.prepare_sweep();
         // Re-arm the adaptive trigger relative to the *live* old
         // generation: major again once it has grown by

@@ -56,9 +56,9 @@ fn dump(
 ///
 /// Internal: `ObjectSpace.dump_all`. The text is written to the file
 /// descriptor *fd* as it is made, or returned when *fd* is nil. With *full*
-/// the free cells have lines too. No generation is recorded, so *since*
-/// leaves only the roots, or nothing when it is not 0, as in CRuby while no
-/// allocation is traced.
+/// the free cells have lines too. With *since*, only the objects whose
+/// allocation was recorded in that generation or a later one have, and the
+/// roots only when it is 0, as in CRuby.
 ///
 #[monoruby_builtin]
 fn dump_all(
@@ -85,15 +85,23 @@ fn dump_all(
         Some(_) => None,
     };
     let mut cells: Vec<NonNull<RValue>> = vec![];
-    if since.is_none() {
-        crate::alloc::ALLOC.with(|alloc| {
-            alloc.borrow_mut().for_each_cell(|rv| {
-                if full.as_bool() || rv.is_alive() {
-                    cells.push(NonNull::from(rv));
-                }
-            });
+    crate::alloc::ALLOC.with(|alloc| {
+        alloc.borrow_mut().for_each_cell(|rv| {
+            if full.as_bool() || rv.is_alive() {
+                cells.push(NonNull::from(rv));
+            }
         });
-    }
+        if let Some(since) = since {
+            let alloc = alloc.borrow();
+            cells.retain(|cell| {
+                alloc
+                    .trace
+                    .as_ref()
+                    .and_then(|trace| trace.get(cell.as_ptr() as usize))
+                    .is_some_and(|site| site.generation() as i64 >= since)
+            });
+        }
+    });
     let mut dumper = Dumper::new(globals);
     for (name, references) in roots.into_iter().flatten() {
         dumper.root(name, &references);
@@ -243,6 +251,16 @@ impl<'a> Dumper<'a> {
         let mut references = references_of(store, rv);
         references.retain(|ptr| class.is_none_or(|class| class.id() != ptr.as_ptr() as u64));
         self.references(&references);
+        if let Some(info) = self.globals.alloc_info(rv) {
+            if let Some((source, line)) = &info.source {
+                self.text("file", crate::globals::display_path(source).as_bytes());
+                self.number("line", line);
+            }
+            if let Some(method) = info.method {
+                self.text("method", method.get_name().as_bytes());
+            }
+            self.number("generation", info.generation);
+        }
         self.number("memsize", self.globals.memsize_of(v));
         let _ = write!(self.out, ", \"flags\":{{\"age\":{}", rv.gc_age());
         self.flag("old", crate::alloc::ALLOC.with(|a| a.borrow().is_old(rv)));

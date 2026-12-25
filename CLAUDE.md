@@ -38,6 +38,8 @@ monoruby/                   # Workspace root
 │   │   ├── ast/            # monoruby AST (node, lvar_collector, source_info, error,
 │   │   │                   #   deferred: the prism tree kept alive + unlowered def bodies)
 │   │   ├── alloc.rs        # Custom GC allocator (mark-and-sweep)
+│   │   ├── alloc_trace.rs  # Where objects were allocated (`trace_object_allocations`,
+│   │   │                   #   doc/gc.md §6.12)
 │   │   ├── poll_flag.rs    # Safepoint poll word (GC/preempt/signal byte lanes)
 │   │   ├── machine_stack.rs # How much of the machine stack is left: `check()` turns a
 │   │   │                   #   native recursion (nested data, nested source) into

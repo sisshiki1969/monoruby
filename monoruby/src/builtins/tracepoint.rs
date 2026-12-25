@@ -150,6 +150,9 @@ pub(crate) struct TraceHooks {
     /// Where the bodies stepped through so far (or looked into by
     /// `enable(target:)`) raise `:line` and `:rescue`.
     sites: TraceSites,
+    /// How often `ObjectSpace.trace_object_allocations_start` has been
+    /// called without its `_stop`.
+    alloc_tracers: usize,
 }
 
 ///
@@ -295,14 +298,53 @@ impl TraceHooks {
 
     /// The trace mode the enabled hooks need (`Store::trace_level`).
     fn level(&self) -> u8 {
-        if self.events & event::STEP != 0 {
+        let level = if self.events & event::STEP != 0 {
             2
         } else if self.events & (event::FRAME | event::NATIVE) != 0 {
             1
         } else {
             0
+        };
+        if self.alloc_tracers != 0 {
+            level | TRACE_ALLOC
+        } else {
+            level
         }
     }
+}
+
+///
+/// Record where objects are allocated (`ObjectSpace.
+/// trace_object_allocations_start`) until [`stop_alloc_trace`] has been
+/// called as often.
+///
+pub(super) fn start_alloc_trace(vm: &mut Executor, globals: &mut Globals) {
+    globals.trace.alloc_tracers += 1;
+    if globals.trace.alloc_tracers != 1 {
+        return;
+    }
+    globals.set_trace_level(vm.cfp(), globals.trace.level());
+    let places = CODEGEN.with(|codegen| codegen.borrow_mut().fresh_alloc_places());
+    alloc::ALLOC.with(|alloc| {
+        let trace = &mut alloc.borrow_mut().trace;
+        trace.get_or_insert_default().start(places, &globals.store);
+    });
+}
+
+pub(super) fn stop_alloc_trace(vm: &mut Executor, globals: &mut Globals) {
+    if globals.trace.alloc_tracers == 0 {
+        return;
+    }
+    globals.trace.alloc_tracers -= 1;
+    if globals.trace.alloc_tracers != 0 {
+        return;
+    }
+    alloc::ALLOC.with(|alloc| {
+        if let Some(trace) = &mut alloc.borrow_mut().trace {
+            trace.stop();
+        }
+    });
+    globals.set_trace_level(vm.cfp(), globals.trace.level());
 }
 
 ///

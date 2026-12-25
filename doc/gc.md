@@ -557,9 +557,35 @@ objspace の `reachable_objects_from` は、そのオブジェクトから直接
 - フレームは `"IMEMO"`(`"imemo_type":"env"`)、共有バッファの隠れた根は `"class"` のない
   `"STRING"` / `"ARRAY"` の行になる。`full: true` なら空きセルも `"NONE"` の行になる。
 - `"shape_id"` と `"SHAPE"` の行はない(シェイプがない。`dump_shapes` は
-  NotImplementedError)。`"file"` / `"line"` / `"generation"` は割り当ての記録がないので
-  出ない。そのため `since:` を渡すと、割り当てを記録していない CRuby と同じく、
-  オブジェクトの行は出ない。
+  NotImplementedError)。`"file"` / `"line"` / `"method"` / `"generation"` は、割り当てが
+  記録されたオブジェクト(§6.12)の行にだけある。`since:` はその世代で選ぶので、記録の
+  ないオブジェクトの行は出ない(CRuby と同じ)。
+
+### 6.12 割り当ての記録(`ObjectSpace.trace_object_allocations`, `alloc_trace.rs`)
+
+記録中に作られたオブジェクトごとに、ファイルと行、メソッド、世代(`GC.count`)が残る。
+
+- **どこで割り当てたか**は、割り当てる側からは渡されない。記録中はインタプリタだけで
+  動かし(TracePoint の trace mode と同じ。`Store::trace_level` の `TRACE_ALLOC`,
+  `doc/tracepoint.md` §4.5)、各命令の前のスタブ(`gen_alloc_step`)が「このフレームは
+  この命令にいる」を `Places` に書く。JIT のインライン割り当ては、記録中は存在しない。
+- `Places` はフレームのアドレスで引く表(4096 個)。1 個だけだと、`"#{obj}"` のように
+  命令の途中で Ruby のメソッド(`to_s`)を呼んでから割り当てる場合に、位置が上書きされて
+  失われる。
+- `RValue::pack` は、割り当ての後に `Allocator::trace` があるかを見る。普段の負担は
+  このロードと分岐だけ。記録中は実行中の `Executor`(`fiddle::running_executor`)の
+  フレームをたどり、最初の「プログラムのフレーム」(ネイティブでも `builtins/*.rb` でも
+  ない)の命令と、いちばん内側のメソッドを残す。行番号や名前に直すのは、尋ねられたとき。
+- 記録は 1 個 24 バイトで、ページごとの表に置く。GC がマークを終えた後、死んだセルの
+  記録を消す(`retain_marked`)ので、再利用されたセルに前のオブジェクトの記録が残る
+  ことはない。
+- `_start` / `_stop` は数える(`TraceHooks::alloc_tracers`)。止めても記録は残り、
+  `_clear` かオブジェクトの死で消える。
+
+CRuby 4.0.9 と違うのはメソッドの名前で、monoruby のバックトレースにあるフレームに
+従う。`Object.new` は `Class#new`(CRuby 4.0 では呼び出し元のメソッド)、演算子の命令が
+作った Float や Bignum は呼び出し元のメソッドになる。また、すべての要素が定数の
+複数行の Array リテラルは一度に複製されるので、中の String の行はリテラルの先頭になる。
 
 ---
 

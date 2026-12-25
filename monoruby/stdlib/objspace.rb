@@ -11,16 +11,9 @@
 #
 # The sizes (`memsize_of`, `memsize_of_all`, `count_objects_size`), the
 # references (`reachable_objects_from`, `reachable_objects_from_root`), the
-# dumps (`dump`, `dump_all`), `count_symbols` and `count_tdata_objects` are
-# real. Every other function
-# is still a stub (#1951): it takes the arguments CRuby's takes and answers
-# with a value of the same kind, but counts and records nothing.
-# That is enough for a program that calls them on the way to something else
-# (the debug gem requires this file unconditionally).
+# dumps (`dump`, `dump_all`), the allocation tracer, `count_symbols` and
+# `count_tdata_objects` are real. What there is nothing for here:
 #
-# - The allocation-site queries answer nil, as CRuby's do for an object
-#   allocated while `trace_object_allocations` is off, and the tracer
-#   itself only runs its block.
 # - `count_nodes` and `count_imemo_objects` count nothing.
 # - `dump_shapes` raises NotImplementedError: there are no object shapes.
 
@@ -50,28 +43,42 @@ module ObjectSpace
 
   module_function
 
-  # The file *obj* was allocated in, recorded by the allocation tracer.
-  def allocation_sourcefile(obj) = nil
+  # The file *obj* was allocated in, or nil if that was not recorded.
+  def allocation_sourcefile(obj) = __alloc_info(obj)&.at(0)
 
-  # The line *obj* was allocated on, recorded by the allocation tracer.
-  def allocation_sourceline(obj) = nil
+  # The line *obj* was allocated on.
+  def allocation_sourceline(obj) = __alloc_info(obj)&.at(1)
 
-  # The class of the method *obj* was allocated in.
-  def allocation_class_path(obj) = nil
+  # The name of the class of the method *obj* was allocated in.
+  def allocation_class_path(obj) = __alloc_info(obj)&.at(2)
 
   # The name of the method *obj* was allocated in.
-  def allocation_method_id(obj) = nil
+  def allocation_method_id(obj) = __alloc_info(obj)&.at(3)
 
-  # The GC generation *obj* was allocated in.
-  def allocation_generation(obj) = nil
+  # How many times the GC had run when *obj* was allocated (`GC.count`).
+  def allocation_generation(obj) = __alloc_info(obj)&.at(4)
 
-  # Runs the block. Nothing is recorded.
-  def trace_object_allocations = yield
+  # Records where the objects made in the block are allocated. Nothing is
+  # compiled meanwhile.
+  def trace_object_allocations
+    trace_object_allocations_start
+    begin
+      yield
+    ensure
+      trace_object_allocations_stop
+    end
+  end
 
-  def trace_object_allocations_start = nil
-  def trace_object_allocations_stop = nil
-  def trace_object_allocations_clear = nil
-  def trace_object_allocations_debug_start = nil
+  def trace_object_allocations_start = __alloc_trace_start
+
+  # The records stay, also those of `trace_object_allocations`, until
+  # `trace_object_allocations_clear` or until their object is gone.
+  def trace_object_allocations_stop = __alloc_trace_stop
+
+  def trace_object_allocations_clear = __alloc_trace_clear
+
+  # CRuby also has its crash report list the recorded objects from here on.
+  def trace_object_allocations_debug_start = __alloc_trace_start
 
   # The bytes *obj* takes: its heap cell (64 bytes, whatever the class) and
   # the memory it owns outside of it. 0 for an immediate. A buffer Strings

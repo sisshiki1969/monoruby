@@ -1095,6 +1095,20 @@ pub(in crate::codegen) struct A64ColdStub {
     pub(in crate::codegen) body: Box<dyn FnOnce(&mut Codegen)>,
 }
 
+/// Set in a trace level (`Store::trace_level`) while allocations are
+/// recorded, next to the level TracePoint needs.
+pub(crate) const TRACE_ALLOC: u8 = 0x80;
+
+/// The interpreter's part in recording allocations
+/// ([`Codegen::set_trace_level`]).
+struct AllocStep {
+    stub: CodePtr,
+    /// Written by the stub.
+    places: Box<crate::alloc_trace::Places>,
+    /// The handlers the stub continues with.
+    next: Box<[CodePtr; 256]>,
+}
+
 ///
 /// Machine code generator
 ///
@@ -1372,6 +1386,9 @@ pub struct Codegen {
     /// Trace mode's handlers, `(the pre-instruction stub, Init)`: see
     /// [`Self::set_trace_level`].
     trace_handlers: Option<(CodePtr, CodePtr)>,
+    /// What notes where the interpreter is while allocations are recorded,
+    /// made the first time that is wanted.
+    alloc_step: Option<AllocStep>,
     /// The stub every native method is entered through while `:c_call` /
     /// `:c_return` are traced (`Globals::set_native_trace`), made the
     /// first time it is needed.
@@ -1726,26 +1743,55 @@ impl Codegen {
     /// `Ret` (level 1) or of every instruction (level 2) calls
     /// `tracepoint::trace_step` and goes on to the real handler.
     ///
+    /// With `TRACE_ALLOC` in *level*, every instruction first goes through
+    /// the stub that notes the place of the running frame
+    /// (`gen_alloc_step`), and from there to the handler the rest of
+    /// *level* asks for.
+    ///
     pub(crate) fn set_trace_level(&mut self, level: u8) {
         const INIT: usize = Opcode::InitMethod.index();
         const RET: usize = Opcode::Ret.index();
         let (step, init) = self.trace_handlers.expect("the VM is constructed");
-        match level {
-            0 => {
-                let handlers = *self.vm_dispatch;
-                *self.dispatch = handlers;
-            }
+        let mut handlers = match level {
+            0 => *self.vm_dispatch,
+            _ => *self.trace_base,
+        };
+        match level & !TRACE_ALLOC {
+            0 => {}
             1 => {
-                let handlers = *self.trace_base;
-                *self.dispatch = handlers;
-                self.dispatch[INIT] = init;
-                self.dispatch[RET] = step;
+                handlers[INIT] = init;
+                handlers[RET] = step;
             }
             _ => {
-                *self.dispatch = [step; 256];
-                self.dispatch[INIT] = init;
+                handlers = [step; 256];
+                handlers[INIT] = init;
             }
         }
+        if level & TRACE_ALLOC != 0 {
+            let alloc_step = self.alloc_step();
+            *alloc_step.next = handlers;
+            handlers = [alloc_step.stub; 256];
+        }
+        *self.dispatch = handlers;
+    }
+
+    fn alloc_step(&mut self) -> &mut AllocStep {
+        if self.alloc_step.is_none() {
+            let places = crate::alloc_trace::new_places();
+            let next = self.trace_base.clone();
+            let stub = self.gen_alloc_step(places.as_ptr() as u64, next.as_ptr() as u64);
+            self.jit.finalize();
+            self.alloc_step = Some(AllocStep { stub, places, next });
+        }
+        self.alloc_step.as_mut().unwrap()
+    }
+
+    /// The places the interpreter notes under `TRACE_ALLOC`, none noted
+    /// yet. They stay where they are for good.
+    pub(crate) fn fresh_alloc_places(&mut self) -> std::ptr::NonNull<crate::alloc_trace::Places> {
+        let places = &mut *self.alloc_step().places;
+        places.fill(Default::default());
+        std::ptr::NonNull::from(places)
     }
 
     ///
@@ -1945,6 +1991,7 @@ impl Codegen {
             outer_side_exits: Vec::new(),
             bop_eviction_pending: false,
             trace_handlers: None,
+            alloc_step: None,
             native_trace_stub: None,
             lazy_entry: None,
             lazy_callees: vec![],

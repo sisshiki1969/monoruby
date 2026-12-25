@@ -45,6 +45,7 @@ macro_rules! inline_gen2 {
 use libz_sys as _;
 
 mod alloc;
+mod alloc_trace;
 mod ancestry;
 pub mod ast;
 mod basic_block;

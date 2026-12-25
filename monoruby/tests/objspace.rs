@@ -1,6 +1,5 @@
-//! `ObjectSpace.count_objects` and objspace's counts, sizes,
-//! references and dumps. The numbers
-//! are of monoruby's own heap, so what is compared with CRuby is what they
+//! `ObjectSpace.count_objects` and objspace's counts, sizes, references,
+//! dumps and allocation sites. The numbers of the first four are of monoruby's own heap, so what is compared with CRuby is what they
 //! grow by when a program makes some objects of a kind, and that the size
 //! of an object covers what is in it.
 
@@ -641,6 +640,286 @@ fn dump_all_is_closed() {
         raise "not full" if ObjectSpace.dump_all(output: :string).include?('"type":"NONE"')
         raise "sum" unless objs.sum { |o| o["memsize"] || 0 } > 100_000
         kept
+        "##,
+    );
+}
+
+/// Where an object was allocated: the file, the line and, for the methods
+/// that are a frame of their own on both, the method.
+#[test]
+fn allocation_sites() {
+    run_test_once(
+        r##"
+        require "objspace"
+        os = ObjectSpace
+        class AlsNode
+          def initialize(x)
+            @s = "k#{x}"
+          end
+          attr_reader :s
+          def arr = ["a", x = 1,
+            "x"]
+          def to_s = "K" +
+            "s"
+          def blk
+            [1].map { |i|
+              "b#{i}" }[0]
+          end
+          def self.single
+            "s#{1}"
+          end
+        end
+        als = {}
+        os.trace_object_allocations do
+          k = AlsNode.new(1)
+          als[:object] = k
+          als[:ivar] = k.s
+          als[:array] = k.arr
+          als[:element] = k.arr[2]
+          als[:block] = k.blk
+          als[:single] = AlsNode.single
+          # `to_s` runs Ruby in the middle of the instruction.
+          als[:interp] = "a#{k}b"
+          als[:map] = [1, 2].map { |x|
+            "m#{x}" }[1]
+          als[:hash] = { a: k,
+            b: "u" }
+          als[:hash_val] = als[:hash][:b]
+          als[:proc] = proc { 1 }
+          als[:up] = "abc".upcase
+          als[:split] = "a b".split[1]
+          als[:struct] = Struct.new(:a).new(1)
+          als[:to_a] = [3].each_with_index.to_a
+          als[:thread] = Thread.new {
+            "thread #{1}" }.value
+          als[:fiber] = Fiber.new {
+            "fiber #{1}" }.resume
+          fiber = Fiber.new { Fiber.yield(1)
+            2 }
+          fiber.resume; fiber.resume
+          als[:after_fiber] = [k]
+          als[:send] = k.send(:blk)
+          als[:eval] = eval("[k,\n'e']", binding, "als_eval.rb", 40)[1]
+          als[:kw] = ->(a: "kw#{1}") { a }.call
+          als[:exc] = (raise "x" rescue $!)
+        end
+        after = Object.new
+        [
+          als.map { |key, v| [key, os.allocation_sourcefile(v) == (key == :eval ? "als_eval.rb" : __FILE__),
+                              os.allocation_sourceline(v), os.allocation_generation(v).class] },
+          %i[ivar array element block single interp up split hash proc].map { |key|
+            [os.allocation_method_id(als[key]), os.allocation_class_path(als[key])] },
+          [after, 1, nil, :a, 1.5, "lit".freeze].map { |v|
+            [os.allocation_sourcefile(v), os.allocation_sourceline(v), os.allocation_method_id(v),
+             os.allocation_class_path(v), os.allocation_generation(v)] },
+        ]
+        "##,
+    );
+}
+
+/// Starts and stops are counted, the records outlive the last stop, and
+/// `clear` does not end the recording.
+#[test]
+fn allocation_trace_nesting() {
+    run_test_once(
+        r##"
+        require "objspace"
+        os = ObjectSpace
+        line = ->(o) { os.allocation_sourceline(o).class }
+        res = [os.trace_object_allocations_stop, os.trace_object_allocations_clear]
+        res << os.trace_object_allocations_start << os.trace_object_allocations_start
+        a = Object.new
+        res << os.trace_object_allocations_stop
+        b = Object.new
+        res << os.trace_object_allocations { c = Object.new; line.(c) }
+        d = Object.new
+        res << [a, b, d].map(&line) << os.trace_object_allocations_clear << [a, b, d].map(&line)
+        e = Object.new
+        res << line.(e)
+        res << os.trace_object_allocations_stop << os.trace_object_allocations_stop
+        f = Object.new
+        res << [e, f].map(&line)
+        res << (os.trace_object_allocations { raise "x" } rescue $!.message)
+        g = Object.new
+        res << line.(g) << os.trace_object_allocations_clear << line.(e)
+        begin
+          os.trace_object_allocations_debug_start
+          h = Object.new
+        ensure
+          os.trace_object_allocations_stop
+        end
+        res << line.(h) << os.trace_object_allocations_clear << line.(h)
+        "##,
+    );
+}
+
+/// A record goes with its object: a cell that is handed out again has not
+/// the one of the object before.
+#[test]
+fn allocation_records_and_the_collector() {
+    run_test_no_result_check(
+        r##"
+        require "objspace"
+        os = ObjectSpace
+        GC.start
+        def als_fill(n) = Array.new(n) { |i| "f#{i}" }
+        gen = GC.count
+        os.trace_object_allocations_start
+        kept = als_fill(5_000)
+        als_fill(12_000)
+        os.trace_object_allocations_stop
+        GC.start
+        GC.start(full_mark: false)
+        raise "lost" unless kept.all? { |s| os.allocation_sourceline(s) == 5 && os.allocation_generation(s) >= gen }
+        fresh = als_fill(12_000)
+        raise "stale" unless fresh.all? { |s| os.allocation_sourceline(s).nil? }
+        # Whole pages go, and the next records make new ones.
+        kept = fresh = nil
+        3.times { GC.start }
+        later = nil
+        os.trace_object_allocations { later = als_fill(9_000) }
+        raise "later" unless later.all? { |s| os.allocation_sourceline(s) == 5 }
+        os.trace_object_allocations_clear
+        "##,
+    );
+}
+
+/// Compiled code gives way while allocations are recorded, and comes back;
+/// TracePoints run at the same time.
+#[test]
+fn allocation_trace_and_compiled_code() {
+    run_test_once(
+        r##"
+        require "objspace"
+        os = ObjectSpace
+        def als_make(i)
+          [i,
+           "v#{i}"]
+        end
+        def als_loop(n, at)
+          out = nil
+          i = 0
+          while i < n
+            ObjectSpace.trace_object_allocations_start if i == at
+            out = als_make(i)
+            i += 1
+          end
+          out
+        end
+        als_loop(1000, -1)
+        res = []
+        3.times do
+          v = als_loop(1000, 500)
+          res << os.allocation_sourceline(v) << os.allocation_sourceline(v[1])
+          os.trace_object_allocations_stop
+          res << os.allocation_sourceline(als_loop(1000, -1))
+        end
+        events = []
+        me = Thread.current
+        tp = TracePoint.new(:call, :line, :return) { |t|
+          events << [t.event, t.lineno] if t.method_id == :als_make && Thread.current == me }
+        call = TracePoint.new(:call) { |t| events << "c#{t.lineno}" if t.method_id == :als_make }
+        os.trace_object_allocations_start
+        x = tp.enable { als_make(1) }
+        y = call.enable { als_make(2) }
+        z = als_make(3)
+        res << [x, y, z].map { |v| [os.allocation_sourceline(v), os.allocation_sourceline(v[1])] }
+        tp.enable
+        os.trace_object_allocations_stop
+        w = als_make(4)
+        tp.disable
+        res << events << os.allocation_sourceline(w)
+        res << als_loop(1000, -1)
+        os.trace_object_allocations_clear
+        res
+        "##,
+    );
+}
+
+/// Every thread and fiber has its allocations recorded under its own frame.
+#[test]
+fn allocation_sites_of_threads() {
+    run_test_once(
+        r##"
+        require "objspace"
+        os = ObjectSpace
+        os.trace_object_allocations_start
+        threads = [
+          Thread.new { Array.new(200) { |i| Thread.pass if i % 20 == 0
+            "a#{i}" } },
+          Thread.new { Array.new(200) { |i| Thread.pass if i % 20 == 0; "b#{i}" } },
+          Thread.new { Enumerator.new { |y| 100.times { |i|
+            y << "c#{i}" } }.then { |e| Array.new(100) { e.next } } },
+        ]
+        r, w = IO.pipe
+        # Woken inside `read`, after others have run.
+        reader = Thread.new {
+          r.read }
+        lines = threads.map { |t| t.value.map { |s| os.allocation_sourceline(s) }.uniq }
+        w.write("piped"); w.close
+        lines << os.allocation_sourceline(reader.value)
+        os.trace_object_allocations_stop
+        os.trace_object_allocations_clear
+        lines
+        "##,
+    );
+}
+
+/// What a dump says of where an object came from.
+#[test]
+fn dump_allocation_sites() {
+    run_test_once(
+        r##"
+        require "objspace"
+        require "json"
+        GC.start
+        os = ObjectSpace
+        def als_dumped
+          "d#{1}"
+        end
+        keys = %w[file line method generation]
+        of = ->(text) { h = JSON.parse(text); h["file"] = h["file"] == __FILE__ if h["file"]; h["generation"] &&= 0; h.slice(*keys).to_a }
+        os.trace_object_allocations_start
+        a = als_dumped
+        GC.start
+        gen = GC.count
+        b = als_dumped
+        os.trace_object_allocations_stop
+        c = als_dumped
+        res = [a, b, c].map { |v| of.(os.dump(v)) }
+        res << os.dump(a)[/"file".*"memsize"/].sub(__FILE__, "F").sub(/\d+, "memsize/, "_")
+        since = ->(n) {
+          at = os.dump_all(output: :string, since: n, shapes: false).lines.map { |l| JSON.parse(l)["address"] }
+          [a, b, c].map { |v| at.include?(JSON.parse(os.dump(v))["address"]) }
+        }
+        res << since.(0) << since.(gen) << since.(gen + 1000)
+        os.trace_object_allocations_clear
+        res << of.(os.dump(a)) << since.(gen)
+        "##,
+    );
+}
+
+/// `require "objspace/trace"` records from there on and has `p` tell.
+#[test]
+fn objspace_trace() {
+    run_test_once(
+        r##"
+        require "stringio"
+        out, $stdout = $stdout, StringIO.new
+        old_p = Kernel.instance_method(:p)
+        $VERBOSE, verbose = nil, $VERBOSE
+        begin
+          require "objspace/trace"
+          a = "foo"
+          b = [a,
+            "b" + "c"]
+          p a, b[1], 42
+          $stdout.string.gsub(__FILE__, "F")
+        ensure
+          ObjectSpace.trace_object_allocations_stop
+          Kernel.define_method(:p, old_p)
+          $stdout, $VERBOSE = out, verbose
+        end
         "##,
     );
 }
