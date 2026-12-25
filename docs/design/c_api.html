@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-fba92646.js";
+            window.path_to_searchindex_js = "../searchindex-1b228c7a.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -1852,15 +1852,19 @@ monoruby はクラスごとに alloc 関数の写しを持つので、
 Fiddle の呼び出しの間はその <code>Executor</code> / <code>Globals</code> が走っているファイバーの
 <code>Executor::callback_scope</code> に置かれている（Fiddle 自身のクロージャが使う）
 ので、ABI の <code>foreign_ctx</code> がそれを <code>MrContext</code> として渡す。<code>capi.c</code> の <code>frame()</code> は
-層のフレームが無いとき <code>ambient_frame()</code> に落ち、スレッドごとに 1 つの
-フレームをこの文脈で使う（Fiddle の呼び出し 1 回ごとに通し番号が変わり、
-そこで作り直す。temp スタックは <code>with_callback_context</code> が呼び出し前の
-高さに戻す）。このフレームは約 600 バイトあるので、必要になった
-スレッドでだけヒープに確保し、層のスレッドごとの状態
-（<code>struct capi_thread</code>、§3.34）からたどる。<code>ruby_native_thread_p()</code> は層のフレームがあるか
+層のフレームが無いとき <code>ambient_frame()</code> に落ち、C への呼び出し 1 回
+（通し番号で見分ける）につき 1 つのフレームをこの文脈で使う。その
+呼び出しが戻るときに、ABI の <code>foreign_return</code> で頼んでおいた関数を
+インタプリタが呼び、フレームとそのバッファを捨てる（呼び出しは入れ子に
+なるので、内側が終わっても外側のバッファは残る）。temp スタックは
+<code>with_callback_context</code> が呼び出し前の高さに戻す。フレームは約 600
+バイトあるので、必要になったスレッドでだけヒープに確保し、層のスレッド
+ごとの状態（<code>struct capi_thread</code>、§3.34）からたどる。<code>capi_cur</code> には
+しない（<code>frame_restore</code>）: 関数がいつ終わったかは層には分からず、残すと
+次の呼び出しが、もう無いかもしれないファイバーの <code>Executor</code> を使う。<code>ruby_native_thread_p()</code> は層のフレームがあるか
 <code>foreign_ctx</code> が 0 以外なら 1。このフレームには <code>rb_protect</code> の外へ
 例外を運ぶ先が無いので、そこで例外が上がると
-「an exception was raised in a C function that Fiddle called」で abort
+「an exception was raised in a C function that was called through a pointer」で abort
 する（ffi のコールバックは <code>rb_rescue2</code> の中でブロックを呼ぶ）。
 monoruby の Fiddle は GVL を持ったまま呼ぶので、
 <code>ruby_thread_has_gvl_p()</code> はここで 1（CRuby の Fiddle は既定で GVL を
@@ -1870,9 +1874,16 @@ monoruby の Fiddle は GVL を持ったまま呼ぶので、
 走らせるインタプリタが見つからず、警告を出して 0 を返していた。いまは
 拡張へ入る口（<code>ext::enter</code>: メソッド、<code>Init_</code>、グローバル変数のフック）も
 <code>callback_scope</code> に自分の <code>MrContext</code> を登録する。クロージャの中で上がった
-例外は C のフレームを巻き戻せないので <code>Executor::callback_errors</code> に置かれ、
+例外は C のフレームを巻き戻せないので <code>Executor::callback_notes</code> に置かれ、
 拡張の関数が戻ったところで上がる（CRuby は <code>longjmp</code> でその場から抜ける
 ので、C 関数の残りは走らない）。</li>
+<li><strong>別の拡張からポインタで呼ばれた拡張の関数</strong>（#3086）。拡張はそれぞれ
+層の写しを持つので、拡張 A の C 関数を拡張 B のメソッドがポインタで
+呼ぶと、A の層にはフレームが無い。<code>foreign_ctx</code> は Fiddle の呼び出ししか
+見ておらず、「called outside a Ruby call」で abort していた。いまは
+いちばん内側の C への呼び出し（<code>callback_scope.target</code>）の文脈を渡す。
+通し番号は聞かれたときに初めて振る（<code>Executor::callback_notes</code>）ので、
+聞かれない呼び出しの費用は変わらない。</li>
 <li><strong>GVL を放した区間から Ruby へ戻る</strong>（#3005）。<code>rb_thread_call_without_gvl</code>
 の関数（や <code>blocking: true</code> の ffi 関数）が呼んだクロージャは 0 を返し、
 <code>rb_thread_call_with_gvl</code> は関数を呼ばずに NULL を返していた。いまは
@@ -2053,7 +2064,8 @@ x86-64 では Rust 製の拡張の TLS は <code>__tls_get_addr</code> で読ま
 | <code>hash_delete</code> | <code>rb_hash_delete</code>: <code>Hash#delete</code> を呼ばずに消す。CRuby と同じく既定値は見ず、frozen 判定もしない（<code>Hash#delete</code> だけがする）（<code>rb_hash_aset</code> 込みで 1,180 Ir → 580 Ir） |
 | <code>time_new</code> | <code>rb_time_new</code> / <code>rb_time_nano_new</code>: <code>Time.at</code> を呼ばずに地方時の Time を作る（5,760 Ir → 2,340 Ir） |
 | <code>obj_alloc</code> | <code>rb_obj_alloc</code>: <code>allocate</code> を呼ばずにクラスのアロケータを直接（840 Ir → 340 Ir） |
-| <code>foreign_ctx</code> | 層のフレームの外で走っている拡張の関数のための文脈: このスレッドが GVL を持ったまま Fiddle の外部呼び出しの中にいれば <code>MrContext</code> と呼び出しの通し番号を渡して 2、インタプリタのスレッドだがその状態でなければ 1、インタプリタのスレッドでなければ 0（<code>ruby_native_thread_p</code>、§3.33） |</p>
+| <code>foreign_ctx</code> | 層のフレームの外で走っている拡張の関数のための文脈: このスレッドが GVL を持ったまま C への呼び出し（Fiddle の外部呼び出しか、別の拡張のメソッド）の中にいれば <code>MrContext</code> と呼び出しの通し番号を渡して 2、インタプリタのスレッドだがその状態でなければ 1、インタプリタのスレッドでなければ 0（<code>ruby_native_thread_p</code>、§3.33） |
+| <code>foreign_return</code> | <code>foreign_ctx</code> が教える C への呼び出しが戻るときに <code>f(data)</code> を走らせる（§3.33）。<code>foreign_ctx</code> が 2 を返さないところでは -1 |</p>
 <p>あわせて <code>ary_push</code> / <code>hash_set</code> が frozen なレシーバを拒むようにした
 （以前は素通りしていた）。</p>
 <p><strong>CRuby が呼び出しなしで処理する関数は組み込みを直接起動する。</strong> 以前の
@@ -2132,11 +2144,9 @@ Encoding オブジェクトは層がインデックスごとにキャッシュ�
 <li>GC 中に走る <code>dfree</code> / mark 関数から C API の関数を呼ぶと止まる
 （markly の <code>RTYPEDDATA_DATA(self) = NULL</code>、sqlite3 の aggregate の
 finalize）。<code>rb_gc_mark</code> 系だけが使える。</li>
-<li>Fiddle が呼んだ拡張の関数（層のフレームの外、§3.33）で例外が
-<code>rb_protect</code> / <code>rb_rescue2</code> の外へ出ると abort する。そこでの
-<code>ruby_thread_has_gvl_p()</code> は 1（CRuby の Fiddle は既定で GVL を放す）。
-逆向き、拡張のメソッドの中から Fiddle のクロージャを呼ぶと、クロージャは
-走らず 0 を返す（#2608）。</li>
+<li>Fiddle か別の拡張がポインタで呼んだ拡張の関数（層のフレームの外、
+§3.33）で例外が <code>rb_protect</code> / <code>rb_rescue2</code> の外へ出ると abort する
+（#3088）。Fiddle からのときの <code>ruby_thread_has_gvl_p()</code> は 1（CRuby の Fiddle は既定で GVL を放す）。</li>
 <li><code>rb_iter_break</code> は隠し例外で実装しているので、<code>rb_block_call</code> /
 <code>rb_iterate</code> の外（<code>rb_funcall</code> で呼んだメソッドに渡した
 <code>rb_proc_new</code> の Proc の中など）で使うとその例外が外へ出る。</li>

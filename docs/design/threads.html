@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-fba92646.js";
+            window.path_to_searchindex_js = "../searchindex-1b228c7a.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -935,7 +935,7 @@ FFI / 拡張の呼び出しは再発行しない(<code>run_foreign</code>)。
 割り込みは poll point に届き、別の区間に入ることもでき、fiber を切り替えて
 もよい。手放し直す直前に <code>deliver_pending_now</code> を行う(走っている間に
 積まれた割り込みには ubf が使われていない)。例外は C のフレームを
-巻き戻せないので <code>Executor::callback_errors</code> に置き、区間が終わったところで
+巻き戻せないので <code>Executor::callback_notes</code> に置き、区間が終わったところで
 <code>run_foreign</code> が上げる(<code>doc/c_api.md</code> §3.33)。</li>
 <li><strong>Ruby が作ったのではないスレッドからのコールバック</strong>(#2599): <code>REGION</code> が
 無く、Ruby を走らせる実行環境も無い。FFI のコールバックなら、本物の
