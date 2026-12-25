@@ -25,24 +25,22 @@ String 側の表現（共有部分文字列、code range、`regex_view`）は
 `Regex` はパターンのバイト列、オプション語、`OnigmoEncoding`、コンパイル時の
 診断 `Vec<String>`（CRuby の文言に直したもの、`messages.rs`）、グループ名、
 naraku の `nk_program_t` を包む `Matcher` を持つ。`nk_pattern_new` で解析し、
-プログラムを作ったらパターンは捨てる（naraku のコンパイルは遅延で、
-`Regexp.linear_time?` が聞かれたときだけ全体をコンパイルする）。
+プログラムを作ったらパターンは捨てる。
 
-照合の状態（`nk_match_state_t`）はパターンごとに 1 つ、初回の照合で作って
-使い回す。naraku の Onigmo 互換層は C 拡張のスレッド安全のために照合ごとに
-状態を作り直し、それが 1 回あたりの主なコストだった。monoruby は GVL の
-下で照合するので、`Matcher` のスピンロック 1 つで足りる（ロックが取れない
-再入は起きない）。
+照合の状態は naraku が呼び出しごとに管理する。プログラムにはキャッシュの
+構築や fast compile から full compile への切り替えで書き込みが発生するため、
+`Matcher` のスピンロックで保護する。開始位置の範囲 `starts` は両端を含む。
+後方検索でも `{下限, 上限}` の順で渡す。一致結果の範囲は終端を含まない。
 
 照合の入口:
 
 | 入口 | naraku | Region |
 |---|---|---|
-| `captures_from_pos` | `nk_search` / `nk_search_in_span` | 呼び出しごとに新規 |
-| `match_at_with_region` | `nk_match_at`（アンカー） | 呼び出し側が持つ再利用 `Region` |
-| `search_with_region` | `nk_search` | 同上 |
-| `search_backward_with_region` / `rcaptures_*` | `nk_search_backward` | `String#rindex` / `#byterindex`（§3）|
-| `is_match_from` | `nk_search_exists` | 持たない |
+| `captures_from_pos` | `nk_match` | 呼び出しごとに新規 |
+| `match_at_with_region` | `nk_match`（開始位置は `{at, at}`） | 呼び出し側が持つ再利用 `Region` |
+| `search_with_region` | `nk_match` | 同上 |
+| `search_backward_with_region` / `rcaptures_*` | `nk_match_backward` | `String#rindex` / `#byterindex`（§3）|
+| `is_match_from` | `nk_match`（`match = NULL`） | 持たない |
 
 `Region` は naraku のレイアウト（`[beg0, end0, beg1, end1, ...]`、未設定は
 `usize::MAX`）の `SmallVec<[usize; 8]>`（グループ 3 つまではヒープを使わない）。
@@ -576,7 +574,7 @@ mark が erubi で 291 → 5）。
   後方参照などを含むパターンは JIT の対象外なので、キャプチャ領域に
   null を渡し、初期化・保存・復元の記録を省ける。`$~` は更新しない。
 - 1 と 0 はその場で Ruby の真偽値に変換する。−1 は照合の bail を表し、
-  Ruby JIT を抜けずに元の先頭から `nk_search_exists` で一度だけ再試行する。
+  Ruby JIT を抜けずに元の先頭から `nk_match`（`match = NULL`） で一度だけ再試行する。
   −2 は長い探索が無効の場合で、通常経路へ戻す。例外には既存のエラー出口を使う。
   `MONORUBY_REGEXP_JIT_VERIFY=trace` で答えを naraku と照合し、
   直接呼び出しの一致・不一致・bail の初回を標準エラーに出す。
@@ -745,7 +743,7 @@ Rust 側の `String#__strscan_match`:
 | `$~` の格納 | MFP の `vm_svar` | 同じ設計を意図的に写す: LEP の `LFP_SVAR`、遅延確保の `[$~, $_]`、ブロック / lambda が `outer` を辿る。追加で `is_internal_builtin`（monoruby の Ruby 実装コアメソッド用。CRuby はそれらを C で書くので相当物が無い） |
 | `Regexp#match?` の `MatchData` 回避 | あり（`rb_reg_match_p`） | あり（`match_pred`）。CRuby より広く `Array#grep` / `Enumerable#grep` も使う |
 | `MatchData` オブジェクトの再利用 | `rb_reg_search0` が backref スロットの busy でない `MatchData` を再利用 | `gsub` + ブロックの走査だけは、取り出されていない `MatchData` を次の一致に使い回す（`walk_owned`）。ほかは**常に新規確保**。`SmallVec<[Span; 2]>` の inline 容量、コピー無しの CoW haystack スナップショットで緩和 |
-| `onig_region` の再利用 | 照合ごとに再利用 | `scan` / `split` / `sub` / `gsub` / `slice!` などはスレッドごとのプールから借りる（`ScratchRegion`）。StringScanner のプリミティブも専用のスレッドローカル `Region` を使い回す。`captures_from_pos`（`Regexp#match` など）は照合ごとに `Region`（`SmallVec`、グループ 3 つまではスタック上）を作る。naraku の照合状態はパターンごとに 1 つを使い回す |
+| `onig_region` の再利用 | 照合ごとに再利用 | `scan` / `split` / `sub` / `gsub` / `slice!` などはスレッドごとのプールから借りる（`ScratchRegion`）。StringScanner のプリミティブも専用のスレッドローカル `Region` を使い回す。`captures_from_pos`（`Regexp#match` など）は照合ごとに `Region`（`SmallVec`、グループ 3 つまではスタック上）を作る。naraku は呼び出しごとに照合状態を管理する |
 | リテラル接頭辞の最適探索 / `ONIG_OPTION_FIND_NOT_EMPTY` | 使う | 使わない。代わりに `scan` / `replace_repeat` / `replace_all_block_inner` / `scan_block_loop` で**手動走査**（クレートの `captures_iter` は CRuby が yield するはずのゼロ幅一致を落とすため） |
 | `Regexp.timeout` | 強制（ReDoS 中断） | 同じ。naraku の割り込み点（`interrupt_check`）がスレッドローカルの deadline を見て、`Regexp::TimeoutError` を上げる |
 | 照合の線形時間保証（match cache） | あり（3.2 以降）。`onig_check_linear_time` が分類 | naraku の memoization。CRuby より広く線形になる（再帰しない部分式呼び出し、先読み内の捕獲、入れ子の大きい有界反復も `Regexp.linear_time?` が true） |

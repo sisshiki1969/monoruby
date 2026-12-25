@@ -341,14 +341,13 @@ const uint8_t* naraku_regex_jit_str(const nk_program_t* prog, uint32_t str, size
  * and DFA guarantees. */
 
 /* Whether this body's search can be driven from outside the engine:
-   these search modes have their own candidate progression, and pure
-   literal and grapheme searches already need no matching engine. Do not
-   speculate under a native timeout (Ruby's scoped timeout is checked by
-   the Rust caller). This depends on the body alone, so a "no" holds for
-   every later call on the same body. */
+   SKIP has its own candidate progression. Naraku already handles literals
+   (including ASCII sets and runs) and graphemes without a matching engine.
+   Do not speculate under a native timeout (the Rust caller checks Ruby's
+   scoped timeout). The decision is stable for the lifetime of the body. */
 static bool prefilter_supported(const nk_program_t* prog, const ink_program_body_t* b) {
-  return !(b->search_next == INK_SEARCH_NEXT_SKIP || b->literal_search ||
-           b->grapheme_search || prog->match_limits.match_timeout_ns != 0);
+  return !(b->try_next == INK_TRY_NEXT_SKIP || b->match_method == INK_MATCH_LITERAL ||
+           b->match_method == INK_MATCH_GRAPHEME || prog->match_limits.match_timeout_ns != 0);
 }
 
 /* Sets up the cursor and finds the first candidate at or after `from`.
@@ -441,7 +440,7 @@ int naraku_regex_jit_prefilter_search(const nk_program_t* prog,
     if (result != 0) return NARAKU_REGEX_JIT_PF_BAIL;
     if (ink_prefilter_only_try(b, &cur, pos, start) || pos >= len)
       return NARAKU_REGEX_JIT_PF_NONE;
-    /* Just like VM SEARCH_NEXT: advance by a character, not a byte,
+    /* Just like VM TRY_NEXT: advance by a character, not a byte,
        then keep using the same cursor and its cached needle. */
     size_t next = ink_char_end(scheme, ascii, str, len, pos);
     if (next <= pos || next > len) return NARAKU_REGEX_JIT_PF_BAIL;
