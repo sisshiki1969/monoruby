@@ -472,7 +472,8 @@ fn try_prism_inner(
         .with_source_encoding(source_encoding)
         .with_frozen_string_literal(frozen_string_literal)
         .with_hidden_ivars(hidden_ivars)
-        .with_untraced(untraced),
+        .with_untraced(untraced)
+        .with_added_head(cli_encoding_line),
     );
     source_info.set_path_encodings(super::source_path_encoding(
         &source_info.path,

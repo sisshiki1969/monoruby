@@ -847,8 +847,8 @@ impl MonorubyErr {
     }
 
     pub fn push_trace(&mut self, loc: Loc, sourceinfo: SourceInfoRef, fid: FuncId) {
-        if crate::globals::is_builtins_path(&sourceinfo.path) {
-            return self.trace.push((None, Some(fid), None));
+        if self.push_unlocated_trace(&sourceinfo, fid, None) {
+            return;
         }
         self.locate_native_frames(loc, &sourceinfo);
         self.trace.push((Some((loc, sourceinfo)), Some(fid), None));
@@ -864,11 +864,36 @@ impl MonorubyErr {
         frame_self: Value,
     ) {
         let hint = Store::label_hint(Some(frame_self));
-        if crate::globals::is_builtins_path(&sourceinfo.path) {
-            return self.trace.push((None, Some(fid), hint));
+        if self.push_unlocated_trace(&sourceinfo, fid, hint) {
+            return;
         }
         self.locate_native_frames(loc, &sourceinfo);
         self.trace.push((Some((loc, sourceinfo)), Some(fid), hint));
+    }
+
+    ///
+    /// Push a frame of a source whose lines are not shown: of `builtins/`,
+    /// or one named `<internal:...>` by the program (see
+    /// [`crate::globals::is_internal_named_path`]). It waits for its
+    /// position (see [`Self::locate_native_frames`]), and one of the latter
+    /// kind takes the place of the frames that are waiting: they were
+    /// called from it. Answers false for any other source.
+    ///
+    fn push_unlocated_trace(
+        &mut self,
+        sourceinfo: &SourceInfoRef,
+        fid: FuncId,
+        hint: Option<ClassId>,
+    ) -> bool {
+        if crate::globals::is_internal_named_path(&sourceinfo.path) {
+            while let Some((None, _, _)) = self.trace.last() {
+                self.trace.pop();
+            }
+        } else if !crate::globals::is_builtins_path(&sourceinfo.path) {
+            return false;
+        }
+        self.trace.push((None, Some(fid), hint));
+        true
     }
 
     ///

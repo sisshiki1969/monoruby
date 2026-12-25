@@ -129,6 +129,10 @@ pub struct SourceInfo {
     /// The source did not end in a newline and one was added (so its
     /// last line is not one `Coverage` counts, as in CRuby).
     pub newline_added: bool,
+    /// How many bytes at the head of `code` are not the program's: the
+    /// `# encoding:` line put in front of a source prism is to read in
+    /// another encoding than UTF-8 (0 for none).
+    pub added_head: usize,
     /// The encoding of the path String CRuby keeps for this source, which
     /// every backtrace line read from it is built in (#2090): the locale
     /// encoding for a file named on the command line, `-e`, or reached
@@ -171,6 +175,7 @@ impl SourceInfo {
             hidden_ivars: false,
             untraced: false,
             newline_added,
+            added_head: 0,
             path_encoding: std::cell::Cell::new(crate::value::Encoding::UTF8),
             realpath_encoding: std::cell::Cell::new(crate::value::Encoding::UTF8),
         }
@@ -180,6 +185,21 @@ impl SourceInfo {
     pub fn with_absolute_path(mut self, absolute_path: Option<PathBuf>) -> Self {
         self.absolute_path = absolute_path;
         self
+    }
+
+    /// Set the length of the line put in front (see `added_head`).
+    pub fn with_added_head(mut self, added_head: usize) -> Self {
+        self.added_head = added_head;
+        self
+    }
+
+    /// The source as the program gave it, without what the parse added.
+    pub fn original_code(&self) -> &str {
+        let code = &self.code[self.added_head..];
+        match code.strip_suffix('\n') {
+            Some(code) if self.newline_added => code,
+            _ => code,
+        }
     }
 
     pub fn new_eval(
@@ -203,6 +223,7 @@ impl SourceInfo {
             hidden_ivars: false,
             untraced: false,
             newline_added,
+            added_head: 0,
             path_encoding: std::cell::Cell::new(crate::value::Encoding::UTF8),
             realpath_encoding: std::cell::Cell::new(crate::value::Encoding::UTF8),
         }
