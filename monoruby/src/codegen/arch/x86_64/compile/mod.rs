@@ -198,7 +198,6 @@ impl Codegen {
             | AsmInst::MethodDef { .. }
             | AsmInst::SingletonMethodDef { .. }
             | AsmInst::Raise
-            | AsmInst::Retry(..)
             | AsmInst::EnsureEnd { .. }
             | AsmInst::SplicedExitToOuter { .. }
             | AsmInst::SplicedExitLanding { .. }
@@ -3299,21 +3298,6 @@ impl Codegen {
             movq rdi, rbx;
             movq rsi, rax;
             movq rax, (runtime::raise_err);
-            call rax;
-            jmp  raise;
-        };
-    }
-
-    pub(in crate::codegen::jitgen) fn emit_retry(
-        &mut self,
-        pc: BytecodePtr,
-        _loop_jit_spill_bytes: usize,
-    ) {
-        let raise = self.entry_raise();
-        monoasm! { &mut self.jit,
-            movq r13, ((pc + 1).as_ptr());
-            movq rdi, rbx;
-            movq rax, (runtime::err_retry);
             call rax;
             jmp  raise;
         };

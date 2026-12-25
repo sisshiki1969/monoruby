@@ -5129,33 +5129,6 @@ impl Codegen {
         self.a64_far_branch(&raise, false);
     }
 
-    /// `retry` — set PC (x21) to `pc + 1`, call runtime::err_retry(vm), unwind.
-    pub(in crate::codegen::jitgen) fn emit_retry(
-        &mut self,
-        pc: BytecodePtr,
-        loop_jit_spill_bytes: usize,
-    ) {
-        let raise = self.entry_raise();
-        // Point PC at the retry instruction itself: aarch64's `entry_raise`
-        // forwards PC to `handle_error` unchanged (x86 subtracts one bytecode),
-        // and `handle_error` reads the retry op's `op1` disp to compute the
-        // resume target `pc + 1 + disp`. Using `pc + 1` here would read the
-        // *next* op's disp and jump to the wrong place. Mirrors
-        // `a64_gen_handle_error`.
-        let pcv = pc.as_ptr() as u64;
-        let f = runtime::err_retry as *const () as u64;
-        monoasm_arm64!(&mut self.jit,
-            mov x21, (pcv);          // PC <- retry instruction
-            mov x0, x19;             // vm
-            str x30, [sp, #-16]!;
-            mov x9, (f);
-            blr x9;
-            ldr x30, [sp], #16;
-        );
-        self.a64_undo_loop_rsp_bump(loop_jit_spill_bytes);
-        self.a64_far_branch(&raise, false);
-    }
-
     /// End of an `ensure` clause — runtime::ensure_end(vm) returns a nonzero
     /// value when a pending exception must keep propagating (→ entry_raise);
     /// zero means fall through to the normal continuation.

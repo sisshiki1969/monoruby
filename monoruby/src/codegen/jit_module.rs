@@ -151,17 +151,27 @@ fn handle_error_inner(
             // handle_error receives pc pointing to the retry/redo instruction itself
             // (entry_raise subtracts 16 from r13).
             // dest = pc + 1 + disp
+            //
+            // They are back edges, and the loop they make may hold no
+            // other safepoint, so this is one (#3152). What the poll
+            // raises (a trap handler's exception, `Thread#raise`, a kill)
+            // is raised at this instruction, whose `ensure` bodies have
+            // been replayed already (`emit_replayed_back_edge`), and is
+            // handled below like any other.
+            let iseq_id = *info;
             if let MonorubyErrKind::Retry | MonorubyErrKind::Redo = vm.exception().unwrap().kind() {
                 vm.take_error();
-                let disp = pc.op1() as i32;
-                let dest = pc + (1 + disp as isize);
-                return ErrorReturn::goto(dest);
+                if !crate::poll_flag::armed() || crate::executor::execute_gc(vm, globals).is_some()
+                {
+                    let disp = pc.op1() as i32;
+                    let dest = pc + (1 + disp as isize);
+                    return ErrorReturn::goto(dest);
+                }
             }
             let pc_ptr = pc;
             let pc = pc - bc_base;
             let mut lfp = vm.cfp().lfp();
-            let iseq_id = *info;
-            let info = &globals.store[*info];
+            let info = &globals.store[iseq_id];
             // check exception table.
             // First, we check method_return.
             let method_return = match vm.exception().unwrap().kind() {

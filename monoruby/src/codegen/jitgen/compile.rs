@@ -1886,10 +1886,12 @@ impl<'a> JitContext<'a> {
                 return Ok(CompileResult::Raise);
             }
             TraceIr::Retry => {
-                state.flush_gp(ir);
-                state.locals_to_S(ir);
-                ir.push(AsmInst::Retry(pc));
-                return Ok(CompileResult::Raise);
+                // Reached only by a loop inside a rescue clause (a handler
+                // block is not compiled otherwise): the interpreter runs
+                // the `retry` itself, with its safepoint (`handle_error`).
+                let exit = ir.new_deopt_with_pc(state, pc);
+                ir.push(AsmInst::Deopt(exit));
+                return Ok(CompileResult::Cease);
             }
             TraceIr::Redo => {
                 // A side exit like any other, whose resume pc is the

@@ -3184,7 +3184,6 @@ pub(super) enum AsmInst {
         rbp_offset: DynVarOffset,
     },
     Raise,
-    Retry(BytecodePtr),
     EnsureEnd {
         /// The `EnsureEnd` instruction's own pc, for the re-raise path's
         /// exception-table lookup in `handle_error`.
@@ -5077,7 +5076,6 @@ impl AsmInst {
                 | Self::MethodRetSpecialized { .. }
                 | Self::SplicedExitToOuter { .. }
                 | Self::Raise
-                | Self::Retry(_)
                 | Self::Deopt(_)
                 | Self::RecompileDeopt { .. }
                 | Self::RecompileDeoptSpecialized { .. }

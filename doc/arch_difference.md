@@ -88,7 +88,7 @@ shared `compile_asmir` match:
 - `defined?` family, method / class definition (`MethodDef`, `ClassDef`,
   `SingletonClassDef`, …), method-call prologue (`SetupMethodFrame`,
   `SetArguments`, `Call`, `Init`, `Preparation`), exceptions (`Raise`,
-  `Retry`, `Redo`, `EnsureEnd`), `Yield`, `Inline`, and the specialized
+  `EnsureEnd`), `Yield`, `Inline`, and the specialized
   inlined-frame family.
 
 ### How aarch64 lowers large immediates

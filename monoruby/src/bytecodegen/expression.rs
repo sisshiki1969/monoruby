@@ -994,8 +994,10 @@ impl<'a> BytecodeGen<'a> {
                             // begin/ensure region — run their ensure
                             // bodies first (same unwinding protocol as a
                             // block-local return).
+                            let mark = self.replay_spans.len();
                             self.gen_all_pending_ensures()?;
-                            self.emit(BytecodeInst::Redo(self.redo_label), loc);
+                            let redo = BytecodeInst::Redo(self.redo_label);
+                            self.emit_replayed_back_edge(mark, redo, loc);
                             return Ok(());
                         } else {
                             return Err(self.escape_from_eval("redo", loc));
@@ -1004,13 +1006,14 @@ impl<'a> BytecodeGen<'a> {
                 };
                 // Run `ensure` blocks nested inside the loop before
                 // re-executing the body.
+                let mark = self.replay_spans.len();
                 self.gen_loop_pending_ensures(ensure_depth)?;
                 // Use the `Redo` op (a `goto` via the error path in the
                 // interpreter, a side exit in compiled code) rather than a
                 // plain `Br`: its target can sit in the middle of the loop body
                 // (skipping the condition) without the JIT seeing a second
                 // back-edge into the loop, which its loop analysis can't merge.
-                self.emit(BytecodeInst::Redo(redo_dest), loc);
+                self.emit_replayed_back_edge(mark, BytecodeInst::Redo(redo_dest), loc);
                 return Ok(());
             }
             NodeKind::Retry => {
@@ -1031,6 +1034,7 @@ impl<'a> BytecodeGen<'a> {
                 // retried region's entry save — exactly what completing
                 // the clause normally emits (#1357). The region's own
                 // `ensure` stays pending: `retry` does not leave it.
+                let mark = self.replay_spans.len();
                 self.gen_loop_pending_ensures(ensure_depth)?;
                 if let Some(save) = errinfo_save {
                     self.emit(
@@ -1041,7 +1045,7 @@ impl<'a> BytecodeGen<'a> {
                         Loc::default(),
                     );
                 }
-                self.emit(BytecodeInst::Retry(dest), loc);
+                self.emit_replayed_back_edge(mark, BytecodeInst::Retry(dest), loc);
                 return Ok(());
             }
             NodeKind::Return(deref!(val)) => {

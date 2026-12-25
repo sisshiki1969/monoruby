@@ -1931,6 +1931,18 @@ impl<'a> BytecodeGen<'a> {
         }
     }
 
+    ///
+    /// Emit a `Redo` / `Retry`, extending the replay spans recorded for it
+    /// (those from *mark* on) over the instruction itself.
+    ///
+    /// The instruction is a safepoint (`handle_error`), so an exception can
+    /// be raised at it: the regions whose `ensure` bodies were just
+    /// replayed must neither run them again nor rescue it.
+    ///
+    fn emit_replayed_back_edge(&mut self, mark: usize, op: BytecodeInst, loc: Loc) {
+        self.emit_nonlocal_exit(mark, op, loc);
+    }
+
     /// Emit every currently-open `ensure` body (innermost first) with
     /// the `$!` restore protocol — for exits that leave all of this
     /// frame's begin regions at once (`return`, block-level `redo`).
