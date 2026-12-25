@@ -1,10 +1,9 @@
 use super::encoding::IoEcopts;
-use super::file::FilePath;
+use super::file::{FilePath, open_path, read_onto};
 use super::*;
 use crate::value::coerce::CInt;
 use crate::value::rvalue::io::NewlineMode;
 use crate::value::transcode::XmlMode;
-use std::fs::File;
 
 //
 // IO class
@@ -3946,7 +3945,7 @@ fn io_class_read_with(
     filename: FilePath,
     opts: Option<crate::value::Hashmap>,
 ) -> Result<Value> {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::{Seek, SeekFrom};
     // CRuby validates the offset before the length, so
     // `IO.read(path, -1, -1)` reports the offset.
     // offset = arg2 (Integer); nil / absent => 0.
@@ -3977,11 +3976,9 @@ fn io_class_read_with(
     let ecopts = class_read_ecopts(vm, globals, opts)?;
     let universal = class_reads_universal_newline(vm, globals, &mode, opts)?;
     // A write/append-only mode can't be used for reading.
-    reject_unreadable_mode(&filename, &mode)?;
+    reject_unreadable_mode(vm, globals, &filename, &mode)?;
 
-    let mut file = File::open(&filename).map_err(|err| {
-        MonorubyErr::errno_with_path(&globals.store, &err, "rb_sysopen", &filename)
-    })?;
+    let mut file = open_path(vm, globals, &filename, libc::O_RDONLY)?;
     if offset > 0 {
         file.seek(SeekFrom::Start(offset)).map_err(|err| {
             MonorubyErr::errno_with_path(&globals.store, &err, "rb_io_seek", &filename)
@@ -3992,28 +3989,23 @@ fn io_class_read_with(
     // before anything is read from it — a sized read starts after it, as
     // on a stream opened that way.
     let (mut ext_obj, mut int_obj) = (ext_obj, int_obj);
+    let mut buf = Vec::new();
     if let Some(names) = bom {
-        let mut head = [0u8; 4];
-        let n = read_head(&mut file, &mut head)
-            .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "io_fread", &filename))?;
-        let consumed = match bom_at(&head[..n]) {
-            Some((consume, name)) => (consume, enc_by_name(globals, name)),
-            None => (0, None),
-        };
-        file.seek(SeekFrom::Start(offset + consumed.0 as u64))
-            .map_err(|err| {
-                MonorubyErr::errno_with_path(&globals.store, &err, "rb_io_seek", &filename)
-            })?;
-        (ext_obj, int_obj) = class_read_bom_encs(globals, names, consumed.1);
+        read_onto(vm, globals, &mut file, &filename, Some(4), &mut buf)?;
+        let mark = bom_at(&buf).map(|(len, name)| {
+            buf.drain(..len);
+            name
+        });
+        let detected = mark.and_then(|name| enc_by_name(globals, name));
+        (ext_obj, int_obj) = class_read_bom_encs(globals, names, detected);
         class_read_check_binmode(globals, ext_obj, int_obj, binmode)?;
     }
 
     if let Some(n) = length {
-        let mut buf = Vec::new();
-        Read::by_ref(&mut file)
-            .take(n as u64)
-            .read_to_end(&mut buf)
-            .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "io_fread", &filename))?;
+        let n = n as usize;
+        let left = n.saturating_sub(buf.len()) as u64;
+        read_onto(vm, globals, &mut file, &filename, Some(left), &mut buf)?;
+        buf.truncate(n);
         if buf.is_empty() && n > 0 {
             return Ok(Value::nil());
         }
@@ -4024,9 +4016,7 @@ fn io_class_read_with(
         return Ok(s);
     }
 
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf)
-        .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "io_fread", &filename))?;
+    read_onto(vm, globals, &mut file, &filename, None, &mut buf)?;
 
     use crate::value::Encoding as E;
     let ext = match ext_obj {
@@ -4153,9 +4143,8 @@ fn class_each_line(
             "invalid limit: 0 for {name}"
         )));
     }
-    reject_unreadable_mode(&path, &mode)?;
-    let file = std::fs::File::open(&path)
-        .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "rb_sysopen", &path))?;
+    reject_unreadable_mode(vm, globals, &path, &mode)?;
+    let file = open_path(vm, globals, &path, libc::O_RDONLY)?;
     let mut io_val = Value::new_file(file, path.display(), Some(path.raw()), true, false);
     set_io_ecopts(globals, io_val, ecopts)?;
     // A `BOM|` encoding: the mark at the head of the stream is taken off
@@ -4229,20 +4218,22 @@ fn class_each_line(
 /// A write/append-only open mode can't be read from. CRuby still *opens*
 /// the file with that mode first — truncating it for "w", creating it if
 /// absent — before raising, so replicate the side effect and then fail.
-fn reject_unreadable_mode(path: impl AsRef<std::path::Path>, mode: &str) -> Result<()> {
+fn reject_unreadable_mode(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    path: &FilePath,
+    mode: &str,
+) -> Result<()> {
     let base = mode.split(':').next().unwrap_or("").replace('b', "");
-    if base == "w" || base == "a" {
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true);
-        if base == "w" {
-            o.truncate(true);
-        } else {
-            o.append(true);
-        }
-        let _ = o.open(path.as_ref()); // open errors are moot; the read error wins
-        return Err(MonorubyErr::ioerr("not opened for reading"));
-    }
-    Ok(())
+    let flag = match base.as_str() {
+        "w" => libc::O_TRUNC,
+        "a" => libc::O_APPEND,
+        _ => return Ok(()),
+    };
+    let oflags = libc::O_WRONLY | libc::O_CREAT | flag;
+    // An open error is moot; the read error wins.
+    let _ = super::file::try_sysopen(vm, globals, &path.raw().0, oflags, 0o666)?;
+    Err(MonorubyErr::ioerr("not opened for reading"))
 }
 
 /// Parse `(sep, limit, chomp, open-options)` for `IO.foreach` /
@@ -5610,25 +5601,7 @@ fn io_reopen_path(
         store_io_encodings(globals, self_, m.encs.0, m.encs.1);
         set_io_ecopts(globals, self_, m.ecopts)?;
     }
-    // NUL bytes were rejected by `to_raw_path`, so this cannot fail.
-    let cpath = std::ffi::CString::new(path.raw().0)
-        .map_err(|_| MonorubyErr::argumenterr("path name contains null byte"))?;
-    // `rb_sysopen(fptr->pathv, oflags, 0666)`.
-    // SAFETY: open(2) with a NUL-terminated path; the returned fd (when
-    // valid) is owned by the File constructed below.
-    let fd = unsafe { libc::open(cpath.as_ptr(), oflags | libc::O_CLOEXEC, 0o666) };
-    if fd < 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(MonorubyErr::errno_with_path(
-            &globals.store,
-            &err,
-            "rb_sysopen",
-            &path,
-        ));
-    }
-    // SAFETY: `fd` is a fresh descriptor from open(2); ownership
-    // transfers to the File here.
-    let file = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+    let file = open_path(vm, globals, &path, oflags)?;
     if was_open {
         if self_.as_io_inner().is_writable() {
             self_.as_io_inner_mut().end_write_conversion();
@@ -7866,20 +7839,6 @@ fn set_encoding_by_bom_at_open(
     Ok(())
 }
 
-/// Fill `buf` from `file`, answering how many bytes came (short reads
-/// included, as `read_to_end` handles them).
-fn read_head(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
-    use std::io::Read;
-    let mut n = 0;
-    while n < buf.len() {
-        match file.read(&mut buf[n..])? {
-            0 => break,
-            k => n += k,
-        }
-    }
-    Ok(n)
-}
-
 /// The byte-order mark `head` starts with: how many bytes it takes and
 /// the encoding it names. Four bytes are enough to tell every mark apart
 /// (UTF-16LE and UTF-32LE share the `FF FE` prefix).
@@ -8861,6 +8820,7 @@ fn copy_stream_body(
     arg3: Option<Value>,
 ) -> Result<Value> {
     const CHUNK: usize = 16 * 1024;
+    const DST_FLAGS: i32 = libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC;
 
     let copy_length: Option<u64> = match arg2 {
         Some(v) if !v.is_nil() => {
@@ -8966,14 +8926,7 @@ fn copy_stream_body(
     // and truncated, as CRuby's `copy_stream` opens it either way.
     if copy_length == Some(0) {
         if let Dst::Path(path) = &dst {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(path)
-                .map_err(|e| {
-                    MonorubyErr::errno_with_path(&globals.store, &e, "rb_sysopen", path)
-                })?;
+            open_path(vm, globals, path, DST_FLAGS)?;
         }
         return Ok(Value::integer(0));
     }
@@ -8984,9 +8937,10 @@ fn copy_stream_body(
     let mut src_val = match &src {
         Src::Io(v) => Some(*v),
         Src::Path(p) => {
-            let file = std::fs::File::open(p)
-                .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "rb_sysopen", p))?;
+            let file = open_path(vm, globals, p, libc::O_RDONLY)?;
             let v = Value::new_file(file, p.display(), Some(p.raw()), true, false);
+            // Other threads run while the destination is opened.
+            vm.temp_push(v);
             src_io_owned = Some(v);
             Some(v)
         }
@@ -8996,12 +8950,7 @@ fn copy_stream_body(
     let mut dst_val = match &dst {
         Dst::Io(v) => Some(*v),
         Dst::Path(p) => {
-            let file = std::fs::File::options()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(p)
-                .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "rb_sysopen", p))?;
+            let file = open_path(vm, globals, p, DST_FLAGS)?;
             let v = Value::new_file(file, p.display(), Some(p.raw()), false, true);
             dst_io_owned = Some(v);
             Some(v)
@@ -9010,9 +8959,6 @@ fn copy_stream_body(
     };
 
     let result = vm.with_temp_scope(|vm| {
-        if let Some(v) = src_io_owned {
-            vm.temp_push(v);
-        }
         if let Some(v) = dst_io_owned {
             vm.temp_push(v);
         }

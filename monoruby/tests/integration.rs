@@ -141,6 +141,7 @@ mod extend_shared_class;
 mod extend_special_singletons;
 mod far_branch_relaxation;
 mod fcntl_lock;
+mod fifo_by_path;
 mod fiber_scheduler_close;
 mod fiber_scheduler_io;
 mod fiddle_api;

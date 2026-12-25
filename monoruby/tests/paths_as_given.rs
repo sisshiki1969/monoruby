@@ -34,8 +34,9 @@ fn in_a_tree(code: &str) {
 
 #[test]
 fn questions_about_a_file() {
-    in_a_tree(
-        r##"
+    in_own_process(|| {
+        in_a_tree(
+            r##"
         File.utime(100, 100, "real/f")
         %w[ln/../f ln/.. ln/. ln/ ./ln f/ f/. f/.. none/../f real/../f bad bad/ ln/../nope ln/../deep].flat_map do |q|
           %i[exist? file? directory? symlink? size? zero? readable? executable? ftype
@@ -49,13 +50,15 @@ fn questions_about_a_file() {
                File.identical?(q, "real/f")]
         end
         "##,
-    );
+        )
+    });
 }
 
 #[test]
 fn changes_of_a_file() {
-    in_a_tree(
-        r##"
+    in_own_process(|| {
+        in_a_tree(
+            r##"
         here = ->(n) { [File.exist?(n), File.exist?("real/#{n}")] }
         r = [t.() { File.binread("ln/../f") }, t.() { File.read("ln/../f") }]
         r << t.() { File.truncate("ln/../f", 2); [File.read("f"), File.read("real/f")] }
@@ -74,19 +77,22 @@ fn changes_of_a_file() {
         r << t.() { File.unlink("ln/../f"); here.("f") }
         r
         "##,
-    );
+        )
+    });
 }
 
 #[test]
 fn glob_through_a_link() {
-    in_a_tree(
-        r##"
+    in_own_process(|| {
+        in_a_tree(
+            r##"
         ["ln/../*", "ln/..", "ln/../f", "ln/../deep/", "ln/./../f", "f/.", "f/..", "f/../*",
          "./f", "./ln/../f", "*/../f", "none/..", "bad", "bad/."].map { |q|
           [q, Dir.glob(q).sort, Dir.glob(q, base: "real").sort]
         } + ["/", "//", "///"].map { |q| [Dir.glob(q), Dir.glob(q + "tmp")] }
         "##,
-    );
+        )
+    });
 }
 
 /// `split` was made from a path with its `..` and `.` taken out.
@@ -126,8 +132,14 @@ fn absolute_path() {
         end + [File.absolute_path("a".encode("EUC-JP")).encoding.to_s]
         "##,
     );
-    in_a_tree(
-        r##"
+}
+
+/// Without a working directory there is nothing to put in front.
+#[test]
+fn absolute_path_in_a_removed_directory() {
+    in_own_process(|| {
+        in_a_tree(
+            r##"
         Dir.mkdir("gone")
         Dir.chdir("gone") do
           Dir.rmdir("../gone")
@@ -136,5 +148,6 @@ fn absolute_path() {
           r
         end
         "##,
-    );
+        )
+    });
 }

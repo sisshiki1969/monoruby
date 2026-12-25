@@ -495,6 +495,10 @@ GVL を持ったまま実行すると、その間ほかの全スレッドが止�
     カーネルでブロックしないのでインライン実行。
   - **FIFO** に対するブロッキング `open(2)`(相手が開くまでブロックする)。事前に
     `stat` して FIFO のときだけ GVL を手放し、それ以外の open はインライン。
+    パスを取って自分で開くメソッド(`File.open` のほか `File.read` / `binread` /
+    `IO.readlines` / `foreach` / `copy_stream` / `IO#reopen`)はすべて
+    `file::sysopen` を通る。`File.read` / `binread` が開いたものが通常のファイルで
+    なければ、続く `read(2)` も GVL なしで待つ(`file::read_onto`、#3108)。
   - `fcntl(2)` の**待つコマンド**(`NativeOp::Fcntl`): `F_SETLKW`(および Linux の
     `F_OFD_SETLKW`)は record lock が空くまでカーネルで待つ。`IO#fcntl` に String
     (packed `struct flock`)を渡す形だけが対象で、待たないコマンドは
