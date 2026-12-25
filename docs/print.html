@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-0531612c.js";
+            window.path_to_searchindex_js = "searchindex-6f9797d8.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -13470,8 +13470,8 @@ Broken は <code>iter_char_bytes</code> を歩く。</li>
 持つ。これが CRuby の <code>RSTRING_FSTR</code> にあたり、「frozen かつ特異クラスを
 作れない」（<code>singleton_class</code> / <code>extend</code> / <code>def s.x</code> は <code>TypeError: can't define singleton</code>）を意味する。<code>Symbol#name</code> と <code>Module#name</code> もテーブルの
 fstring を答え、<code>Globals::symbol_names</code> とクラスがそれぞれ握る（#3064。例外は
-<code>set_temporary_name</code> で付けた名前で、CRuby と同じく fstring ではない frozen な
-String になる）。ビットは <code>NEWBORN_FLAG_MASK</code> の外にあるので、<code>dup</code> / <code>clone</code>
+<code>set_temporary_name</code> で付けた名前で、CRuby と同じく渡した String そのものか、その frozen な
+コピーになる、#3070）。ビットは <code>NEWBORN_FLAG_MASK</code> の外にあるので、<code>dup</code> / <code>clone</code>
 したものは普通の String になる。<code>Store::is_fstring</code> はこのビットを読むだけで、テーブルは引かない。</p>
 <p>エントリは内容の 64 ビット Fx ハッシュを一緒に持ち、ハッシュは 1 回の操作で 1 度
 だけ計算する。ハッシュが同じ 2 つの内容は、内容の比較で見分ける別々のエントリに
