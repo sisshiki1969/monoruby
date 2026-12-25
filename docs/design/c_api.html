@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-1b228c7a.js";
+            window.path_to_searchindex_js = "../searchindex-c8e4ece9.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -2009,6 +2009,26 @@ psych（<code>Psych.load</code>）−1.4%、zlib（deflate / inflate）−1.1%�
 C 拡張は、ビルドし直すまで古い層のまま（動作は変わらず、144 バイト使う）。
 x86-64 では Rust 製の拡張の TLS は <code>__tls_get_addr</code> で読まれ、この 512
 バイトは使わない。</p>
+<h3 id="335-ractor-ローカル記憶域-rubyractorh段階-263087"><a class="header" href="#335-ractor-ローカル記憶域-rubyractorh段階-263087">3.35 Ractor ローカル記憶域: <code>ruby/ractor.h</code>（段階 26、#3087）</a></h3>
+<p>monoruby の Ractor は GVL の下のスレッドで、何も隔離しない
+（<code>builtins/ractor.rb</code>）。それでも <code>Ractor.current</code> は Ractor ごとに違うので、
+Ractor ローカル記憶域は本物にした。<code>rb_ractor_local_storage_value*</code> /
+<code>_ptr*</code> の 7 関数、<code>rb_ractor_make_shareable(_copy)</code> / <code>rb_ractor_shareable_p</code>、
+<code>rb_ractor_std{in,out,err}(_set)</code> と、クラスを最初の使用で読む <code>rb_cRactor</code>
+（変数ではなく式）がある。</p>
+<ul>
+<li><strong>main の値はキーの中</strong>に置く。Ractor を使わないプログラムでは
+<code>Thread.__current_ractor</code> が nil を返すだけで、<code>Ractor</code> の autoload は走らない。</li>
+<li><strong>他の Ractor の値は Ractor オブジェクトの隠し ivar</strong>（キーごとに 1 つ）に
+置く。値は 1 要素の Array（nil を入れたことと未設定を区別するため）、
+ポインタは <code>rb_ractor_local_storage_type</code> の <code>mark</code> / <code>free</code> を持つ TypedData
+なので、Ractor が回収されるときに解放される。</li>
+<li>CRuby と同じく、キーは解放されず、上書きは前のポインタを解放しない。</li>
+</ul>
+<p>これで <code>ruby.h</code> が <code>HAVE_RB_EXT_RACTOR_SAFE</code> を定義できるようになった。この
+マクロを見て static 変数と Ractor ローカル記憶域を切り替える拡張（ffi gem、
+<code>ext/openssl</code> の <code>ossl_bn.c</code>）は後者になり、ffi gem のコールバックは
+作った Ractor のスレッドで走る。</p>
 <h2 id="4-abi-への追加mrapi末尾に追記版は据え置き"><a class="header" href="#4-abi-への追加mrapi末尾に追記版は据え置き">4. ABI への追加（<code>MrApi</code>、末尾に追記、版は据え置き）</a></h2>
 <div class="table-wrapper">
 <table>
@@ -2130,6 +2150,7 @@ Encoding オブジェクトは層がインデックスごとにキャッシュ�
 <tr><td>23</td><td><code>ruby/config.h</code> を CRuby 4.0 の答えに揃える（<code>HAVE_*</code>、型の変換と <code>PRI_*</code>、属性マクロ、feature-test マクロ、<code>RUBY_PLATFORM</code>）</td><td>済（§3.31、<code>tests/capi/capi_config.c</code>、#2324）</td></tr>
 <tr><td>24</td><td>psych gem 5.3.1 の C 拡張を libyaml ごと層でビルドして同梱（Rust の拡張と代役を削除）、例外の隠し ivar <code>mesg</code></td><td>済（§3.32）</td></tr>
 <tr><td>25</td><td>あとから付いた alloc 関数を既存のサブクラスへ、Fiddle から呼ばれた拡張の関数の文脈（ABI <code>foreign_ctx</code>）、<code>long</code> を超える <code>to_int</code> の符号なし変換</td><td>済（§3.33、<code>tests/capi/capi_gaps.c</code>、ffi gem の C 拡張が手直しなしでスペック 5,014 / 5,033 例通過、#2594 #2595 #2596）</td></tr>
+<tr><td>26</td><td><code>ruby/ractor.h</code>: Ractor ローカル記憶域、共有可能オブジェクト、<code>HAVE_RB_EXT_RACTOR_SAFE</code></td><td>済（§3.35、<code>tests/capi/capi_ractor.c</code>、#3087）</td></tr>
 </tbody>
 </table>
 </div>
