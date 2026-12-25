@@ -1432,3 +1432,35 @@ fn inspect_anonymous_parameters() {
         "##,
     );
 }
+
+/// #3078: the classes are shown by their `inspect` (`rb_inspect`), so in
+/// the result encoding, and an ASCII text is BINARY.
+#[test]
+fn method_inspect_class_name_encoding() {
+    run_test_once(
+        r##"
+        $VERBOSE = nil
+        def enc(s) = [s.b.gsub(/0x\h{8,}/n, "0x").gsub(/ [^ ]*:\d+>/n, ">").inspect, s.encoding.to_s]
+        class U3078É; def q; end; def é; end; end
+        class U3078Ins; def self.inspect = "INS"; def self.to_s = "TOS"; def q; end; end
+        class U3078Sub < U3078Ins; def self.inspect = "SUB"; end
+        names = [U3078É, U3078Ins]
+        names << Object.const_set("Ａ3078".encode("EUC-JP"), Class.new { def q; end })
+        names << Class.new { def q; end }.set_temporary_name("é<".encode("ISO-8859-1"))
+        ["US-ASCII", "UTF-8", "EUC-JP"].flat_map do |ext|
+          Encoding.default_external = ext
+          r = names.flat_map do |c|
+            o = c.new
+            def o.s; end
+            sub = Class.new(c).set_temporary_name("s<>")
+            [c.instance_method(:q), c.new.method(:q), sub.new.method(:q), o.method(:s)].map do |m|
+              enc(m.inspect)
+            rescue => e
+              e.class.to_s
+            end
+          end
+          r << enc(U3078Sub.new.method(:q).inspect) << enc(U3078É.instance_method(:é).inspect)
+        end
+        "##,
+    );
+}

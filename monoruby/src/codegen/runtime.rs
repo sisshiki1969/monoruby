@@ -2225,7 +2225,7 @@ fn append_dispatched(
     enc: &mut Option<crate::value::rvalue::Encoding>,
     cr: &mut crate::value::rvalue::CodeRange,
 ) -> Result<()> {
-    use crate::value::rvalue::{CodeRange, Encoding};
+    use crate::value::rvalue::Encoding;
     let literals = dregexp.is_none();
     // Each `to_s` is called at the interpolation, whatever the previous
     // one ran (`Executor::at_site_pc`).
@@ -2262,18 +2262,14 @@ fn append_dispatched(
             // override returned a non-String.
             // Per CRuby, the bogus result is discarded and the
             // default `Object#to_s` form (`#<ClassName:0xADDR>`) of
-            // the original receiver is emitted instead — a BINARY
-            // String, as `rb_any_to_s` makes it.
-            let s = format!(
-                "#<{}:0x{:016x}>",
-                v.get_real_class_name(&globals.store),
-                v.id()
-            );
-            let piece_enc = if literals {
-                Encoding::Ascii8
-            } else {
-                Encoding::UTF8
+            // the original receiver is emitted instead, in the encoding
+            // `rb_any_to_s` gives it.
+            let s = globals.store.any_to_s(v, ">");
+            let piece_enc = match s.encoding() {
+                Encoding::Ascii8 if !literals => Encoding::UTF8,
+                enc => enc,
             };
+            let piece_cr = s.code_range();
             append_piece(
                 globals,
                 bytes,
@@ -2281,7 +2277,7 @@ fn append_dispatched(
                 cr,
                 s.as_bytes(),
                 piece_enc,
-                CodeRange::SevenBit,
+                piece_cr,
                 literals,
             )?;
         }

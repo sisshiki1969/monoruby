@@ -5163,3 +5163,46 @@ fn permanent_name_reaches_temporarily_named_nested_modules() {
         "##
     ));
 }
+
+/// `enc` answers a text's bytes and encoding, addresses blanked.
+const CLASS_NAME_TEXT_PRELUDE: &str = r##"
+        def enc(s) = [s.b.gsub(/0x\h{8,}/n, "0x").inspect, s.encoding.to_s]
+        $VERBOSE = nil
+        Encoding.default_external = "UTF-8"
+        class T3078É; def q; end; end
+        names = [T3078É]
+        ["Ａあ3078".encode("EUC-JP"), "É3078".encode("ISO-8859-1")].each do |n|
+          Object.const_set(n, Class.new { def q; end; def z(k) = @z = k })
+          names << Object.const_get(n)
+        end
+        ["あ<".encode("EUC-JP"), "é<", "f<x>", "\xFF<"].each do |n|
+          names << Class.new { def q; end; def z(k) = @z = k }.set_temporary_name(n)
+        end
+        names << Class.new { def q; end; def z(k) = @z = k }
+"##;
+
+/// #3078: `rb_any_to_s` and what is built on it are in the encoding of
+/// the class name.
+#[test]
+fn text_with_class_name_encoding() {
+    run_test_once(&format!(
+        r##"
+        {CLASS_NAME_TEXT_PRELUDE}
+        res = names.flat_map do |c|
+          o = c.new
+          def o.w = @w = self
+          [enc(o.to_s), enc(o.inspect), enc(o.w.inspect)]
+        end
+        # An interpolation whose `to_s` answers no String.
+        res += names.flat_map do |c|
+          c.define_method(:to_s) {{ 1 }}
+          o = c.new
+          [enc("#{{o}}"), enc("a#{{o}}")]
+        end
+        c = Class.new
+        res << enc(c.const_set(:D, Class.new).name) << enc(c::D.to_s)
+        res << enc(c::D.const_set(:"É", Class.new).name)
+        res
+        "##
+    ));
+}

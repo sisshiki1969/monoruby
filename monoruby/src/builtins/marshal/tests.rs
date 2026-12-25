@@ -2409,3 +2409,149 @@ fn marshal_dump_anonymous_class_or_module() {
             "##,
     );
 }
+
+/// `t` answers what the block does as ASCII text, errors included.
+const CLASS_PATH_PRELUDE: &str = r##"
+        def t
+          (yield).inspect.b.inspect
+        rescue => e
+          "#{e.class}: ".b + e.message.b.gsub(/0x\h{8,}/, "0x")
+        end
+        def d(x) = Marshal.dump(x)
+        def rm(n) = Object.send(:remove_const, n)
+        def temp(sup = Object, &b) = Class.new(sup, &b).set_temporary_name("f<x>")
+        $VERBOSE = nil
+        Encoding.default_external = "UTF-8"
+"##;
+
+/// #3077: `class2path` — the path a class is dumped by must lead back to
+/// it.
+#[test]
+fn marshal_dump_class_path_must_lead_back() {
+    run_test_once(&format!(
+        r##"
+        {CLASS_PATH_PRELUDE}
+        res = []
+        # A temporary name names no constant.
+        res << t {{ d temp }} << t {{ d temp.new }}
+        res << t {{ d temp(String).new("a") }} << t {{ d temp(Array).new }} << t {{ d temp(Hash).new }}
+        res << t {{ d Struct.new(:a).set_temporary_name("f<x>").new(1) }}
+        res << t {{ d temp {{ def marshal_dump() = 1 }}.new }}
+        res << t {{ d temp {{ def _dump(l) = "x" }}.new }}
+        res << t {{ d temp(StandardError).new("a") }} << t {{ d temp(Set).new }}
+        res << t {{ d temp(Range).new(1, 2) }} << t {{ d temp(Regexp).new("a") }}
+        res << t {{ d Module.new.set_temporary_name("m<x>") }}
+        res << t {{ d Module.new.set_temporary_name("#m") }}
+        # An extended module is written without a look.
+        res << t {{ d Object.new.extend(Module.new.set_temporary_name("m<x>")) }}
+        res << t {{ d "a".dup.extend(Module.new.set_temporary_name("m<x>")) }}
+        res << t {{ d Object.new.extend(Module.new.set_temporary_name("#m")) }}
+        # A constant that is gone, or is something else by now.
+        M3077Gone = Class.new; gone = M3077Gone; rm(:M3077Gone)
+        res << t {{ d gone }} << t {{ d gone.new }} << t {{ d [gone.new] }}
+        M3077Gone = Class.new
+        res << t {{ d gone }} << t {{ d gone.new }} << t {{ d M3077Gone.new }}
+        rm(:M3077Gone); M3077Gone = 3
+        res << t {{ d gone }} << t {{ d gone.new }}
+        M3077Mod = Module.new; mod = M3077Mod; rm(:M3077Mod)
+        res << t {{ d mod }} << t {{ d Object.new.extend(mod) }}
+        module M3077Out; class In; end; end
+        inner = M3077Out::In
+        res << t {{ d inner }} << t {{ d [inner.new, inner.new] }}
+        M3077Out.send(:remove_const, :In)
+        res << t {{ d inner }}
+        M3077Out.const_set(:In, inner); rm(:M3077Out)
+        res << t {{ d inner }}
+        # The user's method runs first.
+        log = []
+        M3077Ud = Class.new {{ define_method(:marshal_dump) {{ log << 1; 1 }} }}; ud = M3077Ud
+        rm(:M3077Ud)
+        res << t {{ d ud.new }} << log
+        res << t {{ d Object.new.singleton_class }}
+        # Private and deprecated constants, and one of a superclass.
+        class M3077Pc; class In; end; private_constant :In; def self.i() = In; end
+        res << t {{ d M3077Pc.i.new }}
+        class M3077Dp; end; Object.deprecate_constant :M3077Dp
+        res << t {{ d M3077Dp.new }}
+        class M3077Cm; def self.const_missing(n) = String; end
+        M3077Cm.const_set(:Zed, z = Class.new); M3077Cm.send(:remove_const, :Zed)
+        res << t {{ d z }}
+        res
+        "##
+    ));
+}
+
+/// #3077: a class or module name in an encoding other than UTF-8 is
+/// dumped with it, and found again by it.
+#[test]
+fn marshal_class_name_encodings() {
+    run_test_once(&format!(
+        r##"
+        {CLASS_PATH_PRELUDE}
+        euc = "Ａあ".encode("EUC-JP")
+        Object.const_set(euc, Class.new); ek = Object.const_get(euc)
+        iso = "É1".encode("ISO-8859-1")
+        Object.const_set(iso, Class.new(String)); ik = Object.const_get(iso)
+        em = Object.const_set("Ｍ".encode("EUC-JP"), Module.new)
+        class M3077É; end
+        res = []
+        [ek, ek.new, ik.new("a"), [ik.new("a"), ik.new("b")], em, Object.new.extend(em),
+         M3077É, M3077É.new].each {{ |x| res << t {{ d x }} }}
+        [ek, em, M3077É].each {{ |x| res << Marshal.load(d(x)).equal?(x) }}
+        res << Marshal.load(d(ek.new)).class.equal?(ek)
+        res << Marshal.load(d(ik.new("a"))).class.equal?(ik)
+        res << Marshal.load(d(Object.new.extend(em))).singleton_class.include?(em)
+        res << t {{ d Class.new.set_temporary_name("あ<".encode("UTF-16LE")) }}
+        res << t {{ d Module.new.set_temporary_name("あ<".encode("UTF-16LE")) }}
+        res << t {{ d Class.new.set_temporary_name("あ<".encode("EUC-JP")) }}
+        # The encoding is an object the proc sees first.
+        seen = []
+        Marshal.load(d(ek), proc {{ |x| seen << (x.equal?(ek) ? :class : x); x }})
+        res << seen
+        l = ->(s) {{ t {{ Marshal.load(s.b) }} }}
+        res << l["\x04\bIc\vString\x06:\x07@ai\x06"] << l["\x04\bIc\vString\x06:\x06EF"]
+        res << l["\x04\bIm\x0fComparable\x06:\x07@ai\x06"] << l["\x04\bIm\x0fComparable\x06:\x06ET"]
+        res << l["\x04\bIM\x0fComparable\x06:\x06ET"] << l["\x04\bM\x0fComparable"]
+        res << l["\x04\bc\x0aCaf\xC3\xA9"] << l["\x04\bIc\x0aCaf\xC3\xA9\x06:\x06EF"]
+        res << l["\x04\bIc\x0aCaf\xC3\xA9\x00"] << l["\x04\bIc\x0aCaf\xC3\xA9\x06:\x06ET"]
+        res << l["\x04\bIc\x09\xA3\xC1\xA4\xA3\x06:\rencoding\"\x0bEUC-JP"]
+        res << l["\x04\bIc\x09\xA3\xC1\xA4\xA2\x06:\x06ET"]
+        res
+        "##
+    ));
+}
+
+/// A Range subclass is dumped, and comes back, as itself.
+#[test]
+fn marshal_range_subclass() {
+    run_test_once(
+        r##"
+        class M3077Rg < Range; attr_accessor :z; end
+        r = M3077Rg.new(1, 2, true)
+        s = Marshal.dump(r)
+        x = Marshal.load(s)
+        r.z = 3
+        y = Marshal.load(Marshal.dump(r))
+        [s.inspect, x.class.to_s, x == r, x.exclude_end?, x.frozen?,
+         Marshal.dump([M3077Rg.new(1, 2), 1..2]).inspect, Marshal.dump(r).inspect, y.z,
+         Marshal.dump(M3077Rg.allocate).inspect, Marshal.load(Marshal.dump(1..2)).frozen?]
+        "##,
+    );
+}
+
+/// `rb_str_escape` spells a NUL `\0`.
+#[test]
+fn escaped_nul_in_messages() {
+    run_test_once(
+        r##"
+        class NulI; def initialize(s); @s = s; end; def inspect() = @s; end
+        [
+          -> { [NulI.new("a\0é".encode("UTF-16LE"))].inspect },
+          -> { [NulI.new("a\0\xff".b)].inspect },
+          -> { Marshal.dump(Class.new.set_temporary_name("a\0é".encode("UTF-16LE"))) },
+          -> { Object.autoload("a\0", "x") },
+          -> { Marshal.load("\x04\bc\x07A\0".b) },
+        ].map { |x| x.call rescue $!.message }
+        "##,
+    );
+}
