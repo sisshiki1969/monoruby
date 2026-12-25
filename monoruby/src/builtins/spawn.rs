@@ -26,7 +26,12 @@ enum RedirectTarget {
     Fd(i32),
     /// Open `path` in the child and dup2 it onto the child fds. The
     /// file is opened once even for multiple child fds.
-    File { path: CString, flags: i32, perm: u32 },
+    File {
+        path: CString,
+        enc: crate::value::Encoding,
+        flags: i32,
+        perm: u32,
+    },
     Close,
     /// dup2 from the child's *current* view of another child fd
     /// (`err: [:child, :out]`).
@@ -73,7 +78,7 @@ pub(crate) struct ExecSpec {
     envp: Option<CStrBlock>,
     /// What messages name the command by (CRuby's `fail_str`): the whole
     /// command string when it goes to the shell, the program otherwise.
-    program_display: String,
+    program_display: (Vec<u8>, crate::value::Encoding),
     /// The same as the String CRuby's message quotes, with its
     /// encoding: the whole command item of a program given on its own
     /// (`[cmd, argv0]` or the list form), and what was read out of the
@@ -85,7 +90,7 @@ pub(crate) struct ExecSpec {
     candidates: CStrBlock,
     /// argv (argv[0] included).
     argv: Vec<CString>,
-    chdir: Option<(CString, String)>,
+    chdir: Option<(CString, crate::value::Encoding)>,
     umask: Option<libc::mode_t>,
     /// `Some(0)`: new group; `Some(n)`: join group n; `None`: inherit.
     pgroup: Option<i32>,
@@ -104,8 +109,8 @@ impl ExecSpec {
     /// What messages name the command by: the command string as the user
     /// wrote it when the shell runs it (CRuby's `invoke.sh.shell_script`),
     /// the program alone otherwise (`invoke.cmd.command_name`).
-    pub(crate) fn program_display(&self) -> &str {
-        &self.program_display
+    pub(crate) fn program_display(&self) -> (&[u8], crate::value::Encoding) {
+        (&self.program_display.0, self.program_display.1)
     }
 
     /// The pty's slave of a `__pty_session` spawn.
@@ -333,7 +338,7 @@ pub(crate) fn parse_exec_args(
     }
 
     // --- options hash (trailing) ---
-    let mut chdir: Option<(CString, String)> = None;
+    let mut chdir: Option<(CString, crate::value::Encoding)> = None;
     let mut umask: Option<libc::mode_t> = None;
     let mut pgroup: Option<i32> = None;
     let mut unsetenv_others = false;
@@ -352,11 +357,9 @@ pub(crate) fn parse_exec_args(
                     match sym.get_name().as_str() {
                         "chdir" => {
                             let rs = v.coerce_to_path_rstring(vm, globals)?;
-                            let display =
-                                String::from_utf8_lossy(rs.as_bytes()).into_owned();
                             let c = CString::new(rs.as_bytes().to_vec())
                                 .map_err(|_| null_byte())?;
-                            chdir = Some((c, display));
+                            chdir = Some((c, rs.encoding()));
                         }
                         "umask" => {
                             umask = Some(v.num2cint(vm, globals, CInt::UInt)? as libc::mode_t);
@@ -585,8 +588,10 @@ pub(crate) fn parse_exec_args(
 
     Ok(ExecSpec {
         envp,
-        program_display: String::from_utf8_lossy(shell_script.as_ref().unwrap_or(&program))
-            .into_owned(),
+        program_display: (
+            shell_script.unwrap_or_else(|| program.clone()),
+            program_name.1,
+        ),
         program_name,
         candidates,
         argv,
@@ -682,6 +687,7 @@ fn parse_redirect(
         let path = CString::new(s.as_bytes().to_vec()).map_err(|_| null_byte())?;
         RedirectTarget::File {
             path,
+            enc: s.encoding(),
             flags: default_flags(&child_fds),
             perm: 0o644,
         }
@@ -701,6 +707,7 @@ fn parse_redirect(
                 .ok_or_else(|| MonorubyErr::argumenterr("wrong exec redirect"))?;
             let rs = path_v.coerce_to_path_rstring(vm, globals)?;
             let path = CString::new(rs.as_bytes().to_vec()).map_err(|_| null_byte())?;
+            let enc = rs.encoding();
             let flags = match ary.get(1).copied() {
                 // CRuby: the Array form WITHOUT a mode defaults to
                 // read-only regardless of the target fd (unlike the bare
@@ -719,7 +726,12 @@ fn parse_redirect(
                 None => 0o644,
                 Some(p) => p.coerce_to_int_i64(vm, globals)? as u32,
             };
-            RedirectTarget::File { path, flags, perm }
+            RedirectTarget::File {
+                path,
+                enc,
+                flags,
+                perm,
+            }
         }
     } else if let Some(io) = crate::coerce::check_funcall(vm, globals, v, IdentId::get_id("to_io"))?
     {
@@ -834,8 +846,14 @@ pub(crate) fn prepare_child_fds(
     }
     dup2.extend_from_slice(extra_dup2);
     for r in &spec.redirects {
-        if let RedirectTarget::File { path, flags, perm } = &r.target {
-            let fd = open_in_parent(vm, globals, path, *flags, *perm)?;
+        if let RedirectTarget::File {
+            path,
+            enc,
+            flags,
+            perm,
+        } = &r.target
+        {
+            let fd = open_in_parent(vm, globals, path, *enc, *flags, *perm)?;
             fds.opened.push(fd);
             dup2.extend(r.child_fds.iter().map(|&c| (c, fd)));
         }
@@ -871,6 +889,7 @@ fn open_in_parent(
     vm: &mut Executor,
     globals: &mut Globals,
     path: &CString,
+    enc: crate::value::Encoding,
     flags: i32,
     perm: u32,
 ) -> Result<i32> {
@@ -890,10 +909,12 @@ fn open_in_parent(
                 }
             }
             Err(e) => {
-                use std::os::unix::ffi::OsStrExt;
                 let err = std::io::Error::from_raw_os_error(e);
-                let path = std::ffi::OsStr::from_bytes(path.as_bytes());
-                return Err(MonorubyErr::errno_with_msg(&globals.store, &err, path));
+                return Err(MonorubyErr::errno_with_msg(
+                    &globals.store,
+                    &err,
+                    (path.as_bytes(), enc),
+                ));
             }
         }
     }
@@ -1222,8 +1243,11 @@ fn stage_error(
             spec.program_name.1,
         ),
         STAGE_CHDIR if !popen && !pty => {
-            let dir = spec.chdir.as_ref().map(|(_, d)| d.as_str()).unwrap_or("");
-            MonorubyErr::errno_with_msg(&globals.store, &err, dir)
+            let (dir, enc) = match &spec.chdir {
+                Some((dir, enc)) => (dir.as_bytes(), *enc),
+                None => (&b""[..], crate::value::Encoding::UTF8),
+            };
+            MonorubyErr::errno_with_msg(&globals.store, &err, (dir, enc))
         }
         _ => MonorubyErr::errno_with_msg(&globals.store, &err, stage_name(stage)),
     }
@@ -1541,7 +1565,7 @@ pub(crate) fn do_popen(
                 // SAFETY: fresh descriptors, owned from here on.
                 unsafe { (OwnedFd::from_raw_fd(r), OwnedFd::from_raw_fd(w)) }
             })
-            .map_err(|err| MonorubyErr::errno_with_msg(&globals.store, &err, &spec.program_display))
+            .map_err(|err| MonorubyErr::errno_with_msg(&globals.store, &err, spec.program_display()))
     };
     use std::os::fd::AsRawFd;
     let stdin_pipe = if writable { Some(pipe(globals)?) } else { None };

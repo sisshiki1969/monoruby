@@ -536,7 +536,7 @@ fn read_partial_chunk<T: Read>(
     need: usize,
     no_block: bool,
     store: &Store,
-    path: Option<&[u8]>,
+    path: Option<(&[u8], crate::value::Encoding)>,
 ) -> Result<Vec<u8>> {
     // With nothing buffered, read at most `need` bytes from the fd into
     // the result itself, as CRuby's `io_getpartial` does: the rest stays
@@ -568,12 +568,9 @@ fn read_partial_chunk<T: Read>(
                 // the slave side has closed).
                 Err(e) if e.raw_os_error().is_some() => {
                     return Err(match path {
-                        Some(path) => MonorubyErr::errno_with_path(
-                            store,
-                            &e,
-                            "io_getpartial",
-                            <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path),
-                        ),
+                        Some(path) => {
+                            MonorubyErr::errno_with_path(store, &e, "io_getpartial", path)
+                        }
                         None => MonorubyErr::errno_plain(store, &e),
                     });
                 }
@@ -663,14 +660,14 @@ pub struct FileDescriptor {
 
 impl FileDescriptor {
     /// CRuby's `fptr->pathv` as bytes: the path the stream was opened
-    /// from, `None` for one made from a bare fd.
-    fn path_bytes(&self) -> Option<&[u8]> {
+    /// from, with its encoding; `None` for one made from a bare fd.
+    fn path_bytes(&self) -> Option<(&[u8], crate::value::Encoding)> {
         if !self.has_path {
             return None;
         }
         Some(match &self.path_raw {
-            Some((bytes, _)) => bytes,
-            None => self.name.as_bytes(),
+            Some((bytes, enc)) => (bytes, *enc),
+            None => (self.name.as_bytes(), crate::value::Encoding::UTF8),
         })
     }
 
@@ -684,8 +681,11 @@ impl FileDescriptor {
     /// `io_fillbuf` reports it: the fd, then the path.
     fn fillbuf_error(&self, err: &std::io::Error) -> MonorubyErr {
         let mut path = format!("fd:{} ", self.reader.get_ref().as_raw_fd()).into_bytes();
-        path.extend_from_slice(self.path_bytes().unwrap_or_default());
-        MonorubyErr::os_error_pending(err, "io_fillbuf", Some(&path))
+        let (bytes, enc) = self
+            .path_bytes()
+            .unwrap_or((b"", crate::value::Encoding::UTF8));
+        path.extend_from_slice(bytes);
+        MonorubyErr::os_error_pending(err, "io_fillbuf", Some((&path, enc)))
     }
 
     /// Push this descriptor's write buffer out to the fd. Writes go
@@ -1207,14 +1207,8 @@ impl IoInner {
     /// reads `"<description> @ <func> - <path>"`, one without (a pipe, a
     /// socket, `popen`) the bare description.
     pub(crate) fn errno_for(&self, store: &Store, err: &std::io::Error, func: &str) -> MonorubyErr {
-        use std::os::unix::ffi::OsStrExt;
-        if let Some((bytes, _)) = self.path_raw() {
-            return MonorubyErr::errno_with_path(
-                store,
-                err,
-                func,
-                std::ffi::OsStr::from_bytes(bytes),
-            );
+        if let Some((bytes, enc)) = self.path_raw() {
+            return MonorubyErr::errno_with_path(store, err, func, (bytes.as_slice(), *enc));
         }
         match self.path() {
             Some(path) => MonorubyErr::errno_with_path(store, err, func, path),
@@ -1656,6 +1650,16 @@ impl IoInner {
             cbuf: RefCell::new(ReadChars::new()),
             wbuf: RefCell::new(WriteBuf::new(false, is_tty)),
         })))
+    }
+
+    /// This fresh stream with the path it was opened from as it was given.
+    pub(crate) fn with_path_raw(mut self, path: Option<(Vec<u8>, crate::value::Encoding)>) -> Self {
+        if let IoKind::File(file) = &mut self.kind
+            && let Some(file) = Rc::get_mut(file)
+        {
+            file.path_raw = path;
+        }
+        self
     }
 
     /// Accept `data[*progress..]` into this stream's buffer, then push
@@ -2538,9 +2542,10 @@ impl IoInner {
                     return Err(MonorubyErr::ioerr("not opened for reading"));
                 }
                 let file = Rc::get_mut(file).unwrap();
-                let path = file.path_bytes().map(<[u8]>::to_vec);
+                let path = file.path_bytes().map(|(path, enc)| (path.to_vec(), enc));
+                let path = path.as_ref().map(|(path, enc)| (path.as_slice(), *enc));
                 let chunk =
-                    read_partial_chunk(&mut file.reader, need, had_pushback, store, path.as_deref())?;
+                    read_partial_chunk(&mut file.reader, need, had_pushback, store, path)?;
                 out.extend(chunk);
             }
             IoKind::Popen(popen) => {

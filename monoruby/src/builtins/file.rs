@@ -371,7 +371,6 @@ fn file_binread(
     } else {
         None
     };
-    let filename_str = filename.to_string_lossy().to_string();
     let mut file = match File::open(&filename) {
         Ok(file) => file,
         Err(err) => {
@@ -391,7 +390,7 @@ fn file_binread(
                     &globals.store,
                     &err,
                     "rb_io_seek",
-                    &filename_str,
+                    &filename,
                 ));
             }
         };
@@ -406,7 +405,7 @@ fn file_binread(
                 &globals.store,
                 &err,
                 "io_fread",
-                &filename_str,
+                &filename,
             ));
         };
         if contents.is_empty() && length > 0 {
@@ -420,7 +419,7 @@ fn file_binread(
                 &globals.store,
                 &err,
                 "io_fread",
-                &filename_str,
+                &filename,
             ));
         };
         Ok(Value::bytes(contents))
@@ -994,9 +993,8 @@ fn exist(
 /// `to_path`, but the bytes as given, not lexically normalized — the
 /// kernel resolves `..` through symlinks and refuses a trailing slash on
 /// a regular file (ENOTDIR), as CRuby's `rb_stat` lets it.
-fn to_stat_path(vm: &mut Executor, globals: &mut Globals, file: Value) -> Result<std::path::PathBuf> {
-    let file = to_path_rstring(vm, globals, file)?;
-    Ok(bytes_to_pathbuf(file.as_bytes()))
+fn to_stat_path(vm: &mut Executor, globals: &mut Globals, file: Value) -> Result<FilePath> {
+    to_raw_path(vm, globals, file)
 }
 
 ///
@@ -1186,7 +1184,7 @@ fn realpath(
     } else {
         None
     };
-    let resolved = check_realpath(globals, rs.as_bytes(), base.as_deref(), true)?;
+    let resolved = check_realpath(globals, &rs, base.as_deref(), true)?;
     Ok(resolved_path_value(globals, resolved, enc, true))
 }
 
@@ -1222,12 +1220,13 @@ fn resolved_path_value(
 /// absent; everything else must exist.
 ///
 /// Error spelling follows CRuby: strict-mode ENOENT/ELOOP report the
-/// path *as given* (base-joined) under `rb_check_realpath_internal`
-/// (CRuby's native realpath(3) path); every other failure reports the
-/// resolved-so-far prefix under `realpath_rec` (the emulation).
+/// path *as given* (base-joined), in its encoding, under
+/// `rb_check_realpath_internal` (CRuby's native realpath(3) path); every
+/// other failure reports the bytes of the resolved-so-far prefix under
+/// `realpath_rec` (the emulation).
 fn check_realpath(
     globals: &Globals,
-    path: &[u8],
+    given: &RStringInner,
     base: Option<&[u8]>,
     strict_last: bool,
 ) -> Result<Vec<u8>> {
@@ -1239,36 +1238,32 @@ fn check_realpath(
             }
         }
     }
-    // The user-facing path for strict-mode native-style errors: the
-    // argument as written, prefixed by the base when one was given and
-    // the argument is relative.
-    let given_display = {
-        let arg = String::from_utf8_lossy(path).to_string();
-        match base {
-            Some(b) if path.first() != Some(&b'/') => {
-                format!("{}/{}", String::from_utf8_lossy(b), arg)
-            }
-            _ => arg,
-        }
-    };
+    let path = given.as_bytes();
     let raise = |raw: i32, resolved: &[u8]| {
         let err = std::io::Error::from_raw_os_error(raw);
         if strict_last && matches!(raw, libc::ENOENT | libc::ELOOP) {
+            // The argument as written, prefixed by the base when one was
+            // given and the argument is relative.
+            let mut shown = vec![];
+            if let Some(base) = base
+                && path.first() != Some(&b'/')
+            {
+                shown.extend_from_slice(base);
+                shown.push(b'/');
+            }
+            shown.extend_from_slice(path);
             MonorubyErr::errno_with_path(
                 &globals.store,
                 &err,
                 "rb_check_realpath_internal",
-                &given_display,
+                (shown.as_slice(), given.encoding()),
             )
         } else {
             MonorubyErr::errno_with_path(
                 &globals.store,
                 &err,
                 "realpath_rec",
-                {
-                    use std::os::unix::ffi::OsStrExt;
-                    std::ffi::OsStr::from_bytes(resolved)
-                },
+                (resolved, crate::value::Encoding::Ascii8),
             )
         }
     };
@@ -1450,6 +1445,7 @@ pub(super) fn open_kw_hash(
 /// misplaced letters raise CRuby's "invalid access mode" ArgumentError
 /// (the 'x' creation guard is only valid with 'w').
 pub(super) fn oflags_from_mode_string(mode: &str) -> Result<(i64, bool)> {
+    super::io::check_mode_null_byte(mode)?;
     let base = mode.split(':').next().unwrap_or("");
     let invalid = || MonorubyErr::argumenterr(format!("invalid access mode {base}"));
     let mut it = base.chars();
@@ -1649,7 +1645,7 @@ fn file_init(
                 &globals.store,
                 &err,
                 "rb_sysopen",
-                &path,
+                (path_bytes.as_slice(), path_enc),
             ));
         }
         // SAFETY: `ret` is a fresh fd from the worker's open(2); ownership
@@ -1665,7 +1661,7 @@ fn file_init(
                 &globals.store,
                 &err,
                 "rb_sysopen",
-                &path,
+                (path_bytes.as_slice(), path_enc),
             ));
         }
         // SAFETY: `fd` is a fresh descriptor from open(2); ownership
@@ -1933,10 +1929,60 @@ fn file_split(
 
 // Utils
 
-/// Convert `file` to PathBuf.
-fn to_path(vm: &mut Executor, globals: &mut Globals, file: Value) -> Result<std::path::PathBuf> {
+/// A path argument: the path for the system call, and the encoding of the
+/// String it was, which an error message that names it takes.
+pub(super) struct FilePath {
+    path: std::path::PathBuf,
+    enc: crate::value::Encoding,
+}
+
+impl FilePath {
+    /// The path as it was given, for the system call to resolve.
+    pub(super) fn new(given: &RStringInner) -> Self {
+        FilePath {
+            path: bytes_to_pathbuf(given.as_bytes()),
+            enc: given.encoding(),
+        }
+    }
+
+    /// The path and its encoding, which `IO#path` and the messages of the
+    /// stream opened from it show.
+    pub(super) fn raw(&self) -> (Vec<u8>, crate::value::Encoding) {
+        (pathbuf_bytes(&self.path).to_vec(), self.enc)
+    }
+
+    /// The path as text of monoruby's own.
+    pub(super) fn display(&self) -> String {
+        self.path.to_string_lossy().into_owned()
+    }
+}
+
+impl std::ops::Deref for FilePath {
+    type Target = std::path::PathBuf;
+    fn deref(&self) -> &std::path::PathBuf {
+        &self.path
+    }
+}
+
+impl AsRef<std::path::Path> for FilePath {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl crate::globals::ErrnoText for FilePath {
+    fn push_to(&self, buf: &mut crate::globals::MessageBuf, store: &Store) {
+        (pathbuf_bytes(&self.path), self.enc).push_to(buf, store)
+    }
+}
+
+/// Convert `file` to a path, normalized.
+fn to_path(vm: &mut Executor, globals: &mut Globals, file: Value) -> Result<FilePath> {
     let file = to_path_rstring(vm, globals, file)?;
-    Ok(normalize_pathbuf(file.as_bytes()))
+    Ok(FilePath {
+        path: normalize_pathbuf(file.as_bytes()),
+        enc: file.encoding(),
+    })
 }
 
 /// Lexically normalize raw path bytes into a `PathBuf`, collapsing
@@ -2019,15 +2065,13 @@ pub(super) fn to_path_str(vm: &mut Executor, globals: &mut Globals, val: Value) 
     Ok(to_path_rstring(vm, globals, val)?.to_str()?.to_string())
 }
 
-/// A `PathBuf` holding the *raw* bytes of a path argument, with no
+/// A [`FilePath`] holding the *raw* bytes of a path argument, with no
 /// lexical normalization: what a syscall taking the path exactly as
 /// written needs. Unlike `to_path_str` — which renders a non-UTF-8
 /// path byte-wise as `\xHH` for display — this hands the bytes to the
 /// kernel untouched, the way CRuby's `rb_str_encode_ospath` does.
-fn to_raw_path(vm: &mut Executor, globals: &mut Globals, val: Value) -> Result<std::path::PathBuf> {
-    Ok(bytes_to_pathbuf(
-        to_path_rstring(vm, globals, val)?.as_bytes(),
-    ))
+pub(super) fn to_raw_path(vm: &mut Executor, globals: &mut Globals, val: Value) -> Result<FilePath> {
+    Ok(FilePath::new(&*to_path_rstring(vm, globals, val)?))
 }
 
 #[cfg(not(windows))]
@@ -2209,7 +2253,7 @@ fn file_size(
 }
 
 enum SizeSource {
-    Path(std::path::PathBuf),
+    Path(FilePath),
     Fd(i32),
 }
 
@@ -2720,7 +2764,6 @@ fn file_truncate(
     arg1: Value,
 ) -> Result<Value> {
     let path = to_path(vm, globals, arg0)?;
-    let path_str = path.to_string_lossy().to_string();
     let length = arg1.num2long(vm, globals)?;
     if length < 0 {
         // CRuby surfaces the truncate(2) failure: Errno::EINVAL.
@@ -2729,7 +2772,7 @@ fn file_truncate(
             &globals.store,
             &err,
             "rb_file_s_truncate",
-            &path_str,
+            &path,
         ));
     }
     let file = std::fs::OpenOptions::new()
@@ -2739,10 +2782,10 @@ fn file_truncate(
             // CRuby truncates by path, so the open that stands in for
             // it here reports the call's own tag, not the one a
             // `File.open` would.
-            MonorubyErr::errno_with_path(&globals.store, &e, "rb_file_s_truncate", &path_str)
+            MonorubyErr::errno_with_path(&globals.store, &e, "rb_file_s_truncate", &path)
         })?;
     file.set_len(length as u64).map_err(|e| {
-        MonorubyErr::errno_with_path(&globals.store, &e, "rb_file_s_truncate", &path_str)
+        MonorubyErr::errno_with_path(&globals.store, &e, "rb_file_s_truncate", &path)
     })?;
     Ok(Value::integer(0))
 }
@@ -2852,8 +2895,7 @@ fn utime_impl(
     let mut count = 0i64;
     for arg in args[2..].iter() {
         let path = to_path(vm, globals, *arg)?;
-        let path_str = path.to_string_lossy().to_string();
-        let c = std::ffi::CString::new(path.as_os_str().as_bytes())
+            let c = std::ffi::CString::new(path.as_os_str().as_bytes())
             .map_err(|_| MonorubyErr::argumenterr("path contains NUL byte"))?;
         // SAFETY: `c` and `times` are valid pointers for the duration of
         // the call. `utimes`/`lutimes` are POSIX system calls.
@@ -2870,7 +2912,7 @@ fn utime_impl(
                 &globals.store,
                 &err,
                 "apply2files",
-                &path_str,
+                &path,
             ));
         }
         count += 1;
@@ -2942,8 +2984,7 @@ fn chown_impl(
     let mut count = 0i64;
     for arg in args[2..].iter() {
         let path = to_path(vm, globals, *arg)?;
-        let path_str = path.to_string_lossy().to_string();
-        let c = std::ffi::CString::new(path.as_os_str().as_bytes())
+            let c = std::ffi::CString::new(path.as_os_str().as_bytes())
             .map_err(|_| MonorubyErr::argumenterr("path contains NUL byte"))?;
         // SAFETY: `c` is a valid pointer. `chown`/`lchown` are POSIX system
         // calls. uid_t::MAX is the documented sentinel for "leave unchanged".
@@ -2960,7 +3001,7 @@ fn chown_impl(
                 &globals.store,
                 &err,
                 "apply2files",
-                &path_str,
+                &path,
             ));
         }
         count += 1;
@@ -3022,7 +3063,6 @@ fn file_mkfifo(
 ) -> Result<Value> {
     use std::os::unix::ffi::OsStrExt;
     let path = to_path(vm, globals, arg0)?;
-    let path_str = path.to_string_lossy().to_string();
     let mode = if let Some(arg1) = arg1_ {
         arg1.coerce_to_int_i64(vm, globals)? as libc::mode_t
     } else {
@@ -3038,7 +3078,7 @@ fn file_mkfifo(
             &globals.store,
             &err,
             "rb_file_s_mkfifo",
-            &path_str,
+            &path,
         ));
     }
     Ok(Value::integer(0))
@@ -3073,13 +3113,14 @@ fn file_time_attr(
     vm: &mut Executor,
     globals: &mut Globals,
     arg0: Value,
+    func: &str,
     f: impl FnOnce(&std::fs::Metadata) -> std::io::Result<std::time::SystemTime>,
 ) -> Result<Value> {
     let path = to_path(vm, globals, arg0)?;
     let metadata = std::fs::metadata(&path)
-        .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "rb_file_s_stat", &path))?;
-    let t = f(&metadata)
-        .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "rb_file_s_time", &path))?;
+        .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, func, &path))?;
+    let t =
+        f(&metadata).map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, func, &path))?;
     system_time_to_value(t)
 }
 
@@ -3098,7 +3139,7 @@ fn file_atime(
     _: BytecodePtr,
     arg0: Value,
 ) -> Result<Value> {
-    file_time_attr(vm, globals, arg0, |m| m.accessed())
+    file_time_attr(vm, globals, arg0, "rb_file_s_atime", |m| m.accessed())
 }
 
 ///
@@ -3116,7 +3157,7 @@ fn file_mtime(
     _: BytecodePtr,
     arg0: Value,
 ) -> Result<Value> {
-    file_time_attr(vm, globals, arg0, |m| m.modified())
+    file_time_attr(vm, globals, arg0, "rb_file_s_mtime", |m| m.modified())
 }
 
 ///
@@ -3137,7 +3178,7 @@ fn file_ctime(
     use std::os::unix::fs::MetadataExt;
     let path = to_path(vm, globals, arg0)?;
     let metadata = std::fs::metadata(&path).map_err(|e| {
-        MonorubyErr::errno_with_path(&globals.store, &e, "rb_file_s_stat", &path)
+        MonorubyErr::errno_with_path(&globals.store, &e, "rb_file_s_ctime", &path)
     })?;
     let secs = metadata.ctime();
     let nsec = metadata.ctime_nsec();
@@ -3163,9 +3204,8 @@ fn file_birthtime(
     arg0: Value,
 ) -> Result<Value> {
     let path = to_path(vm, globals, arg0)?;
-    let path_str = path.to_string_lossy().to_string();
     let metadata = std::fs::metadata(&path).map_err(|e| {
-        MonorubyErr::errno_with_path(&globals.store, &e, "rb_file_s_stat", &path)
+        MonorubyErr::errno_with_path(&globals.store, &e, "rb_file_s_birthtime", &path)
     })?;
     match metadata.created() {
         Ok(t) => system_time_to_value(t),
@@ -3180,8 +3220,8 @@ fn file_birthtime(
         Err(e) => Err(MonorubyErr::errno_with_path(
             &globals.store,
             &e,
-            "rb_file_s_time",
-            &path_str,
+            "rb_file_s_birthtime",
+            &path,
         )),
     }
 }
@@ -3389,9 +3429,8 @@ fn stat_initialize(
     arg0: Value,
 ) -> Result<Value> {
     let path = to_path(vm, globals, arg0)?;
-    let path_str = path.to_string_lossy().to_string();
     let metadata = std::fs::metadata(&path)
-        .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "rb_stat_new", &path_str))?;
+        .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "rb_stat_init", &path))?;
     fill_stat_ivars(globals, lfp.self_val(), &metadata)?;
     Ok(Value::nil())
 }
@@ -3454,7 +3493,7 @@ fn file_realdirpath(
     } else {
         None
     };
-    let resolved = check_realpath(globals, rs.as_bytes(), base.as_deref(), false)?;
+    let resolved = check_realpath(globals, &rs, base.as_deref(), false)?;
     Ok(resolved_path_value(globals, resolved, enc, false))
 }
 

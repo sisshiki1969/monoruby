@@ -3996,3 +3996,29 @@ fn eql_and_hash_hold_the_nested_container_they_walk() {
     );
 }
 
+
+/// `Array#zip` asks an argument for `to_ary` before it walks its `each`
+/// (#3092).
+#[test]
+fn array_zip_asks_for_to_ary() {
+    run_test_with_prelude(
+        r##"
+        [D, D2, D3, D4, D5, D6].map { |k|
+          [m{[1].zip(k.new)}, m{[1].zip([2], k.new) {}}, m{r = []; [1].zip(k.new) { |x| r << x }; r}] } +
+        [m{[1, 2].zip(1..)}, m{[1].zip(nil)}, m{[1].zip(1)}]
+        "##,
+        r##"
+        def m
+          yield.inspect
+        rescue Exception => e
+          "#{e.class}: #{e.message}"
+        end
+        class D; def each; yield 1; end; def to_ary = 1; end
+        class D2; def each; yield 1; end; def to_ary = nil; end
+        class D3; def each; yield 1; end; def to_ary = raise("boom"); end
+        class D4; def each; yield 1; end; def method_missing(n, *) = n == :to_ary ? [5] : super; def respond_to_missing?(n, p) = n == :to_ary; end
+        class D5; end
+        class D6; def to_ary = [3]; end
+        "##,
+    );
+}

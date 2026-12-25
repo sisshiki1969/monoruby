@@ -841,3 +841,34 @@ fn initialize_copy_inside_a_walk_raises() {
             "##,
     );
 }
+
+/// The Set operators walk an argument by `each_entry`, or else by `each`,
+/// and take nothing else (#3092).
+#[test]
+fn set_operators_with_any_enumerable() {
+    run_test_with_prelude(
+        r##"
+        ops = %i[| & - ^ merge subtract superset? <=> == union + intersect? disjoint? difference]
+        [C, E1, E2, E3, E4, E5, E6, E7].map { |k|
+          ops.map { |o| m{Set[1, 7].send(o, k.new)} } +
+          [m{Set.new(k.new)}, m{Set[1].replace(k.new)}, m{Set[1].merge(k.new, [3])}] } +
+        [1..3, 'a'..'c', {a: 1}, [1].each, Struct.new(:a).new(1), 1, nil, "a", 1.0..2.0].map { |x|
+          ops.map { |o| m{Set[1, 7].send(o, x)} } }
+        "##,
+        r##"
+        def m
+          yield.inspect.gsub(/0x\h+/, "XX")
+        rescue Exception => e
+          "#{e.class}: #{e.message}"
+        end
+        class C; def each; yield 1; yield 2, 3; yield [4, 5]; yield; end; end
+        class E1; include Enumerable; def each; yield 1; yield 2, 3; yield [4, 5]; yield; self; end; def to_a = [9]; end
+        class E2; def each_entry; yield 1; yield 8; end; end
+        class E3; def to_a = [1]; end
+        class E4; def each = raise("x"); end
+        class E5; private def each; yield 1; end; end
+        class E6; def method_missing(n, *a, &b) = n == :each ? b.(1) : super; def respond_to_missing?(n, p) = n == :each; end
+        class E7; def respond_to?(*) = false; def each; yield 1; end; end
+        "##,
+    );
+}

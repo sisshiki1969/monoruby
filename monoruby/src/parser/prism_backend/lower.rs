@@ -75,10 +75,10 @@ pub(super) struct Lowerer<'pr> {
     pm_temp: usize,
     /// While lowering the pattern of a *single-pattern* match (`expr =>
     /// pat`, or a `case/in` with one `in` and no `else`), the hidden
-    /// local a hash pattern records `[hash, key]` in when a key is
-    /// missing, so the exhaustion raise can be CRuby's
-    /// `NoMatchingPatternKeyError` instead of the plain error.
-    pm_key_error: Option<String>,
+    /// local a check that fails leaves what failed in
+    /// (`Lowerer::pm_check`). The last one to fail is the one the
+    /// exhaustion raise reports, as in CRuby.
+    pm_failure: Option<String>,
     /// The frames that own flip-flop state, innermost last: the program,
     /// and every `def` / `class` / `module` / `class << obj` body being
     /// lowered (blocks and lambdas are not among them). Each records its
@@ -173,7 +173,7 @@ impl<'pr> Lowerer<'pr> {
             warnings: Vec::new(),
             eval_parse: ctx.eval_parse,
             pm_temp: 0,
-            pm_key_error: None,
+            pm_failure: None,
             flip_flop_homes: Vec::new(),
             cli_loop_wrap: None,
             ctx: ctx.clone(),

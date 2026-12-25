@@ -1,4 +1,5 @@
 use super::encoding::IoEcopts;
+use super::file::FilePath;
 use super::*;
 use crate::value::rvalue::io::NewlineMode;
 use crate::value::transcode::XmlMode;
@@ -207,9 +208,19 @@ pub(super) fn kw_opt(
         .filter(|v| !v.is_nil()))
 }
 
+/// A mode string, or the encodings of one, is a C string to CRuby
+/// (`StringValueCStr`).
+pub(super) fn check_mode_null_byte(mode: &str) -> Result<()> {
+    if mode.as_bytes().contains(&0) {
+        return Err(MonorubyErr::argumenterr("string contains null byte"));
+    }
+    Ok(())
+}
+
 /// Parse a CRuby fmode string `[rwa]['+'|'b'|'t'|'x']*[:ext[:int]]`.
 /// Returns `(base ("r"/"w"/"a" [+ "+"]), binmode, textmode, enc_part)`.
 fn parse_fmode(s: &str) -> Result<(String, bool, bool, Option<String>)> {
+    check_mode_null_byte(s)?;
     let invalid = || MonorubyErr::argumenterr(format!("invalid access mode {s}"));
     let (m, enc) = match s.split_once(':') {
         Some((a, b)) => (a, Some(b.to_string())),
@@ -770,7 +781,7 @@ pub(super) fn to_encoding_obj(
         return Ok(Some(v));
     }
     let name = super::encoding::encoding_name_arg(vm, globals, v)?;
-    match named_enc(globals, &name.to_str()?) {
+    match named_enc(globals, &String::from_utf8_lossy(name.as_bytes())) {
         NamedEnc::Found(v) => Ok(Some(v)),
         NamedEnc::Unspecified => Ok(None),
         NamedEnc::Unknown => Err(super::encoding::unknown_encoding_name(vm, globals, v)?),
@@ -828,6 +839,7 @@ fn find_encoding_or_warn(
 /// the two names. A name that is unknown, empty or longer than CRuby's
 /// `ENCODING_MAXNAMELEN` is warned about and left unset.
 fn parse_mode_enc(vm: &mut Executor, globals: &mut Globals, estr: &str) -> Result<EncNames> {
+    check_mode_null_byte(estr)?;
     const MAX_NAME_LEN: usize = 63;
     let colon = estr.rfind(':');
     let int_name = colon.map(|p| &estr[p + 1..]);
@@ -1202,6 +1214,7 @@ pub(super) fn parse_open_encodings(
     mode: &str,
     kw: Option<crate::value::Hashmap>,
 ) -> Result<(Option<EncNames>, bool)> {
+    check_mode_null_byte(mode)?;
     let (base, mode_enc) = split_mode_enc(mode);
     let mut binmode = base.contains('b');
     // `binmode: true` is the option spelling of the mode string's `b`,
@@ -2762,7 +2775,9 @@ fn errnoify(globals: &Globals, mut err: MonorubyErr) -> MonorubyErr {
     if let Some((errno, crate::globals::OS_ERRNO_PAYLOAD)) = err.payload {
         let io_err = std::io::Error::from_raw_os_error(errno.try_fixnum().unwrap_or(0) as i32);
         let mut e = MonorubyErr::from_io_err(&globals.store, &io_err, err.message().to_string());
-        e.raw_message = err.raw_message.take();
+        if err.raw_message.is_some() {
+            e.raw_message = err.raw_message.take();
+        }
         return e;
     }
     let msg = err.message();
@@ -3894,9 +3909,7 @@ fn io_class_read(
 ) -> Result<Value> {
     // Keep the path as raw bytes: an errno message must quote the path
     // exactly as given, even when it is not valid UTF-8.
-    let filename = super::file::bytes_to_pathbuf(
-        lfp.arg(0).coerce_to_path_rstring(vm, globals)?.as_bytes(),
-    );
+    let filename = FilePath::new(&*lfp.arg(0).coerce_to_path_rstring(vm, globals)?);
 
     // The options come in as keywords (`mode:`, `encoding:`, …), which
     // `open_kw_hash` folds back into one Hash: a fresh one, held only by
@@ -3929,7 +3942,7 @@ fn io_class_read_with(
     globals: &mut Globals,
     arg1: Option<Value>,
     arg2: Option<Value>,
-    filename: std::path::PathBuf,
+    filename: FilePath,
     opts: Option<crate::value::Hashmap>,
 ) -> Result<Value> {
     use std::io::{Read, Seek, SeekFrom};
@@ -4083,10 +4096,7 @@ fn io_class_readlines(
     arg2: Option<Value>,
     #[kw_rest] kw_rest: Option<Value>,
 ) -> Result<Value> {
-    let path = arg0
-        .coerce_to_path_rstring(vm, globals)?
-        .to_str()?
-        .to_string();
+    let path = FilePath::new(&*arg0.coerce_to_path_rstring(vm, globals)?);
     let ary = Value::array_empty();
     vm.with_temp_scope(|vm| {
         // Root the result lines across the per-line allocations.
@@ -4129,7 +4139,7 @@ fn class_each_line(
     sep_arg: Option<Value>,
     limit_arg: Option<Value>,
     opts: Option<Value>,
-    path: String,
+    path: FilePath,
     name: &str,
     mut on_line: impl FnMut(&mut Executor, &mut Globals, Value, bool) -> Result<()>,
 ) -> Result<()> {
@@ -4145,7 +4155,7 @@ fn class_each_line(
     reject_unreadable_mode(&path, &mode)?;
     let file = std::fs::File::open(&path)
         .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "rb_sysopen", &path))?;
-    let mut io_val = Value::new_file(file, path, None, true, false);
+    let mut io_val = Value::new_file(file, path.display(), Some(path.raw()), true, false);
     set_io_ecopts(globals, io_val, ecopts)?;
     // A `BOM|` encoding: the mark at the head of the stream is taken off
     // and names the external encoding (#2217). The fresh IO is rooted
@@ -4307,11 +4317,7 @@ fn io_foreach(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePt
             );
         }
     };
-    let path = lfp
-        .arg(0)
-        .coerce_to_path_rstring(vm, globals)?
-        .to_str()?
-        .to_string();
+    let path = FilePath::new(&*lfp.arg(0).coerce_to_path_rstring(vm, globals)?);
     let p = vm.get_block_data(globals, bh)?;
     // CRuby's foreach reads through the getline machinery, which updates
     // `$.` and `$_` per line (and leaves `$_` nil at EOF). A line the
@@ -4362,11 +4368,12 @@ fn io_sysopen(
     use std::os::unix::io::IntoRawFd;
     // `#to_path` (then `#to_str`) converts the path, and a nil mode /
     // permission falls back to the default, as in CRuby.
-    let path = super::file::to_path_str(vm, globals, arg0)?;
+    let path = super::file::to_raw_path(vm, globals, arg0)?;
     let mode_str = match arg1.filter(|m| !m.is_nil()) {
         Some(m) => m.coerce_to_str(vm, globals)?,
         None => "r".to_string(),
     };
+    check_mode_null_byte(&mode_str)?;
     let mut opts = std::fs::OpenOptions::new();
     // Strip encoding suffix (e.g. ":UTF-8") and remove 'b' (binary) flag.
     let mode_base = mode_str.split(':').next().unwrap().replace('b', "");
@@ -4684,6 +4691,7 @@ fn popen_body(
         (Some(m), None) | (None, Some(m)) => m.coerce_to_str(vm, globals)?,
         (None, None) => "r".to_string(),
     };
+    check_mode_null_byte(&mode)?;
     let base = mode.split(':').next().unwrap_or("");
     let readable = base.contains('r') || base.contains('+');
     let writable = base.contains('w') || base.contains('+');
@@ -5228,7 +5236,8 @@ fn io_initialize_copy(
         readable,
         writable,
         true,
-    );
+    )
+    .with_path_raw(other.as_io_inner().path_raw().cloned());
     // `#lineno`, the encodings and binmode are per-object state that the
     // copy inherits (and then advances independently).
     dup.copy_state_from(other.as_io_inner());
@@ -5348,7 +5357,14 @@ fn io_reopen_io(globals: &mut Globals, self_: Value, other: Value) -> Result<Val
         let o = other.as_io_inner();
         (o.is_readable(), o.is_writable())
     };
-    rebuild_reopened_inner(&mut self_, fd1, other.as_io_inner().path(), readable, writable);
+    let other_path = match other.as_io_inner().path_raw() {
+        Some(raw) => Some(raw.clone()),
+        None => other
+            .as_io_inner()
+            .path()
+            .map(|path| (path.into_bytes(), crate::value::Encoding::UTF8)),
+    };
+    rebuild_reopened_inner(&mut self_, fd1, other_path, readable, writable);
     // `fptr->mode = orig->mode | (fptr->mode & FMODE_PREP); fptr->encs =
     // orig->encs`: the receiver takes the other stream's mode bits and
     // encodings wholesale — its FMODE_SIGNAL_ON_EPIPE among them, so
@@ -5541,7 +5557,7 @@ fn io_reopen_path(
     let pos_mode = arg1.filter(|v| !v.is_nil());
     // `FilePathValue(fname)` runs before the mode and the options are
     // read.
-    let path = super::file::to_path_str(vm, globals, arg0)?;
+    let path = super::file::to_raw_path(vm, globals, arg0)?;
     let mode = if pos_mode.is_some() || kw.is_some() {
         Some(reopen_extract(vm, globals, pos_mode, kw)?)
     } else {
@@ -5611,8 +5627,8 @@ fn io_reopen_path(
         store_io_encodings(globals, self_, m.encs.0, m.encs.1);
         set_io_ecopts(globals, self_, m.ecopts)?;
     }
-    // NUL bytes were rejected by `to_path_str`, so this cannot fail.
-    let cpath = std::ffi::CString::new(path.clone())
+    // NUL bytes were rejected by `to_raw_path`, so this cannot fail.
+    let cpath = std::ffi::CString::new(path.raw().0)
         .map_err(|_| MonorubyErr::argumenterr("path name contains null byte"))?;
     // `rb_sysopen(fptr->pathv, oflags, 0666)`.
     // SAFETY: open(2) with a NUL-terminated path; the returned fd (when
@@ -5649,12 +5665,20 @@ fn io_reopen_path(
             // SAFETY: setting FD_CLOEXEC on the receiver's fd.
             unsafe { libc::fcntl(fd1, libc::F_SETFD, libc::FD_CLOEXEC) };
         }
-        rebuild_reopened_inner(&mut self_, fd1, Some(path), readable, writable);
+        rebuild_reopened_inner(&mut self_, fd1, Some(path.raw()), readable, writable);
     } else {
         // Closed receiver: adopt the fresh fd directly.
         let fd = std::os::fd::IntoRawFd::into_raw_fd(file);
         let inner = self_.as_io_inner_mut();
-        let mut fresh = IoInner::from_raw_fd_autoclose(fd, path, true, readable, writable, true);
+        let mut fresh = IoInner::from_raw_fd_autoclose(
+            fd,
+            path.display(),
+            true,
+            readable,
+            writable,
+            true,
+        )
+        .with_path_raw(Some(path.raw()));
         fresh.copy_state_from(inner);
         *inner = fresh;
     }
@@ -5674,7 +5698,7 @@ fn io_reopen_path(
 fn rebuild_reopened_inner(
     self_: &mut Value,
     fd: i32,
-    path: Option<String>,
+    path: Option<(Vec<u8>, crate::value::Encoding)>,
     readable: bool,
     writable: bool,
 ) {
@@ -5687,15 +5711,18 @@ fn rebuild_reopened_inner(
     // it (the number now holds the new description); the new wrapper
     // re-registers ownership if it had it.
     inner.set_autoclose(false);
-    let has_path = path.is_some();
+    let name = path
+        .as_ref()
+        .map(|(path, _)| String::from_utf8_lossy(path).into_owned());
     let mut fresh = IoInner::from_raw_fd_autoclose(
         fd,
-        path.unwrap_or_default(),
-        has_path,
+        name.unwrap_or_default(),
+        path.is_some(),
         readable,
         writable,
         was_autoclose,
-    );
+    )
+    .with_path_raw(path);
     // The stream is replaced, the *object* is not: `#lineno`, the
     // encodings and binmode survive a reopen (they were instance
     // variables before, which this swap left untouched).
@@ -7718,6 +7745,11 @@ fn set_encoding_names(
         if let Some(s) = a.is_rstring_inner()
             && s.as_bytes().contains(&0)
         {
+            if !s.encoding().is_ascii_compatible() {
+                return Err(MonorubyErr::argumenterr(
+                    "invalid encoding name (non ASCII)",
+                ));
+            }
             return Err(MonorubyErr::argumenterr("invalid encoding name (NUL byte)"));
         }
     }
@@ -8872,12 +8904,12 @@ fn copy_stream_body(
     // speaking the read/write protocol.
     enum Src {
         Io(Value),
-        Path(String),
+        Path(FilePath),
         Obj(Value, IdentId), // reader method: readpartial or read
     }
     enum Dst {
         Io(Value),
-        Path(String),
+        Path(FilePath),
         Obj(Value),
     }
 
@@ -8907,12 +8939,7 @@ fn copy_stream_body(
     } else if src_v.is_rstring().is_some()
         || globals.check_method(src_v, IdentId::TO_PATH).is_some()
     {
-        Src::Path(
-            src_v
-                .coerce_to_path_rstring(vm, globals)?
-                .to_str()?
-                .to_string(),
-        )
+        Src::Path(FilePath::new(&*src_v.coerce_to_path_rstring(vm, globals)?))
     } else {
         // Object protocol: #readpartial is preferred over #read.
         let rp = IdentId::get_id("readpartial");
@@ -8940,12 +8967,7 @@ fn copy_stream_body(
     } else if dst_v.is_rstring().is_some()
         || globals.check_method(dst_v, IdentId::TO_PATH).is_some()
     {
-        Dst::Path(
-            dst_v
-                .coerce_to_path_rstring(vm, globals)?
-                .to_str()?
-                .to_string(),
-        )
+        Dst::Path(FilePath::new(&*dst_v.coerce_to_path_rstring(vm, globals)?))
     } else if globals.check_method(dst_v, IdentId::get_id("write")).is_some() {
         Dst::Obj(dst_v)
     } else {
@@ -8981,7 +9003,7 @@ fn copy_stream_body(
         Src::Path(p) => {
             let file = std::fs::File::open(p)
                 .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "rb_sysopen", p))?;
-            let v = Value::new_file(file, p.clone(), None, true, false);
+            let v = Value::new_file(file, p.display(), Some(p.raw()), true, false);
             src_io_owned = Some(v);
             Some(v)
         }
@@ -8997,7 +9019,7 @@ fn copy_stream_body(
                 .truncate(true)
                 .open(p)
                 .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "rb_sysopen", p))?;
-            let v = Value::new_file(file, p.clone(), None, false, true);
+            let v = Value::new_file(file, p.display(), Some(p.raw()), false, true);
             dst_io_owned = Some(v);
             Some(v)
         }

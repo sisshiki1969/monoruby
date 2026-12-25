@@ -21,6 +21,41 @@ class NoMatchingPatternKeyError < NoMatchingPatternError
   end
 end
 
+class Array
+  # The exception of a single-pattern match that failed (`expr => pattern`,
+  # or a `case` with one `in` and no `else`) for *subject*. The Array is
+  # what the check that failed recorded (`Lowerer::pm_check`).
+  def __pattern_error(subject)
+    kind, value, arg = self
+    reason =
+      case kind
+      when :===
+        "#{value.inspect} === #{arg.inspect} does not return true"
+      when :size
+        "#{value.inspect} length mismatch (given #{value.size}, expected #{arg})"
+      when :"size+"
+        "#{value.inspect} length mismatch (given #{value.size}, expected #{arg}+)"
+      when :deconstruct, :deconstruct_keys
+        "#{value.inspect} does not respond to ##{kind}"
+      when :find
+        "#{value.inspect} does not match to find pattern"
+      when :guard
+        "guard clause does not return true"
+      when :rest
+        if size == 2
+          "#{value.inspect} is not empty"
+        else
+          "rest of #{value.except(*drop(2)).inspect} is not empty"
+        end
+      when :key
+        return NoMatchingPatternKeyError.new(
+          "#{subject.inspect}: key not found: #{arg.inspect}", matchee: value, key: arg
+        )
+      end
+    NoMatchingPatternError.new("#{subject.inspect}: #{reason}")
+  end
+end
+
 class UncaughtThrowError
   # `UncaughtThrowError.new(tag, value, message = nil)`
   # (`uncaught_throw_init`: at least two arguments, the rest handed to

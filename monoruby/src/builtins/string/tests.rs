@@ -4682,37 +4682,30 @@ fn string_modulo_format_errors() {
 
 #[test]
 fn string_modulo_c_coerce_failures() {
-    // `coerce_to_char` inside coerce.rs. Each of these exercises
-    // one error arm. We only assert that *some* exception was
-    // raised (the exception class differs between monoruby and
-    // CRuby for some of these — e.g. CRuby's ArgumentError vs our
-    // RangeError for `%c % -1`).
-    // (1) Integer out of valid char range.
-    run_tests(&[
-        r##"begin; "%c" % 0x110000; rescue => e; "raised"; end"##,
-        r##"begin; "%c" % -1; rescue => e; "raised"; end"##,
-    ]);
-    // (2) Float out of valid char range.
-    run_tests(&[
-        r##"begin; "%c" % 1.0e30; rescue => e; "raised"; end"##,
-        r##"begin; "%c" % (-1.5); rescue => e; "raised"; end"##,
-    ]);
-    // (3) `to_int` returns a non-Integer.
-    run_test_with_prelude(
-        r##"begin; "%c" % BadInt.new; rescue TypeError => e; "raised"; end"##,
+    // A String is asked for first (`to_str`), then a C `int` (#3095).
+    run_test(
         r##"
-                class BadInt
-                  def to_int; "not an integer"; end
-                end
-            "##,
+        def m
+          yield
+        rescue => e
+          [e.class.to_s, e.message]
+        end
+        objs = [
+          Class.new { def to_str = "ab"; def to_int = 66 },
+          Class.new { def to_str = nil; def to_int = 67 },
+          Class.new { def to_str = "" },
+          Class.new { def respond_to_missing?(n, p) = n == :to_str
+                      def method_missing(n, *a) = n == :to_str ? "zq" : super },
+          Class.new { def to_int = 2**70 },
+        ].map(&:new)
+        class BadStr; def to_str = 1; end
+        class BadInt; def to_int = "not an integer"; end
+        class NoConv; def to_i = 65; end
+        objs += [BadStr.new, BadInt.new, NoConv.new, nil, true, :a, [], 65.9, -1.5, -1, 0x110000,
+                 2**31, -2**31 - 1, 2**32, 2**64, 1e20, Float::NAN, 65r, Complex(65, 0), "\u3042b"]
+        objs.map { |o| m { format("%c|%3c|%-3c", o, o, o) } }
+        "##,
     );
-    // (4) nil → TypeError "no implicit conversion from nil to integer".
-    run_tests(&[r##"begin; "%c" % nil; rescue TypeError => e; e.message; end"##]);
-    // (5) Object with neither to_int nor to_str → TypeError
-    // mentioning Integer.
-    run_tests(&[
-        r##"begin; "%c" % Object.new; rescue TypeError => e; e.message =~ /Integer/ ? "ok" : e.message; end"##,
-    ]);
 }
 
 #[test]

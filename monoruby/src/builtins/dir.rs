@@ -1,6 +1,7 @@
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 
+use super::file::FilePath;
 use super::*;
 
 //
@@ -143,15 +144,16 @@ fn entries_enc_obj(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Dir/s/children.html]
 /// List a directory's entry names as raw byte vectors (no "." / "..").
-fn read_dir_names(globals: &Globals, path: &RString) -> Result<Vec<Vec<u8>>> {
+fn read_dir_names(globals: &Globals, path: &RStringInner) -> Result<Vec<Vec<u8>>> {
     use std::os::unix::ffi::OsStrExt;
-    let display = String::from_utf8_lossy(path.as_bytes()).to_string();
-    let dir = super::file::bytes_to_pathbuf(path.as_bytes());
+    let dir = FilePath::new(path);
     let mut result = vec![];
     for entry in std::fs::read_dir(&dir)
-        .map_err(|e| MonorubyErr::errno_with_msg(&globals.store, &e, &display))?
+        .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "dir_initialize", &dir))?
     {
-        let entry = entry.map_err(|e| MonorubyErr::errno_with_msg(&globals.store, &e, &display))?;
+        let entry = entry.map_err(|e| {
+            MonorubyErr::errno_with_path(&globals.store, &e, "dir_initialize", &dir)
+        })?;
         result.push(entry.file_name().as_os_str().as_bytes().to_vec());
     }
     Ok(result)
@@ -234,12 +236,9 @@ fn rmdir(
 ) -> Result<Value> {
     let rs = arg0.coerce_to_path_rstring(vm, globals)?;
     super::file::check_path_encoding(globals, &rs)?;
-    let path = super::file::bytes_to_pathbuf(rs.as_bytes());
-    let display = path.to_string_lossy().to_string();
-    std::fs::remove_dir(&path).map_err(|e| {
-        let desc = errno_description(&e);
-        MonorubyErr::from_io_err(globals, &e, format!("{} @ dir_s_rmdir - {}", desc, display))
-    })?;
+    let path = FilePath::new(&rs);
+    std::fs::remove_dir(&path)
+        .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "dir_s_rmdir", &path))?;
     Ok(Value::integer(0))
 }
 
@@ -260,8 +259,7 @@ fn mkdir(
 ) -> Result<Value> {
     let rs = arg0.coerce_to_path_rstring(vm, globals)?;
     super::file::check_path_encoding(globals, &rs)?;
-    let path = super::file::bytes_to_pathbuf(rs.as_bytes());
-    let display = path.to_string_lossy().to_string();
+    let path = FilePath::new(&rs);
     let mode = if let Some(m) = arg1 {
         m.coerce_to_int_i64(vm, globals)? as u32
     } else {
@@ -269,14 +267,12 @@ fn mkdir(
     };
     match std::fs::DirBuilder::new().mode(mode).create(&path) {
         Ok(()) => Ok(Value::integer(0)),
-        Err(e) => {
-            let desc = errno_description(&e);
-            Err(MonorubyErr::from_io_err(
-                globals,
-                &e,
-                format!("{} @ dir_s_mkdir - {}", desc, display),
-            ))
-        }
+        Err(e) => Err(MonorubyErr::errno_with_path(
+            &globals.store,
+            &e,
+            "dir_s_mkdir",
+            &path,
+        )),
     }
 }
 
@@ -976,7 +972,7 @@ fn chdir(
         super::file::check_path_encoding(globals, &rs)?;
         let enc = rs.encoding();
         (
-            super::file::bytes_to_pathbuf(rs.as_bytes()),
+            FilePath::new(&rs),
             super::file::path_value(rs.as_bytes(), enc),
         )
     } else {
@@ -985,9 +981,8 @@ fn chdir(
             super::file::pathbuf_bytes(&home),
             crate::value::Encoding::UTF8,
         );
-        (home, v)
+        (FilePath::new(v.as_rstring_inner()), v)
     };
-    let display = path.to_string_lossy().to_string();
     if let Some(bh) = lfp.block() {
         // `path_val`, a fresh String, lives only in this local until the
         // block gets it, and a `to_proc` of the block runs Ruby: root it.
@@ -1005,7 +1000,7 @@ fn chdir(
                     &globals.store,
                     &err,
                     "dir_chdir0",
-                    &display,
+                    &path,
                 ));
             }
         }
@@ -1022,13 +1017,13 @@ fn chdir(
                     &globals.store,
                     &err,
                     "dir_chdir0",
-                    &old_pwd,
+                    (super::file::pathbuf_bytes(&old_pwd), Encoding::UTF8),
                 ))
             }
         }
     } else {
         std::env::set_current_dir(&path)
-            .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "chdir_path", &display))?;
+            .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "chdir_path", &path))?;
         Ok(Value::integer(0))
     }
 }
@@ -1089,6 +1084,7 @@ fn entries(
 /// ### Dir.__open_fd (internal)
 ///
 /// Open `path` with `O_RDONLY|O_DIRECTORY|O_CLOEXEC` and return the fd.
+/// `func` is the C function a failure names (`dir_initialize`).
 /// Backs `Dir#initialize` in builtins/dir.rb.
 #[monoruby_builtin]
 fn dir_open_fd(
@@ -1097,13 +1093,14 @@ fn dir_open_fd(
     _: Lfp,
     _: BytecodePtr,
     arg0: Value,
+    func: Option<Value>,
 ) -> Result<Value> {
     let path = arg0.coerce_to_path_rstring(vm, globals)?;
+    let func = func.map(|f| f.to_s(&globals.store));
     super::file::check_path_encoding(globals, &path)?;
     if path.as_bytes().contains(&0) {
         return Err(MonorubyErr::argumenterr("path name contains null byte"));
     }
-    let display = String::from_utf8_lossy(path.as_bytes()).to_string();
     let c = std::ffi::CString::new(path.as_bytes().to_vec()).unwrap();
     // SAFETY: open(2) with a NUL-terminated path; the fd's ownership moves
     // to the Ruby-side Dir object (closed via Dir.__close_fd).
@@ -1118,8 +1115,8 @@ fn dir_open_fd(
         return Err(MonorubyErr::errno_with_path(
             &globals.store,
             &err,
-            "dir_initialize",
-            &display,
+            func.as_deref().unwrap_or("dir_initialize"),
+            (path.as_bytes(), path.encoding()),
         ));
     }
     Ok(Value::integer(fd as i64))
@@ -1173,9 +1170,9 @@ fn dir_entries_fd(
 }
 
 /// Read the `@path` ivar set by Ruby-side `Dir#initialize`.
-fn dir_path_ivar(globals: &Globals, self_: Value) -> Result<String> {
+fn dir_path_ivar(globals: &Globals, self_: Value) -> Result<FilePath> {
     match globals.store.get_ivar(self_, IdentId::get_id("/__path")) {
-        Some(v) if !v.is_nil() => Ok(v.to_s(&globals.store)),
+        Some(v) if let Some(path) = v.is_rstring() => Ok(FilePath::new(&path)),
         _ => Err(MonorubyErr::ioerr("uninitialized Dir")),
     }
 }
@@ -1285,10 +1282,7 @@ fn chroot(
     _: BytecodePtr,
     arg0: Value,
 ) -> Result<Value> {
-    let path = arg0
-        .coerce_to_path_rstring(vm, globals)?
-        .to_str()?
-        .to_string();
+    let path = arg0.coerce_to_path_rstring(vm, globals)?;
     let c = std::ffi::CString::new(path.as_bytes())
         .map_err(|_| MonorubyErr::argumenterr("path contains NUL byte"))?;
     // SAFETY: chroot(2) is a POSIX system call. Failures surface via errno.
@@ -1298,8 +1292,8 @@ fn chroot(
         return Err(MonorubyErr::errno_with_path(
             &globals.store,
             &err,
-            "rb_dir_s_chroot",
-            &path,
+            "dir_s_chroot",
+            (path.as_bytes(), path.encoding()),
         ));
     }
     Ok(Value::integer(0))

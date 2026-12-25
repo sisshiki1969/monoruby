@@ -34,15 +34,15 @@ impl<'pr> Lowerer<'pr> {
         let cache_reset = pm_assign(pm_lvar(&cache_name, loc), Node::new_nil(loc));
         let conditions: Vec<_> = n.conditions().iter().collect();
         // A single `in` with no `else` is a single-pattern match: CRuby
-        // reports a missing hash key as `NoMatchingPatternKeyError`.
-        let key_error =
+        // says why it failed.
+        let failure =
             (conditions.len() == 1 && n.else_clause().is_none()).then(|| self.pm_temp_name());
         let chain = match n.else_clause() {
             Some(e) => {
                 let stmts = e.statements();
                 self.lower_optional_statements(stmts.as_ref(), location_to_loc(&e.location()))?
             }
-            None => pm_raise_no_matching_pattern(&subject, key_error.as_deref(), loc),
+            None => pm_raise_no_matching_pattern(&subject, failure.as_deref(), loc),
         };
         let location = n.location();
         let mut chain = self.mark_branch(
@@ -51,17 +51,90 @@ impl<'pr> Lowerer<'pr> {
             &location,
             conditions.len() as u8,
         );
-        let saved_key_error = std::mem::replace(&mut self.pm_key_error, key_error.clone());
-        let result =
-            self.lower_case_match_branches(conditions, &subject, &cache_name, chain, &location);
-        self.pm_key_error = saved_key_error;
-        chain = result?;
+        chain = self.with_pm_failure(failure.clone(), |this| {
+            this.lower_case_match_branches(conditions, &subject, &cache_name, chain, &location)
+        })?;
         let mut stmts = vec![subj_assign, cache_reset];
-        if let Some(ke) = &key_error {
-            stmts.push(pm_assign(pm_lvar(ke, loc), Node::new_nil(loc)));
-        }
         stmts.push(chain);
         Ok(Node::new_comp_stmt(stmts, loc))
+    }
+
+    /// Runs *f* with [`Lowerer::pm_failure`] set to *failure*.
+    pub(super) fn with_pm_failure<T>(
+        &mut self,
+        failure: Option<String>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let saved = std::mem::replace(&mut self.pm_failure, failure);
+        let result = f(self);
+        self.pm_failure = saved;
+        result
+    }
+
+    /// *check*, which in a single-pattern match leaves in
+    /// [`Lowerer::pm_failure`] what failed: `check || (%f = [:kind,
+    /// *values]; false)`. `Array#__pattern_error` (builtins/exception.rb)
+    /// makes the message of it. That is out of line because these bodies
+    /// are inlined by their size, whether or not the match ever fails.
+    fn pm_check(&self, check: Node, kind: &str, values: Vec<Node>, loc: Loc) -> Node {
+        let Some(name) = &self.pm_failure else {
+            return check;
+        };
+        let mut failure = vec![Node::new_symbol(kind.to_string(), loc)];
+        failure.extend(values);
+        let record = pm_assign(pm_lvar(name, loc), Node::new_array(failure, loc));
+        pm_or(
+            check,
+            Node::new_comp_stmt(vec![record, Node::new_bool(false, loc)], loc),
+        )
+    }
+
+    /// `pattern === subject` for a pattern that is an expression.
+    fn pm_value_check(
+        &mut self,
+        pattern: &prism::Node<'pr>,
+        subject: &Node,
+    ) -> Result<Node, MonorubyErr> {
+        let loc = location_to_loc(&pattern.location());
+        let value = self.lower_node(pattern)?;
+        if self.pm_failure.is_none() {
+            return Ok(pm_teq(value, subject.clone()));
+        }
+        // The message shows the pattern's value: read again where that is
+        // the same, and kept in a hidden local where it is evaluated.
+        let (test, shown) = if is_plain_value(pattern) {
+            let shown = self.lower_node(pattern)?;
+            (pm_teq(value, subject.clone()), shown)
+        } else {
+            let name = self.pm_temp_name();
+            let keep = pm_assign(pm_lvar(&name, loc), value);
+            let test = pm_teq(pm_lvar(&name, loc), subject.clone());
+            (
+                Node::new_comp_stmt(vec![keep, test], loc),
+                pm_lvar(&name, loc),
+            )
+        };
+        Ok(self.pm_check(test, "===", vec![shown, subject.clone()], loc))
+    }
+
+    /// `subject.respond_to?(method)`.
+    fn pm_respond_to_check(&self, subject: &Node, method: &str, loc: Loc) -> Node {
+        let check = pm_respond_to(subject, method, loc);
+        self.pm_check(check, method, vec![subject.clone()], loc)
+    }
+
+    /// The length of the deconstructed Array *d* against that of the
+    /// pattern, *expected* or (*at_least*) more.
+    fn pm_length_check(&self, d: &Node, expected: i64, at_least: bool, loc: Loc) -> Node {
+        let size = Node::new_mcall_noarg(d.clone(), "size".to_string(), false, loc);
+        let (cmp, kind) = if at_least {
+            (CmpKind::Ge, "size+")
+        } else {
+            (CmpKind::Eq, "size")
+        };
+        let expected = Node::new_integer(expected, loc);
+        let check = Node::new_binop(BinOp::Cmp(cmp), size, expected.clone());
+        self.pm_check(check, kind, vec![d.clone(), expected], loc)
     }
 
     pub(super) fn lower_case_match_branches(
@@ -87,6 +160,7 @@ impl<'pr> Lowerer<'pr> {
                 if !positive {
                     g = Node::new_unop(UnOp::Not, g, location_to_loc(&guard.location()));
                 }
+                let g = self.pm_check(g, "guard", vec![], branch_loc);
                 cond = pm_and(cond, g);
             }
             let body = match in_node.statements() {
@@ -158,17 +232,20 @@ impl<'pr> Lowerer<'pr> {
             }
             prism::Node::AlternationPatternNode { .. } => {
                 let n = pat.as_alternation_pattern_node().unwrap();
-                let l = self.lower_pattern(&n.left(), subject, cache)?;
+                // Where the left side fails, the right one has the last word.
+                let left = n.left();
+                let l =
+                    self.with_pm_failure(None, |this| this.lower_pattern(&left, subject, cache))?;
                 let r = self.lower_pattern(&n.right(), subject, cache)?;
                 pm_or(l, r)
             }
             prism::Node::PinnedVariableNode { .. } => {
                 let n = pat.as_pinned_variable_node().unwrap();
-                pm_teq(self.lower_node(&n.variable())?, subject.clone())
+                self.pm_value_check(&n.variable(), subject)?
             }
             prism::Node::PinnedExpressionNode { .. } => {
                 let n = pat.as_pinned_expression_node().unwrap();
-                pm_teq(self.lower_node(&n.expression())?, subject.clone())
+                self.pm_value_check(&n.expression(), subject)?
             }
             prism::Node::LocalVariableTargetNode { .. } => {
                 // `in name` — binds unconditionally.
@@ -181,7 +258,7 @@ impl<'pr> Lowerer<'pr> {
             }
             // Value pattern: any literal/const/range/regexp/pin —
             // `pattern === subject`.
-            _ => pm_teq(self.lower_node(pat)?, subject.clone()),
+            _ => self.pm_value_check(pat, subject)?,
         })
     }
 
@@ -256,9 +333,9 @@ impl<'pr> Lowerer<'pr> {
     ) -> Result<Node, MonorubyErr> {
         let mut checks: Vec<Node> = vec![];
         if let Some(c) = n.constant() {
-            checks.push(pm_teq(self.lower_node(&c)?, subject.clone()));
+            checks.push(self.pm_value_check(&c, subject)?);
         }
-        checks.push(pm_respond_to(subject, "deconstruct", loc));
+        checks.push(self.pm_respond_to_check(subject, "deconstruct", loc));
         let d_name = self.pm_temp_name();
         checks.push(self.pm_deconstructed(subject, &d_name, cache, loc));
         let d = |loc| pm_lvar(&d_name, loc);
@@ -266,12 +343,7 @@ impl<'pr> Lowerer<'pr> {
         let posts_len = n.posts().iter().count();
         let fixed = (req_len + posts_len) as i64;
         let has_rest = n.rest().is_some();
-        let size = Node::new_mcall_noarg(d(loc), "size".to_string(), false, loc);
-        checks.push(Node::new_binop(
-            BinOp::Cmp(if has_rest { CmpKind::Ge } else { CmpKind::Eq }),
-            size,
-            Node::new_integer(fixed, loc),
-        ));
+        checks.push(self.pm_length_check(&d(loc), fixed, has_rest, loc));
         for (i, p) in n.requireds().iter().enumerate() {
             let elem = Node::new_array_member(d(loc), vec![Node::new_integer(i as i64, loc)], loc);
             checks.push(self.lower_pattern(&p, &elem, None)?);
@@ -322,13 +394,17 @@ impl<'pr> Lowerer<'pr> {
     ) -> Result<Node, MonorubyErr> {
         let mut checks: Vec<Node> = vec![];
         if let Some(c) = n.constant() {
-            checks.push(pm_teq(self.lower_node(&c)?, subject.clone()));
+            checks.push(self.pm_value_check(&c, subject)?);
         }
-        checks.push(pm_respond_to(subject, "deconstruct", loc));
+        checks.push(self.pm_respond_to_check(subject, "deconstruct", loc));
         let d_name = self.pm_temp_name();
         checks.push(self.pm_deconstructed(subject, &d_name, cache, loc));
         let d = |loc| pm_lvar(&d_name, loc);
         let k = n.requireds().iter().count() as i64;
+        if self.pm_failure.is_some() {
+            // The loop below asks the same; this is for the reason.
+            checks.push(self.pm_length_check(&d(loc), k, true, loc));
+        }
         // %i = 0
         // %found = false
         // while %i <= %d.size - K
@@ -353,7 +429,9 @@ impl<'pr> Lowerer<'pr> {
                 Node::new_binop(BinOp::Add, i(loc), Node::new_integer(j as i64, loc))
             };
             let elem = Node::new_array_member(d(loc), vec![idx], loc);
-            elem_checks.push(self.lower_pattern(&p, &elem, None)?);
+            // Why an element failed at one offset is not what is reported.
+            let check = self.with_pm_failure(None, |this| this.lower_pattern(&p, &elem, None))?;
+            elem_checks.push(check);
         }
         if let Some(expr) = n.left().expression() {
             let target = self.lower_assign_target(&expr)?;
@@ -398,7 +476,7 @@ impl<'pr> Lowerer<'pr> {
             ],
             loc,
         );
-        checks.push(Node::new_comp_stmt(
+        let search = Node::new_comp_stmt(
             vec![
                 pm_assign(i(loc), Node::new_integer(0, loc)),
                 pm_assign(found(loc), Node::new_bool(false, loc)),
@@ -406,7 +484,8 @@ impl<'pr> Lowerer<'pr> {
                 found(loc),
             ],
             loc,
-        ));
+        );
+        checks.push(self.pm_check(search, "find", vec![d(loc)], loc));
         Ok(pm_and_all(checks, loc))
     }
 
@@ -462,9 +541,9 @@ impl<'pr> Lowerer<'pr> {
         }
         let mut checks: Vec<Node> = vec![];
         if let Some(c) = n.constant() {
-            checks.push(pm_teq(self.lower_node(&c)?, subject.clone()));
+            checks.push(self.pm_value_check(&c, subject)?);
         }
-        checks.push(pm_respond_to(subject, "deconstruct_keys", loc));
+        checks.push(self.pm_respond_to_check(subject, "deconstruct_keys", loc));
         let h_name = self.pm_temp_name();
         let h = |loc| pm_lvar(&h_name, loc);
         let keys_arg = if pass_nil {
@@ -505,27 +584,8 @@ impl<'pr> Lowerer<'pr> {
                 false,
                 loc,
             );
-            // Single-pattern match: a missing key records `[hash, key]`
-            // for the `NoMatchingPatternKeyError` raise.
-            let has_key = match &self.pm_key_error {
-                Some(ke) => pm_or(
-                    has_key,
-                    Node::new_comp_stmt(
-                        vec![
-                            pm_assign(
-                                pm_lvar(ke, loc),
-                                Node::new_array(
-                                    vec![h(loc), Node::new_symbol_name(name.clone(), loc)],
-                                    loc,
-                                ),
-                            ),
-                            Node::new_bool(false, loc),
-                        ],
-                        loc,
-                    ),
-                ),
-                None => has_key,
-            };
+            let key = Node::new_symbol_name(name.clone(), loc);
+            let has_key = self.pm_check(has_key, "key", vec![h(loc), key], loc);
             checks.push(has_key);
             if let Some(v) = value {
                 let elem = Node::new_array_member(
@@ -537,11 +597,18 @@ impl<'pr> Lowerer<'pr> {
             }
         }
         if no_extra_keys {
-            checks.push(Node::new_binop(
+            let check = Node::new_binop(
                 BinOp::Cmp(CmpKind::Eq),
                 Node::new_mcall_noarg(h(loc), "size".to_string(), false, loc),
                 Node::new_integer(pairs.len() as i64, loc),
-            ));
+            );
+            let mut values = vec![h(loc)];
+            values.extend(
+                pairs
+                    .iter()
+                    .map(|(name, _)| Node::new_symbol_name(name.clone(), loc)),
+            );
+            checks.push(self.pm_check(check, "rest", values, loc));
         }
         if let Some(target) = rest_target {
             // rest = %h.dup minus the matched keys.
@@ -615,54 +682,66 @@ pub(super) fn pm_respond_to(subject: &Node, method: &str, loc: Loc) -> Node {
     )
 }
 
-/// The exhaustion raise. With `key_error` (a single-pattern match), a
-/// missing hash key recorded there as `[hash, key]` raises
-/// `NoMatchingPatternKeyError.new("<subject>: key not found: <key>",
-/// matchee: hash, key: key)` instead, as CRuby does.
-pub(super) fn pm_raise_no_matching_pattern(subject: &Node, key_error: Option<&str>, loc: Loc) -> Node {
-    let msg = Node::new_mcall_noarg(subject.clone(), "inspect".to_string(), false, loc);
-    let plain = Node::new_fcall(
-        "raise".to_string(),
-        crate::ast::ArgList::from_args(vec![pm_const("NoMatchingPatternError", loc), msg.clone()]),
-        false,
-        loc,
-    );
-    let Some(ke) = key_error else {
-        return plain;
+/// Whether evaluating *pattern* a second time gives the same value and has
+/// no effect: a literal, a constant or a variable.
+fn is_plain_value(pattern: &prism::Node<'_>) -> bool {
+    match pattern {
+        prism::Node::RangeNode { .. } => {
+            let n = pattern.as_range_node().unwrap();
+            [n.left(), n.right()].iter().flatten().all(is_plain_value)
+        }
+        prism::Node::ConstantPathNode { .. } => pattern
+            .as_constant_path_node()
+            .unwrap()
+            .parent()
+            .is_none_or(|parent| is_plain_value(&parent)),
+        prism::Node::NilNode { .. }
+        | prism::Node::TrueNode { .. }
+        | prism::Node::FalseNode { .. }
+        | prism::Node::SelfNode { .. }
+        | prism::Node::IntegerNode { .. }
+        | prism::Node::FloatNode { .. }
+        | prism::Node::RationalNode { .. }
+        | prism::Node::ImaginaryNode { .. }
+        | prism::Node::StringNode { .. }
+        | prism::Node::SymbolNode { .. }
+        | prism::Node::RegularExpressionNode { .. }
+        | prism::Node::ConstantReadNode { .. }
+        | prism::Node::LocalVariableReadNode { .. }
+        | prism::Node::InstanceVariableReadNode { .. }
+        | prism::Node::ClassVariableReadNode { .. }
+        | prism::Node::GlobalVariableReadNode { .. } => true,
+        _ => false,
+    }
+}
+
+/// The exhaustion raise. With *failure* (a single-pattern match), the
+/// local where the check that failed left what `Array#__pattern_error`
+/// makes the exception of.
+pub(super) fn pm_raise_no_matching_pattern(
+    subject: &Node,
+    failure: Option<&str>,
+    loc: Loc,
+) -> Node {
+    let args = match failure {
+        Some(failure) => vec![Node::new_mcall(
+            pm_lvar(failure, loc),
+            "__pattern_error".to_string(),
+            crate::ast::ArgList::from_args(vec![subject.clone()]),
+            false,
+            loc,
+        )],
+        None => vec![
+            pm_const("NoMatchingPatternError", loc),
+            Node::new_mcall_noarg(subject.clone(), "inspect".to_string(), false, loc),
+        ],
     };
-    let part =
-        |i: i64| Node::new_array_member(pm_lvar(ke, loc), vec![Node::new_integer(i, loc)], loc);
-    let key_msg = Node::new_binop(
-        BinOp::Add,
-        Node::new_binop(
-            BinOp::Add,
-            msg,
-            Node {
-                kind: NodeKind::String(": key not found: ".to_string()),
-                loc,
-            },
-        ),
-        Node::new_mcall_noarg(part(1), "inspect".to_string(), false, loc),
-    );
-    let mut args = crate::ast::ArgList::from_args(vec![key_msg]);
-    args.kw_args = vec![
-        ("matchee".to_string(), part(0)),
-        ("key".to_string(), part(1)),
-    ];
-    let exc = Node::new_mcall(
-        pm_const("NoMatchingPatternKeyError", loc),
-        "new".to_string(),
-        args,
-        false,
-        loc,
-    );
-    let key_raise = Node::new_fcall(
+    Node::new_fcall(
         "raise".to_string(),
-        crate::ast::ArgList::from_args(vec![exc]),
+        crate::ast::ArgList::from_args(args),
         false,
         loc,
-    );
-    Node::new_if(pm_lvar(ke, loc), key_raise, plain, loc)
+    )
 }
 
 pub(super) fn pm_raise_type_error(msg: &str, loc: Loc) -> Node {

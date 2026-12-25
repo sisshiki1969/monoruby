@@ -4584,10 +4584,14 @@ fn system(
         } else {
             "unknown status".to_string()
         };
-        return Err(MonorubyErr::runtimeerr(format!(
-            "Command failed with {detail}: {}",
-            spec.program_display()
-        )));
+        let (program, enc) = spec.program_display();
+        return Err(MonorubyErr::runtimeerr("").showing(
+            &globals.store,
+            &format!("Command failed with {detail}: "),
+            program,
+            enc,
+            "",
+        ));
     }
     Ok(Value::bool(success))
 }

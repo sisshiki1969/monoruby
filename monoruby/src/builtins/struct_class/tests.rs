@@ -1470,3 +1470,37 @@ fn struct_keyword_init_subclass_in_compiled_code() {
             "#,
     );
 }
+
+/// `Struct.new(..)#initialize` with keywords goes by `struct_member_pos`:
+/// a String names a member as its Symbol does, an Integer is a position,
+/// and what is none of these is an unknown keyword (#3093).
+#[test]
+fn struct_new_with_keys_that_are_not_symbols() {
+    run_test_with_prelude(
+        r##"
+        [S, T, F].map { |c| KEYS.map { |k| [m{c.new(**k).to_a}, m{c.new(k).to_a}, m{c[**k].to_a}] } } +
+        [m{S.new(1, "a"=>1)}, m{T.new(1, "b"=>1)}, m{T.new(1, 2, "b"=>1)},
+         m{ s = S.new(a: 1); s.send(:initialize, "b"=>3); s.to_a },
+         m{ s = T.new(1, 2); s.send(:initialize, "b"=>3); s.to_a },
+         m{ s = S.new(a: 1, b: 2); s.send(:initialize, c: 3); s.to_a },
+         m{S2.new("x"=>1).to_a}, m{S2.new("y"=>1).to_a}]
+        "##,
+        r##"
+        def m
+          yield.inspect
+        rescue Exception => e
+          "#{e.class}: #{e.message}"
+        end
+        S = Struct.new(:a, :b, keyword_init: true)
+        T = Struct.new(:a, :b)
+        F = Struct.new(:a, :b, keyword_init: false)
+        class S2 < Struct.new(:x, keyword_init: true); def initialize(**k) = super; end
+        class KS; def to_str = "a"; def inspect = "KS"; end
+        class KI; def inspect = "I!"; def to_s = "S!"; end
+        KEYS = [{"a"=>1}, {"b"=>1, :a=>2}, {"c"=>1}, {1=>1}, {0=>7}, {-1=>7}, {2=>1}, {-5=>1}, {1.5=>1},
+                {nil=>1}, {KS.new=>1}, {KI.new=>1}, {a: 1, "a"=>2}, {"a"=>2, a: 1},
+                {c: 1, "d"=>2, 3=>4, KI.new=>5}, {"é"=>1}, {[1]=>2}, {}, {"a"=>1, "z"=>2},
+                {a: 1, "z z": 3}, {"0"=>1}, {"é".encode("EUC-JP")=>1}, {a: 1, 5=>2, b: 3}, {2**70=>1}]
+        "##,
+    );
+}

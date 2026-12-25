@@ -68,6 +68,21 @@ class Set
   def to_set
     self
   end
+
+  # The members the operators and `merge` take from an argument that is
+  # neither a Set nor an Array (`set_merge_enum_into`, `enum_method_id`):
+  # what its `each_entry` yields, or its `each` where it is no Enumerable.
+  private def __members_of(enum)
+    buf = []
+    if enum.respond_to?(:each_entry)
+      enum.each_entry { |o| buf << o }
+    elsif enum.respond_to?(:each)
+      enum.each { |o| buf << o }
+    else
+      raise ArgumentError, "value must be enumerable"
+    end
+    buf
+  end
 end
 
 module Enumerable

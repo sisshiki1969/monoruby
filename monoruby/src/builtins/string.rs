@@ -11175,16 +11175,21 @@ pub(crate) fn check_symbol_bytes(store: &Store, inner: &RStringInner, name: bool
         && (name || src != crate::value::Encoding::UsAscii)
         && !inner.is_valid_encoding()
     {
-        return Err(MonorubyErr::encoding_error_with_store(
-            store,
-            format!(
-                "invalid symbol in encoding {} :\"{}\"",
-                src.name(),
-                inner.inspect()
-            ),
-        ));
+        return Err(broken_symbol_error(store, inner));
     }
     Ok(())
+}
+
+/// The EncodingError of [`check_symbol_bytes`].
+pub(crate) fn broken_symbol_error(store: &Store, inner: &RStringInner) -> MonorubyErr {
+    MonorubyErr::encoding_error_with_store(
+        store,
+        format!(
+            "invalid symbol in encoding {} :\"{}\"",
+            inner.encoding().name(),
+            inner.inspect()
+        ),
+    )
 }
 
 /// The Symbol [`intern_name_string`] would answer, when it exists

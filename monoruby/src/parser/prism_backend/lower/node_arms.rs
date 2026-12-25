@@ -1315,7 +1315,9 @@ impl<'pr> Lowerer<'pr> {
             let subj_name = self.pm_temp_name();
             let subj_assign = pm_assign(pm_lvar(&subj_name, loc), self.lower_node(&n.value())?);
             let subject = pm_lvar(&subj_name, loc);
-            let matched = self.lower_pattern(&n.pattern(), &subject, None)?;
+            let matched = self.with_pm_failure(None, |this| {
+                this.lower_pattern(&n.pattern(), &subject, None)
+            })?;
             Node::new_comp_stmt(
                 vec![
                     subj_assign,
@@ -1344,20 +1346,17 @@ impl<'pr> Lowerer<'pr> {
             let subj_name = self.pm_temp_name();
             let subj_assign = pm_assign(pm_lvar(&subj_name, loc), self.lower_node(&n.value())?);
             let subject = pm_lvar(&subj_name, loc);
-            let key_error = self.pm_temp_name();
-            let saved_key_error =
-                std::mem::replace(&mut self.pm_key_error, Some(key_error.clone()));
-            let matched = self.lower_pattern(&n.pattern(), &subject, None);
-            self.pm_key_error = saved_key_error;
-            let matched = matched?;
+            let failure = self.pm_temp_name();
+            let matched = self.with_pm_failure(Some(failure.clone()), |this| {
+                this.lower_pattern(&n.pattern(), &subject, None)
+            })?;
             Node::new_comp_stmt(
                 vec![
                     subj_assign,
-                    pm_assign(pm_lvar(&key_error, loc), Node::new_nil(loc)),
                     Node::new_if(
                         matched,
                         Node::new_nil(loc),
-                        pm_raise_no_matching_pattern(&subject, Some(&key_error), loc),
+                        pm_raise_no_matching_pattern(&subject, Some(&failure), loc),
                         loc,
                     ),
                     Node::new_nil(loc),

@@ -5206,3 +5206,31 @@ fn text_with_class_name_encoding() {
         "##
     ));
 }
+
+/// A path is read segment by segment: a broken one is reported when it is
+/// reached, after the ones before it were looked up (#3095).
+#[test]
+fn const_path_with_a_broken_segment() {
+    run_test_with_prelude(
+        r##"
+        b = "\xE3\x81"
+        ["Azz::#{b}", "A::#{b}", "A::B::#{b}", b, "#{b}::A", "::#{b}", "A::Zz::#{b}", "A::b::#{b}", "#{b}:",
+         "A::#{b}:x", "A::::#{b}", "a::#{b}", "A:#{b}", "B#{b}", "A::M#{b}::Q", "A::M::#{b}::a",
+         "::Azz::#{b}", "A::M::", "A::#{b}::"].map { |s|
+          [Object, A, CM].map { |r|
+            [m{r.const_get(s)}, m{r.const_get(s, false)}, m{r.const_defined?(s)}, m{r.const_source_location(s)&.size}] } } +
+        ["é".encode("UTF-16LE"), "\xff".dup.force_encoding("EUC-JP"), "A::\xff".dup.force_encoding("US-ASCII"),
+         "A::\xff".b, "A::B\xff".b].map { |s|
+          [m{Object.const_get(s)}, m{Object.const_defined?(s)}, m{Object.const_source_location(s)&.size}] }
+        "##,
+        r##"
+        def m
+          yield.inspect
+        rescue Exception => e
+          "#{e.class}: #{e.message.b}"
+        end
+        module A; B = 1; module M; end; end
+        class CM; def self.const_missing(n) = A; end
+        "##,
+    );
+}

@@ -2708,7 +2708,7 @@ fn zip(
         // temp_stack at offsets [base..base + n_args].
         let base = vm.temp_len();
         for a in rest.iter() {
-            if let Ok(ary) = a.coerce_to_array(vm, globals) {
+            if let Some(ary) = a.check_array_type(vm, globals)? {
                 vm.temp_push(ary.into());
             } else if globals.check_method(*a, each_id).is_some() {
                 // Collect with `each` + break (`Array#__zip_pull`,
