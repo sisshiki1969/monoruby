@@ -61,9 +61,10 @@ pub(crate) struct RefinementTable {
     /// and simply decline the names in here, so a program refining
     /// `String#blank?` pays nothing on `Array#each`.
     refined_names: HashSet<IdentId>,
-    /// The bodies `Refinement#import_methods` took from a module. The
-    /// refinement and the module share them, so that they see the
-    /// refinements in both (CRuby makes copies).
+    /// The bodies `Refinement#import_methods` took from a module without
+    /// making a copy of them, which it could not
+    /// (`bytecodegen::copy_method`). The refinement and the module share
+    /// them, so that they see the refinements in both.
     imported: HashSet<FuncId>,
     /// The bodies of the `refine` blocks run for each refinement.
     blocks: HashMap<ClassId, Vec<ISeqId>>,
@@ -104,12 +105,14 @@ impl RefinementTable {
         self.refined_names.insert(name);
     }
 
-    /// Record that `Refinement#import_methods` took the body *func_id*.
+    /// Record that `Refinement#import_methods` took the body *func_id*
+    /// itself.
     pub(crate) fn add_imported(&mut self, func_id: FuncId) {
         self.imported.insert(func_id);
     }
 
-    /// Whether `Refinement#import_methods` took the body *func_id*.
+    /// Whether `Refinement#import_methods` took the body *func_id*
+    /// itself.
     pub(crate) fn is_imported(&self, func_id: FuncId) -> bool {
         self.imported.contains(&func_id)
     }

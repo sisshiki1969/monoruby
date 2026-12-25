@@ -417,6 +417,18 @@ pub struct ISeqInfo {
     ///
     pub(crate) uses_block: bool,
     ///
+    /// Whether this body, or a block written in it, has a `super` or a
+    /// `defined?(super)`, or calls `eval` or `binding`, whose code may have
+    /// one: a Proc of it needs the entry of the method around it
+    /// (`runtime::record_super_position`).
+    ///
+    pub(crate) has_super: bool,
+    ///
+    /// `runtime::super_is_static` for the receivers of one class, and the
+    /// class version it was asked under.
+    ///
+    pub(crate) static_super: std::cell::Cell<(u32, Option<ClassId>, bool)>,
+    ///
     /// `true` when this iseq is a singleton-class body (`class << obj`).
     /// A `return` written in such a body exits the *enclosing method*
     /// (CRuby), so bytecodegen emits a method-return there — unlike a
@@ -627,6 +639,8 @@ impl ISeqInfo {
             callsite_map: HashMap::default(),
             hint: ISeqHint::Normal,
             uses_block: false,
+            has_super: false,
+            static_super: Default::default(),
             nested_definee: None,
             former_nested_definees: vec![],
             rescue_sites: Vec::new(),

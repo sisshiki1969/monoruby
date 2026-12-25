@@ -929,6 +929,9 @@ struct MethodPosition {
 /// `define_method`, or a `def` that ran more than once and so is in
 /// several modules of one chain.
 ///
+/// - Recorded in the method's frame when a Proc or a Binding captured it
+///   ([`record_super_position`]): that one. The method may have returned, or
+///   run on another thread.
 /// - Entered by a `super`: the entry that `super` found, searching from
 ///   the position of the caller's own entry.
 /// - By a call: the entry the name called finds from the receiver's class.
@@ -937,17 +940,33 @@ struct MethodPosition {
 ///
 /// `None` when it cannot be told.
 fn method_position(
-    mut vm: &Executor,
+    vm: &Executor,
     globals: &Globals,
-    mut cfp: executor::Cfp,
+    cfp: executor::Cfp,
 ) -> Option<MethodPosition> {
     // `super` in a block resolves against the enclosing method: locate
     // the frame executing the method body (the outermost lfp, stopping
     // at a proc-method boundary, mirroring `method_func_id`).
-    let home = cfp.lfp().outermost().0;
+    method_position_of(vm, globals, cfp, cfp.lfp().outermost().0)
+}
+
+/// [`method_position`] of the frame *home*, which is *cfp* or further out.
+fn method_position_of(
+    mut vm: &Executor,
+    globals: &Globals,
+    mut cfp: executor::Cfp,
+    home: Lfp,
+) -> Option<MethodPosition> {
     let store = &globals.store;
     let body = home.func_id();
     let self_class = home.self_val().class();
+    if let Some(entry) = home.super_entry() {
+        let entry = entry.as_array();
+        return Some(MethodPosition {
+            name: entry[0].try_symbol()?,
+            place: SuperPosition::from_values(entry[1], entry[2]),
+        });
+    }
     let position = |(name, place): (IdentId, SuperPosition)| MethodPosition {
         name,
         place: Some(place),
@@ -1050,6 +1069,53 @@ fn method_position(
     }
 }
 
+/// Record the method entry the method around the frame *lfp* was dispatched
+/// through ([`method_position`]) in that method's frame, if a `super` in a
+/// block may ask for it when the frame is no longer on the stack: *lfp* has
+/// just been moved to the heap.
+///
+/// *block* is the block the frame was moved for, `None` for a Binding.
+#[inline]
+pub(crate) fn record_super_position(
+    vm: &Executor,
+    globals: &Globals,
+    lfp: Lfp,
+    block: Option<FuncId>,
+) {
+    let has_super = |fid: FuncId| {
+        globals.store[fid]
+            .is_iseq()
+            .is_some_and(|iseq| globals.store[iseq].has_super)
+    };
+    if block.is_none_or(has_super) {
+        record_super_position_of(vm, globals, lfp.outermost().0);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn record_super_position_of(vm: &Executor, globals: &Globals, home: Lfp) {
+    let store = &globals.store;
+    let body = home.func_id();
+    let self_class = home.self_val().class();
+    if super_is_static_cached(store, self_class, body)
+        || !(home.meta().is_proc_method() || store[body].is_method())
+        || home.super_entry().is_some()
+    {
+        return;
+    }
+    if let Some(MethodPosition { name, place }) = method_position_of(vm, globals, vm.cfp(), home)
+        && let Some(place) = place
+    {
+        let (module, refinement) = place.to_values();
+        home.set_super_entry(Value::array_from_vec(vec![
+            Value::symbol(name),
+            module,
+            refinement,
+        ]));
+    }
+}
+
 /// The method `super` in the method running in the current frame calls.
 struct SuperTarget {
     /// The name searched for.
@@ -1069,6 +1135,22 @@ fn super_is_static(store: &Store, self_class: ClassId, body: FuncId) -> bool {
         && info
             .name()
             .is_some_and(|name| store.super_occurrences(self_class, body, name) <= 1)
+}
+
+/// [`super_is_static`], remembering the last answer.
+fn super_is_static_cached(store: &Store, self_class: ClassId, body: FuncId) -> bool {
+    let Some(iseq) = store[body].is_iseq() else {
+        return super_is_static(store, self_class, body);
+    };
+    let version = Globals::class_version();
+    let cell = &store[iseq].static_super;
+    let (v, class, res) = cell.get();
+    if v == version && class == Some(self_class) {
+        return res;
+    }
+    let res = super_is_static(store, self_class, body);
+    cell.set((version, Some(self_class), res));
+    res
 }
 
 /// Resolve `super` from the current frame.

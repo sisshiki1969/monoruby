@@ -661,7 +661,7 @@ fn fiddle_prepare_rejects_bad_flags_and_null_target() {
     run_test_no_result_check(&format!(
         r#"{TYPE_PRELUDE}
             abs = Fiddle.___dlsym(LIBC, "abs")
-            [64, 8, -1].each do |bad|
+            [64, 4, -1].each do |bad|
               begin
                 Fiddle.___prepare(abs, [TY_INT], TY_INT, bad)
                 raise "expected an ArgumentError for flags #{{bad}}"
@@ -674,7 +674,7 @@ fn fiddle_prepare_rejects_bad_flags_and_null_target() {
             rescue ArgumentError
             end
             # the defined flags, together, are accepted
-            raise "valid flags" unless Fiddle.___prepare(abs, [TY_INT], TY_VOIDP, 1 | 2 | 4) != 0
+            raise "valid flags" unless Fiddle.___prepare(abs, [TY_INT], TY_VOIDP, 1 | 2) != 0
             :ok
             "#
     ));

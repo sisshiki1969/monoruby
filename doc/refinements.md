@@ -754,6 +754,27 @@ refinement, when a sibling refinement is made.
 Only what is *written* in the refinement is stamped. An `alias`, a visibility
 change and `define_method(name, method)` put a body into its method table that
 belongs to another method, which goes on seeing what it saw where it was
-written (#3114). `import_methods` shares the module's bodies as well, but they
-have to see the refinement; until they are copied, the module's own methods see
-it too (#3119).
+written (#3114).
+
+`import_methods` puts methods written elsewhere into the refinement which do
+have to see it, while the module's own must not (#3119). CRuby shares the iseq
+and gives the imported entry a cref of its own. With the set on the iseq, the
+body needs an iseq of its own: `bytecodegen::copy_method` parses the source of
+the module's method again, finds the `def` by its place, and compiles it as a
+deferred `def` body is, blocks, nested `def`s, call sites and inline caches
+included. Constants, class variables and nested `def`s resolve as in the
+original, whose lexical context the copy takes over. The cost is one parse per
+source and `import_methods` call (about 1.3 ms for 1,000 lines). `Coverage`
+counts the copy as a method of its own, on the lines and branches of the
+original, as CRuby does.
+
+Two things to know:
+
+- The source of a file that is not UTF-8 is not kept byte for byte
+  (`SourceInfo::code`), so its `def`s may not be found again. The body is then
+  shared (`RefinementTable::add_imported`), and the module's method sees the
+  refinement too.
+- CRuby 4.0.9 can answer the module's method with what the imported one
+  resolved to, or the other way round, when both are called: the first call
+  seems to fill the inline cache of the iseq they share. monoruby keeps them
+  apart.

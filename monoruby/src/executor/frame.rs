@@ -594,6 +594,30 @@ impl Lfp {
         }
     }
 
+    /// The method entry this very frame was dispatched through, if it was
+    /// recorded (`runtime::record_super_position`).
+    pub(crate) fn super_entry(self) -> Option<Value> {
+        let container = self.svar_slot()?.try_array_ty()?;
+        container.get(SVAR_SUPER).copied()
+    }
+
+    pub(crate) fn set_super_entry(self, entry: Value) {
+        let mut container = match self.svar_slot() {
+            Some(slot) => match slot.try_array_ty() {
+                Some(container) => container,
+                None => Value::array_from_vec(vec![Value::nil(), Value::nil(), slot]).as_array(),
+            },
+            None => Value::array_from_vec(vec![Value::nil(); 3]).as_array(),
+        };
+        while container.len() < SVAR_SUPER {
+            container.push(Value::nil());
+        }
+        if container.len() == SVAR_SUPER {
+            container.push(entry);
+        }
+        self.set_svar_slot(container.into());
+    }
+
     ///
     /// Read the **LEP's** `LFP_SVAR` slot — the `$~`/`$_` container
     /// (or `None` if no container has been allocated yet).

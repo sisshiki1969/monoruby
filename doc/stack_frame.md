@@ -125,7 +125,9 @@ the saved `rbp` into the two words below it.
   method-introducing frame owns one — blocks walk the outer chain to the LEP.
   The slot also has the frame's `ScopeWord`, a Fixnum that says how the frame
   was entered and what its default visibility is (`doc/cref.md`): alone, or
-  as the container's third element.
+  as the container's third element. A fourth is the method entry the frame
+  was dispatched through, kept for a `super` in a block that outlives it
+  (`doc/super_resolution.md` §4.4).
 - **block** — the block passed to this call, if any.
 - **self** — the receiver, and register slot `%0`. Locals follow it
   contiguously, so `Lfp::register_ptr` addresses slot `i` as

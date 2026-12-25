@@ -19,6 +19,7 @@
 //!   [`Lowerer::lower_node`] (or the relevant sub-helper) when the
 //!   error fires.
 
+use crate::HashMap;
 use crate::IdentName;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -128,6 +129,30 @@ pub(super) fn lower_deferred_def(
     let mut lowerer = Lowerer::new_deferred(ctx, deferred.scope_level(), deferred.pm_temp());
     let info = lowerer.lower_def_body(deferred.node())?;
     Ok((info, lowerer.warnings))
+}
+
+///
+/// Every `def` of the source of *ctx*, by its place.
+///
+pub(super) fn all_defs(ctx: &Rc<DeferCtx>) -> HashMap<Loc, DeferredDef> {
+    struct Collector<'a> {
+        ctx: &'a Rc<DeferCtx>,
+        defs: HashMap<Loc, DeferredDef>,
+    }
+    impl<'pr> prism::Visit<'pr> for Collector<'_> {
+        fn visit_def_node(&mut self, node: &DefNode<'pr>) {
+            // SAFETY: the visitor walks `ctx.tree`.
+            let def = unsafe { DeferredDef::new(self.ctx.clone(), node, 1, 0) };
+            self.defs.insert(location_to_loc(&node.location()), def);
+            prism::visit_def_node(self, node);
+        }
+    }
+    let mut collector = Collector {
+        ctx,
+        defs: HashMap::default(),
+    };
+    prism::Visit::visit(&mut collector, &ctx.tree.root());
+    collector.defs
 }
 
 ///
