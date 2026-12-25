@@ -713,7 +713,10 @@ CRuby と同じく `ruby.h` から見える。
 
 `rb_debug_inspector_open(func, data)` は、開いた時点で
 
-- `locations` = `caller_locations(0)`
+- `locations` = `Kernel.__inspector_locations`（`caller_locations(0)` と同じ
+  並びだが、`<internal:...>` のフレームを隠さず、呼び出し元の行にも移さない。
+  CRuby の debug inspector と同じで、irb の `debug` はこの path で
+  `Binding#irb` のフレームを除く）
 - `frames` = `Kernel.__debug_frames`（`locations` と同じフレームの並びで、
   1 フレームにつき `[self, class, binding, iseq]`）
 
@@ -773,11 +776,9 @@ job。参照するだけならロードでき、呼ぶと `NotImplementedError`
   `#<none>:0` と出る所）。
 - Ruby で書いた core メソッド（`Array#each` など）のフレームは、debug
   inspector で Binding と命令列を持ち、Binding の `source_location` は
-  `<internal:array>` の行、`backtrace_locations` は呼び出し元の行になる。
+  `<internal:array>` の行になる。`backtrace_locations` もその行を示す。
   CRuby でも Ruby で書かれた内部メソッドは同じ（YJIT の `Array#each`、
-  `Kernel#tap`）。ruby/spec の `optional/capi/debug_spec.rb` の
-  「matches the locations in rb_debug_inspector_backtrace_locations」は
-  これで落ちる（spec 自身も YJIT のときはこの確認を飛ばす。#2386）。
+  `Kernel#tap`。#2386）。
 
 実装上の制約によるもの:
 

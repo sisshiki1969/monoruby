@@ -769,7 +769,10 @@ reproducible build. It performs two jobs:
      in place of `::StringIO` (a C extension on monoruby, so ~680
      instructions per `getbyte` against a few JIT-compiled ones; ruby-lsp's
      indexing went from 163 ms to 117 ms). `stdlib/ripper.rb` is
-     `Prism::Translation::Ripper` on top of it. `gem/psych.rb` +
+     `Prism::Translation::Ripper` on top of it, and
+     `stdlib/ripper/lexer_errors.rb` the syntax errors of `Ripper::Lexer`
+     (`#scan` / `#errors`, in parse.y's words), which the gem omits and irb
+     colours its input by. `gem/psych.rb` +
      `gem/psych/` are the psych 5.3.1 gem's `lib/` (Ruby 4.0.9's),
      unmodified: its `require 'psych.so'` loads the gem's own C extension
      built against the C API layer with libyaml 0.2.5 compiled in
@@ -844,6 +847,13 @@ reproducible build. It performs two jobs:
    run for the first NameError / KeyError / LoadError /
    NoMatchingPatternKeyError that is asked for its detailed message or
    its `corrections`. `--disable-did_you_mean` leaves it out.
+
+   irb runs unmodified too. Up to 1.17 it asks
+   `RubyVM::InstructionSequence.compile` whether what was typed is
+   complete, and every version asks `.of(method).script_lines` for
+   `show_source`; `stdlib/monoruby_hooks/irb.rb` answers both with a
+   private constant of `IRB`, as error_highlight's is
+   (`Kernel.__check_syntax`, `Kernel.__iseq_script_lines`).
 
    `syntax_suggest` (the "Unmatched keyword, missing `end' ?" block in
    front of the report of a file that does not parse) is vendored

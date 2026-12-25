@@ -497,6 +497,12 @@ module Kernel
     Thread::Backtrace.__slice(locs, length.nil? ? [start] : [start, length])
   end
   module_function :caller_locations
+
+  # What `rb_debug_inspector_backtrace_locations` answers: a Location for
+  # each frame of `Kernel.__debug_frames`.
+  def self.__inspector_locations
+    Kernel.__caller_frames(1, true).map { |f| Thread::Backtrace::Location.new(f) }
+  end
 end
 
 module Kernel

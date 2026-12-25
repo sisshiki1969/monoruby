@@ -6,35 +6,28 @@ use super::*;
 
 pub(super) fn init(globals: &mut Globals) {
     let main = globals.main_object;
-    globals.define_builtin_singleton(main, builtin_sig("include", INCLUDE_SIG));
+    globals.define_builtin_singleton(main, builtin_sig("include", INCLUDE_SIG).private());
     // CRuby exposes `public` / `private` (and `protected`) as
     // singleton methods of `main` that delegate to the Object class
     // — the receiver of top-level `def`. Names are coerced via
     // Symbol/String, an Array argument is accepted, and the result is
     // the original argument value (per spec parity with `Module#public`).
-    globals.define_builtin_singleton(main, builtin_sig("public", MAIN_PUBLIC_SIG));
-    globals.define_builtin_singleton(main, builtin_sig("private", MAIN_PRIVATE_SIG));
-    globals.define_builtin_singleton(main, builtin_sig("using", MAIN_USING_SIG));
+    // All of main's methods but `to_s` and `inspect` are private.
+    globals.define_builtin_singleton(main, builtin_sig("public", MAIN_PUBLIC_SIG).private());
+    globals.define_builtin_singleton(main, builtin_sig("private", MAIN_PRIVATE_SIG).private());
+    globals.define_builtin_singleton(main, builtin_sig("using", MAIN_USING_SIG).private());
     // CRuby's main object responds to a private `ruby2_keywords`
     // (no-op). monoruby doesn't propagate keyword splat metadata, so
     // we register a private no-op method that swallows its args.
-    let main_singleton_id = globals.store.get_singleton(main).unwrap().id();
-    let func_id = globals.define_builtin(
-        main_singleton_id,
-        builtin_sig("ruby2_keywords", MAIN_RUBY2_KEYWORDS_SIG),
+    globals.define_builtin_singleton(
+        main,
+        builtin_sig("ruby2_keywords", MAIN_RUBY2_KEYWORDS_SIG).private(),
     );
-    globals
-        .change_method_visibility_for_class(
-            main_singleton_id,
-            &[IdentId::get_id("ruby2_keywords")],
-            Visibility::Private,
-        )
-        .unwrap();
-    let _ = func_id;
-    let singleton_class_id = globals.store.get_singleton(main).unwrap().id();
-    globals.define_builtin(
-        singleton_class_id,
-        builtin_sig("define_method", MAIN_DEFINE_METHOD_SIG).effect(Effect::CAPTURE),
+    globals.define_builtin_singleton(
+        main,
+        builtin_sig("define_method", MAIN_DEFINE_METHOD_SIG)
+            .effect(Effect::CAPTURE)
+            .private(),
     );
 }
 

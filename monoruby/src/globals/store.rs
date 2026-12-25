@@ -1373,6 +1373,19 @@ pub(crate) fn is_builtins_path(path: &std::path::Path) -> bool {
     path.starts_with(crate::globals::builtins_dir())
 }
 
+/// Whether *path* names a source as CRuby names its own: `<internal:...>`.
+///
+/// CRuby goes by the name alone (`is_internal_location`), so a program can
+/// have it too: rubygems evaluates `rubygems/core_ext/kernel_require.rb`
+/// under `<internal:...>` to keep its `require` out of the backtraces. Such
+/// a frame is shown at the line of the Ruby code that called in, and what
+/// it calls that is internal or native as well is not shown at all.
+pub(crate) fn is_internal_named_path(path: &std::path::Path) -> bool {
+    path.as_os_str()
+        .as_encoded_bytes()
+        .starts_with(b"<internal:")
+}
+
 /// CRuby-style display path for backtrace strings: sources shipped in
 /// the interpreter's own `builtins/` bootstrap tree render as
 /// `<internal:NAME>` (CRuby's prelude-style frames — `Kernel#tap`

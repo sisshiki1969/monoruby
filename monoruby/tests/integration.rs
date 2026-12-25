@@ -210,6 +210,7 @@ mod internal_gvars_hidden;
 mod interp_arg_binding;
 mod interpolation_to_s;
 mod invoked_name;
+mod irb;
 mod io_console;
 mod io_read_conversion;
 mod io_sysopen;
