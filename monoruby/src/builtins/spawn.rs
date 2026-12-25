@@ -60,10 +60,6 @@ impl CStrBlock {
         self.bytes.push(0);
     }
 
-    fn len(&self) -> usize {
-        self.starts.len()
-    }
-
     fn ptrs(&self) -> impl Iterator<Item = *const libc::c_char> + '_ {
         self.starts
             .iter()
@@ -85,9 +81,10 @@ pub(crate) struct ExecSpec {
     /// C string of a lone command string — the shell script, or its
     /// first word — which a UTF-16 command cuts at its first NUL.
     program_name: (Vec<u8>, crate::value::Encoding),
-    /// Candidate program paths: the single path (contains '/'), or one
-    /// candidate per PATH dir. Empty means "resolution already failed".
-    candidates: CStrBlock,
+    /// The file to `execve` (CRuby's `command_abspath`): the program as
+    /// it was given when that holds a `/`, what [`find_in_path`] found
+    /// otherwise. `None` when it found nothing.
+    program: Option<CString>,
     /// argv (argv[0] included).
     argv: Vec<CString>,
     chdir: Option<(CString, crate::value::Encoding)>,
@@ -270,6 +267,48 @@ fn c_str(mut bytes: Vec<u8>) -> Vec<u8> {
         bytes.truncate(nul);
     }
     bytes
+}
+
+/// Where a program is looked for when there is no `PATH` at all (CRuby's
+/// dln_find.c).
+const DEFAULT_PATH: &[u8] = b"/usr/local/bin:/usr/ucb:/usr/bin:/bin:.";
+
+/// CRuby's `dln_find_exe`: the first regular file called `program` in the
+/// directories of `path` that may be executed. An empty directory is the
+/// current one, and one that starts with `~` is under the parent's `$HOME`.
+///
+/// The search is over with it: that its `#!` interpreter is missing, say,
+/// is an error of the `execve`, not a reason to look further.
+fn find_in_path(path: &[u8], program: &[u8]) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    path.split(|b| *b == b':').find_map(|dir| {
+        let mut file = Vec::with_capacity(dir.len() + 1 + program.len());
+        match dir {
+            [b'~'] | [b'~', b'/', ..] => {
+                match crate::environ::get(b"HOME", |home| home.to_vec()) {
+                    Some(home) => {
+                        file.extend_from_slice(&home);
+                        file.extend_from_slice(&dir[1..]);
+                    }
+                    None => file.extend_from_slice(dir),
+                }
+            }
+            _ => file.extend_from_slice(dir),
+        }
+        if file.last().is_some_and(|b| *b != b'/') {
+            file.push(b'/');
+        }
+        file.extend_from_slice(program);
+        std::fs::metadata(std::ffi::OsStr::from_bytes(&file))
+            .is_ok_and(|m| m.is_file())
+            .then_some(())?;
+        let file = CString::new(file).ok()?;
+        // SAFETY: faccessat(2) with a NUL-terminated path.
+        let executable = unsafe {
+            libc::faccessat(libc::AT_FDCWD, file.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0
+        };
+        executable.then(|| file.into_bytes())
+    })
 }
 
 /// Parse `Process.spawn`/`exec` arguments into an `ExecSpec`.
@@ -531,16 +570,6 @@ pub(crate) fn parse_exec_args(
         (prog, argv, false)
     };
 
-    // The program is looked up along the env Hash's `PATH` when it gives
-    // one, and the parent's otherwise — `unsetenv_others:` clears the
-    // child's environment, not the search (CRuby's `path_env`).
-    let path_env: Vec<u8> = env_ops
-        .iter()
-        .rev()
-        .find(|(k, _)| k == b"PATH")
-        .and_then(|(_, v)| v.clone())
-        .or_else(|| crate::environ::get(b"PATH", |v| v.to_vec()))
-        .unwrap_or_default();
     // --- final environment: the parent's variables the env Hash does not
     //     name, then the Hash's own, each where it was last given ---
     let envp = (unsetenv_others || !env_ops.is_empty()).then(|| {
@@ -565,21 +594,29 @@ pub(crate) fn parse_exec_args(
         envp
     });
 
-    // --- program path candidates (PATH resolution is finalized by the
-    //     child's execve loop; candidates are prepared here so the child
-    //     stays allocation-free) ---
-    let mut candidates = CStrBlock::default();
-    if via_shell {
+    // --- the file to run, found before the child exists as in CRuby (so
+    //     before `chdir:` too) ---
+    let program_path = if via_shell {
         // The shell is exec'd by absolute path so a scrubbed
         // (`unsetenv_others: true`) child environment still works.
-        candidates.push(&[b"/bin/sh"]);
+        Some(b"/bin/sh".to_vec())
     } else if program.contains(&b'/') {
-        candidates.push(&[&program]);
-    } else if !program.is_empty() {
-        for dir in path_env.split(|b| *b == b':').filter(|d| !d.is_empty()) {
-            candidates.push(&[dir, b"/", &program]);
-        }
-    }
+        Some(program.clone())
+    } else {
+        // Along the env Hash's `PATH` when it gives one, and the parent's
+        // otherwise: `unsetenv_others:` clears the child's environment,
+        // not the search (CRuby's `path_env`).
+        let path_env = env_ops
+            .iter()
+            .rev()
+            .find(|(k, _)| k == b"PATH")
+            .and_then(|(_, v)| v.clone())
+            .or_else(|| crate::environ::get(b"PATH", |v| v.to_vec()));
+        find_in_path(path_env.as_deref().unwrap_or(DEFAULT_PATH), &program)
+    };
+    let program_path = program_path
+        .map(|path| CString::new(path).map_err(|_| null_byte()))
+        .transpose()?;
 
     let argv: Vec<CString> = argv_strings
         .into_iter()
@@ -593,7 +630,7 @@ pub(crate) fn parse_exec_args(
             program_name.1,
         ),
         program_name,
-        candidates,
+        program: program_path,
         argv,
         chdir,
         umask,
@@ -1097,13 +1134,13 @@ unsafe fn run_exec_dup2(pairs: &mut [Dup2Pair]) -> std::result::Result<(), (u8, 
 /// Apply the child-side process attributes and fd plumbing in CRuby's
 /// order (`rb_execarg_run_options`: pgroup, umask, the `dup2`s, the
 /// closes, `close_others`, the `[:child, fd]`s, chdir), then `execve`
-/// through the candidate list. Only returns on failure, with
-/// `(stage, errno)`. Async-signal-safe: no allocation.
+/// the program. Only returns on failure, with `(stage, errno)`.
+/// Async-signal-safe: no allocation.
 ///
 /// # Safety
 /// Must only be called in a freshly forked child (or, for `exec`, on a
 /// process that is about to be replaced), single-threaded.
-unsafe fn child_exec(spec: &ExecSpec, fds: &mut ChildFds, ptrs: &mut ExecPtrs) -> (u8, i32) {
+unsafe fn child_exec(spec: &ExecSpec, fds: &mut ChildFds, ptrs: &ExecPtrs) -> (u8, i32) {
     unsafe {
         // Restore default signal dispositions (monoruby ignores SIGPIPE
         // etc.; a fresh program expects the defaults).
@@ -1175,29 +1212,15 @@ unsafe fn child_exec(spec: &ExecSpec, fds: &mut ChildFds, ptrs: &mut ExecPtrs) -
         {
             return (STAGE_CHDIR, errno());
         }
-        // execve through the candidates. ENOENT candidates continue the
-        // PATH walk; an ENOEXEC script (no shebang) is retried via sh.
-        for cand in spec.candidates.ptrs() {
-            libc::execve(cand, ptrs.argv.as_ptr(), ptrs.envp());
-            let e = errno();
-            if e == libc::ENOEXEC {
-                // Shell fallback: sh <path> <args...>
-                ptrs.sh_argv[1] = cand;
-                libc::execve(c"/bin/sh".as_ptr(), ptrs.sh_argv.as_ptr(), ptrs.envp());
-                return (STAGE_EXEC, errno());
-            }
-            // Directories report EACCES like CRuby (Linux execve gives
-            // EACCES for directories already; normalize EISDIR anyway).
-            let e = if e == libc::EISDIR { libc::EACCES } else { e };
-            // ENOENT / ENOTDIR continue the PATH walk. Anything else ends
-            // a single-candidate exec; in a multi-candidate walk CRuby's
-            // own search skips non-executable candidates and ends with
-            // ENOENT.
-            if !matches!(e, libc::ENOENT | libc::ENOTDIR) && spec.candidates.len() == 1 {
-                return (STAGE_EXEC, e);
-            }
+        let Some(program) = &spec.program else {
+            return (STAGE_EXEC, libc::ENOENT);
+        };
+        libc::execve(program.as_ptr(), ptrs.argv.as_ptr(), ptrs.envp());
+        if errno() == libc::ENOEXEC {
+            // A script without a shebang: sh <path> <args...>
+            libc::execve(c"/bin/sh".as_ptr(), ptrs.sh_argv.as_ptr(), ptrs.envp());
         }
-        (STAGE_EXEC, libc::ENOENT)
+        (STAGE_EXEC, errno())
     }
 }
 
@@ -1264,8 +1287,7 @@ struct ExecPtrs {
     /// child has exec'd. Dropped as soon as it has — nothing that could
     /// write the environment may run under it.
     inherited: Option<crate::environ::Inherited>,
-    /// `/bin/sh <candidate> <args...>` for a script without a shebang;
-    /// the child writes the candidate into slot 1.
+    /// `/bin/sh <program> <args...>` for a script without a shebang.
     sh_argv: Vec<*const libc::c_char>,
 }
 
@@ -1282,7 +1304,11 @@ impl ExecPtrs {
             Some(env) => (env.ptrs().chain(nul.clone()).collect(), None),
             None => (vec![], Some(crate::environ::inherit())),
         };
-        let sh_argv = [c"/bin/sh".as_ptr(), std::ptr::null()]
+        let program = spec
+            .program
+            .as_ref()
+            .map_or(std::ptr::null(), |path| path.as_ptr());
+        let sh_argv = [c"/bin/sh".as_ptr(), program]
             .into_iter()
             .chain(argv.iter().skip(1).copied())
             .collect();
@@ -1311,7 +1337,7 @@ impl ExecPtrs {
 unsafe fn child_main(
     spec: &ExecSpec,
     fds: &mut ChildFds,
-    ptrs: &mut ExecPtrs,
+    ptrs: &ExecPtrs,
     rfd: i32,
     wfd: i32,
 ) -> ! {
@@ -1346,14 +1372,14 @@ unsafe fn child_main(
 fn start_child(
     spec: &ExecSpec,
     fds: &mut ChildFds,
-    ptrs: &mut ExecPtrs,
+    ptrs: &ExecPtrs,
     rfd: i32,
     wfd: i32,
 ) -> std::io::Result<i32> {
     struct Args<'a> {
         spec: &'a ExecSpec,
         fds: &'a mut ChildFds,
-        ptrs: &'a mut ExecPtrs,
+        ptrs: &'a ExecPtrs,
         rfd: i32,
         wfd: i32,
     }
@@ -1414,7 +1440,7 @@ fn start_child(
 fn start_child(
     spec: &ExecSpec,
     fds: &mut ChildFds,
-    ptrs: &mut ExecPtrs,
+    ptrs: &ExecPtrs,
     rfd: i32,
     wfd: i32,
 ) -> std::io::Result<i32> {
@@ -1463,8 +1489,8 @@ fn fork_exec(
             wfd = moved;
         }
     }
-    let mut ptrs = ExecPtrs::new(spec);
-    let started = start_child(spec, fds, &mut ptrs, rfd, wfd);
+    let ptrs = ExecPtrs::new(spec);
+    let started = start_child(spec, fds, &ptrs, rfd, wfd);
     // The child has what it execs with (or is a copy of this process):
     // let go of the environment before anything else runs here.
     drop(ptrs);
@@ -1591,14 +1617,14 @@ pub(crate) fn do_exec(vm: &mut Executor, globals: &mut Globals, spec: &ExecSpec)
         Ok(fds) => fds,
         Err(err) => return err,
     };
-    let mut ptrs = ExecPtrs::new(spec);
+    let ptrs = ExecPtrs::new(spec);
     // `child_exec` puts every disposition back to its default, and the
     // default action of the signal a re-kick is (`scheduler::kicker`) is
     // to terminate: none from here on, unless the `execve` fails.
     let kicks = crate::scheduler::kicker::suspend();
     // SAFETY: exec replaces this process; on failure only fd/process
     // state that CRuby also clobbers has changed.
-    let (stage, e) = unsafe { child_exec(spec, &mut fds, &mut ptrs) };
+    let (stage, e) = unsafe { child_exec(spec, &mut fds, &ptrs) };
     drop(kicks);
     drop(ptrs);
     stage_error(globals, spec, stage, e, false)

@@ -120,3 +120,110 @@ fn child_steps_before_a_failing_chdir() {
 "##,
     );
 }
+
+/// Runs `body` in a fresh directory with files to run and to trip over;
+/// `t` prints what a command answered.
+#[track_caller]
+fn check_programs(body: &str) {
+    assert_same_as_cruby(&format!(
+        r##"
+        require "tmpdir"
+        $stderr.reopen(File::NULL)
+        def t
+          r = yield
+          r = r.is_a?(IO) ? [r.read.gsub($d, "D"), (r.close; $?.exitstatus)] : (Process.wait(r); $?.exitstatus)
+          p r
+        rescue SystemCallError => e
+          p [e.class, e.message]
+        end
+        def script(path, text, mode = 0755)
+          File.write(path, text)
+          File.chmod(mode, path)
+        end
+        Dir.mktmpdir do |d|
+          $d = File.realpath(d)
+          Dir.chdir($d) do
+            %w[a b b/tool4 cw].each {{ Dir.mkdir(_1) }}
+            File.write("file", "x")
+            script("a/tool", "echo a", 0644)       # not executable
+            Dir.mkdir("a/tool2")                    # a directory
+            script("b/tool", "echo b $0 $1\n")
+            script("b/tool2", "echo b2\n")
+            script("b/no_interp", "#!/no/such\n")
+            script("b/bad_interp", "#!./file/x\n")
+            script("here", "echo here $0\n")
+            {body}
+          end
+        end
+        "##
+    ))
+}
+
+/// #3103: the errno of the `execve` of a path is the one that is raised.
+#[test]
+fn errno_of_a_program_path() {
+    check_programs(
+        r##"
+        ["./file/x", "file/x", "./file/", "./a", "./a/tool", "./b/no_interp", "./b/bad_interp",
+         "./nosuch", "./" + "n" * 300, "/", "./here"].each do |c|
+          t { spawn(c) }
+          t { spawn(c, "x") }
+          t { spawn([c, "z"], "x") }
+          t { spawn(c, "x", chdir: "a") }
+          t { IO.popen(c) }
+          t { IO.popen([c, "x"]) }
+          begin
+            p system(c, "x", exception: true)
+          rescue SystemCallError => e
+            p [e.class, e.message]
+          end
+          IO.popen("-") do |io|
+            if io
+              print io.read
+            else
+              begin
+                exec(c, "x")
+              rescue SystemCallError => e
+                p [e.class, e.message]
+              end
+              $stdout.flush
+              exit!(0)
+            end
+          end
+        end
+        "##,
+    );
+}
+
+/// A program without a `/` is the first executable regular file of that
+/// name along `PATH`, found before `chdir:`; what its `execve` says is not
+/// a reason to look further.
+#[test]
+fn program_along_the_path() {
+    check_programs(
+        r##"
+        ["a", "a:b", "b", "file", "file:b", "nosuch", "", ":b", "b:", "nosuch::a", ".", "b/", "~/b", "~"].each do |path|
+          %w[tool tool2 tool4 no_interp bad_interp here nosuch ..].each do |c|
+            t { IO.popen([{ "PATH" => path }, c, "x"]) }
+          end
+        end
+        t { IO.popen([{ "PATH" => "b" }, "", "x"]) }
+        t { IO.popen([{ "PATH" => "b" }, "n" * 5000, "x"]) }
+        t { IO.popen([{ "PATH" => "b" }, "tool", "x", chdir: "cw"]) }
+        home = ENV["HOME"]
+        ENV["HOME"] = $d
+        ["~", "~/b", "~x/b", "a:~/b"].each do |path|
+          t { IO.popen([{ "PATH" => path }, "tool", "x"]) }
+          t { IO.popen([{ "PATH" => path }, "here", "x"]) }
+        end
+        ENV.delete("HOME")
+        t { IO.popen([{ "PATH" => "~/b" }, "tool", "x"]) }
+        ENV["HOME"] = home
+        ENV.delete("PATH")
+        t { IO.popen(["ls", "b"]) }
+        t { IO.popen("ls b") }
+        t { IO.popen(["here", "x"]) }
+        t { IO.popen(["nosuch", "x"]) }
+        "##,
+    );
+}

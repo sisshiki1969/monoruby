@@ -1,6 +1,7 @@
 use super::encoding::IoEcopts;
 use super::file::FilePath;
 use super::*;
+use crate::value::coerce::CInt;
 use crate::value::rvalue::io::NewlineMode;
 use crate::value::transcode::XmlMode;
 use std::fs::File;
@@ -4352,7 +4353,7 @@ fn io_foreach(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePt
 ///
 /// ### IO.sysopen
 ///
-/// - sysopen(path, mode_str = "r", perm = 0666) -> Integer
+/// - sysopen(path, mode = "r", perm = 0666) -> Integer
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/s/sysopen.html]
 #[monoruby_builtin]
@@ -4363,48 +4364,30 @@ fn io_sysopen(
     _: BytecodePtr,
     arg0: Value,
     arg1: Option<Value>,
-    _arg2: Option<Value>,
+    arg2: Option<Value>,
 ) -> Result<Value> {
-    use std::os::unix::io::IntoRawFd;
+    use std::os::fd::IntoRawFd;
     // `#to_path` (then `#to_str`) converts the path, and a nil mode /
     // permission falls back to the default, as in CRuby.
     let path = super::file::to_raw_path(vm, globals, arg0)?;
-    let mode_str = match arg1.filter(|m| !m.is_nil()) {
-        Some(m) => m.coerce_to_str(vm, globals)?,
-        None => "r".to_string(),
+    let oflags = match arg1.filter(|m| !m.is_nil()) {
+        // An Integer (through `#to_int`) is the flags of open(2).
+        Some(m) => match m.check_to_int(vm, globals)? {
+            Some(flags) => flags.num2cint(vm, globals, CInt::Int)?,
+            None => {
+                let mode = m.coerce_to_str(vm, globals)?;
+                super::file::oflags_from_mode_string(&mode)?.0
+            }
+        },
+        None => libc::O_RDONLY as i64,
     };
-    check_mode_null_byte(&mode_str)?;
-    let mut opts = std::fs::OpenOptions::new();
-    // Strip encoding suffix (e.g. ":UTF-8") and remove 'b' (binary) flag.
-    let mode_base = mode_str.split(':').next().unwrap().replace('b', "");
-    match mode_base.as_str() {
-        "r" => {
-            opts.read(true);
-        }
-        "w" => {
-            opts.write(true).create(true).truncate(true);
-        }
-        "a" => {
-            opts.append(true).create(true);
-        }
-        "r+" | "+r" => {
-            opts.read(true).write(true);
-        }
-        "w+" | "+w" => {
-            opts.read(true).write(true).create(true).truncate(true);
-        }
-        "a+" | "+a" => {
-            opts.read(true).append(true).create(true);
-        }
-        _ => {
-            opts.read(true);
-        }
-    }
-    let file = opts
-        .open(&path)
-        .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "rb_sysopen", &path))?;
-    let fd = file.into_raw_fd();
-    Ok(Value::integer(fd as i64))
+    let perm = match arg2.filter(|p| !p.is_nil()) {
+        Some(p) => p.num2cint(vm, globals, CInt::UInt)?,
+        None => 0o666,
+    };
+    let (path, enc) = path.raw();
+    let fd = super::file::sysopen(vm, globals, (&path, enc), oflags as i32, perm as u32)?;
+    Ok(Value::integer(fd.into_raw_fd() as i64))
 }
 
 /// - pipe -> [read_io, write_io]
