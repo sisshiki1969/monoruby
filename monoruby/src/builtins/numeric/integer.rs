@@ -1891,13 +1891,7 @@ fn int_round(
     let Some(ndigits) = arg0 else {
         return Ok(lfp.self_val());
     };
-    let ndigits = ndigits.num2long(vm, globals)?;
-    if ndigits > (i32::MAX as i64) || ndigits < (i32::MIN as i64) {
-        return Err(MonorubyErr::rangeerr(format!(
-            "integer {ndigits} too {} to convert to 'int'",
-            if ndigits < 0 { "small" } else { "big" },
-        )));
-    }
+    let ndigits = ndigits.num2int(vm, globals)? as i64;
     let mut half = None;
     if let Some(opts) = kw_rest.and_then(|v| v.try_hash_ty()) {
         let mut unknown = vec![];

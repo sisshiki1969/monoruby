@@ -3252,6 +3252,20 @@ impl RValue {
         unsafe { &self.kind.umethod }
     }
 
+    /// See `MethodInner::owner_nth`.
+    pub(crate) fn set_method_owner_nth(&mut self, nth: u32) {
+        assert_eq!(self.ty(), ObjTy::METHOD);
+        // SAFETY: the kind is the one the type says, checked above.
+        unsafe { (*self.kind.method).set_owner_nth(nth) }
+    }
+
+    /// See `UMethodInner::owner_nth`.
+    pub(crate) fn set_umethod_owner_nth(&mut self, nth: u32) {
+        assert_eq!(self.ty(), ObjTy::UMETHOD);
+        // SAFETY: as above.
+        unsafe { (*self.kind.umethod).set_owner_nth(nth) }
+    }
+
     pub(super) unsafe fn as_thread(&self) -> &ThreadInner {
         assert_eq!(self.ty(), ObjTy::THREAD);
         unsafe { &self.kind.thread }

@@ -11,6 +11,14 @@ pub const METHOD_FUNC_ID_OFFSET: usize =
 pub const METHOD_MM_NAME_OFFSET: usize =
     RVALUE_OFFSET_KIND + std::mem::offset_of!(MethodInner, mm_name);
 
+/// A module of an ancestor chain: the one of the class `owner` that has
+/// `nth` others of it below it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct MethodPlace {
+    pub owner: ClassId,
+    pub nth: u32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 #[repr(C)]
 pub struct MethodInner {
@@ -29,6 +37,11 @@ pub struct MethodInner {
     /// `alias_method` / `define_method`). `None` falls back to the
     /// func's stored name.
     original_name: Option<IdentId>,
+    /// How many times `owner` is in the ancestor chain below the place the
+    /// method was found at: not 0 only for a `super_method` of a module
+    /// that is there more than once (included by a class, and again by a
+    /// subclass that prepends it).
+    owner_nth: u32,
 }
 
 impl alloc::GC<RValue> for MethodInner {
@@ -46,6 +59,7 @@ impl MethodInner {
             mm_name: None,
             lookup_name: None,
             original_name: None,
+            owner_nth: 0,
         }
     }
 
@@ -63,6 +77,7 @@ impl MethodInner {
             mm_name: None,
             lookup_name: Some(lookup_name),
             original_name: Some(original_name),
+            owner_nth: 0,
         }
     }
 
@@ -79,6 +94,7 @@ impl MethodInner {
             mm_name: Some(target),
             lookup_name: Some(target),
             original_name: Some(target),
+            owner_nth: 0,
         }
     }
 
@@ -107,6 +123,18 @@ impl MethodInner {
 
     pub fn owner(&self) -> ClassId {
         self.owner
+    }
+
+    /// Where the method is in the ancestor chain of its receiver's class.
+    pub(crate) fn place(&self) -> MethodPlace {
+        MethodPlace {
+            owner: self.owner,
+            nth: self.owner_nth,
+        }
+    }
+
+    pub(crate) fn set_owner_nth(&mut self, nth: u32) {
+        self.owner_nth = nth;
     }
 
     ///
@@ -150,6 +178,8 @@ pub struct UMethodInner {
     /// ancestors from, which is not `owner` when the method sits in a
     /// prepended or included module.
     klass: Option<ClassId>,
+    /// See `MethodInner::owner_nth`.
+    owner_nth: u32,
 }
 
 impl UMethodInner {
@@ -161,6 +191,7 @@ impl UMethodInner {
             lookup_name: None,
             original_name: None,
             klass: None,
+            owner_nth: 0,
         }
     }
 
@@ -178,6 +209,7 @@ impl UMethodInner {
             lookup_name: Some(lookup_name),
             original_name: Some(original_name),
             klass: Some(klass),
+            owner_nth: 0,
         }
     }
 
@@ -189,6 +221,7 @@ impl UMethodInner {
             lookup_name: Some(target),
             original_name: Some(target),
             klass: None,
+            owner_nth: 0,
         }
     }
 
@@ -198,6 +231,18 @@ impl UMethodInner {
 
     pub fn owner(&self) -> ClassId {
         self.owner
+    }
+
+    /// Where the method is in the ancestor chain of its receiver's class.
+    pub(crate) fn place(&self) -> MethodPlace {
+        MethodPlace {
+            owner: self.owner,
+            nth: self.owner_nth,
+        }
+    }
+
+    pub(crate) fn set_owner_nth(&mut self, nth: u32) {
+        self.owner_nth = nth;
     }
 
     /// The class the method was taken from (see the field), or its owner

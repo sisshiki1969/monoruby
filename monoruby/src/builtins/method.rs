@@ -190,9 +190,11 @@ fn call(
         );
     }
 
+    let found = (method.lookup_name(&globals.store), method.place());
     vm.invoke_method_object_func(
         globals,
         func_id,
+        found,
         receiver,
         &rest,
         lfp.block(),
@@ -712,24 +714,44 @@ fn owner(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
     Ok(globals.store[method.owner()].get_module().get())
 }
 
-/// Resolve the method `super` would dispatch to from a method with
-/// `cur_func_id` (installed under `func_name`) on `start_class`'s
-/// ancestor chain. Returns `(func_id, owner, original_name)` of the
-/// super method, or `None` when there is no super (top of chain, or
+/// What `super_method` answers a method object of.
+struct SuperEntry {
+    func_id: FuncId,
+    place: MethodPlace,
+    /// The name `super` searched for. The super method is looked up by the
+    /// name the method was defined under, and goes by that name: `super` in
+    /// the body of an alias calls the original name's method, not the
+    /// alias's.
+    name: IdentId,
+    original_name: IdentId,
+}
+
+/// Resolve the method `super` would dispatch to from the method
+/// `cur_func_id`, found under `lookup_name` at `place` of `start_class`'s
+/// ancestor chain. `None` when there is no super (top of chain, or
 /// the method was `undef`'d in a closer ancestor).
-///
-/// Walks the linear ancestor chain rather than trusting the Method's
-/// `owner`: a `public :m` / `private :m` re-declaration or an
-/// `alias_method` installs a shadow entry whose `owner` is the
-/// re-declaring class, not the module that actually defines the body,
-/// so matching on `owner` alone would mis-locate (or wrap around to)
-/// the same method.
 fn resolve_super_entry(
     store: &Store,
     start_class: ClassId,
-    func_name: IdentId,
+    place: MethodPlace,
+    lookup_name: IdentId,
     cur_func_id: FuncId,
-) -> Option<(FuncId, ClassId, IdentId)> {
+) -> Option<SuperEntry> {
+    if let Some((name, module)) =
+        store.method_position_at(start_class, place, lookup_name, cur_func_id)
+    {
+        let (entry, place) = store.super_method_entry(start_class, module, name)?;
+        return Some(SuperEntry {
+            func_id: entry.func_id()?,
+            place,
+            name,
+            original_name: entry.original_name(),
+        });
+    }
+    // The method is not (or no longer) where it was found: bound to a
+    // receiver without the module among its ancestors, a refinement's, or
+    // redefined since.
+    let func_name = store[cur_func_id].name()?;
     // A class something was prepended to keeps its methods at its origin
     // (an iclass of the same id further down the chain), which is where
     // method lookup finds them; its head is skipped, as `search_method`
@@ -760,7 +782,15 @@ fn resolve_super_entry(
                 // An `undef` marker in a closer ancestor severs super.
                 None => return None,
                 Some(fid) if fid != cur_func_id => {
-                    return Some((fid, e.owner(), e.original_name()));
+                    return Some(SuperEntry {
+                        func_id: fid,
+                        place: MethodPlace {
+                            owner: e.owner(),
+                            nth: 0,
+                        },
+                        name: func_name,
+                        original_name: e.original_name(),
+                    });
                 }
                 // Same FuncId again (another shadow) — keep walking.
                 _ => {}
@@ -789,18 +819,25 @@ fn super_method(
         return Ok(Value::nil());
     }
     let receiver = method.receiver();
-    let Some(name) = globals.store[method.func_id()].name() else {
+    let store = &globals.store;
+    let Some(entry) = resolve_super_entry(
+        store,
+        receiver.class(),
+        method.place(),
+        method.lookup_name(store),
+        method.func_id(),
+    ) else {
         return Ok(Value::nil());
     };
-    // The super method is looked up by the name the method was defined
-    // under, and goes by that name: `super` in the body of an alias calls
-    // the original name's method, not the alias's.
-    match resolve_super_entry(&globals.store, receiver.class(), name, method.func_id()) {
-        Some((func_id, owner, original)) => Ok(Value::new_method_super(
-            receiver, func_id, owner, name, original,
-        )),
-        None => Ok(Value::nil()),
-    }
+    let mut res = Value::new_method_super(
+        receiver,
+        entry.func_id,
+        entry.place.owner,
+        entry.name,
+        entry.original_name,
+    );
+    res.rvalue_mut().set_method_owner_nth(entry.place.nth);
+    Ok(res)
 }
 
 ///
@@ -822,13 +859,15 @@ fn unbind(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
     }
     // Preserve lookup / original names across unbind so the resulting
     // UnboundMethod's #name / #original_name / #inspect are unchanged.
-    Ok(Value::new_unbound_method_named(
+    let mut res = Value::new_unbound_method_named(
         method.func_id(),
         method.owner(),
         method.lookup_name(&globals.store),
         method.original_name(&globals.store),
         method.receiver().class(),
-    ))
+    );
+    res.rvalue_mut().set_umethod_owner_nth(method.place().nth);
+    Ok(res)
 }
 
 ///
@@ -882,15 +921,25 @@ fn usuper_method(
     // of the class it was taken from, not from its owner: a method of a
     // prepended or included module overrides the class's own (#2515).
     let klass = method.klass();
-    let Some(name) = globals.store[method.func_id()].name() else {
+    let store = &globals.store;
+    let Some(entry) = resolve_super_entry(
+        store,
+        klass,
+        method.place(),
+        method.lookup_name(store),
+        method.func_id(),
+    ) else {
         return Ok(Value::nil());
     };
-    match resolve_super_entry(&globals.store, klass, name, method.func_id()) {
-        Some((func_id, sup_owner, original)) => Ok(Value::new_unbound_method_named(
-            func_id, sup_owner, name, original, klass,
-        )),
-        None => Ok(Value::nil()),
-    }
+    let mut res = Value::new_unbound_method_named(
+        entry.func_id,
+        entry.place.owner,
+        entry.name,
+        entry.original_name,
+        klass,
+    );
+    res.rvalue_mut().set_umethod_owner_nth(entry.place.nth);
+    Ok(res)
 }
 
 ///
@@ -1064,7 +1113,10 @@ fn bind_call(
     let owner = method.owner();
     let func_id = method.func_id();
     check_bind_receiver(globals, owner, receiver)?;
-    vm.invoke_method_object_func(globals, func_id, receiver, args, lfp.block(), kw)
+    // Looked for among the ancestors anew, as `bind` does.
+    let place = MethodPlace { owner, nth: 0 };
+    let found = (method.lookup_name(&globals.store), place);
+    vm.invoke_method_object_func(globals, func_id, found, receiver, args, lfp.block(), kw)
 }
 
 #[cfg(test)]

@@ -5250,21 +5250,7 @@ fn flatten_level(
     if arg.is_nil() {
         return Ok(None);
     }
-    let level = arg.num2long(vm, globals)?;
-    if level < 0 {
-        if level < i32::MIN as i64 {
-            return Err(MonorubyErr::rangeerr(format!(
-                "integer {level} too small to convert to 'int'"
-            )));
-        }
-        return Ok(None);
-    }
-    if level > i32::MAX as i64 {
-        return Err(MonorubyErr::rangeerr(format!(
-            "integer {level} too big to convert to 'int'"
-        )));
-    }
-    Ok(Some(level as usize))
+    Ok(usize::try_from(arg.num2int(vm, globals)?).ok())
 }
 
 ///

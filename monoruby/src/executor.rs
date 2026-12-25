@@ -558,11 +558,13 @@ pub struct Executor {
     /// was called through (`runtime::method_position`); it normally tells
     /// it from that slot, and from this when the slot is not a callsite.
     ///
-    /// Noted where the function says more than its name does: for a
-    /// `define_method` (`invoke_func`: each has a function of its own,
-    /// while the frame runs the block's, which several may share), and for
-    /// a Method object (`invoke_method_object_func`), which need not be
-    /// what its name finds in the receiver's class.
+    /// Noted by the general dispatches by name (`invoke_func_named`), and
+    /// where the function says more than its name does: for a
+    /// `define_method` whoever calls it (`invoke_func`: each has a
+    /// function of its own, while the frame runs the block's, which
+    /// several may share), and for a Method object
+    /// (`invoke_method_object_func`), which need not be what its name
+    /// finds in the receiver's class.
     ///
     /// Saved and restored around each dispatch rather than pushed and
     /// popped: a frame reads it while it is running, so the innermost
@@ -570,7 +572,7 @@ pub struct Executor {
     /// the frame below it. One that was not may be another method's; the
     /// resolution verifies that the function runs the frame's body before
     /// using it.
-    invoked_func: Option<(FuncId, Option<Cfp>)>,
+    invoked_func: Option<InvokedFunc>,
     require_level: usize,
     /// The wrap module of the `load(path, wrap)` whose top level is
     /// running (CRuby's `th->top_wrapper`); `None` outside one and in a
@@ -1280,6 +1282,19 @@ pub(crate) extern "C" fn fiber_on_terminate(child: &mut Executor) -> *mut Execut
         unsafe { target.as_mut().set_error(err) };
     }
     target.as_ptr()
+}
+
+/// A dispatch through an invoker (`Executor::invoked_func`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InvokedFunc {
+    pub func_id: FuncId,
+    /// The frame it was made from.
+    pub from: Option<Cfp>,
+    /// The name it called, if noted.
+    pub name: Option<IdentId>,
+    /// For a call through a Method object: where in the ancestor chain of
+    /// the receiver's class the method was found.
+    pub place: Option<MethodPlace>,
 }
 
 #[derive(Clone, Copy)]

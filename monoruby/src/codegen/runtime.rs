@@ -892,34 +892,54 @@ fn method_position(
     let store = &globals.store;
     let body = home.func_id();
     let self_class = home.self_val().class();
-    let find = |from: Option<Module>, name: IdentId| {
-        let (name, module) = store.find_method_position(from?, name, body)?;
-        Some(MethodPosition {
-            name,
-            module: Some(module),
-        })
+    let position = |(name, module): (IdentId, Module)| MethodPosition {
+        name,
+        module: Some(module),
     };
-    let named = |name: IdentId| find(Some(store.method_search_start(self_class)), name);
-    let func = |func_id: FuncId| {
-        let info = &store[func_id];
-        if !matches!(&info.kind, crate::globals::FuncKind::Proc(p) if p.func_id() == body) {
-            return None;
-        }
-        let name = info.name()?;
-        Some(MethodPosition {
-            name,
-            module: store.proc_method_position(self_class, name, func_id),
-        })
+    let named = |name: IdentId| {
+        let start = store.method_search_start(self_class);
+        store.find_method_position(start, name, body).map(position)
+    };
+    let runs_body = |func_id: FuncId| {
+        func_id == body
+            || matches!(&store[func_id].kind, crate::globals::FuncKind::Proc(p) if p.func_id() == body)
+    };
+    // Wherever the function `func_id`, which runs this body, is.
+    let func = |func_id: FuncId| match store.first_method_position(self_class, func_id) {
+        Some(found) => Some(position(found)),
+        None => Some(MethodPosition {
+            name: store[func_id].name()?,
+            module: None,
+        }),
+    };
+    let method_object = |func_id: FuncId, name: IdentId, place: MethodPlace| {
+        let found = store.method_position_at(self_class, place, name, body);
+        // Where it was found, or, for a `define_method`, wherever its
+        // function is now. A `def` may be in the chain twice, and then
+        // any place is a guess.
+        found
+            .map(position)
+            .or_else(|| (func_id != body).then(|| func(func_id)).flatten())
     };
     let called = |callid: CallSiteId| {
         let caller = cfp.prev()?.lfp();
-        match called_method_object(globals, callid, caller) {
-            Some(func_id) if func_id == body || func(func_id).is_some() => func(func_id),
-            _ => named(called_name(globals, callid, caller)?),
+        if let Some(method) = called_method_object(globals, callid, caller)
+            && let method = method.as_method()
+            && runs_body(method.func_id())
+        {
+            return method_object(method.func_id(), method.lookup_name(store), method.place());
+        }
+        named(called_name(globals, callid, caller)?)
+    };
+    let noted = vm.invoked_func().filter(|n| runs_body(n.func_id));
+    let by_noted = || {
+        let noted = noted?;
+        match (noted.name, noted.place) {
+            (Some(name), Some(place)) => method_object(noted.func_id, name, place),
+            (Some(name), None) => named(name).or_else(|| func(noted.func_id)),
+            _ => func(noted.func_id),
         }
     };
-    let noted = vm.invoked_func();
-    let any_noted = || func(noted?.0);
     match entered_by(globals, cfp) {
         Some((true, _)) => {
             let caller = cfp.prev()?;
@@ -927,22 +947,17 @@ fn method_position(
                 return None;
             }
             let MethodPosition { name, module } = method_position(vm, globals, caller)?;
-            find(module?.superclass(), name)
+            store
+                .find_method_position(module?.superclass()?, name, body)
+                .map(position)
         }
-        Some((false, callid)) => called(callid).or_else(any_noted),
-        None => {
-            if let Some((func_id, from)) = noted
-                && from == cfp.prev()
-                && (func_id == body || func(func_id).is_some())
-            {
-                return func(func_id);
-            }
-            match entered_by_operator(globals, cfp) {
-                Some(callid) => called(callid).or_else(any_noted),
-                // An invoker that notes nothing called a `def` by its name.
-                None => any_noted().or_else(|| named(store[body].name()?)),
-            }
-        }
+        Some((false, callid)) => called(callid).or_else(by_noted),
+        None if noted.is_some_and(|n| n.from == cfp.prev()) => by_noted(),
+        None => match entered_by_operator(globals, cfp) {
+            Some(callid) => called(callid).or_else(by_noted),
+            // An invoker that notes nothing called a `def`.
+            None => by_noted().or_else(|| func(body)),
+        },
     }
 }
 
@@ -994,17 +1009,18 @@ fn super_target(vm: &Executor, globals: &Globals) -> SuperTarget {
     }
 }
 
-/// The function of the Method object whose `call` (`===`, `[]`) at
-/// *callid* of the frame *caller* JIT code turned into a call of that
-/// function itself (`builtins/method.rs`'s `method_object_call`), so that
+/// The Method object whose `call` (`===`, `[]`) at
+/// *callid* of the frame *caller* JIT code turned into a call of its
+/// function (`builtins/method.rs`'s `method_object_call`), so that
 /// the callee was entered from the call site of the `call`.
-fn called_method_object(globals: &Globals, callid: CallSiteId, caller: Lfp) -> Option<FuncId> {
+fn called_method_object(globals: &Globals, callid: CallSiteId, caller: Lfp) -> Option<Value> {
     let callsite = &globals.store[callid];
     let name = callsite.name?;
     if name != IdentId::CALL && name != IdentId::_TEQ && name != IdentId::_INDEX {
         return None;
     }
-    Some(caller.register(callsite.recv)?.is_method()?.func_id())
+    let recv = caller.register(callsite.recv)?;
+    recv.is_method().map(|_| recv)
 }
 
 /// The name the frame entered from *callid* (a plain method call in

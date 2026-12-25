@@ -256,6 +256,15 @@ impl<'pr> Lowerer<'pr> {
                 let n = pat.as_implicit_node().unwrap();
                 self.lower_pattern(&n.value(), subject, cache)?
             }
+            // `in (1 | 2)`: a group. prism has the pattern itself for its
+            // body, not statements.
+            prism::Node::ParenthesesNode { .. } => {
+                let n = pat.as_parentheses_node().unwrap();
+                match n.body() {
+                    Some(body) => self.lower_pattern(&body, subject, cache)?,
+                    None => return Err(self.unsupported("pattern", pat)),
+                }
+            }
             // Value pattern: any literal/const/range/regexp/pin —
             // `pattern === subject`.
             _ => self.pm_value_check(pat, subject)?,
@@ -668,8 +677,22 @@ pub(super) fn pm_teq(pattern: Node, subject: Node) -> Node {
     Node::new_binop(BinOp::Cmp(CmpKind::TEq), pattern, subject)
 }
 
+/// `::name`: the program may have a constant of that name where the pattern
+/// is written.
 pub(super) fn pm_const(name: &str, loc: Loc) -> Node {
-    Node::new_const(name.to_string(), false, None, vec![], loc)
+    Node::new_const(name.to_string(), true, None, vec![], loc)
+}
+
+/// `::Kernel.raise(*args)`: `self` may be a BasicObject, or have a `raise`
+/// of its own.
+fn pm_raise(args: Vec<Node>, loc: Loc) -> Node {
+    Node::new_mcall(
+        pm_const("Kernel", loc),
+        "raise".to_string(),
+        crate::ast::ArgList::from_args(args),
+        false,
+        loc,
+    )
 }
 
 pub(super) fn pm_respond_to(subject: &Node, method: &str, loc: Loc) -> Node {
@@ -736,25 +759,18 @@ pub(super) fn pm_raise_no_matching_pattern(
             Node::new_mcall_noarg(subject.clone(), "inspect".to_string(), false, loc),
         ],
     };
-    Node::new_fcall(
-        "raise".to_string(),
-        crate::ast::ArgList::from_args(args),
-        false,
-        loc,
-    )
+    pm_raise(args, loc)
 }
 
 pub(super) fn pm_raise_type_error(msg: &str, loc: Loc) -> Node {
-    Node::new_fcall(
-        "raise".to_string(),
-        crate::ast::ArgList::from_args(vec![
+    pm_raise(
+        vec![
             pm_const("TypeError", loc),
             Node {
                 kind: NodeKind::String(msg.to_string()),
                 loc,
             },
-        ]),
-        false,
+        ],
         loc,
     )
 }

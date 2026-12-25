@@ -344,7 +344,7 @@ fn file_binread(
     arg1_: Option<Value>,
     arg2_: Option<Value>,
 ) -> Result<Value> {
-    let filename = to_path(vm, globals, arg0)?;
+    let filename = to_raw_path(vm, globals, arg0)?;
     let length = if let Some(arg1) = arg1_
         && !arg1.is_nil()
     {
@@ -675,7 +675,7 @@ fn file_expand_path(
     } else {
         None
     };
-    let res = expand_path_bytes(rs.as_bytes(), dfl.as_deref())?;
+    let res = expand_path_bytes(globals, rs.as_bytes(), dfl.as_deref())?;
     // A `~` expansion makes the home directory — a filesystem-encoded
     // string — the head of the result, and CRuby appends the rest of
     // the argument to it. The result therefore carries the filesystem
@@ -701,7 +701,7 @@ fn file_expand_path(
 /// `.`/`..` are collapsed lexically, interior slash runs are squeezed,
 /// and the leading slash run of the absolute prefix is preserved
 /// verbatim (`////some/path` stays as written).
-fn expand_path_bytes(path: &[u8], dfl: Option<&[u8]>) -> Result<Vec<u8>> {
+fn expand_path_bytes(globals: &Globals, path: &[u8], dfl: Option<&[u8]>) -> Result<Vec<u8>> {
     if path.first() == Some(&b'~') {
         let (home, rest) = if path.len() == 1 || path[1] == b'/' {
             (expand_home_dir()?, &path[1..])
@@ -715,28 +715,42 @@ fn expand_path_bytes(path: &[u8], dfl: Option<&[u8]>) -> Result<Vec<u8>> {
         let mut joined = home;
         joined.extend_from_slice(rest);
         Ok(normalize_abs_bytes(&joined))
-    } else if path.first() == Some(&b'/') {
-        Ok(normalize_abs_bytes(path))
+    } else if let Some(d) = dfl
+        && path.first() != Some(&b'/')
+    {
+        Ok(join_abs_bytes(expand_path_bytes(globals, d, None)?, path))
     } else {
-        let mut base = match dfl {
-            Some(d) => expand_path_bytes(d, None)?,
-            None => cwd_bytes()?,
-        };
-        if base.last() != Some(&b'/') {
-            base.push(b'/');
-        }
-        base.extend_from_slice(path);
-        Ok(normalize_abs_bytes(&base))
+        absolute_path_bytes(globals, path, None)
     }
 }
 
+/// `File.absolute_path`'s part of [`expand_path_bytes`]: a leading `~` is
+/// a character like any other, in *dfl* too.
+fn absolute_path_bytes(globals: &Globals, path: &[u8], dfl: Option<&[u8]>) -> Result<Vec<u8>> {
+    if path.first() == Some(&b'/') {
+        return Ok(normalize_abs_bytes(path));
+    }
+    let base = match dfl {
+        Some(d) => absolute_path_bytes(globals, d, None)?,
+        None => cwd_bytes(globals)?,
+    };
+    Ok(join_abs_bytes(base, path))
+}
+
+/// The relative *path* from the absolute path *base*, normalized.
+fn join_abs_bytes(mut base: Vec<u8>, path: &[u8]) -> Vec<u8> {
+    if base.last() != Some(&b'/') {
+        base.push(b'/');
+    }
+    base.extend_from_slice(path);
+    normalize_abs_bytes(&base)
+}
+
 /// Current working directory as raw bytes.
-fn cwd_bytes() -> Result<Vec<u8>> {
+fn cwd_bytes(globals: &Globals) -> Result<Vec<u8>> {
     match std::env::current_dir() {
         Ok(dir) => Ok(pathbuf_bytes(&dir).to_vec()),
-        Err(err) => Err(MonorubyErr::runtimeerr(format!(
-            "failed to get current directory: {err}"
-        ))),
+        Err(err) => Err(MonorubyErr::errno_with_msg(&globals.store, &err, "getcwd")),
     }
 }
 
@@ -809,7 +823,7 @@ fn normalize_abs_bytes(bytes: &[u8]) -> Vec<u8> {
 
 ///
 /// ### File.dirname
-/// - dirname(filename, [NOT SUPPRTED]level=1) -> String
+/// - dirname(filename, level=1) -> String
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/dirname.html]
 #[monoruby_builtin]
@@ -819,17 +833,60 @@ fn file_dirname(
     _: Lfp,
     _: BytecodePtr,
     arg0: Value,
-    _arg1: Option<Value>,
+    level: Option<Value>,
 ) -> Result<Value> {
-    let filename = to_path(vm, globals, arg0)?;
-    let mut dirname = match filename.parent() {
-        Some(ostr) => conv_pathbuf(ostr),
-        None => "".to_string(),
+    let level = match level {
+        Some(level) => level.num2int(vm, globals)?,
+        None => 1,
     };
-    if dirname.is_empty() {
-        dirname += "."
+    let Ok(level) = usize::try_from(level) else {
+        return Err(MonorubyErr::argumenterr(format!("negative level: {level}")));
     };
-    Ok(Value::string(dirname))
+    let path = to_path_rstring(vm, globals, arg0)?;
+    Ok(path_value(
+        dirname_bytes(path.as_bytes(), level),
+        path.encoding(),
+    ))
+}
+
+/// *path* without its last *level* components, as CRuby's
+/// `rb_file_dirname_n`: only text is dropped, so neither `.` and `..` nor
+/// the slashes between the components left are touched. Of the slashes a
+/// path starts with, one is left.
+fn dirname_bytes(path: &[u8], level: usize) -> &[u8] {
+    let slashes = path.iter().take_while(|&&b| b == b'/').count();
+    let path = &path[slashes.saturating_sub(1)..];
+    let root = slashes.min(1);
+    let mut end = path.len();
+    for _ in 0..level {
+        // The last component, with the slashes after it and before it.
+        let body = &path[root..end];
+        let Some(last) = body.iter().rposition(|&b| b != b'/') else {
+            end = root;
+            break;
+        };
+        let Some(slash) = body[..last].iter().rposition(|&b| b == b'/') else {
+            end = root;
+            break;
+        };
+        end = root
+            + body[..slash]
+                .iter()
+                .rposition(|&b| b != b'/')
+                .map_or(0, |i| i + 1);
+    }
+    if end == 0 { b"." } else { &path[..end] }
+}
+
+/// The last component of *path*, `/` if there is nothing but slashes.
+fn basename_bytes(path: &[u8]) -> &[u8] {
+    if path.is_empty() {
+        return b"";
+    }
+    path.split(|&b| b == b'/')
+        .rev()
+        .find(|s| !s.is_empty())
+        .unwrap_or(b"/")
 }
 
 ///
@@ -864,15 +921,7 @@ fn file_basename(
     } else {
         None
     };
-    if filename.is_empty() {
-        return Ok(path_value(b"", enc));
-    }
-    let basename: &[u8] = filename
-        .as_bytes()
-        .split(|&b| b == b'/')
-        .rev()
-        .find(|s| !s.is_empty())
-        .unwrap_or(b"/");
+    let basename = basename_bytes(filename.as_bytes());
     if let Some(suffix) = suffix {
         if suffix == b".*" {
             // CRuby treats the ".*" suffix specially: strip the last
@@ -922,7 +971,7 @@ fn symlink_(
     _: BytecodePtr,
     arg0: Value,
 ) -> Result<Value> {
-    let path = to_path(vm, globals, arg0)?;
+    let path = to_raw_path(vm, globals, arg0)?;
     Ok(Value::bool(path.is_symlink()))
 }
 
@@ -1034,7 +1083,7 @@ fn executable_(
     arg0: Value,
 ) -> Result<Value> {
     use std::os::unix::fs::PermissionsExt;
-    let path = to_path(vm, globals, arg0)?;
+    let path = to_raw_path(vm, globals, arg0)?;
     let b = match std::fs::metadata(&path) {
         Ok(meta) => meta.permissions().mode() & 0o111 != 0,
         Err(_) => false,
@@ -1044,7 +1093,7 @@ fn executable_(
 
 fn access_path(vm: &mut Executor, globals: &mut Globals, val: Value, mode: i32) -> Result<bool> {
     use std::os::unix::ffi::OsStrExt;
-    let path = to_path(vm, globals, val)?;
+    let path = to_raw_path(vm, globals, val)?;
     let c = match std::ffi::CString::new(path.as_os_str().as_bytes()) {
         Ok(c) => c,
         Err(_) => return Ok(false),
@@ -1217,7 +1266,8 @@ fn resolved_path_value(
 /// hops), and `..` collapses the resolved prefix *lexically* — so
 /// `dir/file/../` resolves to `dir` without an `ENOTDIR`. With
 /// `strict_last` false (File.realdirpath) the final component may be
-/// absent; everything else must exist.
+/// absent, unless a slash says that it is a directory; everything else
+/// must exist.
 ///
 /// Error spelling follows CRuby: strict-mode ENOENT/ELOOP report the
 /// path *as given* (base-joined), in its encoding, under
@@ -1267,7 +1317,7 @@ fn check_realpath(
             )
         }
     };
-    if path.is_empty() {
+    if path.is_empty() && strict_last {
         return Err(raise(libc::ENOENT, b""));
     }
     let mut queue: VecDeque<Vec<u8>> = VecDeque::new();
@@ -1276,12 +1326,12 @@ fn check_realpath(
         let abs_base: Vec<u8> = match base {
             Some(b) if b.first() == Some(&b'/') => b.to_vec(),
             Some(b) => {
-                let mut cur = cwd_bytes()?;
+                let mut cur = cwd_bytes(globals)?;
                 cur.push(b'/');
                 cur.extend_from_slice(b);
                 cur
             }
-            None => cwd_bytes()?,
+            None => cwd_bytes(globals)?,
         };
         push_front_components(&mut queue, &abs_base);
     }
@@ -1322,6 +1372,7 @@ fn check_realpath(
             Err(e) => {
                 let missing_last_ok = !strict_last
                     && queue.is_empty()
+                    && path.last() != Some(&b'/')
                     && e.kind() == std::io::ErrorKind::NotFound;
                 if !missing_last_ok {
                     return Err(raise(e.raw_os_error().unwrap_or(libc::EIO), &resolved));
@@ -1757,7 +1808,7 @@ fn resolve_feature_path(
     _: BytecodePtr,
     arg0: Value,
 ) -> Result<Value> {
-    let file_name = to_path(vm, globals, arg0)?;
+    let file_name = to_raw_path(vm, globals, arg0)?;
     match globals.search_lib(vm, &file_name) {
         Some(path) => {
             let ext = match path.extension().and_then(|s| s.to_str()) {
@@ -1855,23 +1906,12 @@ fn absolute_path(
     arg1_: Option<Value>,
 ) -> Result<Value> {
     let rs = to_path_rstring(vm, globals, arg0)?;
-    let enc = rs.encoding();
-    if rs.as_bytes().first() == Some(&b'/') {
-        return Ok(path_value(rs.as_bytes(), enc));
-    }
-    let base = if let Some(arg1) = arg1_
-        && !arg1.is_nil()
-    {
-        bytes_to_pathbuf(to_path_keeping(vm, globals, arg1, rs)?.as_bytes())
-    } else {
-        match std::env::current_dir() {
-            Ok(dir) => dir,
-            Err(err) => return Err(MonorubyErr::errno_with_msg(&globals.store, &err, ".")),
-        }
+    let base = match arg1_ {
+        Some(arg1) if !arg1.is_nil() => Some(to_path_keeping(vm, globals, arg1, rs)?),
+        _ => None,
     };
-    let mut result = base;
-    result.push(bytes_to_pathbuf(rs.as_bytes()));
-    Ok(path_value(pathbuf_bytes(&result), enc))
+    let path = absolute_path_bytes(globals, rs.as_bytes(), base.as_ref().map(|b| b.as_bytes()))?;
+    Ok(path_value(&path, rs.encoding()))
 }
 
 ///
@@ -1906,25 +1946,9 @@ fn file_split(
 ) -> Result<Value> {
     let rs = to_path_rstring(vm, globals, arg0)?;
     let enc = rs.encoding();
-    let filename = normalize_pathbuf(rs.as_bytes());
-    let dir: Vec<u8> = match filename.parent() {
-        Some(p) if !pathbuf_bytes(p).is_empty() => pathbuf_bytes(p).to_vec(),
-        _ => b".".to_vec(),
-    };
-    let base: Vec<u8> = match filename.file_name() {
-        Some(ostr) => {
-            use std::os::unix::ffi::OsStrExt;
-            ostr.as_bytes().to_vec()
-        }
-        None => {
-            if filename.as_os_str() == "/" {
-                b"/".to_vec()
-            } else {
-                Vec::new()
-            }
-        }
-    };
-    Ok(Value::array2(path_value(&dir, enc), path_value(&base, enc)))
+    let dir = dirname_bytes(rs.as_bytes(), 1);
+    let base = basename_bytes(rs.as_bytes());
+    Ok(Value::array2(path_value(dir, enc), path_value(base, enc)))
 }
 
 // Utils
@@ -1942,6 +1966,17 @@ impl FilePath {
         FilePath {
             path: bytes_to_pathbuf(given.as_bytes()),
             enc: given.encoding(),
+        }
+    }
+
+    /// The path without the slashes it ends in, which `Dir.mkdir` and
+    /// `Dir.rmdir` take off before the system call (`check_dirname`).
+    pub(super) fn without_trailing_slashes(self) -> Self {
+        let bytes = pathbuf_bytes(&self.path);
+        let len = bytes.iter().rposition(|&b| b != b'/').map_or(0, |i| i + 1);
+        FilePath {
+            path: bytes_to_pathbuf(&bytes[..len.max(bytes.len().min(1))]),
+            enc: self.enc,
         }
     }
 
@@ -1974,29 +2009,6 @@ impl crate::globals::ErrnoText for FilePath {
     fn push_to(&self, buf: &mut crate::globals::MessageBuf, store: &Store) {
         (pathbuf_bytes(&self.path), self.enc).push_to(buf, store)
     }
-}
-
-/// Convert `file` to a path, normalized.
-fn to_path(vm: &mut Executor, globals: &mut Globals, file: Value) -> Result<FilePath> {
-    let file = to_path_rstring(vm, globals, file)?;
-    Ok(FilePath {
-        path: normalize_pathbuf(file.as_bytes()),
-        enc: file.encoding(),
-    })
-}
-
-/// Lexically normalize raw path bytes into a `PathBuf`, collapsing
-/// `name/..` pairs.
-fn normalize_pathbuf(bytes: &[u8]) -> std::path::PathBuf {
-    let mut path = std::path::PathBuf::new();
-    for p in bytes_to_pathbuf(bytes).iter() {
-        if p == ".." && path.file_name().is_some() {
-            path.pop();
-        } else {
-            path.push(p);
-        };
-    }
-    path
 }
 
 /// Coerce `val` to a path String, keeping the raw bytes and the encoding
@@ -2392,7 +2404,7 @@ fn ftype(
     arg0: Value,
 ) -> Result<Value> {
     use std::os::unix::fs::FileTypeExt;
-    let path = to_path(vm, globals, arg0)?;
+    let path = to_raw_path(vm, globals, arg0)?;
     let metadata = std::fs::symlink_metadata(&path).map_err(|e| {
         MonorubyErr::errno_with_path(&globals.store, &e, "rb_file_s_ftype", &path)
     })?;
@@ -2425,7 +2437,7 @@ fn stat_or<T>(
     default: T,
     f: impl FnOnce(&std::fs::Metadata) -> T,
 ) -> Result<T> {
-    let path = to_path(vm, globals, val)?;
+    let path = to_raw_path(vm, globals, val)?;
     Ok(match std::fs::metadata(&path) {
         Ok(meta) => f(&meta),
         Err(_) => default,
@@ -2687,7 +2699,7 @@ fn file_readlink(
     _: BytecodePtr,
     arg0: Value,
 ) -> Result<Value> {
-    let path = to_path(vm, globals, arg0)?;
+    let path = to_raw_path(vm, globals, arg0)?;
     let target = std::fs::read_link(&path).map_err(|e| {
         MonorubyErr::errno_with_path(&globals.store, &e, "rb_readlink", &path)
     })?;
@@ -2715,8 +2727,8 @@ fn file_link(
     arg0: Value,
     arg1: Value,
 ) -> Result<Value> {
-    let old = to_path(vm, globals, arg0)?;
-    let new = to_path(vm, globals, arg1)?;
+    let old = to_raw_path(vm, globals, arg0)?;
+    let new = to_raw_path(vm, globals, arg1)?;
     std::fs::hard_link(&old, &new).map_err(|e| {
         MonorubyErr::errno_with_paths(&globals.store, &e, "rb_file_s_link", &old, &new)
     })?;
@@ -2739,8 +2751,8 @@ fn file_rename(
     arg0: Value,
     arg1: Value,
 ) -> Result<Value> {
-    let from = to_path(vm, globals, arg0)?;
-    let to = to_path(vm, globals, arg1)?;
+    let from = to_raw_path(vm, globals, arg0)?;
+    let to = to_raw_path(vm, globals, arg1)?;
     std::fs::rename(&from, &to).map_err(|e| {
         MonorubyErr::errno_with_paths(&globals.store, &e, "rb_file_s_rename", &from, &to)
     })?;
@@ -2763,7 +2775,7 @@ fn file_truncate(
     arg0: Value,
     arg1: Value,
 ) -> Result<Value> {
-    let path = to_path(vm, globals, arg0)?;
+    let path = to_raw_path(vm, globals, arg0)?;
     let length = arg1.num2long(vm, globals)?;
     if length < 0 {
         // CRuby surfaces the truncate(2) failure: Errno::EINVAL.
@@ -2894,7 +2906,7 @@ fn utime_impl(
     let times = [atime, mtime];
     let mut count = 0i64;
     for arg in args[2..].iter() {
-        let path = to_path(vm, globals, *arg)?;
+        let path = to_raw_path(vm, globals, *arg)?;
             let c = std::ffi::CString::new(path.as_os_str().as_bytes())
             .map_err(|_| MonorubyErr::argumenterr("path contains NUL byte"))?;
         // SAFETY: `c` and `times` are valid pointers for the duration of
@@ -2983,7 +2995,7 @@ fn chown_impl(
     };
     let mut count = 0i64;
     for arg in args[2..].iter() {
-        let path = to_path(vm, globals, *arg)?;
+        let path = to_raw_path(vm, globals, *arg)?;
             let c = std::ffi::CString::new(path.as_os_str().as_bytes())
             .map_err(|_| MonorubyErr::argumenterr("path contains NUL byte"))?;
         // SAFETY: `c` is a valid pointer. `chown`/`lchown` are POSIX system
@@ -3062,7 +3074,7 @@ fn file_mkfifo(
     arg1_: Option<Value>,
 ) -> Result<Value> {
     use std::os::unix::ffi::OsStrExt;
-    let path = to_path(vm, globals, arg0)?;
+    let path = to_raw_path(vm, globals, arg0)?;
     let mode = if let Some(arg1) = arg1_ {
         arg1.coerce_to_int_i64(vm, globals)? as libc::mode_t
     } else {
@@ -3116,7 +3128,7 @@ fn file_time_attr(
     func: &str,
     f: impl FnOnce(&std::fs::Metadata) -> std::io::Result<std::time::SystemTime>,
 ) -> Result<Value> {
-    let path = to_path(vm, globals, arg0)?;
+    let path = to_raw_path(vm, globals, arg0)?;
     let metadata = std::fs::metadata(&path)
         .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, func, &path))?;
     let t =
@@ -3176,7 +3188,7 @@ fn file_ctime(
     arg0: Value,
 ) -> Result<Value> {
     use std::os::unix::fs::MetadataExt;
-    let path = to_path(vm, globals, arg0)?;
+    let path = to_raw_path(vm, globals, arg0)?;
     let metadata = std::fs::metadata(&path).map_err(|e| {
         MonorubyErr::errno_with_path(&globals.store, &e, "rb_file_s_ctime", &path)
     })?;
@@ -3203,7 +3215,7 @@ fn file_birthtime(
     _: BytecodePtr,
     arg0: Value,
 ) -> Result<Value> {
-    let path = to_path(vm, globals, arg0)?;
+    let path = to_raw_path(vm, globals, arg0)?;
     let metadata = std::fs::metadata(&path).map_err(|e| {
         MonorubyErr::errno_with_path(&globals.store, &e, "rb_file_s_birthtime", &path)
     })?;
@@ -3294,7 +3306,7 @@ fn build_stat(
     path_val: Value,
     follow: bool,
 ) -> Result<Value> {
-    let path = to_path(vm, globals, path_val)?;
+    let path = to_raw_path(vm, globals, path_val)?;
     let metadata = if follow {
         std::fs::metadata(&path)
     } else {
@@ -3428,7 +3440,7 @@ fn stat_initialize(
     _: BytecodePtr,
     arg0: Value,
 ) -> Result<Value> {
-    let path = to_path(vm, globals, arg0)?;
+    let path = to_raw_path(vm, globals, arg0)?;
     let metadata = std::fs::metadata(&path)
         .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "rb_stat_init", &path))?;
     fill_stat_ivars(globals, lfp.self_val(), &metadata)?;

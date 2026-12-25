@@ -236,7 +236,7 @@ fn rmdir(
 ) -> Result<Value> {
     let rs = arg0.coerce_to_path_rstring(vm, globals)?;
     super::file::check_path_encoding(globals, &rs)?;
-    let path = FilePath::new(&rs);
+    let path = FilePath::new(&rs).without_trailing_slashes();
     std::fs::remove_dir(&path)
         .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "dir_s_rmdir", &path))?;
     Ok(Value::integer(0))
@@ -259,7 +259,7 @@ fn mkdir(
 ) -> Result<Value> {
     let rs = arg0.coerce_to_path_rstring(vm, globals)?;
     super::file::check_path_encoding(globals, &rs)?;
-    let path = FilePath::new(&rs);
+    let path = FilePath::new(&rs).without_trailing_slashes();
     let mode = if let Some(m) = arg1 {
         m.coerce_to_int_i64(vm, globals)? as u32
     } else {
@@ -320,10 +320,10 @@ impl PathPair {
     }
 
     /// Append one output component with a separator (unless at the
-    /// very start or just after the absolute root). A preceding
+    /// very start or just after the slashes of the absolute root). A preceding
     /// [`Self::extra_slash`] shows through as a doubled `/`.
     fn push_out(&mut self, name: &[u8]) {
-        if !(self.full.is_empty() || self.full == b"/") {
+        if !self.full.iter().all(|&b| b == b'/') {
             self.full.push(b'/');
         }
         self.full.extend_from_slice(name);
@@ -333,15 +333,6 @@ impl PathPair {
         use std::os::unix::ffi::OsStrExt;
         self.path.push(std::ffi::OsStr::from_bytes(name));
         self.push_out(name);
-    }
-
-    fn parent(&mut self) {
-        self.path.pop();
-        self.push_out(b"..");
-    }
-
-    fn current(&mut self) {
-        self.push_out(b".");
     }
 
     /// An interior empty pattern segment (`a//b`): the extra `/` is
@@ -631,9 +622,7 @@ fn process_glob_pattern(
     }
     if absolute && segments.is_empty() {
         // The pattern was just "/" (or "//"…).
-        if std::path::Path::new("/").exists() {
-            matches.push(b"/".to_vec());
-        }
+        matches.push(vec![b'/'; trailing]);
         return Ok(());
     }
 
@@ -719,6 +708,9 @@ fn traverse_dir(
     use std::os::unix::ffi::OsStrExt;
     let (flags, enc) = sf;
     let dotmatch = flags & super::fnmatch::FNM_DOTMATCH != 0;
+    // Whether *path* is an entry its directory was read to find, so that it
+    // is known to exist.
+    let mut listed = true;
     loop {
         if glob_rest.is_empty() {
             if trailing > 0 {
@@ -740,17 +732,22 @@ fn traverse_dir(
                         matches.push(m);
                     }
                 }
-            } else {
-                matches.push(path.full.clone());
+            } else if listed || path.path.symlink_metadata().is_ok() {
+                matches.push(path.full);
             }
             return Ok(());
         }
         match glob_rest.remove(0) {
+            // Left to the system call that reads the path: what `..` names
+            // after a symbolic link is not in the text, and neither is
+            // anything below a file.
             PathComponent::Parent => {
-                path.parent();
+                path.push(b"..");
+                listed = false;
             }
             PathComponent::Current => {
-                path.current();
+                path.push(b".");
+                listed = false;
             }
             PathComponent::ExtraSlash => {
                 path.extra_slash();

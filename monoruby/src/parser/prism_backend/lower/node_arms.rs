@@ -325,7 +325,7 @@ impl<'pr> Lowerer<'pr> {
                     NodeKind::LocalVar(_, name) => name.clone(),
                     _ => unreachable!("MatchWriteNode target is not a local variable"),
                 };
-                let regexp = Node::new_const("Regexp".to_string(), false, None, vec![], loc);
+                let regexp = Node::new_const("Regexp".to_string(), true, None, vec![], loc);
                 let arglist = crate::ast::ArgList::from_args(vec![Node::new_symbol_name(
                     self.ident_symbol(cap_name),
                     loc,

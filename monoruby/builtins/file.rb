@@ -120,35 +120,6 @@ class File
     0
   end
 
-  # Purely lexical `dirname` (core/file/dirname_spec.rb). CRuby does *not*
-  # resolve `.`/`..` or collapse interior slashes; it only strips the last
-  # `/component` (and the slashes immediately before it), `level` times.
-  def self.dirname(path, level = 1)
-    path = __to_path(path) unless path.is_a?(String)
-    level = __to_int(level)
-    raise ArgumentError, "negative level: #{level}" if level < 0
-    result = path
-    level.times do
-      prev = result
-      result = _dirname_once(result)
-      break if result == prev
-    end
-    result
-  end
-
-  def self._dirname_once(path)
-    return "/" if path =~ %r{\A/+\z}   # all slashes (incl. "/")
-    s = path.sub(%r{/+\z}, "")         # drop trailing slashes
-    return "." if s.empty?             # empty path
-    idx = s.rindex("/")
-    return "." if idx.nil?             # no directory part
-    prefix = s[0...idx].sub(%r{/+\z}, "")
-    return "/" if prefix.empty?        # empty prefix only for absolute paths
-    # Collapse a run of leading slashes to one ("/////foo/bar" → "/foo").
-    prefix.sub(%r{\A/+}, "/")
-  end
-  private_class_method :_dirname_once
-
   def self.zero?(path)
     # A missing file is not an error here (returns false), but a non-path
     # argument (nil/true/Integer/...) must still raise the TypeError that

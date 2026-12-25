@@ -3080,6 +3080,9 @@ impl Store {
         alias_of: Option<ClassId>,
     ) {
         self[func_id].set_owner_class(owner);
+        if name != original_name && alias_of.is_none() {
+            self[func_id].add_other_name(name);
+        }
         let meta = self[func_id].meta();
         if meta.is_native() || meta.is_internal_builtin() {
             self.classes.builtin_funcs.insert(func_id);
@@ -4308,29 +4311,82 @@ impl Store {
     }
 
     ///
-    /// Where the method *func_id*, which `define_method` made for *name*, is
-    /// in the ancestor chain of *self_class*. `None` if nothing there has it
-    /// under that name (any more).
+    /// [`Self::find_method_position`] for a method found at *place* of the
+    /// ancestor chain of *self_class* under *name* (a Method object).
     ///
-    pub(crate) fn proc_method_position(
+    pub(crate) fn method_position_at(
         &self,
         self_class: ClassId,
+        place: MethodPlace,
         name: IdentId,
+        body: FuncId,
+    ) -> Option<(IdentId, Module)> {
+        let mut nth = place.nth;
+        let mut module = self.method_search_start(self_class);
+        loop {
+            if !module.has_origin() && module.id() == place.owner {
+                if nth == 0 {
+                    return self.find_method_position(module, name, body);
+                }
+                nth -= 1;
+            }
+            module = module.superclass()?;
+        }
+    }
+
+    ///
+    /// The first place in the ancestor chain of *self_class* where the
+    /// function *func_id* is defined, under any of its names, as
+    /// [`Self::find_method_position`]. `None` if it is nowhere (any more).
+    ///
+    pub(crate) fn first_method_position(
+        &self,
+        self_class: ClassId,
         func_id: FuncId,
-    ) -> Option<Module> {
+    ) -> Option<(IdentId, Module)> {
         let mut module = Some(self.method_search_start(self_class));
         while let Some(m) = module {
-            if !m.has_origin()
-                && let Some(entry) = self[m.id()].methods.get(&name)
-                && !entry.is_visibility_shadow()
-                && !entry.is_alias()
-                && entry.func_id() == Some(func_id)
-            {
-                return Some(m);
+            if !m.has_origin() {
+                for name in self[func_id].names() {
+                    if let Some(entry) = self[m.id()].methods.get(&name)
+                        && !entry.is_visibility_shadow()
+                        && !entry.is_alias()
+                        && entry.func_id() == Some(func_id)
+                    {
+                        return Some((entry.original_name(), m));
+                    }
+                }
             }
             module = m.superclass();
         }
         None
+    }
+
+    ///
+    /// The method that `super` calls from the module *module* of the
+    /// ancestor chain of *self_class* under *name*, and where it is.
+    ///
+    pub(crate) fn super_method_entry(
+        &self,
+        self_class: ClassId,
+        module: Module,
+        name: IdentId,
+    ) -> Option<(MethodTableEntry, MethodPlace)> {
+        let entry = self.search_method(module.superclass()?, name)?;
+        entry.func_id()?;
+        let owner = entry.owner();
+        let mut nth = 0;
+        let mut below = Some(self.method_search_start(self_class));
+        while let Some(m) = below {
+            if m.id() == owner && !m.has_origin() {
+                nth += 1;
+            }
+            if m.get().id() == module.get().id() {
+                break;
+            }
+            below = m.superclass();
+        }
+        Some((entry, MethodPlace { owner, nth }))
     }
 
     ///
@@ -4374,10 +4430,19 @@ impl Store {
         name: IdentId,
     ) -> usize {
         let mut n = 0;
-        self.walk_super_positions(self_class, name, current_func_id, |_| {
-            n += 1;
-            None::<()>
-        });
+        let mut count = |name| {
+            self.walk_super_positions(self_class, name, current_func_id, |_| {
+                n += 1;
+                None::<()>
+            });
+        };
+        count(name);
+        // The same `def` under another name is another position too.
+        for other in self[current_func_id].names() {
+            if other != name {
+                count(other);
+            }
+        }
         n
     }
 
