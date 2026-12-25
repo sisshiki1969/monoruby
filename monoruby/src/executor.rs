@@ -979,6 +979,9 @@ impl Executor {
     /// harness worker) still overflows into a `SystemStackError` rather
     /// than into its guard page.
     ///
+    /// The executor is where it stays by now: it is also noted as the one
+    /// running on this thread (`fiddle::fiber_running`).
+    ///
     pub fn init_stack_limit(&mut self, _globals: &Globals) {
         let marker = 0u8;
         let sp = std::hint::black_box(&marker) as *const u8 as usize;
@@ -987,6 +990,7 @@ impl Executor {
             limit = limit.max(bottom.saturating_add(NATIVE_STACK_HEADROOM));
         }
         self.stack_limit = limit;
+        crate::builtins::fiddle::fiber_running(self);
     }
 
     ///

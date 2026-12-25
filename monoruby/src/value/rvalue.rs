@@ -3393,7 +3393,12 @@ impl RValue {
     pub(crate) fn pack(self) -> Value {
         #[cfg(feature = "prof")]
         crate::prof::on_object_alloc(self.class());
-        let ptr = alloc::ALLOC.with(|alloc| alloc.borrow_mut().alloc(self));
+        let ptr = alloc::ALLOC.with(|alloc| {
+            let mut alloc = alloc.borrow_mut();
+            let ptr = alloc.alloc(self);
+            alloc.trace_alloc(ptr);
+            ptr
+        });
         Value::from_ptr(ptr)
     }
 }

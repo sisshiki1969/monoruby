@@ -179,7 +179,8 @@ pub struct Store {
     /// enabled `TracePoint` asks for an event of the ordinary execution
     /// path, 1 for the frame events (`:call`, `:return`, `:b_call`,
     /// `:b_return`), 2 when an instruction-level one (`:line`, `:rescue`)
-    /// is asked for too. Non-zero means nothing is compiled and nothing
+    /// is asked for too; `TRACE_ALLOC` is set in it while allocations are
+    /// recorded (`alloc_trace`). Non-zero means nothing is compiled and nothing
     /// compiled is entered.
     pub(crate) trace_level: u8,
     /// What `Coverage` counts (`crate::coverage`).

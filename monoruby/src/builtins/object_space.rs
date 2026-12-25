@@ -105,6 +105,23 @@ pub(super) fn init(globals: &mut Globals) {
         builtin_sig("__store_counts", STORE_COUNTS_SIG).module_function(),
     );
     dump::init(globals, object_space);
+    // objspace's record of where objects were allocated.
+    globals.define_builtin(
+        object_space,
+        builtin("__alloc_trace_start", alloc_trace_start, 0).module_function(),
+    );
+    globals.define_builtin(
+        object_space,
+        builtin("__alloc_trace_stop", alloc_trace_stop, 0).module_function(),
+    );
+    globals.define_builtin(
+        object_space,
+        builtin("__alloc_trace_clear", alloc_trace_clear, 0).module_function(),
+    );
+    globals.define_builtin(
+        object_space,
+        builtin_sig("__alloc_info", ALLOC_INFO_SIG).module_function(),
+    );
     // objspace's references.
     globals.define_builtin(
         object_space,
@@ -770,6 +787,140 @@ impl Globals {
         };
         rv.memsize() + tables
     }
+}
+
+/// Where an object was allocated, for a program to read.
+struct AllocInfo {
+    source: Option<(crate::ast::SourceInfoRef, usize)>,
+    /// The class the method is defined in, when it has a name.
+    class: Option<ClassId>,
+    method: Option<IdentId>,
+    generation: usize,
+}
+
+impl Globals {
+    /// What was recorded when *rv* was allocated.
+    fn alloc_info(&self, rv: &RValue) -> Option<AllocInfo> {
+        let cell = rv as *const RValue as usize;
+        let site = crate::alloc::ALLOC.with(|alloc| alloc.borrow().trace.as_ref()?.get(cell))?;
+        let store = &self.store;
+        let source = site
+            .source
+            .and_then(|func_id| store[func_id].is_iseq())
+            .map(|iseq| {
+                let info = &store[iseq];
+                // SAFETY: only used once it is known to be in the bytecode.
+                let pc = unsafe { BytecodePtr::from_raw(site.pc as *mut _) }
+                    .filter(|pc| site.pc % 8 == 0 && info.contains_pc(*pc));
+                let loc = match pc {
+                    Some(pc) => info.sourcemap[info.get_pc_index(Some(pc)).to_usize()],
+                    None => info.loc,
+                };
+                let line = info.sourceinfo.get_line(&loc) as usize;
+                (info.sourceinfo.clone(), line)
+            });
+        // The outermost body of a frame that is in no method is the
+        // program's or a class's.
+        let method = site
+            .method
+            .filter(|func_id| !store[*func_id].is_toplevel() && !store[*func_id].is_classdef());
+        let name = method
+            .and_then(|func_id| store[func_id].name())
+            .filter(|name| *name != IdentId::_MAIN);
+        let class = name
+            .and_then(|_| store[method?].owner_class().first().copied())
+            .filter(|class| {
+                store.get_module(*class).is_singleton().is_none()
+                    && store[*class].get_name().is_some()
+            });
+        Some(AllocInfo {
+            source,
+            class,
+            method: name,
+            generation: site.generation(),
+        })
+    }
+}
+
+///
+/// Internal: `ObjectSpace.trace_object_allocations_start`.
+///
+#[monoruby_builtin]
+fn alloc_trace_start(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    super::tracepoint::start_alloc_trace(vm, globals);
+    Ok(Value::nil())
+}
+
+///
+/// Internal: `ObjectSpace.trace_object_allocations_stop`.
+///
+#[monoruby_builtin]
+fn alloc_trace_stop(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    super::tracepoint::stop_alloc_trace(vm, globals);
+    Ok(Value::nil())
+}
+
+///
+/// Internal: `ObjectSpace.trace_object_allocations_clear`. Allocations go
+/// on being recorded if they were.
+///
+#[monoruby_builtin]
+fn alloc_trace_clear(
+    _vm: &mut Executor,
+    _globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    crate::alloc::ALLOC.with(|alloc| {
+        if let Some(trace) = &mut alloc.borrow_mut().trace {
+            trace.clear();
+        }
+    });
+    Ok(Value::nil())
+}
+
+///
+/// Internal: `[file, line, class path, method, generation]` of the
+/// allocation of *obj*, or nil when it was not recorded.
+///
+#[monoruby_builtin]
+fn alloc_info(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    obj: Value,
+) -> Result<Value> {
+    let Some(info) = obj.try_rvalue().and_then(|rv| globals.alloc_info(rv)) else {
+        return Ok(Value::nil());
+    };
+    let store = &globals.store;
+    let (path, line) = match &info.source {
+        Some((source, line)) => (
+            crate::globals::source_path_value(source),
+            Value::integer(*line as i64),
+        ),
+        None => (Value::nil(), Value::nil()),
+    };
+    Ok(Value::array_from_vec(vec![
+        path,
+        line,
+        info.class.map_or(Value::nil(), |class| {
+            Value::string(store.get_class_name(class))
+        }),
+        info.method.map_or(Value::nil(), Value::symbol),
+        Value::integer(info.generation as i64),
+    ]))
 }
 
 ///

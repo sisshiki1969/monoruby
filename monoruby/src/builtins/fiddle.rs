@@ -1485,9 +1485,9 @@ impl CallbackScope {
 }
 
 thread_local! {
-    /// The `Executor` running on this thread, as of the last call into C
-    /// or fiber switch (null: none yet or no longer, or the thread has
-    /// released the GVL).
+    /// The `Executor` running on this thread: the one the thread started
+    /// with, or that of the last call into C or fiber switch (null: none
+    /// yet or no longer, or the thread has released the GVL).
     static RUNNING: std::cell::Cell<*mut Executor> =
         const { std::cell::Cell::new(std::ptr::null_mut()) };
     static CALLBACK_SERIAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -1537,10 +1537,16 @@ impl Drop for HiddenCallbackTarget {
 /// The fiber of `vm` runs on this thread from here on: a fiber switch is
 /// about to go to it, or has come back to it. (A fiber that yields or
 /// ends gives no notice, a compiled `Fiber.yield` being a jump: the side
-/// it returns to says so.)
+/// it returns to says so.) Also for the root executor of a thread
+/// (`Executor::init_stack_limit`).
 #[inline(always)]
 pub(crate) fn fiber_running(vm: &mut Executor) {
     RUNNING.with(|c| c.set(vm));
+}
+
+/// The `Executor` running on this thread (`RUNNING`).
+pub(crate) fn running_executor() -> Option<std::ptr::NonNull<Executor>> {
+    std::ptr::NonNull::new(RUNNING.with(|c| c.get()))
 }
 
 /// Forgets the `Executor` running on this thread when it goes out of

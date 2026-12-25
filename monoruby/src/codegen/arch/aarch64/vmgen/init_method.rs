@@ -118,6 +118,32 @@ impl Codegen {
     }
 
     ///
+    /// The pre-instruction stub while allocations are recorded: note in
+    /// *places* that the running frame is at the instruction about to run,
+    /// then go on to its handler in *next*. (x86 `gen_alloc_step`.)
+    ///
+    /// Entered where a handler is: PC at the instruction, x30 dead.
+    ///
+    pub(in crate::codegen) fn gen_alloc_step(&mut self, places: u64, next: u64) -> CodePtr {
+        let p = self.jit.get_current_address();
+        monoasm_arm64!(&mut self.jit,
+            ldr  x9, [x(EXEC.0), #(EXECUTOR_CFP as u32)];
+            mov  x10, (crate::alloc_trace::PLACE_MASK);
+            and  x10, x9, x10;
+            mov  x11, (places);
+            add  x10, x11, x10;
+            str  x9, [x10];
+            str  x(PC.0), [x10, #(8)];
+            // What `a64_fetch_and_dispatch` leaves for the handler.
+            mov  x(TBL.0), (next);
+            ldrb x(OP.0), [x(PC.0), #(OPECODE)];
+            ldr  x(TGT.0), [x(TBL.0), x(OP.0), lsl #3];
+            br   x(TGT.0);
+        );
+        p
+    }
+
+    ///
     /// Trace mode's pre-instruction stub (`Codegen::set_trace_level`):
     /// hand the instruction about to run to `tracepoint::trace_step`,
     /// then go on to its real handler. (x86 `gen_trace_step`.)
