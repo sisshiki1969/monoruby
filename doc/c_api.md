@@ -1730,15 +1730,19 @@ ffi gem 1.17.4 の `ffi_c`（`gem install ffi --platform ruby`）は層で
   Fiddle の呼び出しの間はその `Executor` / `Globals` が走っているファイバーの
   `Executor::callback_scope` に置かれている（Fiddle 自身のクロージャが使う）
   ので、ABI の `foreign_ctx` がそれを `MrContext` として渡す。`capi.c` の `frame()` は
-  層のフレームが無いとき `ambient_frame()` に落ち、スレッドごとに 1 つの
-  フレームをこの文脈で使う（Fiddle の呼び出し 1 回ごとに通し番号が変わり、
-  そこで作り直す。temp スタックは `with_callback_context` が呼び出し前の
-  高さに戻す）。このフレームは約 600 バイトあるので、必要になった
-  スレッドでだけヒープに確保し、層のスレッドごとの状態
-  （`struct capi_thread`、§3.34）からたどる。`ruby_native_thread_p()` は層のフレームがあるか
+  層のフレームが無いとき `ambient_frame()` に落ち、C への呼び出し 1 回
+  （通し番号で見分ける）につき 1 つのフレームをこの文脈で使う。その
+  呼び出しが戻るときに、ABI の `foreign_return` で頼んでおいた関数を
+  インタプリタが呼び、フレームとそのバッファを捨てる（呼び出しは入れ子に
+  なるので、内側が終わっても外側のバッファは残る）。temp スタックは
+  `with_callback_context` が呼び出し前の高さに戻す。フレームは約 600
+  バイトあるので、必要になったスレッドでだけヒープに確保し、層のスレッド
+  ごとの状態（`struct capi_thread`、§3.34）からたどる。`capi_cur` には
+  しない（`frame_restore`）: 関数がいつ終わったかは層には分からず、残すと
+  次の呼び出しが、もう無いかもしれないファイバーの `Executor` を使う。`ruby_native_thread_p()` は層のフレームがあるか
   `foreign_ctx` が 0 以外なら 1。このフレームには `rb_protect` の外へ
   例外を運ぶ先が無いので、そこで例外が上がると
-  「an exception was raised in a C function that Fiddle called」で abort
+  「an exception was raised in a C function that was called through a pointer」で abort
   する（ffi のコールバックは `rb_rescue2` の中でブロックを呼ぶ）。
   monoruby の Fiddle は GVL を持ったまま呼ぶので、
   `ruby_thread_has_gvl_p()` はここで 1（CRuby の Fiddle は既定で GVL を
@@ -1748,9 +1752,16 @@ ffi gem 1.17.4 の `ffi_c`（`gem install ffi --platform ruby`）は層で
   走らせるインタプリタが見つからず、警告を出して 0 を返していた。いまは
   拡張へ入る口（`ext::enter`: メソッド、`Init_`、グローバル変数のフック）も
   `callback_scope` に自分の `MrContext` を登録する。クロージャの中で上がった
-  例外は C のフレームを巻き戻せないので `Executor::callback_errors` に置かれ、
+  例外は C のフレームを巻き戻せないので `Executor::callback_notes` に置かれ、
   拡張の関数が戻ったところで上がる（CRuby は `longjmp` でその場から抜ける
   ので、C 関数の残りは走らない）。
+- **別の拡張からポインタで呼ばれた拡張の関数**（#3086）。拡張はそれぞれ
+  層の写しを持つので、拡張 A の C 関数を拡張 B のメソッドがポインタで
+  呼ぶと、A の層にはフレームが無い。`foreign_ctx` は Fiddle の呼び出ししか
+  見ておらず、「called outside a Ruby call」で abort していた。いまは
+  いちばん内側の C への呼び出し（`callback_scope.target`）の文脈を渡す。
+  通し番号は聞かれたときに初めて振る（`Executor::callback_notes`）ので、
+  聞かれない呼び出しの費用は変わらない。
 - **GVL を放した区間から Ruby へ戻る**（#3005）。`rb_thread_call_without_gvl`
   の関数（や `blocking: true` の ffi 関数）が呼んだクロージャは 0 を返し、
   `rb_thread_call_with_gvl` は関数を呼ばずに NULL を返していた。いまは
@@ -1926,7 +1937,8 @@ x86-64 では Rust 製の拡張の TLS は `__tls_get_addr` で読まれ、こ�
 | `hash_delete` | `rb_hash_delete`: `Hash#delete` を呼ばずに消す。CRuby と同じく既定値は見ず、frozen 判定もしない（`Hash#delete` だけがする）（`rb_hash_aset` 込みで 1,180 Ir → 580 Ir） |
 | `time_new` | `rb_time_new` / `rb_time_nano_new`: `Time.at` を呼ばずに地方時の Time を作る（5,760 Ir → 2,340 Ir） |
 | `obj_alloc` | `rb_obj_alloc`: `allocate` を呼ばずにクラスのアロケータを直接（840 Ir → 340 Ir） |
-| `foreign_ctx` | 層のフレームの外で走っている拡張の関数のための文脈: このスレッドが GVL を持ったまま Fiddle の外部呼び出しの中にいれば `MrContext` と呼び出しの通し番号を渡して 2、インタプリタのスレッドだがその状態でなければ 1、インタプリタのスレッドでなければ 0（`ruby_native_thread_p`、§3.33） |
+| `foreign_ctx` | 層のフレームの外で走っている拡張の関数のための文脈: このスレッドが GVL を持ったまま C への呼び出し（Fiddle の外部呼び出しか、別の拡張のメソッド）の中にいれば `MrContext` と呼び出しの通し番号を渡して 2、インタプリタのスレッドだがその状態でなければ 1、インタプリタのスレッドでなければ 0（`ruby_native_thread_p`、§3.33） |
+| `foreign_return` | `foreign_ctx` が教える C への呼び出しが戻るときに `f(data)` を走らせる（§3.33）。`foreign_ctx` が 2 を返さないところでは -1 |
 
 あわせて `ary_push` / `hash_set` が frozen なレシーバを拒むようにした
 （以前は素通りしていた）。
@@ -2003,11 +2015,9 @@ Encoding オブジェクトは層がインデックスごとにキャッシュ�
 - GC 中に走る `dfree` / mark 関数から C API の関数を呼ぶと止まる
   （markly の `RTYPEDDATA_DATA(self) = NULL`、sqlite3 の aggregate の
   finalize）。`rb_gc_mark` 系だけが使える。
-- Fiddle が呼んだ拡張の関数（層のフレームの外、§3.33）で例外が
-  `rb_protect` / `rb_rescue2` の外へ出ると abort する。そこでの
-  `ruby_thread_has_gvl_p()` は 1（CRuby の Fiddle は既定で GVL を放す）。
-  逆向き、拡張のメソッドの中から Fiddle のクロージャを呼ぶと、クロージャは
-  走らず 0 を返す（#2608）。
+- Fiddle か別の拡張がポインタで呼んだ拡張の関数（層のフレームの外、
+  §3.33）で例外が `rb_protect` / `rb_rescue2` の外へ出ると abort する
+  （#3088）。Fiddle からのときの `ruby_thread_has_gvl_p()` は 1（CRuby の Fiddle は既定で GVL を放す）。
 - `rb_iter_break` は隠し例外で実装しているので、`rb_block_call` /
   `rb_iterate` の外（`rb_funcall` で呼んだメソッドに渡した
   `rb_proc_new` の Proc の中など）で使うとその例外が外へ出る。

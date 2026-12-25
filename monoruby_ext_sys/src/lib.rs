@@ -880,14 +880,14 @@ pub struct MrApi {
     ///
     /// - `0`: not a thread of the interpreter.
     /// - `1`: a Ruby thread, but with nothing to call the interpreter
-    ///   through (it is not inside a Fiddle call, or that call released
+    ///   through (it is not inside a call into C, or that call released
     ///   the GVL).
-    /// - `2`: a Ruby thread inside a Fiddle call that holds the GVL.
-    ///   `*out` is then a context for calling back, valid until that
-    ///   Fiddle call returns, and `*serial` a number that differs
-    ///   between two such calls of the thread. Values rooted with
-    ///   `temp_push` through it stay rooted until the Fiddle call
-    ///   returns.
+    /// - `2`: a Ruby thread inside a call into C that holds the GVL: one
+    ///   of Fiddle's, or of a method of another extension. `*out` is
+    ///   then a context for calling back, valid until the innermost such
+    ///   call returns, and `*serial` a number that differs between two
+    ///   such calls of the thread. Values rooted with `temp_push`
+    ///   through it stay rooted until that call returns.
     ///
     /// Either pointer may be null.
     pub foreign_ctx: unsafe extern "C" fn(out: *mut MrContext, serial: *mut u64) -> c_int,
@@ -924,6 +924,15 @@ pub struct MrApi {
         ops: *const MrNativeOps,
         size: unsafe extern "C" fn(data: *mut c_void) -> usize,
     ),
+    /// Have `f(data)` run when the call into C that
+    /// [`MrApi::foreign_ctx`] tells of on this thread returns, on this
+    /// thread and with the context still valid: the end of what the
+    /// caller keeps for that call. `f` must not raise. `-1`, and `f` is
+    /// never run, where `foreign_ctx` does not answer `2`; else `0`.
+    pub foreign_return: unsafe extern "C" fn(
+        f: unsafe extern "C" fn(data: *mut c_void),
+        data: *mut c_void,
+    ) -> c_int,
 }
 
 /// Set in [`MrIoState::mode`] next to the FMODE_* bits for an IO object

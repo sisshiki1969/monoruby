@@ -1580,11 +1580,9 @@ pub(crate) struct CallbackTarget {
     globals: *mut Globals,
 }
 
-/// A foreign call Fiddle made, or a call that released the GVL: its
-/// target, and a number naming the call (see `callback_context`).
+/// A foreign call Fiddle made, or a call that released the GVL.
 struct FiddleCall {
     target: CallbackTarget,
-    serial: u64,
     /// For an extension's call that released the GVL: which.
     blocking: Option<BlockingCall>,
 }
@@ -1613,6 +1611,7 @@ thread_local! {
     /// yet or no longer, or the thread has released the GVL).
     static RUNNING: std::cell::Cell<*mut Executor> =
         const { std::cell::Cell::new(std::ptr::null_mut()) };
+    /// The last number `callback_context` gave out.
     static CALLBACK_SERIAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// `errno` as the last foreign call of this thread left it
     /// (`Fiddle.last_error`, `FFI.errno`): by the time Ruby code asks, the
@@ -1748,32 +1747,46 @@ fn fiddle_set_last_errno(
 }
 
 /// The interpreter this thread may call back into, when it is inside a
-/// foreign call that holds the GVL, and a number naming that call. For C
-/// code Fiddle called that is not one of Fiddle's own closures: a
-/// function of a C-API extension (`MrApi::foreign_ctx`).
+/// call into C that holds the GVL, and a number naming that call. For C
+/// code that is not one of Fiddle's own closures: a function of a C-API
+/// extension that Fiddle or a method of another extension (#3086) called
+/// through a pointer (`MrApi::foreign_ctx`).
+///
+/// The number is given out here, the first time it is asked for, so that
+/// the calls nobody asks about, nearly all, do not pay for one.
 pub(crate) fn callback_context() -> Option<(*mut Executor, *mut Globals, u64)> {
-    // SAFETY: the executor running on this thread (`RUNNING`), and a
-    // foreign call its fiber is inside (`with_callback_context`), whose
-    // record lives until it returns.
-    unsafe {
-        let vm = RUNNING.with(|c| c.get()).as_ref()?;
-        vm.callback_scope.fiddle.as_ref()
-    }
-    .map(|c| (c.target.vm, c.target.globals, c.serial))
+    let target = callback_target()?;
+    let call = target as *const CallbackTarget as usize;
+    // SAFETY: the caller of the call into C holds the executor exclusively
+    // and does not touch it until it returns.
+    let serial = unsafe { &mut *target.vm }.callback_serial(call, || {
+        CALLBACK_SERIAL.with(|s| {
+            s.set(s.get() + 1);
+            s.get()
+        })
+    });
+    Some((target.vm, target.globals, serial))
+}
+
+/// Have `f(data)` run when the call into C that [`callback_context`]
+/// tells of returns (`MrApi::foreign_return`). False outside one.
+pub(crate) fn on_foreign_return(f: unsafe extern "C" fn(*mut c_void), data: *mut c_void) -> bool {
+    let Some(target) = callback_target() else {
+        return false;
+    };
+    let call = target as *const CallbackTarget as usize;
+    // SAFETY: as in `callback_context`.
+    unsafe { &mut *target.vm }.note_callback_return(call, f, data);
+    true
 }
 
 impl FiddleCall {
     fn new(vm: &mut Executor, globals: &mut Globals, blocking: Option<BlockingCall>) -> Self {
-        let serial = CALLBACK_SERIAL.with(|s| {
-            s.set(s.get() + 1);
-            s.get()
-        });
         Self {
             target: CallbackTarget {
                 vm: vm as *mut _,
                 globals: globals as *mut _,
             },
-            serial,
             blocking,
         }
     }
@@ -1800,7 +1813,7 @@ impl FiddleCall {
     #[inline(always)]
     fn leave(&self, vm: &mut Executor, outer: CallbackScope) -> Option<MonorubyErr> {
         vm.callback_scope = outer;
-        if vm.has_callback_error() {
+        if vm.has_callback_notes() {
             vm.take_callback_error(&self.target as *const CallbackTarget as usize)
         } else {
             None

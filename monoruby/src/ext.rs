@@ -397,7 +397,7 @@ fn enter<R>(vm: &mut Executor, ctx: &mut MrContext, call: impl FnOnce(*mut MrCon
     let outer = fiddle::enter_foreign(vm, target);
     let res = call(ctx);
     fiddle::leave_foreign(vm, outer);
-    if vm.has_callback_error()
+    if vm.has_callback_notes()
         && let Some(err) = vm.take_callback_error(target as usize)
     {
         set_err(vm, err);
@@ -1043,6 +1043,7 @@ pub(crate) static MR_API: MrApi = MrApi {
     foreign_ctx: mr_foreign_ctx,
     call_with_gvl: mr_call_with_gvl,
     native_set_size: mr_native_set_size,
+    foreign_return: mr_foreign_return,
 };
 
 // ---- regexp (ruby/re.h) ----------------------------------------------
@@ -3264,6 +3265,18 @@ unsafe extern "C" fn mr_foreign_ctx(out: *mut MrContext, serial: *mut u64) -> c_
         }
     }
     2
+}
+
+/// See [`MrApi::foreign_return`].
+unsafe extern "C" fn mr_foreign_return(
+    f: unsafe extern "C" fn(*mut c_void),
+    data: *mut c_void,
+) -> c_int {
+    if crate::vm::vm_try().is_some() && crate::builtins::fiddle::on_foreign_return(f, data) {
+        0
+    } else {
+        -1
+    }
 }
 
 /// See [`MrApi::obj_alloc`].

@@ -229,6 +229,18 @@ fn capi_extension_matches_cruby() {
     }
 }
 
+/// The C functions of one extension called through a pointer by another
+/// (#3086) and by Fiddle.
+#[test]
+fn capi_function_called_through_a_pointer() {
+    let names = ["capi_foreign", "capi_foreign_caller"];
+    let Some(mr_dir) = build_for_monoruby(&names) else {
+        eprintln!("skipped: no C compiler");
+        return;
+    };
+    compare(names[0], &mr_dir, &build_for_cruby(&names));
+}
+
 /// `tests/capi/<name>.rb` on CRuby with `cr_dir` on `$LOAD_PATH`, and on
 /// monoruby (with and without the JIT) with `mr_dir`: the outputs must
 /// be identical.
