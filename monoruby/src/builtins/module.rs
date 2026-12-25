@@ -2910,26 +2910,36 @@ fn instance_methods(
 ) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
     let inherited_too = arg0.is_none() || arg0.unwrap().as_bool();
-    // On a *refinement*, the list is the refined class's plus whatever
-    // the refine block has defined so far: inside `refine Array do … end`
-    // `instance_methods` answers as `Array.instance_methods` does
-    // (CRuby).
-    if let Some(refined) = globals.store[class_id].refined_class()
-        && inherited_too
-    {
-        let mut names = globals.store.get_method_names_inherit(refined, false);
-        for name in globals.store.get_method_names(class_id) {
-            if !names.contains(&name) {
-                names.push(name);
-            }
-        }
-        return Ok(Value::array_from_vec(names));
-    }
     Ok(Value::array_from_vec(if !inherited_too {
         globals.store.get_method_names(class_id)
     } else {
-        globals.store.get_method_names_inherit(class_id, false)
+        method_names_inherit(&globals.store, class_id, |store, class_id| {
+            store.get_method_names_inherit(class_id, false)
+        })
     }))
+}
+
+///
+/// The method names *list* gives for *class_id* and its ancestors.
+///
+/// A refinement comes before the class it refines: inside
+/// `refine Array do … end` `instance_methods` answers as
+/// `Array.instance_methods` does (CRuby), but for the names the refinement
+/// itself has an entry for, a definition or a visibility.
+///
+fn method_names_inherit(
+    store: &Store,
+    class_id: ClassId,
+    list: impl Fn(&Store, ClassId) -> Vec<Value>,
+) -> Vec<Value> {
+    let mut names = list(store, class_id);
+    if let Some(refined) = store[class_id].refined_class() {
+        names.extend(list(store, refined).into_iter().filter(|name| {
+            name.try_symbol()
+                .is_none_or(|name| !store[class_id].has_own_method(name))
+        }));
+    }
+    names
 }
 
 ///
@@ -2972,7 +2982,9 @@ fn private_instance_methods(
     Ok(Value::array_from_vec(if !inherited_too {
         globals.store.get_private_method_names(class_id)
     } else {
-        globals.store.get_private_method_names_inherit(class_id)
+        method_names_inherit(&globals.store, class_id, |store, class_id| {
+            store.get_private_method_names_inherit(class_id)
+        })
     }))
 }
 
@@ -2995,7 +3007,9 @@ fn protected_instance_methods(
     Ok(Value::array_from_vec(if !inherited_too {
         globals.store.get_protected_method_names(class_id)
     } else {
-        globals.store.get_protected_method_names_inherit(class_id)
+        method_names_inherit(&globals.store, class_id, |store, class_id| {
+            store.get_protected_method_names_inherit(class_id)
+        })
     }))
 }
 
@@ -3023,7 +3037,9 @@ fn public_instance_methods(
     Ok(Value::array_from_vec(if !inherited_too {
         globals.store.get_public_method_names(class_id)
     } else {
-        globals.store.get_public_method_names_inherit(class_id)
+        method_names_inherit(&globals.store, class_id, |store, class_id| {
+            store.get_public_method_names_inherit(class_id)
+        })
     }))
 }
 
@@ -4754,9 +4770,10 @@ fn module_function(
     // ... then the public copy on the singleton (callable as `M.name`).
     for &name in &names {
         let func_id = globals
-            .find_method_for_class(class_id, name, RefinementSetId::EMPTY)
-            .map_err(|_| MonorubyErr::method_name_error(&globals.store, name, class_id, None))?
-            .0;
+            .store
+            .method_for_body(class_id, name)
+            .and_then(|entry| entry.func_id())
+            .ok_or_else(|| MonorubyErr::method_name_error(&globals.store, name, class_id, None))?;
         vm.add_singleton_method(globals, class_id, name, func_id, Visibility::Public)?;
         let singleton = globals.store.get_metaclass(class_id).id();
         let original = globals.store[func_id].name().unwrap_or(name);

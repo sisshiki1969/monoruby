@@ -319,6 +319,7 @@ mod refinement_funcall;
 mod refinement_inline;
 mod refinement_refused_call;
 mod refinement_super;
+mod refinement_visibility;
 mod regexp_ascii_engine;
 mod regexp_binary_subject;
 mod regexp_byte_run;

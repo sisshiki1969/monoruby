@@ -2000,9 +2000,15 @@ impl ClassInfoTable {
         loop {
             if !refinements.is_empty() {
                 for refinement in self.refinements_at(module, after.take(), refinements) {
-                    if let Some(entry) = self[refinement].methods.get(&name)
-                        && entry.func_id.is_some()
-                    {
+                    let Some(entry) = self[refinement].methods.get(&name) else {
+                        continue;
+                    };
+                    // `private :m` in the `refine` block: the body is still
+                    // the refined class's (#3121).
+                    if entry.is_visibility_shadow() {
+                        visi.get_or_insert(entry.visibility);
+                        shadow.get_or_insert(entry);
+                    } else if entry.func_id.is_some() {
                         let visibility = visi.unwrap_or(entry.visibility);
                         return Some(MethodTableEntry {
                             visibility,
@@ -2031,11 +2037,7 @@ impl ClassInfoTable {
                         // The shadow owns the entry as far as reflection is
                         // concerned (`C.instance_method(:m).owner == C`), but
                         // the body is whatever the ancestor defines *now*.
-                        Some(shadow) => MethodTableEntry {
-                            owner: shadow.owner,
-                            visibility,
-                            ..entry.clone()
-                        },
+                        Some(shadow) => entry.clone().redeclared_by(shadow),
                         None => MethodTableEntry {
                             visibility,
                             ..entry.clone()
@@ -2051,7 +2053,10 @@ impl ClassInfoTable {
                 Some(next) if within_module && !next.is_iclass() => return None,
                 Some(module) => module,
                 None => {
-                    let shadow = shadow?;
+                    // The class a refinement refines is on the chain, so
+                    // without a definition there is no method.
+                    let shadow =
+                        shadow.filter(|shadow| self[shadow.owner].refined_class().is_none())?;
                     return Some(MethodTableEntry {
                         visibility: visi.unwrap_or(shadow.visibility),
                         ..shadow.clone()
@@ -3149,13 +3154,6 @@ impl Store {
         if meta.is_native() || meta.is_internal_builtin() {
             self.classes.builtin_funcs.insert(func_id);
         }
-        // Defining into a refinement module puts `name` on the list the
-        // resolution fast paths consult, so the cost of refinements stays
-        // proportional to how many names are refined
-        // (`doc/refinements.md` §6.2).
-        if self[owner].refined_class().is_some() {
-            self.refinements_mut().add_refined_name(name);
-        }
         self.insert_method(
             owner,
             name,
@@ -3266,7 +3264,13 @@ impl Store {
                 return implemented(fid, visi);
             }
         }
-        None
+        // A refinement comes before the class it refines.
+        match self[class_id].refined_class() {
+            Some(refined) if !self[class_id].has_own_method(func_name) => {
+                self.method_defined(refined, func_name, true)
+            }
+            _ => None,
+        }
     }
 
     ///
@@ -3393,17 +3397,19 @@ impl Store {
             // A name that is no method is `rb_print_undef`'s NameError
             // about the module (`undefined method 'x' for class 'C'`),
             // not the NoMethodError of a call (#1952).
-            let (func_id, inherited_vis, _) = self
-                .find_method_for_class(class_id, *name, RefinementSetId::EMPTY)
-                .map_err(|_| MonorubyErr::method_name_error(self, *name, class_id, None))?;
+            let Some(found) = self.method_for_body(class_id, *name) else {
+                return Err(MonorubyErr::method_name_error(self, *name, class_id, None));
+            };
             // A visibility shadow copies the *inherited* func_id, which goes
             // stale if the inherited method has since been redefined. Resolve
             // the current inherited definition from the superclass (the
             // shadow's own entry would just resolve to itself) so a repeated
             // visibility declaration re-syncs the copy.
-            let inherited_fid = self
-                .get_module(class_id)
-                .superclass()
+            let inherited_from = match self[class_id].refined_class() {
+                Some(refined) => Some(self.get_module(refined)),
+                None => self.get_module(class_id).superclass(),
+            };
+            let inherited_fid = inherited_from
                 .and_then(|sup| self.search_method(sup, *name))
                 .and_then(|e| e.func_id());
             match self.classes[class_id].methods.get_mut(name) {
@@ -3425,16 +3431,13 @@ impl Store {
                     // `"with argument does not clone method from the
                     // ancestor when setting to the same visibility in a
                     // child"` exercises this.
-                    if inherited_vis == visibility {
+                    if found.visibility() == visibility {
                         continue;
                     }
                     // Preserve the inherited method's original definition
                     // name so `Method#original_name` survives a
                     // `private`/`public` visibility re-declaration.
-                    let original_name = self
-                        .search_method(self[class_id].get_module(), *name)
-                        .map(|e| e.original_name())
-                        .unwrap_or(*name);
+                    let original_name = found.original_name();
                     // Insert a *visibility-modifier* entry that shares
                     // `func_id` with the inherited method but does NOT
                     // change the func's owner_class — otherwise asking
@@ -3446,7 +3449,7 @@ impl Store {
                         *name,
                         MethodTableEntry {
                             owner: class_id,
-                            func_id: Some(func_id),
+                            func_id: found.func_id(),
                             visibility,
                             original_name,
                             visibility_shadow: true,
@@ -3596,6 +3599,13 @@ impl Store {
                 .is_some_and(|fid| self[fid].name() == Some(name))
         {
             self.definition_name_aliased = true;
+        }
+        // An entry in a refinement module puts `name` on the list the
+        // resolution fast paths consult, so the cost of refinements stays
+        // proportional to how many names are refined
+        // (`doc/refinements.md` §6.2).
+        if self[class_id].refined_class().is_some() {
+            self.refinements_mut().add_refined_name(name);
         }
         self.classes[class_id].methods.insert(name, entry);
         // Membership is on the `(class, method)` pair, not on whatever
@@ -4441,7 +4451,7 @@ impl Store {
 
     /// Whether the method table of *class_id* has a definition of *name*,
     /// not only a visibility for it.
-    fn defines(&self, class_id: ClassId, name: IdentId) -> bool {
+    pub(crate) fn defines(&self, class_id: ClassId, name: IdentId) -> bool {
         self[class_id]
             .methods
             .get(&name)

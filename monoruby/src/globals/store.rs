@@ -129,6 +129,16 @@ impl MethodTableEntry {
         self.visibility_shadow
     }
 
+    /// This method as the visibility shadow *shadow* in front of it presents
+    /// it: the shadow's owner and visibility, this method's body.
+    fn redeclared_by(self, shadow: &Self) -> Self {
+        MethodTableEntry {
+            owner: shadow.owner,
+            visibility: shadow.visibility,
+            ..self
+        }
+    }
+
     pub fn is_alias(&self) -> bool {
         self.alias_of.is_some()
     }
