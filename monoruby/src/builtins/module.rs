@@ -4509,6 +4509,8 @@ fn import_methods(
     // not all written in Ruby raises when the walk reaches it, and the
     // modules *before* it stay imported (CRuby). The argument type check
     // above is the all-or-nothing part.
+    let mut sources = crate::bytecodegen::CopySources::default();
+    let refinements = vm.definition_refinements(globals);
     for module in &modules {
         let mut imports = vec![];
         // `ancestors` of a plain module is `[self]`; anything more means
@@ -4544,8 +4546,21 @@ fn import_methods(
             imports.push((*name, func_id, entry.visibility()));
         }
         for (name, func_id, visi) in imports {
+            // A body of its own: which refinements a body sees is a matter
+            // of the body, and the module's method does not see these.
+            let copy = crate::bytecodegen::copy_method(globals, func_id, &mut sources)?;
+            if let Some(copy) = copy {
+                let iseq = globals.store[copy].as_iseq();
+                globals.store[iseq].refinements = Some(refinements);
+            } else {
+                globals.store.refinements_mut().add_imported(func_id);
+            }
+            let func_id = copy.unwrap_or(func_id);
             globals.add_method(refinement, name, func_id, visi);
-            globals.store.refinements_mut().add_imported(func_id);
+            globals
+                .store
+                .coverage
+                .method_defined(func_id, refinement, name);
         }
     }
     Globals::class_version_inc();

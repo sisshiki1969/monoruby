@@ -316,6 +316,7 @@ mod redefine;
 mod redo_side_exit;
 mod refine_block;
 mod refinement_funcall;
+mod refinement_import;
 mod refinement_inline;
 mod refinement_refused_call;
 mod refinement_super;

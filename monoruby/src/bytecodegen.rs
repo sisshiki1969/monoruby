@@ -180,6 +180,101 @@ pub(crate) fn compile_lazy_with(
 }
 
 ///
+/// The sources [`copy_method`] has parsed again, and the `def`s in each.
+///
+#[derive(Default)]
+pub(crate) struct CopySources(Vec<(SourceInfoRef, HashMap<Loc, crate::ast::DeferredDef>)>);
+
+impl CopySources {
+    /// The `def` at *loc* of *source*.
+    fn find_def(&mut self, source: &SourceInfoRef, loc: Loc) -> Option<&crate::ast::DeferredDef> {
+        let i = match self.0.iter().position(|(s, _)| std::rc::Rc::ptr_eq(s, source)) {
+            Some(i) => i,
+            None => {
+                let ctx = std::rc::Rc::new(crate::ast::DeferCtx {
+                    tree: crate::ast::PrismTree::parse(source.code.clone().into_bytes(), None),
+                    path: source.file_name().to_string(),
+                    file_encoding: source.path_encoding(),
+                    source_info: source.clone(),
+                    line_offset: source.line_offset,
+                    eval_parse: false,
+                    anon_forwarding: Default::default(),
+                    branch_markers: crate::coverage::branch_markers(),
+                });
+                self.0.push((source.clone(), crate::parser::all_defs(&ctx)));
+                self.0.len() - 1
+            }
+        };
+        self.0[i].1.get(&loc)
+    }
+}
+
+///
+/// Compile the `def` of the method *func_id* once more, into a function of
+/// its own: what `Refinement#import_methods` puts into a refinement. The
+/// refinements a body sees belong to its iseq, and the module's own method
+/// must not see those of the copy.
+///
+/// `None` when the `def` is not found again: a source that is not UTF-8 is
+/// not kept byte for byte (`SourceInfo::code`).
+///
+pub(crate) fn copy_method(
+    globals: &mut Globals,
+    func_id: FuncId,
+    sources: &mut CopySources,
+) -> Result<Option<FuncId>> {
+    let name = globals.store[func_id].name();
+    let info = &globals.store[globals.store[func_id].as_iseq()];
+    let (loc, source) = (info.loc, info.sourceinfo.clone());
+    let in_singleton_lexical = info.in_singleton_lexical;
+    let lexical_context = info.lexical_context.clone();
+    let nested_definee = info.nested_definee();
+    let covered = info.covers != 0;
+    let Some(def) = sources.find_def(&source, loc) else {
+        return Ok(None);
+    };
+    let src_enc = source
+        .source_encoding
+        .as_deref()
+        .and_then(|name| crate::value::Encoding::try_from_str(name).ok())
+        .unwrap_or(crate::value::Encoding::UTF8);
+    // The warnings of the body were given when its source was loaded.
+    let (block, _) = crate::parser::lower_deferred_def(def)?;
+    let block = Store::handle_args(block, vec![], src_enc)?;
+    let first_new = globals.store.func_len();
+    let (copy, block) = globals
+        .store
+        .new_iseq_method(name, block, loc, source.clone(), false)?;
+    let iseq = globals.store[copy].as_iseq();
+    let info = &mut globals.store[iseq];
+    info.in_singleton_lexical = in_singleton_lexical;
+    info.set_lexical_context(lexical_context);
+    if let Some(definee) = nested_definee {
+        info.set_nested_definee(definee);
+    }
+    if covered {
+        globals.store.coverage.rejoin_unit(
+            &source.file_name(),
+            &source.code,
+            source.line_offset + 1,
+            source.absolute_path.is_none(),
+        );
+    }
+    let res = compile_iseq(&mut globals.store, copy, block, None);
+    globals.store.coverage.end_unit();
+    if res.is_err() {
+        drop_buried();
+    }
+    res?;
+    let mut fid = FuncId::new(first_new as u32);
+    while globals.store.func_len() > fid.get() as usize {
+        globals.gen_wrapper(fid);
+        fid = FuncId::new(fid.get() + 1);
+    }
+    Ok(Some(copy))
+}
+
+///
 /// Compile every body that is still waiting for its method's first call,
 /// those the compiled bodies define in turn included, and answer how many
 /// that was.
