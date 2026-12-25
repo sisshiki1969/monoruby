@@ -1772,12 +1772,13 @@ ffi gem 1.17.4 の `ffi_c`（`gem install ffi --platform ruby`）は層で
   間にあるフレームのうち、いちばん内側のものを選ぶ。どちらも同じ
   マシンスタック上にあるので、別のファイバーのフレームや、もう無いフレームは
   この範囲に入らず、間にインタプリタ（Rust）のフレームも無い。
-  フレームが無く、その呼び出しが Fiddle のものなら、`ffi_call` を
-  `_setjmp` で包む小さな C 関数（`csrc/landing.c`）へ飛び、
-  `Fiddle::Function#call` がその例外を上げる。小さな呼び出しでは 1 割ほどの
-  費用になるので、`need_gvl: true` の関数（CRuby の Fiddle で例外を上げて
-  よいのはこれだけ）と `___call` に限る（`PREPARE_RAISES`）。行き先を
-  尋ねるのは例外のときだけである。
+  フレームが無く、その呼び出しが Fiddle のもの（ffi gem の置き換え版の
+  呼び出しも同じ、#3106）なら、libffi の `ffi_call` を包む短い
+  アセンブリの関数（`ffi_call_landing`、builtins/fiddle.rs）へ飛び、
+  `Fiddle::Function#call` がその例外を上げる。`setjmp` と違い、callee-saved
+  レジスタを積んでスタックの位置を記録するだけで、読み戻すのは例外のとき
+  だけなので、費用は小さな呼び出しで 2% 足らずで、GVL を持ったままの
+  呼び出しすべてに付ける。行き先を尋ねるのは例外のときだけである。
 - **Ruby が走る間は `capi_cur` を空にする**（#3097）。C 関数が Ruby を呼ぶ
   口（`rb_funcallv`、`rb_yield` など）は、呼ぶ前に `capi_cur` を NULL にし、
   戻ったら元に戻す（`frame_leave` / `frame_return`）。残しておくと、その下で
@@ -2071,8 +2072,7 @@ Encoding オブジェクトは層がインデックスごとにキャッシュ�
   （CRuby の Fiddle は既定で GVL を放す）。
 - C API 層を持つ拡張の関数を、層の無い拡張（`monoruby_ext` で書いた Rust の拡張）が
   ポインタで呼び、そこから例外が出ると abort する（Rust のフレームを
-  飛び越えられない）。`need_gvl: true` でない Fiddle の関数と ffi の関数から
-  出たときも同じ（CRuby の ffi は GVL を持ったまま呼ぶので上がる）。`rb_nogvl` の区間と、§3.33 の `frame_leave` を通らずに
+  飛び越えられない）。`rb_nogvl` の区間と、§3.33 の `frame_leave` を通らずに
   間接的に Ruby を走らせる API 関数の間は `capi_cur` が残る。
 - `rb_iter_break` は隠し例外で実装しているので、`rb_block_call` /
   `rb_iterate` の外（`rb_funcall` で呼んだメソッドに渡した

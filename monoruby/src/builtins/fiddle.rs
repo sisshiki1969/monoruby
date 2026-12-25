@@ -528,7 +528,6 @@ fn fiddle_call_inner(
             &ffi_args,
             ret_type_code,
             false,
-            true,
         )
     }?;
 
@@ -550,51 +549,176 @@ fn fiddle_call_inner(
 /// not fit, a struct or a long double, is left in a `malloc`ed buffer whose
 /// address the bits are, and which `bits_to_value` frees.
 ///
+/// `*landing` is set to where [`leap`] can leave the C function to while it
+/// runs. `None` when it was left so: there is no answer then.
+///
 /// SAFETY: the caller must keep the `CArg` storage that `ffi_args` points into
 /// alive until this returns, and `cif` must have been built from the same type
-/// codes the arguments were marshalled with. `made` is told of the buffer
-/// before the call: the C function can be left by an exception
-/// ([`call_with_cif`]), and nothing here may need dropping then.
+/// codes the arguments were marshalled with.
+#[inline(always)]
 unsafe fn call_raw(
     cif: &Cif,
     func: CodePtr,
     ffi_args: &[Arg],
     ret_type_code: i64,
-    made: *mut *mut c_void,
-) -> i64 {
-    match ret_type_code {
-        // For void, call with i64 return and discard.
-        TYPE_VOID => {
-            let _: i64 = unsafe { cif.call(func, &ffi_args) };
-            0
+    landing: *mut *mut c_void,
+) -> Option<i64> {
+    let in_buffer = matches!(ret_type_code, TYPE_STRUCT | TYPE_LONG_DOUBLE);
+    // libffi writes a whole word for a smaller integer.
+    let mut word = 0u64;
+    let ret: *mut c_void = if in_buffer {
+        // Whole words, since a small struct comes back in registers.
+        // SAFETY: a plain allocation.
+        let buf = unsafe { libc::malloc(ret_size(cif).next_multiple_of(16)) };
+        if buf.is_null() {
+            std::alloc::handle_alloc_error(std::alloc::Layout::new::<LongDouble>());
         }
-        TYPE_CHAR => (unsafe { cif.call::<i8>(func, &ffi_args) }) as i64,
-        TYPE_UCHAR | TYPE_BOOL => (unsafe { cif.call::<u8>(func, &ffi_args) }) as i64,
-        TYPE_SHORT => (unsafe { cif.call::<i16>(func, &ffi_args) }) as i64,
-        TYPE_USHORT => (unsafe { cif.call::<u16>(func, &ffi_args) }) as i64,
-        TYPE_INT => (unsafe { cif.call::<i32>(func, &ffi_args) }) as i64,
-        TYPE_UINT => (unsafe { cif.call::<u32>(func, &ffi_args) }) as i64,
-        TYPE_LONG | TYPE_LONG_LONG => unsafe { cif.call::<i64>(func, &ffi_args) },
-        TYPE_VOIDP | TYPE_CONST_STRING | TYPE_ULONG | TYPE_ULONG_LONG => {
-            unsafe { cif.call::<u64>(func, &ffi_args) as i64 }
+        buf
+    } else {
+        (&raw mut word).cast()
+    };
+    // SAFETY: the caller's contract. An `Arg` is a pointer to the argument,
+    // and `ret` has room for the result.
+    let left = unsafe {
+        ffi_call_landing(
+            cif.as_raw_ptr(),
+            func.0,
+            ret,
+            ffi_args.as_ptr() as *mut *mut c_void,
+            landing,
+        )
+    } != 0;
+    if left {
+        if in_buffer {
+            // SAFETY: the buffer above, which nobody will read now.
+            unsafe { libc::free(ret) };
         }
+        return None;
+    }
+    Some(match ret_type_code {
+        TYPE_VOID => 0,
+        TYPE_CHAR => word as i8 as i64,
+        TYPE_UCHAR | TYPE_BOOL => word as u8 as i64,
+        TYPE_SHORT => word as i16 as i64,
+        TYPE_USHORT => word as u16 as i64,
+        TYPE_INT => word as i32 as i64,
+        TYPE_UINT => word as u32 as i64,
+        TYPE_LONG | TYPE_LONG_LONG | TYPE_VOIDP | TYPE_CONST_STRING | TYPE_ULONG
+        | TYPE_ULONG_LONG | TYPE_DOUBLE => word as i64,
         // Widened to f64 here so the bit pattern is the one `Value::float`
         // would have received either way.
-        TYPE_FLOAT => ((unsafe { cif.call::<f32>(func, &ffi_args) }) as f64).to_bits() as i64,
-        TYPE_DOUBLE => (unsafe { cif.call::<f64>(func, &ffi_args) }).to_bits() as i64,
-        TYPE_STRUCT | TYPE_LONG_DOUBLE => unsafe {
-            // Whole words, since a small struct comes back in registers.
-            let buf = libc::malloc(ret_size(cif).next_multiple_of(16)) as *mut u8;
-            if buf.is_null() {
-                std::alloc::handle_alloc_error(std::alloc::Layout::new::<LongDouble>());
-            }
-            // Volatile: read after the call has been left.
-            made.write_volatile(buf as *mut c_void);
-            cif.call_return_into(func, ffi_args, Ret::new(&mut *buf));
-            buf as i64
-        },
+        TYPE_FLOAT => (f32::from_bits(word as u32) as f64).to_bits() as i64,
+        TYPE_STRUCT | TYPE_LONG_DOUBLE => ret as i64,
         _ => unreachable!("`cif` was made for another return type"),
-    }
+    })
+}
+
+/// `ffi_call(cif, func, rvalue, avalue)`, with `*landing` set to where
+/// [`leap`] makes it return 1 from; 0 when the function has returned.
+///
+/// What `setjmp` around the call would do, but without another Rust frame
+/// for the leap to skip, and for far fewer instructions: a function that
+/// returns keeps the callee-saved registers, so they are saved here and only
+/// a leap reads them back.
+///
+/// SAFETY: as `ffi_call`, and `landing` is writable.
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+unsafe extern "C" fn ffi_call_landing(
+    cif: *mut libffi::raw::ffi_cif,
+    func: *mut c_void,
+    rvalue: *mut c_void,
+    avalue: *mut *mut c_void,
+    landing: *mut *mut c_void,
+) -> i32 {
+    core::arch::naked_asm!(
+        "push rbp",
+        "mov rbp, rsp",
+        "push rbx",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "sub rsp, 8",
+        "mov [r8], rsp",
+        "call {ffi_call}",
+        "xor eax, eax",
+        "leave",
+        "ret",
+        ffi_call = sym libffi::raw::ffi_call,
+    )
+}
+
+/// Leave the C function that the [`ffi_call_landing`] of *landing* runs.
+///
+/// SAFETY: it is still running, on this machine stack, and the frames above
+/// it need no unwinding.
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+unsafe extern "C" fn leap(landing: *mut c_void) -> ! {
+    core::arch::naked_asm!(
+        "lea rsp, [rdi + 8]",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbx",
+        "pop rbp",
+        "mov eax, 1",
+        "ret",
+    )
+}
+
+/// See the x86-64 one.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn ffi_call_landing(
+    cif: *mut libffi::raw::ffi_cif,
+    func: *mut c_void,
+    rvalue: *mut c_void,
+    avalue: *mut *mut c_void,
+    landing: *mut *mut c_void,
+) -> i32 {
+    core::arch::naked_asm!(
+        "stp x29, x30, [sp, #-160]!",
+        "mov x29, sp",
+        "stp x19, x20, [sp, #16]",
+        "stp x21, x22, [sp, #32]",
+        "stp x23, x24, [sp, #48]",
+        "stp x25, x26, [sp, #64]",
+        "stp x27, x28, [sp, #80]",
+        "stp d8, d9, [sp, #96]",
+        "stp d10, d11, [sp, #112]",
+        "stp d12, d13, [sp, #128]",
+        "stp d14, d15, [sp, #144]",
+        "str x29, [x4]",
+        "bl {ffi_call}",
+        "mov w0, #0",
+        "ldp x29, x30, [sp], #160",
+        "ret",
+        ffi_call = sym libffi::raw::ffi_call,
+    )
+}
+
+/// See the x86-64 one.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn leap(landing: *mut c_void) -> ! {
+    core::arch::naked_asm!(
+        "mov sp, x0",
+        "ldp x19, x20, [sp, #16]",
+        "ldp x21, x22, [sp, #32]",
+        "ldp x23, x24, [sp, #48]",
+        "ldp x25, x26, [sp, #64]",
+        "ldp x27, x28, [sp, #80]",
+        "ldp d8, d9, [sp, #96]",
+        "ldp d10, d11, [sp, #112]",
+        "ldp d12, d13, [sp, #128]",
+        "ldp d14, d15, [sp, #144]",
+        "mov w0, #1",
+        "ldp x29, x30, [sp], #160",
+        "ret",
+    )
 }
 
 /// Box a raw result from [`call_raw`] as the Ruby value its type code means.
@@ -629,76 +753,12 @@ unsafe fn bits_to_value(cif: &Cif, bits: i64, ret_type_code: i64, ret_as_string:
     }
 }
 
-unsafe extern "C" {
-    // csrc/landing.c
-    fn monoruby_land(
-        f: unsafe extern "C" fn(*mut c_void),
-        arg: *mut c_void,
-        landing: *mut *mut c_void,
-    ) -> i32;
-    fn monoruby_leap(landing: *mut c_void) -> !;
-}
-
-/// [`call_raw`] for a function that may raise, from inside `call`. Whether it
-/// did, in which case the call has been left and there is no answer.
-///
-/// SAFETY: as [`call_raw`], and `call` is the running one.
-#[inline(never)]
-unsafe fn call_raising(
-    call: &FiddleCall,
-    cif: &Cif,
-    func: CodePtr,
-    ffi_args: &[Arg],
-    ret_type_code: i64,
-) -> (i64, bool) {
-    struct RawCall<'a> {
-        cif: &'a Cif,
-        func: CodePtr,
-        ffi_args: &'a [Arg<'a>],
-        ret_type_code: i64,
-        made: *mut c_void,
-        res: i64,
-    }
-    unsafe extern "C" fn run(raw: *mut c_void) {
-        let raw = raw.cast::<RawCall>();
-        // SAFETY: the `RawCall` below.
-        unsafe {
-            (*raw).res = call_raw(
-                (*raw).cif,
-                (*raw).func,
-                (*raw).ffi_args,
-                (*raw).ret_type_code,
-                &raw mut (*raw).made,
-            );
-        }
-    }
-    let mut raw = RawCall {
-        cif,
-        func,
-        ffi_args,
-        ret_type_code,
-        made: std::ptr::null_mut(),
-        res: 0,
-    };
-    // SAFETY: the caller's contract. What a leap skips are C frames, and
-    // `run`'s and `call_raw`'s, which have nothing to drop.
-    let left =
-        unsafe { monoruby_land(run, (&raw mut raw).cast(), call.landing.as_ptr()) } != 0;
-    if left {
-        // SAFETY: null, or the buffer that nobody will read now.
-        unsafe { libc::free(raw.made) };
-    }
-    (raw.res, left)
-}
-
 /// Call and box in one step, for the ordinary inline path, which holds the
 /// GVL: closures may call back into Ruby on this thread meanwhile, and what
 /// one raised is raised once the call returns.
 ///
-/// With `raises` a C function that raises itself (one of a C-API extension)
-/// is left at once, for here ([`landing_layer`]). It is not for every call,
-/// since it costs a small one about a tenth more: CRuby's Fiddle releases
-/// the GVL, without which nothing may raise, unless told `need_gvl: true`.
+/// A C function that raises itself (one of a C-API extension) is left at
+/// once, for here ([`landing_layer`]).
 ///
 /// SAFETY: as [`call_raw`].
 #[inline(always)]
@@ -710,7 +770,6 @@ unsafe fn call_with_cif(
     ffi_args: &[Arg],
     ret_type_code: i64,
     ret_as_string: bool,
-    raises: bool,
 ) -> Result<Value> {
     // A C-API extension's function called back through `foreign_ctx` roots
     // its values here until this call returns.
@@ -718,24 +777,16 @@ unsafe fn call_with_cif(
     let this = FiddleCall::new(vm, globals, None);
     let outer = this.enter(vm);
     // SAFETY: the caller's contract.
-    let (bits, left) = unsafe {
-        if raises {
-            call_raising(&this, cif, func, ffi_args, ret_type_code)
-        } else {
-            let mut made = std::ptr::null_mut();
-            let bits = call_raw(cif, func, ffi_args, ret_type_code, &raw mut made);
-            (bits, false)
-        }
-    };
+    let bits = unsafe { call_raw(cif, func, ffi_args, ret_type_code, this.landing.as_ptr()) };
     save_errno();
     let err = this.leave(vm, outer);
     vm.temp_clear(temp_base);
-    if left {
+    let Some(bits) = bits else {
         let raised = vm.take_error();
         // A callback's was raised first, and would have left the C function
         // then if it could.
         return Err(err.unwrap_or(raised));
-    }
+    };
     // SAFETY: what the call has just returned.
     let val = unsafe { bits_to_value(cif, bits, ret_type_code, ret_as_string) };
     match err {
@@ -785,19 +836,16 @@ struct PreparedFn {
     /// call blocking sends it through `scheduler::run_foreign`, much like
     /// `File#flock`.
     blocking: bool,
-    /// The function may raise ([`call_with_cif`]).
-    raises: bool,
 }
 
 /// Flags accepted as `___prepare`'s fourth argument.
 ///
 /// A bitmask rather than a run of booleans: these are call-site properties a
 /// binding knows at attach time, and there will be more of them.
-/// Kept in sync with `stdlib/fiddle.rb` and `gem/ffi_c.rb`.
+/// Kept in sync with `gem/ffi_c.rb`.
 const PREPARE_RETURN_STRING: i64 = 1;
 const PREPARE_BLOCKING: i64 = 2;
-const PREPARE_RAISES: i64 = 4;
-const PREPARE_KNOWN_FLAGS: i64 = PREPARE_RETURN_STRING | PREPARE_BLOCKING | PREPARE_RAISES;
+const PREPARE_KNOWN_FLAGS: i64 = PREPARE_RETURN_STRING | PREPARE_BLOCKING;
 
 /// A prepared call packaged to run without the GVL.
 ///
@@ -830,11 +878,11 @@ impl FfiWorkerCall {
             self.args.iter().map(|ca| ca.as_libffi_arg()).collect();
         // SAFETY: `self.args` outlives `ffi_args`, and the CIF was built from
         // the codes those arguments were marshalled with.
-        let mut made = std::ptr::null_mut();
+        let mut landing = std::ptr::null_mut();
         let res =
-            unsafe { call_raw(&pf.cif, pf.ptr, &ffi_args, pf.ret_code, &raw mut made) };
+            unsafe { call_raw(&pf.cif, pf.ptr, &ffi_args, pf.ret_code, &raw mut landing) };
         save_errno();
-        res
+        res.expect("nothing may raise without the GVL, so no one is told of `landing`")
     }
 }
 
@@ -926,7 +974,6 @@ fn fiddle_prepare(
     }
     let ret_as_string = flags & PREPARE_RETURN_STRING != 0;
     let blocking = flags & PREPARE_BLOCKING != 0;
-    let raises = flags & PREPARE_RAISES != 0;
     // Only a pointer return can be read back as a string, and both facades
     // spell `:string` as VOIDP. Refusing anything else here keeps `___invoke`
     // from having to decide what a "string" of some other width would mean.
@@ -957,7 +1004,6 @@ fn fiddle_prepare(
         ret_code,
         ret_as_string,
         blocking,
-        raises,
     });
 
     Ok(Value::integer(Box::leak(prepared) as *mut PreparedFn as i64))
@@ -1041,7 +1087,6 @@ fn invoke_prepared(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result
             &ffi_args,
             pf.ret_code,
             pf.ret_as_string,
-            pf.raises,
         )
     }?;
 
@@ -1770,8 +1815,8 @@ struct FiddleCall {
     target: CallbackTarget,
     /// For an extension's call that released the GVL: which.
     blocking: Option<BlockingCall>,
-    /// Where an exception leaves the C function to: `monoruby_land`'s
-    /// (null: this call was not said to raise, or has released the GVL).
+    /// Where an exception leaves the C function to: [`ffi_call_landing`]'s
+    /// (null: this call has released the GVL).
     landing: std::cell::Cell<*mut c_void>,
 }
 
@@ -1971,8 +2016,8 @@ pub(crate) fn innermost_call() -> Option<(usize, *mut Globals)> {
     Some((std::ptr::from_ref(target).addr(), target.globals))
 }
 
-/// The innermost call into C as one more layer, when Fiddle made it and it
-/// is one that may raise: what an exception raised in its C function leaves it by
+/// The innermost call into C as one more layer, when Fiddle made it and
+/// holds the GVL: what an exception raised in its C function leaves it by
 /// (`MrApi::running_layer`).
 pub(crate) fn landing_layer() -> Option<*const MrLayer> {
     unsafe extern "C" fn cur() -> *mut c_void {
@@ -1981,9 +2026,9 @@ pub(crate) fn landing_layer() -> Option<*const MrLayer> {
     unsafe extern "C" fn set_cur(_: *mut c_void) {}
     unsafe extern "C" fn leave() {
         let call = running_fiddle_call().expect("`landing_layer` has just found it");
-        // SAFETY: `monoruby_land` is running, and the frames up to it are
-        // C's and those `call_with_cif` allows for.
-        unsafe { monoruby_leap(call.landing.get()) }
+        // SAFETY: `ffi_call_landing` is running, and the frames up to it are
+        // C's and libffi's.
+        unsafe { leap(call.landing.get()) }
     }
     static LANDING: MrLayer = MrLayer {
         cur,

@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicI8, Ordering};
 
 use crate::ast::{LvarCollector, ParseResult};
 use crate::globals::MonorubyErr;
+use crate::HashMap;
 
 mod branch_sites;
 mod parse_error;
@@ -320,6 +321,13 @@ pub(crate) fn lower_deferred_def(
     #[cfg(feature = "prof")]
     let _phase = crate::prof::phase(crate::prof::Phase::Parse);
     prism_backend::lower_deferred_def(deferred)
+}
+
+/// Every `def` of the source of *ctx*, by its place.
+pub(crate) fn all_defs(
+    ctx: &std::rc::Rc<crate::ast::DeferCtx>,
+) -> HashMap<crate::ast::Loc, crate::ast::DeferredDef> {
+    prism_backend::all_defs(ctx)
 }
 
 /// Lower the parameters of a `def` the parse deferred, over an empty

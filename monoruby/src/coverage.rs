@@ -345,6 +345,42 @@ impl Coverage {
     }
 
     ///
+    /// A `def` of the covered unit *path* is about to be compiled once more
+    /// (`bytecodegen::copy_method`): what runs of it counts for the lines
+    /// and the branches the unit has. *is_eval*: the unit is an `eval`.
+    ///
+    pub(crate) fn rejoin_unit(
+        &mut self,
+        path: &str,
+        code: &str,
+        first_lineno: i64,
+        is_eval: bool,
+    ) {
+        let Some((_, file)) = self.files.iter().find(|(p, _)| p == path) else {
+            return;
+        };
+        let lines = !is_eval || self.mode & mode::EVAL != 0;
+        let mut branch_of = HashMap::default();
+        if lines && self.counted() & mode::BRANCHES != 0 {
+            for base in crate::parser::branch_bases(code.as_bytes(), first_lineno) {
+                if let Some(i) = file
+                    .branches
+                    .iter()
+                    .position(|b| b.label == base.label && b.pos == base.pos)
+                {
+                    branch_of.insert(base.key, i);
+                }
+            }
+        }
+        self.unit = Some(CoverUnit {
+            file: file.id,
+            src: Rc::new(SourceLines::new(code.as_bytes())),
+            lines,
+            branch_of,
+        });
+    }
+
+    ///
     /// The counter of branch *arm* of the conditional *key* in the unit
     /// being compiled, when its branches are counted.
     ///

@@ -245,6 +245,27 @@ fn capi_function_called_through_a_pointer() {
     compare("capi_foreign_raise", &mr_dir, &cr_dir);
 }
 
+/// The same by the ffi gem (#3106). The gem's Ruby half comes from the host.
+#[test]
+fn capi_function_called_by_the_ffi_gem() {
+    let has_ffi = Command::new(ruby_path())
+        .args(["-e", "require 'ffi'"])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !has_ffi {
+        eprintln!("skipped: the host Ruby has no ffi gem");
+        return;
+    }
+    let names = ["capi_foreign", "capi_foreign_caller"];
+    let Some(mr_dir) = build_for_monoruby(&names) else {
+        eprintln!("skipped: no C compiler");
+        return;
+    };
+    let cr_dir = build_for_cruby(&names);
+    compare("capi_foreign_ffi", &mr_dir, &cr_dir);
+}
+
 /// `tests/capi/<name>.rb` on CRuby with `cr_dir` on `$LOAD_PATH`, and on
 /// monoruby (with and without the JIT) with `mr_dir`: the outputs must
 /// be identical.

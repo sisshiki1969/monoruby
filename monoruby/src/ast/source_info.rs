@@ -2,7 +2,7 @@ use std::{borrow::Cow, path::PathBuf};
 
 pub type SourceInfoRef = std::rc::Rc<SourceInfo>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Loc(pub usize, pub usize);
 
 impl Loc {

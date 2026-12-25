@@ -244,9 +244,9 @@ struct MethodPosition {
    `lfp.outermost()`(proc-method 境界で停止する外側連鎖)でメソッド LFP を
    求め、その LFP を実行している CFP まで下る。ブロックが Fiber で動いていて
    そこに無ければ、resume した側の Fiber へ辿る(#3113)。メソッドがもう
-   return したか別スレッドで動いているときはフレームが無い。`super` の先が
-   フレームによらない本体(`super_is_static`)なら最初の出現とし、それ以外は
-   決められない(#3120)。
+   return したか別スレッドで動いているときはフレームが無いので、フレームに
+   記録しておいたエントリ(4.4)を使う。`super` の先がフレームによらない本体
+   (`super_is_static`)では記録せず、最初の出現とする。
 2. そのフレームが何によって入られたかを `entered_by` で復号する:
    - **通常 send(opcode 30/31)**: CallSiteId → `CallSiteInfo::name` =
      **呼ばれた名前**。レシーバクラスのチェーンを先頭から引き、最初に当たった
@@ -313,6 +313,30 @@ Method / UnboundMethod が持ち、`super_method` はそこから 1 つ先のエ
 差し替え済みの旧本体をディスパッチした場合など)は、#890 以前の
 **owner 登録ベースの走査**にフォールバックし、それも失敗したら
 レシーバクラスからの直接検索(UnboundMethod#bind 対応)を試す。
+
+### 4.4 メソッドより長く生きるブロック(#3120)
+
+返された Proc、`Thread.new { super() }`、メソッドの外で再開される Fiber や
+Enumerator、`Binding#eval` では、`super` の時点でメソッドのフレームが
+マシンスタックに無く、4.1 の復元ができない。CRuby は cme を環境(ep)に
+置くので困らない。
+
+そこで、Proc / lambda / Binding を作ってフレームをヒープへ移すとき
+(`generate_proc_inner` / `generate_lambda` / `generate_binding`)に、まだ
+スタックにあるうちにエントリを求め、メソッドのフレームに記録する
+(`runtime::record_super_position`)。記録先は `LFP_SVAR` のコンテナの 4 番目
+(`[$~, $_, ScopeWord, [名前, モジュール, refinement]]`、
+`Lfp::super_entry`)で、フレームの配置は変わらない。`method_position` は記録が
+あればそれを答える。
+
+記録するのは必要なときだけである:
+
+- ブロック自身かその内側に `super` / `defined?(super)` がある
+  (`ISeqInfo::has_super`。バイトコード生成時に外側へ向かって印を付ける)。
+  `eval` と `binding` の呼び出しも、後から `super` を持ち込めるので同じに
+  扱う。Binding は常に対象とする。
+- 本体が `super_is_static` でない。答えは (クラスバージョン, クラス) ごとに
+  iseq に覚えておく(`ISeqInfo::static_super`)。
 
 ---
 
