@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-b766301f.js";
+            window.path_to_searchindex_js = "../searchindex-025a57bf.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -1917,10 +1917,21 @@ ArgumentError。同じスペックで 1,388 例通過・82 例でプロセスが
 構造体型を作り、<code>:long_double</code> は 10 進の数字列で Rust 側とやりとりして
 Ruby 側で BigDecimal にする。Ruby が作っていないスレッドからのコールバックは
 Ruby のスレッドに渡して走らせる（<code>doc/threads.md</code> §12.7、5,020 例）。通らない
-のは <code>ObjectSpace.memsize_of</code>（10 例、#1951: スタブなのでオブジェクトごとの
-大きさの違いが出ない）。<code>Fiddle::Function</code> には <code>to_i</code> / <code>name</code> / <code>abi</code> /
-<code>need_gvl?</code> / <code>to_proc</code> と <code>name:</code> / <code>need_gvl:</code> キーワードを足した
-（#2598）。<code>gem_tests/tests/gems/ffi.rs</code> が CRuby の本物の ffi と比べる。</p>
+のは <code>ObjectSpace.memsize_of</code>（10 例: 代替実装のオブジェクトは Ruby の
+オブジェクトで、フィールドがセルの 64 バイトに収まるので、<code>Object.new</code> より
+大きくならない。本物の <code>ffi_c</code> をビルドして使えば通る）。
+<code>Fiddle::Function</code> には <code>to_i</code> / <code>name</code> / <code>abi</code> / <code>need_gvl?</code> / <code>to_proc</code> と
+<code>name:</code> / <code>need_gvl:</code> キーワードを足した（#2598）。<code>gem_tests/tests/gems/ffi.rs</code> が CRuby の本物の ffi と比べる。</p>
+<ul>
+<li><strong><code>rb_data_type_t</code> の <code>dsize</code> が呼ばれるようになった</strong>（#1951）。
+<code>ObjectSpace.memsize_of</code> / <code>memsize_of_all</code> / <code>count_objects_size</code> は、
+層の <code>struct capi_data</code> の大きさに <code>dsize</code> の答えを足す。
+<code>MrNativeOps</code> に欄を足すと ABI が変わるので、<code>MrApi</code> の末尾の
+<code>native_set_size</code> で「この種類の payload の大きさを答える関数」を
+拡張の読み込み時に登録する（古い monoruby では登録しないだけ）。
+<code>dsize</code> のない型と untyped の Data はセルと <code>struct capi_data</code> だけ。
+本物の <code>ffi_c</code> のスペックの <code>memsize_of</code> の 10 例はこれで通る。</li>
+</ul>
 <h3 id="334-スレッドごとの状態は-tls-のポインタ-1-個の先に2623"><a class="header" href="#334-スレッドごとの状態は-tls-のポインタ-1-個の先に2623">3.34 スレッドごとの状態は TLS のポインタ 1 個の先に（#2623）</a></h3>
 <p>層は拡張ごとに静的リンクされる（§3.1）ので、<code>capi.c</code> の <code>__thread</code> 変数は
 拡張 1 つにつき 1 組ある。以前は現在のフレーム（<code>capi_cur</code>）、書き戻し待ちの

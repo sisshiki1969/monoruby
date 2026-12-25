@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-b766301f.js";
+            window.path_to_searchindex_js = "../searchindex-025a57bf.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -646,6 +646,27 @@ GC には何も足していない。</p>
 <code>T_STRING</code> / <code>T_ARRAY</code> に入る。</li>
 <li>Symbol はすべて即値なので <code>T_SYMBOL</code> はなく、<code>count_symbols</code> では全部が static になる。</li>
 <li><code>TOTAL</code> は <code>GC.stat(:heap_available_slots)</code> と同じ、使用中のページのセル数。</li>
+</ul>
+<h3 id="69-オブジェクトのサイズobjectspacememsize_of-rvaluememsize"><a class="header" href="#69-オブジェクトのサイズobjectspacememsize_of-rvaluememsize">6.9 オブジェクトのサイズ(<code>ObjectSpace.memsize_of</code>, <code>RValue::memsize</code>)</a></h3>
+<p>objspace の <code>memsize_of</code> / <code>memsize_of_all</code> / <code>count_objects_size</code> が答えるバイト数は、
+「セルの 64 バイト + そのオブジェクトが死ぬときに一緒に解放される外部メモリ」。
+<code>RValue::memsize</code> の型の並びは <code>release_owned</code> と同じで、外部メモリを持つ型を足すときは
+両方に書く。</p>
+<ul>
+<li>大きさは各 payload の <code>memsize</code>(<code>value/rvalue/*.rs</code>)がバッファの容量から計算する。普段の
+割り当てには何も足していない。</li>
+<li><strong>共有しているものは数えない</strong>。String / Array のビューはセルだけで、バッファは隠れた根の
+もの。Proc / Binding が捕まえたフレームも、フレームのセル(<code>T_IMEMO</code>)のもの。
+<code>memsize_of_all</code> は引数がなければ隠れた根も足すので、合計から抜けない。引数があれば、
+プログラムに見えない根は足さない。</li>
+<li>クラスのメソッド表や定数表は <code>Store</code> の <code>ClassInfo</code> にあるので <code>Globals::memsize_of</code> が足す。
+iclass はモジュールの表を指すだけなので、セルしか数えない。</li>
+<li>正規表現はコンパイル時に naraku が確保したバイト数(<code>Regex::memsize</code>。スレッドごとの
+カウンタの差)。後から付くマッチの状態と JIT のコードは入らない。同じソースの Regexp が
+プログラムを共有していても、それぞれに数える。</li>
+<li>C 拡張のオブジェクトは型の <code>dsize</code> に聞く(ABI の <code>native_set_size</code>、<code>doc/c_api.md</code>
+§3.33)。拡張のコードを呼ぶので、ヒープの走査中ではなく走査の後に聞く。</li>
+<li>セルが 40 バイト刻みの CRuby とは、値そのものは一致しない。</li>
 </ul>
 <hr>
 <h2 id="7-書き込みバリア"><a class="header" href="#7-書き込みバリア">7. 書き込みバリア</a></h2>
