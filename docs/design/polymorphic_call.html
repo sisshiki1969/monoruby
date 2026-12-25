@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-efb7ecc0.js";
+            window.path_to_searchindex_js = "../searchindex-e254ad14.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -254,6 +254,44 @@ count はミスの回数で、メンバーになったクラスはミスしな�
 再コンパイルのたびに集合が入れ替わる。チェーンは線形の比較列なので、後ろに
 足したメンバーが前のメンバーのコストを増やすことはない。</p>
 <p>集合ガードの後でもインライン生成器は発火しうる（§9）。</p>
+<h3 id="31-解決先だけを確かめるガード--どのクラスでも同じ-builtin-を呼ぶサイト"><a class="header" href="#31-解決先だけを確かめるガード--どのクラスでも同じ-builtin-を呼ぶサイト">3.1 解決先だけを確かめるガード — どのクラスでも同じ builtin を呼ぶサイト</a></h3>
+<p>集合ガードは「どのクラスか」を確かめるが、<code>nil?</code> や <code>is_a?</code> のように受け手の
+クラスを必要としない builtin（登録時に <code>.any_receiver()</code> と宣言したもの、
+§10.1）には、「受け手のクラスがこのメソッドを再定義していないか」だけで足りる。
+PMC の観測がすべてその builtin のサイトは、PIC や集合ガードより先に
+<code>JitContext::native_target_call</code> が次の形に展開する。</p>
+<pre><code class="language-text">        guard_class_version
+        即値                       -&gt; ok   ; 6 クラスの解決先はコンパイル時に確認済み
+        クラスの NativeTargets の bit -&gt; ok
+        jit_native_target(recv)    -&gt; ok   ; まだ確認していないクラス。bit を立てる
+        再コンパイル付きの deopt            ; 再定義しているクラス
+  ok:   &lt;builtin のインライン形&gt;            ; recv_class = None
+</code></pre>
+<ul>
+<li><strong>クラスごとの 1 語。</strong> <code>ClassInfoTable::native_targets</code> は <code>ClassId</code> で引く
+平らな配列で、1 語が（クラスバージョン、bit 集合）である。bit は builtin の
+名前ごとに 1 つ（<code>InlineTable::native_target_bit</code>）。クラスバージョンが
+動けば、すべての bit は確認し直しになる。クラスの数が増えても命令数は
+変わらない。</li>
+<li><strong>残余が無い。</strong> 合流も generic send も出さないので、サイトを囲む短い
+メソッドはフレームなしでインライン化できる。§10.1 の形ではこれができず、
+2 クラスのサイトでも 1 呼び出しに約 50 命令を払っていた。</li>
+<li><strong>外れたら dispatch に戻る。</strong> 再定義しているクラスが来ると、サイトに印を
+付けて（<code>RecompileReason::ImpureHelper</code>）再コンパイルし、以後は集合ガード・
+PIC・残余で捌く。VM が既に別の解決先を見ているサイトは最初からそうなる。</li>
+<li><strong>salvage。</strong> 焼き込むのは即値のクラスの解決先だけで、<code>assume_call</code> で
+記録する。</li>
+<li><strong>対象外。</strong> リファインメントが有効なスコープ、dispatch のアームの中、
+ブロック・splat・キーワード付きの呼び出し。</li>
+</ul>
+<p><code>respond_to?</code> は名前（と第 2 引数）がコンパイル時に決まるサイトだけを扱う。
+答えはクラスごとに違うので、bit ではなく、サイトと質問ごとの表
+（<code>Store::respond_to_cache</code>。<code>GenericSendCache</code> と同じ 32 エントリの表で、fid の
+欄に答えを入れる）を引く（<code>AsmInst::RespondTo</code>）。ミスは <code>jit_respond_to</code> が
+メソッド表から答えを求める。クラスだけでは答えが決まらないとき（<code>respond_to?</code>
+を自分で定義している、<code>respond_to_missing?</code> が定数を返すだけでない）は、上と
+同じ出口で dispatch に戻る。</p>
+<p>テストは <code>tests/native_target_guard.rs</code>。</p>
 <h2 id="4-pic--クラスごとに解決先が違うサイト"><a class="header" href="#4-pic--クラスごとに解決先が違うサイト">4. PIC — クラスごとに解決先が違うサイト</a></h2>
 <p>観測クラスが別々のメソッドに解決するサイトは、<code>compile/pic.rs</code> が N-way の
 クラス dispatch を出す（<code>compile_pic_call</code>、最大 <code>PIC_WAYS</code> = <code>PMC_WAYS</code>
@@ -605,8 +643,12 @@ megamorphic）と、観測数順の多相サイト上位 40 件を
 <code>KindOfConst</code> を出す（<code>JitContext::kind_of_any_class</code>）。ヒープの値はクラスを
 実行時に読み、即値のクラス（Integer、Float、Symbol、nil、true、false）の答えは
 コンパイル時に求めて <code>assume_ancestry</code> に記録するので、class-version ガードの
-背後に置く。<code>class</code> と <code>instance_of?</code> はフレームなしでヘルパーを呼ぶ。<code>respond_to?</code> は実行時の
-メソッド探索が要り、<code>respond_to_missing?</code> を呼びうるので、<code>None</code> では辞退する。</p>
+背後に置く。<code>instance_of?</code> も同じ <code>KindOfConst</code> で、クラスの display の末尾が
+引数のクラスそのものであることを確かめる（<code>exact</code>。引数がモジュールや特異クラス
+ならヘルパーを呼ぶ）。答えを直後の分岐だけが読むなら、どちらも bool を作らず
+条件フラグに残す。<code>class</code> はフレームなしでヘルパーを呼ぶ。<code>respond_to?</code> の生成器は、
+実行時のメソッド探索が要り <code>respond_to_missing?</code> を呼びうるので <code>None</code> では辞退する
+（多クラスのサイトは §3.1 が扱う）。</p>
 <p>残余のインラインアーム（§10.1）は、この <code>None</code> の経路をクラスガードなしで
 使う。そこに置いてよい生成器は登録時に <code>.any_receiver()</code> と宣言したものだけで
 ある（§10.1）。</p>
@@ -688,7 +730,9 @@ JIT 側では <code>settle_operands_for_runtime_binder</code> が elided のま�
 </ul>
 <h3 id="101-残余のインラインアーム--解決先が同じならクラスを問わず展開する"><a class="header" href="#101-残余のインラインアーム--解決先が同じならクラスを問わず展開する">10.1 残余のインラインアーム — 解決先が同じならクラスを問わず展開する</a></h3>
 <p>多クラスのサイトの残余に来るレシーバは、クラスは違っても同じ builtin に
-解決することが多い（上記の 96%）。admission が終わった時点で、レシーバが
+解決することが多い（上記の 96%）。観測がすべてその builtin のサイトは §3.1 の
+ガードが捌くので、ここに来るのは、一部のクラスがその名前を再定義している
+サイトである。admission が終わった時点で、レシーバが
 解決したメソッドの FuncId はレジスタにある（x86-64 は <code>eax</code>、aarch64 は
 <code>w0</code>）。そこで残余を 2 つに分ける。</p>
 <pre><code class="language-text">残余:  GuardSendResolvable        ; 表を引く。解決した fid がレジスタに残る
@@ -726,7 +770,7 @@ generic:
 辞退に備えて状態の複製を取っておくことはしない（状態はフレームの
 全スロットを持ち、残余は多相サイトごとにコンパイルされる）。</li>
 <li><strong>対象外。</strong> ブロック・splat・キーワード付きの呼び出し、<code>super</code>、
-解決先が Ruby で書かれたメソッド（<code>to_liquid</code> など）、<code>respond_to?</code>。</li>
+解決先が Ruby で書かれたメソッド（<code>to_liquid</code> など）、<code>respond_to?</code>（§3.1）。</li>
 <li><strong>状態。</strong> インラインアームは Ruby のコードを呼ばないので、generic 側が
 落とす <code>no_capture_guard</code> を保ったまま合流へ行く（合流側は 2 つの
 アームの交わりを取る）。</li>
