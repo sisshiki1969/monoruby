@@ -386,12 +386,12 @@ impl Executor {
         // re-captures one at its own location.
         if let Some(mut orig) = err.original {
             let bt_id = IdentId::get_id("/backtrace");
-            let cleared = globals
-                .store
-                .get_ivar(orig, bt_id)
-                .is_some_and(|v| v.is_nil());
+            let stored = globals.store.get_ivar(orig, bt_id);
+            let cleared = stored.is_some_and(|v| v.is_nil());
             if let Some(ex) = orig.is_exception_mut() {
-                if ex.trace.is_empty() || cleared {
+                // One given as Strings before the first raise stays the
+                // only one: `#backtrace_locations` is nil then.
+                if cleared || (ex.trace.is_empty() && stored.is_none()) {
                     ex.trace = err.take_trace();
                 }
             }
@@ -524,18 +524,35 @@ impl Executor {
                 // constructed SyntaxError, which has no trace).
                 let path = match err.payload {
                     // A source that did not parse.
-                    Some((path, crate::globals::SYNTAX_PATH_PAYLOAD)) => Some(path),
+                    Some((
+                        path,
+                        crate::globals::SYNTAX_PATH_PAYLOAD | crate::globals::COMPILE_ERROR_PAYLOAD,
+                    )) => Some(path),
                     _ => err
                         .trace
                         .first()
                         .and_then(|(source_loc, _, _)| source_loc.as_ref())
                         .map(|(_, source)| crate::globals::source_path_value(source)),
                 };
+                // The compiler's own: that name is the whole backtrace.
+                let backtrace = match err.payload {
+                    Some((path, crate::globals::COMPILE_ERROR_PAYLOAD)) => {
+                        err.take_trace();
+                        Some(path)
+                    }
+                    _ => None,
+                };
                 let v = Value::new_exception(err);
                 if let Some(path) = path {
                     globals
                         .store
                         .set_ivar(v, IdentId::get_id("@path"), path)
+                        .unwrap();
+                }
+                if let Some(path) = backtrace {
+                    globals
+                        .store
+                        .set_ivar(v, IdentId::get_id("/backtrace"), Value::array1(path))
                         .unwrap();
                 }
                 v

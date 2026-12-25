@@ -210,6 +210,7 @@ mod integer_64bit;
 mod internal_gvars_hidden;
 mod interp_arg_binding;
 mod interpolation_to_s;
+mod invalid_yield;
 mod invoked_name;
 mod irb;
 mod io_console;

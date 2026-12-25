@@ -1023,7 +1023,7 @@ impl<'a> BytecodeGen<'a> {
                     ensure_depth,
                 }) = self.retry_labels.last()
                 else {
-                    return Err(self.syntax_error("Invalid retry.", loc));
+                    return Err(self.syntax_error("Invalid retry", loc));
                 };
                 // Re-entering the begin body leaves the rescue clause, so
                 // run the `ensure` bodies of the regions opened inside it
