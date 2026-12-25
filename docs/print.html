@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-c02eea47.js";
+            window.path_to_searchindex_js = "searchindex-efb7ecc0.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -11414,10 +11414,13 @@ source never mentions the constant — yields the empty binding.</p>
 <li><code>monoruby/src/codegen/runtime.rs</code> — <code>entered_by</code> / <code>entered_by_operator</code> /
 <code>method_position</code> / <code>super_target</code> / <code>find_super</code> / <code>defined_super</code> /
 <code>find_method</code></li>
-<li><code>monoruby/src/executor/invoke.rs</code> — <code>invoke_func</code> /
+<li><code>monoruby/src/executor/invoke.rs</code> — <code>invoke_func</code> / <code>invoke_func_named</code> /
 <code>invoke_method_object_func</code>(<code>Executor::invoked_func</code>)</li>
+<li><code>monoruby/src/value/rvalue/method.rs</code> — <code>MethodPlace</code></li>
+<li><code>monoruby/src/builtins/method.rs</code> — <code>resolve_super_entry</code>(<code>super_method</code>)</li>
 <li><code>monoruby/src/globals/store/class.rs</code> — <code>body_entry</code> /
-<code>find_method_position</code> / <code>proc_method_position</code> / <code>super_method_from</code> /
+<code>find_method_position</code> / <code>method_position_at</code> / <code>first_method_position</code> /
+<code>super_method_from</code> / <code>super_method_entry</code> /
 <code>walk_super_positions</code> / <code>super_occurrences</code> / <code>check_super</code> /
 <code>check_super_from_any</code> / <code>definition_class</code> /
 <code>change_method_visibility_for_class</code></li>
@@ -11586,12 +11589,16 @@ send / specialized send / yield / specialized yield の 4 箇所すべてで発�
 <hr>
 <h2 id="4-解決アルゴリズムsuper_target"><a class="header" href="#4-解決アルゴリズムsuper_target">4. 解決アルゴリズム(<code>super_target</code>)</a></h2>
 <p>ほとんどのメソッドでは、本体の FuncId とレシーバのクラスだけで super の行き先が
-決まる(<code>check_super</code>、結果はキャッシュできる)。決まらないのは次の 2 種類で、
+決まる(<code>check_super</code>、結果はキャッシュできる)。決まらないのは次の 3 種類で、
 このときだけ「<strong>フレームがどのエントリからディスパッチされたか</strong>」を求める
 (<code>runtime.rs::method_position</code>):</p>
 <ul>
 <li><code>define_method</code> の本体(1.1。どの名前で呼ばれたかで変わる)</li>
 <li>チェーンに 2 回以上現れる本体(1.3。どの出現かで変わる)</li>
+<li><code>define_method(name, unbound_method)</code> などで別の名前でも登録された <code>def</code>
+(#3098)。登録先のクラスも位置になるので、1.3 と同じく出現が 2 つある。
+本体の別名は <code>FuncExt::other_names</code> にあり、<code>super_occurrences</code> はそれらの
+名前での出現も数える</li>
 </ul>
 <p><code>method_position</code> の答えは CRuby の cme の 2 つのフィールドにあたる:</p>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
@@ -11619,14 +11626,15 @@ send / specialized send / yield / specialized yield の 4 箇所すべてで発�
 エントリ(<code>find_method_position</code>)。JIT は <code>send(:name, ..)</code> を対象への
 直接の呼び出しに変えるので、<code>send</code> のコールサイトからは送られた名前を読む
 (<code>called_name</code>)。<code>Method#call</code> / <code>===</code> / <code>[]</code> も同様で、レシーバの
-Method オブジェクトから FuncId を読む(<code>called_method_object</code>)。</li>
+Method オブジェクトから名前と位置を読む(<code>called_method_object</code>)。</li>
 <li><strong>super(32/33)</strong>: 呼び出し元フレームの <code>MethodPosition</code> を再帰的に求め、
 その位置の直後から同じ名前を引いて当たったエントリ。1.3 の連鎖も、別の本体を
 挟む連鎖(<code>X(mod3) → Y(mod2) → X(mod1)</code>)も、これで正しい位置になる。</li>
-<li><strong>それ以外</strong>: <code>Executor::invoked_func</code> がこのフレームのものなら(次項)
-その FuncId のエントリ。そうでなく PC が演算子の命令なら
-(<code>entered_by_operator</code>)、演算子の名前で send と同じに引く。どちらでも
-なければ、invoker が <code>def</code> をその名前で呼んだと見て、焼き付け名で引く。</li>
+<li><strong>それ以外</strong>: <code>Executor::invoked_func</code> がこのフレームのものなら(次項)、
+記録された位置、名前、FuncId のうち分かるもので引く。そうでなく PC が
+演算子の命令なら(<code>entered_by_operator</code>)、演算子の名前で send と同じに
+引く。どちらでもなければ invoker が <code>def</code> を呼んだと見て、その FuncId の
+最初の出現(<code>first_method_position</code>)とする。</li>
 </ul>
 </li>
 <li>
@@ -11648,16 +11656,25 @@ alias のエントリなら、位置は alias を書いたクラスではなく�
 <h3 id="42-executorinvoked_func"><a class="header" href="#42-executorinvoked_func">4.2 <code>Executor::invoked_func</code></a></h3>
 <p>invoker(<code>send</code> / <code>Method#call</code> / Rust 側の <code>invoke_method_*</code>)で入ったフレームは
 コールサイト PC を持たない。そこで invoker 側が「いまどの FuncId を、どの CFP から
-ディスパッチしているか」を退避・復元付きで記録する。FuncId が名前以上のことを
-語る場合だけでよい:</p>
+ディスパッチしているか」を退避・復元付きで記録する(<code>InvokedFunc</code>)。経路ごとに
+分かることが違う:</p>
 <ul>
-<li><code>define_method</code> のラッパー(<code>invoke_func</code>)。1 つの define_method に 1 つ
-あるので、エントリがそのまま決まる。<code>"#{obj}"</code> の <code>to_s</code>、<code>coerce</code>、
-<code>&amp;:sym</code>、ネイティブメソッドからのコールバックなど、すべての経路が
-<code>invoke_func</code> を通る。</li>
-<li>Method オブジェクトの呼び出し(<code>invoke_method_object_func</code>)。その名前で
-レシーバのクラスから引いたものとは限らない(<code>super_method</code>、<code>bind_call</code>)。</li>
+<li>名前による一般の呼び出し(<code>invoke_func_named</code>。<code>send</code>、<code>invoke_method_*</code>)は
+<strong>呼んだ名前</strong>も記録する。</li>
+<li><code>define_method</code> のラッパーは、<code>invoke_func</code> が(まだ記録がなければ)FuncId だけを
+記録する。1 つの define_method に 1 つあるので、エントリがそのまま決まる。
+<code>"#{obj}"</code> の <code>to_s</code>、<code>coerce</code>、<code>&amp;:sym</code>、ネイティブメソッドからのコールバック
+など、すべての経路が <code>invoke_func</code> を通る。</li>
+<li>Method オブジェクトの呼び出し(<code>invoke_method_object_func</code>)は、名前に加えて
+<strong>見つかった位置</strong>(<code>MethodPlace</code>)を記録する。その名前でレシーバのクラスから
+引いたものとは限らない(<code>super_method</code>、<code>bind_call</code>)。</li>
 </ul>
+<p><code>MethodPlace</code> は「レシーバのクラスの祖先チェーンで、クラスまたはモジュール
+<code>owner</code> の <code>nth</code> 番目の出現」である。同じモジュールはチェーンに 2 回入り得る
+(クラスに <code>prepend</code>、スーパークラスに <code>include</code>)ので <code>owner</code> だけでは足りない。
+Method / UnboundMethod が持ち、<code>super_method</code> はそこから 1 つ先のエントリと
+位置を求める(<code>super_method_entry</code>)。<code>bind</code> / <code>bind_call</code> は、CRuby と同じく
+最初の出現とする。</p>
 <p>記録した CFP が、フレームの 1 つ下の CFP と一致すれば、そのディスパッチがこの
 フレームに入ったものである。ラッパーの <code>proc.func_id()</code> が実行中の本体と一致する
 ことも確かめるので、古い記録が残っていても誤用されない。</p>
@@ -11699,12 +11716,8 @@ VM がキャッシュを温めない(タグ 0)ため再コンパイルが収束�
 <hr>
 <h2 id="6-既知の限界"><a class="header" href="#6-既知の限界">6. 既知の限界</a></h2>
 <ul>
-<li><strong>Method オブジェクトの位置</strong>: Method オブジェクトは FuncId を持つが、
-チェーン上の位置を持たない。チェーンに 2 回以上現れる <code>def</code> の本体を
-<code>Method#call</code> で呼ぶと、どの出現か分からず 4.3 になる。</li>
-<li><strong><code>define_method(name, unbound_method)</code></strong>: <code>def</code> の本体を別の名前で登録した
-エントリの位置は、CRuby では登録先のクラスだが、monoruby は本体と元の名前から
-元のクラスを位置とする(キャッシュできる場合の判定による)。</li>
+<li><strong>refinement</strong>: <code>using</code> が有効なスコープに書かれた <code>super</code> は、
+スーパークラスを refine したメソッドを見ない(CRuby は見る)。</li>
 <li><strong>可視性シャドウの staleness</strong>: <code>public :derp</code> はシャドウエントリに
 継承先の FuncId をコピーするため、その後に継承元が再定義されると
 シャドウが旧本体をディスパッチする(CRuby の ZSUPER エントリは委譲なので
