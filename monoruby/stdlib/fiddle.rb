@@ -82,6 +82,17 @@ module Fiddle
   # WINDOWS flag (always false on Linux)
   WINDOWS = false
 
+  # The fiddle gem this stands in for, and the platform it is built for.
+  VERSION = "1.1.8"
+  BUILD_RUBY_PLATFORM = RUBY_PLATFORM
+
+  # The `VALUE`s of ruby.h, which are those of the C extensions built for
+  # monoruby (see `Fiddle.dlwrap`).
+  Qfalse = 0x00
+  Qnil   = 0x04
+  Qtrue  = 0x14
+  Qundef = 0x24
+
   # ---------------------------------------------------------------------------
   # ALIGN_* — C type alignments for x86-64 Linux. fiddle/pack.rb relies on
   # them. SIZEOF_* counterparts come from src/builtins/fiddle.rs, those of the
@@ -126,6 +137,7 @@ module Fiddle
   # ---------------------------------------------------------------------------
   class Error < StandardError; end
   class DLError < Error; end
+  class ClearedReferenceError < Error; end
 
   # ---------------------------------------------------------------------------
   # Fiddle::Pointer – wraps a raw memory address
@@ -205,6 +217,17 @@ module Fiddle
       end
 
       alias_method :[], :to_ptr
+
+      # `len` bytes of the memory at an address.
+      def read(address, len)
+        Fiddle.___read_bytes(address.to_int, len)
+      end
+
+      # Writes the bytes of a String at an address.
+      def write(address, str)
+        Fiddle.___write_bytes(address.to_int, str)
+        str
+      end
     end
 
     # The function that frees the memory, called when the pointer is
@@ -258,20 +281,58 @@ module Fiddle
 
     # -- pointer arithmetic --------------------------------------------------
 
+    # What is left of the block from there on, by its size.
     def +(offset)
-      Fiddle::Pointer.new(@ptr + offset, @size)
+      offset = __long(offset)
+      Fiddle::Pointer.new(@ptr + offset, @size - offset)
     end
 
-    def -(other)
-      if other.is_a?(Fiddle::Pointer)
-        @ptr - other.to_i
-      else
-        Fiddle::Pointer.new(@ptr - other, @size)
-      end
+    # A Pointer in every case, as in CRuby: the difference of two is one
+    # whose address is the distance.
+    def -(offset)
+      offset = __long(offset)
+      Fiddle::Pointer.new(@ptr - offset, @size + offset)
     end
 
+    # -- comparison ----------------------------------------------------------
+
+    # By the address, and equal to another Pointer only.
     def ==(other)
-      other.is_a?(Fiddle::Pointer) ? @ptr == other.to_i : @ptr == other
+      other.is_a?(Fiddle::Pointer) && @ptr == other.to_i
+    end
+    alias eql? ==
+
+    def <=>(other)
+      other.is_a?(Fiddle::Pointer) ? @ptr <=> other.to_i : nil
+    end
+
+    # -- indirection ---------------------------------------------------------
+
+    # The Pointer stored at the address: `*ptr`.
+    def ptr
+      raise DLError, "NULL pointer dereference" if @ptr == 0
+      Fiddle::Pointer.new(Fiddle.___read(@ptr, Fiddle::Types::UINTPTR_T))
+    end
+    alias +@ ptr
+
+    # A Pointer to where the address is stored: `&ptr`. What is stored
+    # there, by a C function with an out-parameter say, is the address of
+    # this Pointer from then on.
+    def ref
+      unless @__cell
+        @__cell = Pointer.malloc(SIZEOF_VOIDP, RUBY_FREE)
+        Fiddle.___write(@__cell.to_i, Fiddle::Types::UINTPTR_T, @ptr)
+        extend(Referenced)
+      end
+      ref = Fiddle::Pointer.new(@__cell.to_i)
+      ref.__send__(:_own, @__cell)
+      ref
+    end
+    alias -@ ref
+
+    # The object whose `VALUE` the address is (see `Fiddle.dlwrap`).
+    def to_value
+      Fiddle.dlunwrap(@ptr)
     end
 
     # -- memory read ---------------------------------------------------------
@@ -392,7 +453,7 @@ module Fiddle
     end
 
     def inspect
-      "#<#{self.class} address=0x#{@ptr.to_s(16)}>"
+      Kernel.format("%s ptr=0x%016x size=%d free=0x%016x>", Kernel.instance_method(:to_s).bind_call(self).chop, @ptr, @size, @__free || 0)
     end
 
     # The C string at the address, up to its NUL (or `len` bytes), as
@@ -416,6 +477,75 @@ module Fiddle
       @__owner = owner
       self
     end
+
+    # An offset as C's `NUM2LONG` takes it.
+    def __long(value)
+      case value
+      when Integer then value
+      when Float then value.to_i
+      when nil then raise TypeError, "no implicit conversion from nil to integer"
+      else
+        unless value.respond_to?(:to_int)
+          raise TypeError, "no implicit conversion of #{value.class} into Integer"
+        end
+        value.to_int
+      end
+    end
+
+    # A Pointer that was asked for a `ref`: the address is what the cell
+    # holds, which C may have written to, so every method that uses it reads
+    # it first. Such pointers are few, and the others do not pay for it.
+    module Referenced
+      def __sync
+        address = Fiddle.___read(@__cell.to_i, Fiddle::Types::UINTPTR_T)
+        return if address == @ptr
+
+        @ptr = address
+        # The free function is for the memory at the new address now.
+        self.free = @__freefunc if @__block
+      end
+      private :__sync
+
+      # A `def` each: a body `define_method` puts under several names is not
+      # sure of the name its `super` is for (#3094).
+      (Pointer.public_instance_methods(false) - [:size, :size=, :freed?]).each do |name|
+        class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+          # monoruby-hidden-ivars: true
+          def #{name}(*args, &block)
+            __sync
+            super(*args, &block)
+          end
+        RUBY
+      end
+    end
+    private_constant :Referenced
+  end
+
+  # ---------------------------------------------------------------------------
+  # Fiddle::Pinned – holds an object
+  #
+  # CRuby's keeps the collector from moving it; this one moves nothing.
+  # ---------------------------------------------------------------------------
+  class Pinned
+    def initialize(object)
+      @__ref = object
+      @__set = true
+    end
+
+    def ref
+      raise ClearedReferenceError, "`ref` called on a cleared object" if cleared?
+      @__ref
+    end
+
+    def clear
+      @__ref = @__set = nil
+      self
+    end
+
+    # false counts as nothing, as in CRuby, where its `VALUE` is 0.
+    def cleared?
+      !@__set || @__ref == false
+    end
   end
 
   # Defined once, after Pointer class — no re-assignment warning.
@@ -437,57 +567,154 @@ module Fiddle
   class Handle
     RTLD_LAZY     = 1
     RTLD_NOW      = 2
-    RTLD_GLOBAL   = 256
-    RTLD_LOCAL    = 0
-    RTLD_NOLOAD   = 4
-    RTLD_NODELETE = 4096
+    if RUBY_PLATFORM.include?("darwin")
+      RTLD_LOCAL    = 0x4
+      RTLD_GLOBAL   = 0x8
+      RTLD_NOLOAD   = 0x10
+      RTLD_NODELETE = 0x80
+    else
+      RTLD_LOCAL    = 0
+      RTLD_GLOBAL   = 256
+      RTLD_NOLOAD   = 4
+      RTLD_NODELETE = 4096
+    end
 
-    def initialize(library = nil, flags = RTLD_LAZY)
+    # With a block, the handle is closed when it returns.
+    def initialize(library = nil, flags = RTLD_LAZY | RTLD_GLOBAL)
       @library  = library
       # A virtual library (see `Fiddle.register_virtual_library`) has no
       # file behind it, so there is nothing to `dlopen`; the resolver
       # stands in for `dlsym`.
       @resolver = library && Fiddle.virtual_library_resolver(library)
-      return if @resolver
-      @handle = Fiddle.___dlopen(library, flags)
-      if @handle.nil? || @handle == 0
-        # dlerror()'s own text, as CRuby's Fiddle raises it.
-        raise Fiddle::DLError, (Fiddle.___dlerror || "dlopen failed: #{library.inspect}")
+      unless @resolver
+        @handle = Fiddle.___dlopen(library, flags)
+        if @handle.nil? || @handle == 0
+          # dlerror()'s own text, as CRuby's Fiddle raises it.
+          raise Fiddle::DLError, (Fiddle.___dlerror || "dlopen failed: #{library.inspect}")
+        end
+      end
+      if block_given?
+        begin
+          yield self
+        ensure
+          close
+        end
       end
     end
 
-    def [](name)
+    class << self
+      # The address of a symbol of the running program and the libraries
+      # it is linked with, looked up in `NEXT`.
+      def sym(name)
+        NEXT.sym(name)
+      end
+      alias [] sym
+
+      def sym_defined?(name)
+        NEXT.sym_defined?(name)
+      end
+
+      private
+
+      # A handle `dlsym` gives a meaning of its own.
+      def __predefined(value)
+        handle = allocate
+        handle.instance_exec { @handle = value }
+        handle.freeze
+      end
+    end
+
+    def sym(name)
       ptr = __resolve(name)
       if ptr.nil? || ptr == 0
         raise Fiddle::DLError, "unknown symbol \"#{name}\""
       end
       ptr
     end
-    alias sym []
+    alias [] sym
 
-    def sym?(name)
+    # The address of the symbol, or nil.
+    def sym_defined?(name)
       ptr = __resolve(name)
       (ptr.nil? || ptr == 0) ? nil : ptr
     end
+    alias sym? sym_defined?
 
+    # Closes the library: the addresses of its symbols are not to be used
+    # any more.
     def close
+      raise Fiddle::DLError, "dlclose() called too many times" if @__closed
+      @__closed = true
+      disable_close
+      return 0 if @resolver
+      ret = Fiddle.___call(DLCLOSE, [@handle], [Types::VOIDP], Types::INT)
+      raise Fiddle::DLError, "could not close handle" if ret != 0
+      ret
+    end
+
+    # Whether the library is closed when the handle is collected.
+    def close_enabled?
+      !!@__close_enabled
+    end
+
+    def enable_close
+      @__close_enabled = true
+      @__block ||= Fiddle.___block_new(@handle, 0, DLCLOSE) if @handle && !@__closed
       nil
+    end
+
+    def disable_close
+      @__close_enabled = false
+      if @__block
+        Fiddle.___block_disown(@__block)
+        @__block = nil
+      end
+      nil
+    end
+
+    # The path the library was loaded from; nil where `dlinfo(3)` does not
+    # tell (macOS), as in CRuby.
+    def file_name
+      raise Fiddle::DLError, "closed handle" if @__closed
+      return @library.to_s if @resolver
+      return nil if DLINFO.nil?
+      out = Pointer.malloc(SIZEOF_VOIDP, RUBY_FREE)
+      # `NEXT` and `DEFAULT` stand for no library.
+      if @handle <= 0 || Fiddle.___call(DLINFO, [@handle, RTLD_DI_LINKMAP, out], [Types::VOIDP, Types::INT, Types::VOIDP], Types::INT) != 0
+        raise Fiddle::DLError, "could not get handle file name"
+      end
+      # `struct link_map { ElfW(Addr) l_addr; char *l_name; ... }`
+      (out.ptr + SIZEOF_VOIDP).ptr.to_s
     end
 
     def to_i
       @handle || 0
     end
 
+    # Holds the handle.
+    def to_ptr
+      ptr = Pointer.new(to_i)
+      ptr.__send__(:_own, self)
+      ptr
+    end
+
     private
 
     def __resolve(name)
+      raise Fiddle::DLError, "closed handle" if @__closed
       return @resolver.call(name.to_s) if @resolver
       Fiddle.___dlsym(@handle, name.to_s)
     end
-  end
 
-  # Defined once, after Handle class — no re-assignment warning.
-  Handle::DEFAULT = Handle.new(nil)
+    # Defined once, after the methods — no re-assignment warning.
+    NEXT    = __predefined(-1)
+    DEFAULT = __predefined(RUBY_PLATFORM.include?("darwin") ? -2 : 0)
+
+    DLCLOSE = DEFAULT["dlclose"]
+    DLINFO  = (DEFAULT.sym_defined?("dlinfo") if RUBY_PLATFORM.include?("linux"))
+    RTLD_DI_LINKMAP = 2
+    private_constant :DLCLOSE, :DLINFO, :RTLD_DI_LINKMAP
+  end
 
   RTLD_LAZY   = Handle::RTLD_LAZY
   RTLD_NOW    = Handle::RTLD_NOW
@@ -773,9 +1000,10 @@ module Fiddle
   # Module-level convenience methods
   # ---------------------------------------------------------------------------
 
-  def self.dlopen(library, flags = Fiddle::Handle::RTLD_LAZY)
+  def dlopen(library, flags = Handle::RTLD_LAZY | Handle::RTLD_GLOBAL)
     Fiddle::Handle.new(library, flags)
   end
+  module_function :dlopen
 
   # ---------------------------------------------------------------------------
   # Virtual libraries
@@ -834,17 +1062,43 @@ module Fiddle
     Fiddle.___set_last_errno(error)
   end
 
-  def self.malloc(size)
+  module_function
+
+  def malloc(size)
     ptr = Fiddle.___malloc(size, true)
     raise Fiddle::DLError, "malloc(#{size}) failed" if ptr == 0
     ptr
   end
 
-  def self.free(ptr)
+  def free(ptr)
     Fiddle.___free(ptr.respond_to?(:to_i) ? ptr.to_i : ptr)
   end
 
-  def self.realloc(ptr, size)
-    raise NotImplementedError, "Fiddle.realloc is not yet supported"
+  # The address of the block, which may have moved. Unlike C's, a size of 0
+  # does not free it.
+  def realloc(ptr, size)
+    ptr, size = [ptr, size].map do |n|
+      unless n.respond_to?(:to_int)
+        raise TypeError, "no implicit conversion of #{n.nil? ? "nil" : n.class} into Integer"
+      end
+      n.to_int
+    end
+    raise NoMemoryError, "too large allocation size" if size < 0
+    ptr = Fiddle.___call(RUBY_REALLOC, [ptr, size.zero? ? 1 : size], [Types::VOIDP, Types::SIZE_T], Types::UINTPTR_T)
+    raise NoMemoryError, "failed to allocate memory" if ptr == 0
+    ptr
+  end
+
+  # The `VALUE` of an object, as a C extension built for monoruby gets it:
+  # the address of one on the heap, a tagged word for the others.
+  def dlwrap(object)
+    Fiddle.___value_to_word(object)
+  end
+
+  # The object of a `VALUE`. It has to be alive: nothing holds an object by
+  # its address. (CRuby crashes on a word that is no object's; here that is
+  # an ArgumentError.)
+  def dlunwrap(value)
+    Fiddle.___word_to_value(value)
   end
 end

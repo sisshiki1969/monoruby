@@ -663,6 +663,13 @@ impl IdentId {
         ID.write().unwrap().add_assign_postfix(id)
     }
 
+    /// The ID of this number, if a name has been given it.
+    pub(crate) fn try_from_raw(raw: u32) -> Option<IdentId> {
+        let table = ID.read().unwrap();
+        let name = table.table.get((raw as usize).checked_sub(1)?)?;
+        (!name.as_bytes().is_empty()).then(|| IdentId::from(raw))
+    }
+
     ///
     /// Get all interned symbol IDs.
     ///

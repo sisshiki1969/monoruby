@@ -1523,6 +1523,60 @@ fn fiddle_block_disown(
     Ok(Value::bool(block.disown()))
 }
 
+/// Low byte of a Symbol's `VALUE` in the C API layer, as in CRuby; the ID
+/// is above it.
+const CAPI_SYMBOL_FLAG: u64 = 0x0c;
+
+/// ### Fiddle.___value_to_word(object) -> Integer
+///
+/// The `VALUE` a C extension gets for `object`: the word of the C API layer
+/// (`R` in monoruby_capi/src/capi.c), which has CRuby's layout.
+#[monoruby_builtin]
+fn fiddle_value_to_word(
+    _vm: &mut Executor,
+    _globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    v: Value,
+) -> Result<Value> {
+    let word: u64 = match v.id() {
+        FALSE_VALUE => 0x00,
+        TRUE_VALUE => 0x14,
+        id => match v.try_symbol() {
+            Some(sym) => (u32::from(sym) as u64) << 8 | CAPI_SYMBOL_FLAG,
+            None => id,
+        },
+    };
+    Ok(Value::integer(word as i64))
+}
+
+/// ### Fiddle.___word_to_value(word) -> object
+///
+/// The object of a `VALUE` ([`fiddle_value_to_word`]), an ArgumentError
+/// for a word that is none: an address is looked up in the heap.
+#[monoruby_builtin]
+fn fiddle_word_to_value(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    word: Value,
+) -> Result<Value> {
+    let word = integer_arg_to_i64(globals, word)? as u64;
+    let v = match word {
+        0x00 => Some(Value::bool(false)),
+        0x14 => Some(Value::bool(true)),
+        NIL_VALUE => Some(Value::nil()),
+        _ if word & 0b01 != 0 || word & 0b11 == 0b10 => Some(Value::from_u64(word)),
+        _ if word & 0xff == CAPI_SYMBOL_FLAG => u32::try_from(word >> 8)
+            .ok()
+            .and_then(IdentId::try_from_raw)
+            .map(Value::symbol),
+        _ => super::object_space::object_at(word as usize),
+    };
+    v.ok_or_else(|| MonorubyErr::argumenterr(format!("0x{word:x} is not the VALUE of an object")))
+}
+
 // ---------------------------------------------------------------------------
 // Module initialisation
 // ---------------------------------------------------------------------------
@@ -2329,6 +2383,14 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(
         fiddle,
         builtin_sig("___block_disown", FIDDLE_BLOCK_DISOWN_SIG).module_function(),
+    );
+    globals.define_builtin(
+        fiddle,
+        builtin_sig("___value_to_word", FIDDLE_VALUE_TO_WORD_SIG).module_function(),
+    );
+    globals.define_builtin(
+        fiddle,
+        builtin_sig("___word_to_value", FIDDLE_WORD_TO_VALUE_SIG).module_function(),
     );
     // Prepared calls: build the CIF once, then invoke with the arguments
     // passed positionally (no Array, no per-call ffi_prep_cif).

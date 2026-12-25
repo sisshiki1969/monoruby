@@ -42,6 +42,7 @@
 #include "ruby.h"
 #include "ruby/encoding.h"
 #include "ruby/io.h"
+#include "ruby/ractor.h"
 #include "ruby/thread.h"
 #include "ruby/util.h"
 #include "ruby/vm.h"
@@ -7226,6 +7227,166 @@ void
 rb_ext_ractor_safe(bool flag)
 {
     (void)flag;
+}
+
+/* ---- ruby/ractor.h ---------------------------------------------------- */
+
+/*
+ * Ractor-local storage. The main Ractor's is in the key. That of another is
+ * in the Ractor object, a hidden instance variable per key, so it goes with
+ * the Ractor: a VALUE in an Array of its own (which tells nil from unset),
+ * a pointer in a TypedData that marks and frees it.
+ *
+ * A key is never freed, as in CRuby.
+ */
+struct rb_ractor_local_key_struct {
+    ID ivar;
+    bool main_set;
+    VALUE main_value;
+    void *main_ptr;
+    /* The main Ractor's pointer, for its mark function. */
+    VALUE main_holder;
+    rb_data_type_t type;
+    rb_data_type_t main_type;
+};
+
+const struct rb_ractor_local_storage_type rb_ractor_local_storage_type_free = {
+    NULL,
+    ruby_xfree,
+};
+
+/* The current Ractor, nil for the main one (`Ractor` is not loaded for it). */
+static VALUE
+ractor_unless_main(void)
+{
+    return BCALLS("__current_ractor", rb_cThread, 0);
+}
+
+static rb_ractor_local_key_t
+ractor_local_newkey(void)
+{
+    struct rb_ractor_local_key_struct *key = xcalloc(1, sizeof(*key));
+    char name[48];
+    snprintf(name, sizeof(name), "__capi_ractor_local_%p", (void *)key);
+    key->ivar = rb_intern(name);
+    key->main_value = key->main_holder = Qnil;
+    return key;
+}
+
+rb_ractor_local_key_t
+rb_ractor_local_storage_value_newkey(void)
+{
+    rb_ractor_local_key_t key = ractor_local_newkey();
+    rb_gc_register_address(&key->main_value);
+    return key;
+}
+
+bool
+rb_ractor_local_storage_value_lookup(rb_ractor_local_key_t key, VALUE *val)
+{
+    VALUE ractor = ractor_unless_main();
+    if (NIL_P(ractor)) {
+        if (key->main_set)
+            *val = key->main_value;
+        return key->main_set;
+    }
+    VALUE cell = rb_ivar_get(ractor, key->ivar);
+    if (NIL_P(cell))
+        return false;
+    *val = rb_ary_entry(cell, 0);
+    return true;
+}
+
+VALUE
+rb_ractor_local_storage_value(rb_ractor_local_key_t key)
+{
+    VALUE val = Qnil;
+    rb_ractor_local_storage_value_lookup(key, &val);
+    return val;
+}
+
+void
+rb_ractor_local_storage_value_set(rb_ractor_local_key_t key, VALUE val)
+{
+    VALUE ractor = ractor_unless_main();
+    if (NIL_P(ractor)) {
+        key->main_value = val;
+        key->main_set = true;
+    }
+    else {
+        rb_ivar_set(ractor, key->ivar, rb_ary_new_from_args(1, val));
+    }
+}
+
+rb_ractor_local_key_t
+rb_ractor_local_storage_ptr_newkey(const struct rb_ractor_local_storage_type *type)
+{
+    rb_ractor_local_key_t key = ractor_local_newkey();
+    key->type.wrap_struct_name = key->main_type.wrap_struct_name = "ractor-local storage";
+    key->type.function.dmark = key->main_type.function.dmark = type->mark;
+    key->type.function.dfree = type->free;
+    if (type->mark)
+        rb_gc_register_address(&key->main_holder);
+    return key;
+}
+
+void *
+rb_ractor_local_storage_ptr(rb_ractor_local_key_t key)
+{
+    VALUE ractor = ractor_unless_main();
+    if (NIL_P(ractor))
+        return key->main_ptr;
+    VALUE holder = rb_ivar_get(ractor, key->ivar);
+    return NIL_P(holder) ? NULL : rb_check_typeddata(holder, &key->type);
+}
+
+void
+rb_ractor_local_storage_ptr_set(rb_ractor_local_key_t key, void *ptr)
+{
+    VALUE ractor = ractor_unless_main();
+    if (NIL_P(ractor)) {
+        key->main_ptr = ptr;
+        if (!key->main_type.function.dmark)
+            return;
+        if (NIL_P(key->main_holder))
+            key->main_holder = rb_data_typed_object_wrap(0, ptr, &key->main_type);
+        else
+            DATA_PTR(key->main_holder) = ptr;
+        return;
+    }
+    /* The pointer that was there is the caller's again, not freed. */
+    VALUE holder = rb_ivar_get(ractor, key->ivar);
+    if (NIL_P(holder))
+        rb_ivar_set(ractor, key->ivar, rb_data_typed_object_wrap(0, ptr, &key->type));
+    else
+        DATA_PTR(holder) = ptr;
+}
+
+VALUE rb_ractor_stdin(void) { return rb_gv_get("$stdin"); }
+VALUE rb_ractor_stdout(void) { return rb_gv_get("$stdout"); }
+VALUE rb_ractor_stderr(void) { return rb_gv_get("$stderr"); }
+void rb_ractor_stdin_set(VALUE io) { rb_gv_set("$stdin", io); }
+void rb_ractor_stdout_set(VALUE io) { rb_gv_set("$stdout", io); }
+void rb_ractor_stderr_set(VALUE io) { rb_gv_set("$stderr", io); }
+
+VALUE
+rb_ractor_make_shareable(VALUE obj)
+{
+    return rb_funcall(rb_cRactor, rb_intern("make_shareable"), 1, obj);
+}
+
+VALUE
+rb_ractor_make_shareable_copy(VALUE obj)
+{
+    VALUE args[2] = { obj, rb_hash_new() };
+    rb_hash_aset(args[1], ID2SYM(rb_intern("copy")), Qtrue);
+    return rb_funcallv_kw(rb_cRactor, rb_intern("make_shareable"), 2, args, RB_PASS_KEYWORDS);
+}
+
+bool
+rb_ractor_shareable_p_continue(VALUE obj)
+{
+    return RTEST(rb_funcall(rb_cRactor, rb_intern("shareable?"), 1, obj));
 }
 
 /* ---- Bignum ----------------------------------------------------------- */
