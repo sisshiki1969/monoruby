@@ -1523,15 +1523,11 @@ impl Codegen {
                 let error = labels[error].clone();
                 self.emit_singleton_method_def(obj, name, func_id, using_fpr, &error);
             }
-            // Exception / non-local control flow (raise / retry / redo / ensure).
+            // Exception / non-local control flow (raise / ensure).
             // All branch into the shared entry_raise unwind path.
             AsmInst::Raise => {
                 let loop_jit_spill_bytes = frame.loop_jit_spill_bytes;
                 self.emit_raise(loop_jit_spill_bytes);
-            }
-            AsmInst::Retry(pc) => {
-                let loop_jit_spill_bytes = frame.loop_jit_spill_bytes;
-                self.emit_retry(pc, loop_jit_spill_bytes);
             }
             AsmInst::EnsureEnd {
                 pc,

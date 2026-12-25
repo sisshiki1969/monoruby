@@ -343,6 +343,7 @@ mod residual_arm_rollback;
 mod residual_inline_arm;
 mod rest_array_inline;
 mod retry_errinfo;
+mod retry_redo_safepoint;
 mod return_state;
 mod rs_setter_module_bind_time_range_complex_parts_ary_growth;
 mod ruby2_keywords;

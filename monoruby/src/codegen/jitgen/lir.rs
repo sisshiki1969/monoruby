@@ -958,7 +958,7 @@ pub(in crate::codegen) enum LInst {
         pc: BytecodePtr,
         /// The frame's loop-JIT spill region, released before resuming the
         /// VM — like every other exit that leaves through `entry_raise`
-        /// (`Raise` / `Retry` / `Redo` / `EnsureEnd`). aarch64 needs it
+        /// (`Raise` / `EnsureEnd`). aarch64 needs it
         /// because its VM builds callee frames sp-relative; x86-64 ignores
         /// it (rbp-relative VM frames, a stale `rsp` is unobservable).
         loop_jit_spill_bytes: usize,
