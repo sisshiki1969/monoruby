@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-2248ae69.js";
+            window.path_to_searchindex_js = "searchindex-358b187a.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -3091,7 +3091,7 @@ stores, constants (<code>StoreConstant</code>, <code>GuardConst*</code>).</li>
 <li><code>defined?</code> family, method / class definition (<code>MethodDef</code>, <code>ClassDef</code>,
 <code>SingletonClassDef</code>, …), method-call prologue (<code>SetupMethodFrame</code>,
 <code>SetArguments</code>, <code>Call</code>, <code>Init</code>, <code>Preparation</code>), exceptions (<code>Raise</code>,
-<code>Retry</code>, <code>Redo</code>, <code>EnsureEnd</code>), <code>Yield</code>, <code>Inline</code>, and the specialized
+<code>EnsureEnd</code>), <code>Yield</code>, <code>Inline</code>, and the specialized
 inlined-frame family.</li>
 </ul>
 <h3 id="how-aarch64-lowers-large-immediates"><a class="header" href="#how-aarch64-lowers-large-immediates">How aarch64 lowers large immediates</a></h3>
@@ -9018,13 +9018,17 @@ current frame’s <code>FuncKind</code>:</p>
 <li>
 <p><strong>Retry/Redo</strong> — take the error and <code>goto</code> the
 begin-region / loop start encoded in the instruction. No trace, no object.
-Only the interpreter raises <code>Redo</code>: compiled code lowers the <code>Redo</code>
+Both are back edges of a loop that may have no other safepoint, so this
+step polls first (<code>poll_flag::armed</code>, <code>execute_gc</code>); an exception the poll
+raises is handled as raised at the instruction (steps below).
+Only the interpreter raises them: compiled code lowers the <code>Redo</code>
 instruction to a side exit whose resume pc is the <code>redo</code> target (the
 frame is written back in full, suspended callers of an inlined callee
 are converted by the chain walk), so an iseq containing <code>redo</code> is
 compiled like any other and its liveness tables count every local as
 live (<code>SlotAnalysis::all_live</code>). <code>Retry</code> occurs only in handler blocks,
-which are never compiled.</p>
+which are compiled only as part of a loop inside one; there it is a side
+exit to the instruction itself.</p>
 </li>
 <li>
 <p><strong>MethodReturn</strong> — if this frame is the target <code>lfp</code>,
