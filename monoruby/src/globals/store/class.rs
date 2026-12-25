@@ -3412,6 +3412,28 @@ impl Store {
         self.classes.builtin_funcs.contains(&fid).then_some(fid)
     }
 
+    pub(crate) fn builtin_func_count(&self) -> usize {
+        self.classes.builtin_funcs.len()
+    }
+
+    /// The natives and `builtins/*.rb` methods that are a step of another
+    /// method, with no counterpart in CRuby (`ClassInfoTable::is_internal_helper`,
+    /// and what `Class#new` allocates with).
+    pub(crate) fn internal_helpers(&self) -> HashSet<FuncId> {
+        self.classes
+            .builtin_funcs
+            .iter()
+            .copied()
+            .filter(|func_id| {
+                self[*func_id].name().is_some_and(|name| {
+                    let name = name.get_name();
+                    name.starts_with("__")
+                        && (!name.ends_with("__") || name == "__builtin_allocate__")
+                })
+            })
+            .collect()
+    }
+
     ///
     /// [`Self::builtin_method`] along *module*'s ancestors: the first
     /// builtin for *name* on the chain, skipping what the program

@@ -255,6 +255,12 @@ join した側で改めて上がる。
 `TracePoint#enable` / `#disable` のたびに `Globals::set_trace_level` が表から
 レベルを計算し直す。
 
+割り当ての記録中（`ObjectSpace.trace_object_allocations`, `doc/gc.md` §6.12）は、
+レベルに `TRACE_ALLOC` のビットが加わる。イベントを求めるフックが無くても
+trace mode に入り、全命令の前に別のスタブ（`gen_alloc_step`。フレームの位置を
+メモリに書くだけで、Rust は呼ばない）が付く。その先は、残りのレベルが求める
+ハンドラへ進む。
+
 **入るとき（0 → 1, 2）** は BOP 再定義（I3）と同じ形で、範囲が全コードに
 なっただけである。
 
@@ -734,8 +740,7 @@ CRuby と同じく `ruby.h` から見える。
   CRuby と同じ結果になる。
 - **debug_inspector**: `DebugInspector.open { |dc| ... }`。
 - **debug**（1.11.1）: C 拡張がビルドでき、命令列オブジェクト（§4.12）と
-  `objspace` の代わり（`stdlib/objspace.rb`: `allocation_*` は追跡していない
-  ときの CRuby と同じく nil を返す。残りは #1951）で、デバッガとして動く。
+  `objspace` の代わり（`stdlib/objspace.rb`）で、デバッガとして動く。
   `debugger` / `binding.break` で止まり、`p` / `info locals` / `bt` / `up` /
   `down` / `n` / `s` / `finish` / `b 行` / `watch` / `c` の出力と止まる位置は
   CRuby 4.0.9 と同じ（Rails の `bin/rails runner` の中でも）。`trace call`
