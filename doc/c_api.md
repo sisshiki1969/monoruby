@@ -1887,6 +1887,28 @@ C 拡張は、ビルドし直すまで古い層のまま（動作は変わらず
 x86-64 では Rust 製の拡張の TLS は `__tls_get_addr` で読まれ、この 512
 バイトは使わない。
 
+### 3.35 Ractor ローカル記憶域: `ruby/ractor.h`（段階 26、#3087）
+
+monoruby の Ractor は GVL の下のスレッドで、何も隔離しない
+（`builtins/ractor.rb`）。それでも `Ractor.current` は Ractor ごとに違うので、
+Ractor ローカル記憶域は本物にした。`rb_ractor_local_storage_value*` /
+`_ptr*` の 7 関数、`rb_ractor_make_shareable(_copy)` / `rb_ractor_shareable_p`、
+`rb_ractor_std{in,out,err}(_set)` と、クラスを最初の使用で読む `rb_cRactor`
+（変数ではなく式）がある。
+
+- **main の値はキーの中**に置く。Ractor を使わないプログラムでは
+  `Thread.__current_ractor` が nil を返すだけで、`Ractor` の autoload は走らない。
+- **他の Ractor の値は Ractor オブジェクトの隠し ivar**（キーごとに 1 つ）に
+  置く。値は 1 要素の Array（nil を入れたことと未設定を区別するため）、
+  ポインタは `rb_ractor_local_storage_type` の `mark` / `free` を持つ TypedData
+  なので、Ractor が回収されるときに解放される。
+- CRuby と同じく、キーは解放されず、上書きは前のポインタを解放しない。
+
+これで `ruby.h` が `HAVE_RB_EXT_RACTOR_SAFE` を定義できるようになった。この
+マクロを見て static 変数と Ractor ローカル記憶域を切り替える拡張（ffi gem、
+`ext/openssl` の `ossl_bn.c`）は後者になり、ffi gem のコールバックは
+作った Ractor のスレッドで走る。
+
 ## 4. ABI への追加（`MrApi`、末尾に追記、版は据え置き）
 
 | 項目 | 用途 |
@@ -2003,6 +2025,7 @@ Encoding オブジェクトは層がインデックスごとにキャッシュ�
 | 23 | `ruby/config.h` を CRuby 4.0 の答えに揃える（`HAVE_*`、型の変換と `PRI_*`、属性マクロ、feature-test マクロ、`RUBY_PLATFORM`） | 済（§3.31、`tests/capi/capi_config.c`、#2324） |
 | 24 | psych gem 5.3.1 の C 拡張を libyaml ごと層でビルドして同梱（Rust の拡張と代役を削除）、例外の隠し ivar `mesg` | 済（§3.32） |
 | 25 | あとから付いた alloc 関数を既存のサブクラスへ、Fiddle から呼ばれた拡張の関数の文脈（ABI `foreign_ctx`）、`long` を超える `to_int` の符号なし変換 | 済（§3.33、`tests/capi/capi_gaps.c`、ffi gem の C 拡張が手直しなしでスペック 5,014 / 5,033 例通過、#2594 #2595 #2596） |
+| 26 | `ruby/ractor.h`: Ractor ローカル記憶域、共有可能オブジェクト、`HAVE_RB_EXT_RACTOR_SAFE` | 済（§3.35、`tests/capi/capi_ractor.c`、#3087） |
 
 ## 6. 既知の制約
 

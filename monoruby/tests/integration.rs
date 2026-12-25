@@ -142,6 +142,7 @@ mod far_branch_relaxation;
 mod fcntl_lock;
 mod fiber_scheduler_close;
 mod fiber_scheduler_io;
+mod fiddle_api;
 mod fiddle_int64;
 mod fiddle_memory;
 mod fiddle_types;

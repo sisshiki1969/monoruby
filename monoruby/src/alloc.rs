@@ -1937,6 +1937,29 @@ impl<T: GCBox> Allocator<T> {
         }
     }
 
+    /// The object whose cell starts at `addr`, if there is a live one: the
+    /// address may be any number.
+    pub(crate) fn live_cell(&self, addr: usize) -> Option<&T> {
+        let start = addr & !(ALLOC_SIZE - 1);
+        let (page, used) = if self.current_page.as_ptr() as usize == start {
+            (&self.current_page, self.used_in_current.min(DATA_LEN))
+        } else {
+            let page = self.pages.iter().find(|p| p.as_ptr() as usize == start)?;
+            (page, DATA_LEN)
+        };
+        // SAFETY: the page is one of the heap's, and its first `used` cells
+        // have been handed out, so they are initialized.
+        unsafe {
+            let first = page.as_ref().get_first_cell() as usize;
+            let offset = addr.checked_sub(first)?;
+            if offset % size_of::<T>() != 0 || offset / size_of::<T>() >= used {
+                return None;
+            }
+            let cell = &*(addr as *const T);
+            (cell.is_alive() && !is_unswept_garbage(cell)).then_some(cell)
+        }
+    }
+
     /// Record where the object at *ptr*, just handed out, was allocated, if
     /// that is wanted.
     #[inline(always)]

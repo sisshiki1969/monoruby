@@ -1456,7 +1456,9 @@ int rb_thread_fd_select(int max, rb_fdset_t *read, rb_fdset_t *write, rb_fdset_t
 VALUE rb_thread_local_aref(VALUE thread, ID key);
 VALUE rb_thread_local_aset(VALUE thread, ID key, VALUE val);
 void rb_thread_schedule(void);
-/* monoruby has no Ractors; the declaration is accepted and ignored. */
+/* Ractors are threads under one GVL here, so every extension is safe to use
+ * in one: the declaration is accepted and ignored. */
+#define HAVE_RB_EXT_RACTOR_SAFE 1
 void rb_ext_ractor_safe(bool flag);
 #define RB_EXT_RACTOR_SAFE(f) rb_ext_ractor_safe(f)
 

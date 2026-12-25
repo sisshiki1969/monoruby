@@ -329,6 +329,16 @@ fn live_objects(
     Ok(result)
 }
 
+/// The object whose cell is at `addr`; None if there is no live one, or it
+/// is the interpreter's own.
+pub(super) fn object_at(addr: usize) -> Option<Value> {
+    crate::alloc::ALLOC.with(|alloc| {
+        let alloc = alloc.borrow();
+        let rv = alloc.live_cell(addr)?;
+        (!is_internal(rv)).then(|| Value::from_rvalue_ref(rv))
+    })
+}
+
 /// Whether an object is the interpreter's own and never handed to a
 /// program, CRuby's `rb_objspace_internal_object_p`.
 fn is_internal(rv: &RValue) -> bool {
