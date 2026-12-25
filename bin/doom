@@ -1,2 +1,91 @@
-(cd ../doom && bundle install)
-cargo run --release -- ../doom/bin/doom
+#!/usr/bin/env bash
+# Run the Ruby DOOM port (khasinski/doom, gosu window) on monoruby. Arguments
+# other than the demo flags below are forwarded to its bin/doom:
+#
+#   bin/doom                              # play in a window (--help: the game's own options)
+#   bin/doom --record demo.dmo            # play, recording every tic into demo.dmo;
+#                                         #   starts at once on E1M1 (--skill 1-5, --map NAME),
+#                                         #   ends at the level exit or when the window closes
+#   bin/doom --play demo.dmo              # replay it at game speed; Escape quits
+#   bin/doom --play demo.dmo --loop       # replay it over and over (for showing it off)
+#   bin/doom --timedemo demo.dmo          # replay it one tic per frame, as fast as it goes,
+#                                         #   then print tics/s and quit
+#
+# A playback reports at its end whether the world stayed in step with the
+# recording (Game::StateHash checkpoints, one per second). The recording and
+# playback live in bin/doom_demo.rb, loaded with -r; the game is not modified.
+#
+# doom is expected at ../doom (override with DOOM_DIR), with doom1.wad where it
+# looks for one (the current directory or ~/.doom/). It needs the gosu gem,
+# installed for the host CRuby monoruby probes or for monoruby itself.
+# MONORUBY=<path> runs that binary instead of building target/release/monoruby.
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+doom_dir="$(realpath "${DOOM_DIR:-$repo_root/../doom}")"
+
+if [ ! -f "$doom_dir/bin/doom" ]; then
+    echo "doom: $doom_dir/bin/doom not found (clone khasinski/doom next to monoruby, or set DOOM_DIR)" >&2
+    exit 1
+fi
+
+usage() {
+    echo "doom: $1" >&2
+    echo "usage: bin/doom [--record FILE [--skill 1-5] [--map NAME] | --play FILE [--loop] | --timedemo FILE] [game options]" >&2
+    exit 1
+}
+
+demo_mode=""
+demo_file=""
+args=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --record|--play|--timedemo)
+            [ -n "$demo_mode" ] && usage "only one of --record, --play, --timedemo"
+            [ $# -ge 2 ] || usage "$1 needs a file"
+            demo_mode="${1#--}"
+            demo_file="$2"
+            shift 2 ;;
+        --loop) export DOOM_DEMO_LOOP=1; shift ;;
+        --skill)
+            [ $# -ge 2 ] || usage "--skill needs 1-5"
+            case "$2" in [1-5]) ;; *) usage "--skill must be 1-5" ;; esac
+            export DOOM_DEMO_SKILL="$2"; shift 2 ;;
+        --map)
+            [ $# -ge 2 ] || usage "--map needs a map name"
+            export DOOM_DEMO_MAP="$2"; shift 2 ;;
+        *) args+=("$1"); shift ;;
+    esac
+done
+
+if [ "$demo_mode" = record ]; then
+    :
+elif [ -n "$demo_mode" ]; then
+    [ -f "$demo_file" ] || usage "$demo_file not found"
+    [ -n "${DOOM_DEMO_SKILL:-}${DOOM_DEMO_MAP:-}" ] && usage "--skill and --map only go with --record (a demo carries its own)"
+fi
+[ -n "${DOOM_DEMO_LOOP:-}" ] && [ "$demo_mode" != play ] && usage "--loop only goes with --play"
+[ -z "$demo_mode" ] && [ -n "${DOOM_DEMO_SKILL:-}${DOOM_DEMO_MAP:-}" ] && usage "--skill and --map only go with --record"
+
+if [ -n "${MONORUBY:-}" ]; then
+    monoruby="$(realpath "$MONORUBY")"
+else
+    (cd "$repo_root" && cargo build --release)
+    monoruby="$repo_root/target/release/monoruby"
+fi
+
+if ! "$monoruby" -e 'require "gosu"' 2>/dev/null; then
+    echo "doom: monoruby cannot load gosu; run \`gem install gosu\` on the host Ruby" >&2
+    echo "      (then MONORUBY_REPROBE=1 $monoruby -e '')" >&2
+    exit 1
+fi
+
+preload=()
+if [ -n "$demo_mode" ]; then
+    export DOOM_DIR="$doom_dir" DOOM_DEMO_MODE="$demo_mode"
+    DOOM_DEMO_FILE="$(realpath -m "$demo_file")"
+    export DOOM_DEMO_FILE
+    preload=(-r "$repo_root/bin/doom_demo.rb")
+fi
+
+exec "$monoruby" "${preload[@]}" "$doom_dir/bin/doom" "${args[@]}"
