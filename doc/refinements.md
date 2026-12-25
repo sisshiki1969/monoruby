@@ -537,6 +537,12 @@ and taking the global basic-op cliff. With `refined_names` it is neither:
   not everywhere the code for it: `Object#method` of such a method never
   returns, and a call reaches a bogus NotImplementedError when a prepended
   module supplies the body.
+- **`undef_method :m` in a `refine` block** (#3123) leaves the refinement an
+  entry of `Visibility::Undefined`, at which `search_method_from` ends as it
+  does at a class's: the class refined does not answer for it. CRuby 4.0.9
+  ends a call there, but `send`, `respond_to?`, `Object#method`, `&:m` and
+  `defined?` still find the class's method. Here all of them say that there
+  is none.
 
 ### 6.10 Whose lookup is it — call site, Ruby-level funcall, or funcall
 

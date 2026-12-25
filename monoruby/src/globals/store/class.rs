@@ -2031,6 +2031,8 @@ impl ClassInfoTable {
                             visibility,
                             ..entry.clone()
                         });
+                    } else if entry.visibility == Visibility::Undefined {
+                        return None;
                     }
                 }
             }
@@ -3222,6 +3224,17 @@ impl Store {
     /// This fn increments class version.
     ///
     pub(crate) fn remove_method(&mut self, class_id: ClassId, func_name: IdentId) -> Result<()> {
+        // Undefining a method leaves an entry, but there is no method in it
+        // to remove.
+        if self.classes[class_id]
+            .methods
+            .get(&func_name)
+            .is_none_or(|entry| entry.func_id().is_none())
+        {
+            return Err(MonorubyErr::method_not_defined_in(
+                self, func_name, class_id,
+            ));
+        }
         self.method_table_changed(func_name);
         // Removal invalidates a fast path exactly as replacement does —
         // `Integer.remove_method(:+)` must make `1 + 2` raise NoMethodError,
@@ -3232,14 +3245,9 @@ impl Store {
         }
         self.check_refined_basic_op(class_id, func_name);
         self.remember_original_builtin(class_id, func_name, None);
-        if self.classes[class_id].methods.remove(&func_name).is_none() {
-            Err(MonorubyErr::method_not_defined_in(
-                self, func_name, class_id,
-            ))
-        } else {
-            self.check_proc_call(class_id, func_name);
-            Ok(())
-        }
+        self.classes[class_id].methods.remove(&func_name);
+        self.check_proc_call(class_id, func_name);
+        Ok(())
     }
 
     ///
@@ -3431,6 +3439,7 @@ impl Store {
                 .and_then(|e| e.func_id());
             match self.classes[class_id].methods.get_mut(name) {
                 Some(entry) => {
+                    let changed = entry.visibility != visibility;
                     entry.visibility = visibility;
                     if entry.visibility_shadow
                         && let Some(fid) = inherited_fid
@@ -3438,6 +3447,13 @@ impl Store {
                         entry.func_id = Some(fid);
                     }
                     self.method_table_changed(*name);
+                    // The fast paths answer without asking who may call.
+                    if changed {
+                        if self.basic_ops.contains(class_id, *name) {
+                            self.set_bop_redefine(class_id, *name);
+                        }
+                        self.check_refined_basic_op(class_id, *name);
+                    }
                     self.check_proc_call(class_id, *name);
                 }
                 None => {
@@ -3495,6 +3511,11 @@ impl Store {
         }
         let fid = self.classes[class_id].methods.get(&name)?.func_id()?;
         self.classes.builtin_funcs.contains(&fid).then_some(fid)
+    }
+
+    /// Whether *func_id* is one of monoruby's builtins.
+    pub(crate) fn is_builtin_func(&self, func_id: FuncId) -> bool {
+        self.classes.builtin_funcs.contains(&func_id)
     }
 
     pub(crate) fn builtin_func_count(&self) -> usize {
@@ -4617,17 +4638,57 @@ impl Store {
     /// only re-declares visibility is looked through.
     ///
     pub(crate) fn definition_class(&self, class_id: ClassId, name: IdentId) -> Option<ClassId> {
-        let mut module = Some(self.get_module(method_class(class_id)));
+        let (class_id, entry) =
+            self.definition_from(self.get_module(method_class(class_id)), name)?;
+        Some(entry.alias_of().unwrap_or(class_id))
+    }
+
+    /// The first entry of *name* from *module* on that is a definition, not
+    /// a re-declared visibility, and the class it is in.
+    fn definition_from(
+        &self,
+        module: Module,
+        name: IdentId,
+    ) -> Option<(ClassId, &MethodTableEntry)> {
+        let mut module = Some(module);
         while let Some(m) = module {
             if !m.has_origin()
                 && let Some(entry) = self[m.id()].methods.get(&name)
                 && !entry.is_visibility_shadow()
             {
-                return Some(entry.alias_of().unwrap_or(m.id()));
+                return Some((m.id(), entry));
             }
             module = m.superclass();
         }
         None
+    }
+
+    ///
+    /// The class the body of a Method object was defined in (CRuby's
+    /// `defined_class` of the method entry), for the method *name* found
+    /// in *owner*'s own table with the body *func_id*. That is *owner*
+    /// unless its entry only re-declares the visibility of an inherited
+    /// method, or is an alias of one.
+    ///
+    pub(crate) fn body_class(&self, owner: ClassId, name: IdentId, func_id: FuncId) -> ClassId {
+        match self[owner].methods.get(&name) {
+            Some(own) if own.is_visibility_shadow() => {
+                // Up from *owner* itself, past what is prepended to it.
+                let start = match self[owner].refined_class() {
+                    Some(refined) => self.get_module(refined),
+                    None => {
+                        let module = self.get_module(owner);
+                        module.origin().unwrap_or(module)
+                    }
+                };
+                self.definition_from(start, name)
+                    .map(|(class_id, entry)| entry.alias_of().unwrap_or(class_id))
+            }
+            // Not where the method was redefined after the object was made.
+            Some(own) if own.func_id() == Some(func_id) => own.alias_of(),
+            _ => None,
+        }
+        .unwrap_or(owner)
     }
 
     ///

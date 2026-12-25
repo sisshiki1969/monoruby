@@ -1292,10 +1292,12 @@ impl Store {
         }
         // Uncached walk for the same reason as `no_to_str`. `!=` is the
         // default when it resolves to `BasicObject#!=` itself — the only
-        // `!=` the builtins define, as in CRuby.
+        // `!=` the builtins define, as in CRuby — and anyone may call it.
         match self.search_method_by_class_id(class_id, IdentId::_NEQ) {
             Some(entry)
-                if entry.func_id().is_some() && entry.func_id() == self.well_known.default_neq =>
+                if entry.func_id().is_some()
+                    && entry.func_id() == self.well_known.default_neq
+                    && entry.visibility() == Visibility::Public =>
             {
                 self[class_id].set_neq_basic_at(version);
                 None

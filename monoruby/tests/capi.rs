@@ -131,8 +131,9 @@ fn layer_objects() -> Option<Vec<PathBuf>> {
 
 /// The fixtures `names` built against monoruby's headers, in one
 /// directory (to be put on `$LOAD_PATH`). `None` when there is no C
-/// compiler. Each is built once per test binary: the tests run in
-/// parallel, and several of them want `capi_hello`.
+/// compiler. Each is built once per test process, and renamed into place
+/// like the layer's objects: several tests want the same one, and nextest
+/// runs each test in a process of its own, so another may be loading it.
 fn build_for_monoruby(names: &[&str]) -> Option<PathBuf> {
     static BUILT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let objects = layer_objects()?;
@@ -145,14 +146,16 @@ fn build_for_monoruby(names: &[&str]) -> Option<PathBuf> {
         let mut cmd = Command::new(cc());
         cmd.args(["-shared", "-fPIC", "-O1", "-Wall", "-Werror"]);
         layer_includes(&mut cmd);
+        let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
         let status = cmd
             .arg("-o")
-            .arg(dir.join(format!("{name}.so")))
+            .arg(&tmp)
             .arg(manifest_dir().join(format!("tests/capi/{name}.c")))
             .args(&objects)
             .status()
             .ok()?;
         assert!(status.success(), "building {name}.c against monoruby_capi failed");
+        std::fs::rename(&tmp, dir.join(format!("{name}.so"))).unwrap();
         built.push(name.to_string());
     }
     Some(dir)
@@ -189,13 +192,15 @@ fn build_for_cruby(names: &[&str]) -> PathBuf {
         if cfg!(target_os = "macos") {
             cmd.args(["-undefined", "dynamic_lookup"]);
         }
+        let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
         let status = cmd
             .arg("-o")
-            .arg(dir.join(format!("{name}.{dlext}")))
+            .arg(&tmp)
             .arg(manifest_dir().join(format!("tests/capi/{name}.c")))
             .status()
             .unwrap();
         assert!(status.success(), "building {name}.c against CRuby failed");
+        std::fs::rename(&tmp, dir.join(format!("{name}.{dlext}"))).unwrap();
         built.push(name.to_string());
     }
     dir

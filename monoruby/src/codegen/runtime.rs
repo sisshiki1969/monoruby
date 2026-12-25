@@ -3941,9 +3941,7 @@ pub(super) extern "C" fn set_index(
         };
     }
     if base_classid == HASH_CLASS
-        && !globals
-            .store
-            .basic_op_redefined_for(HASH_CLASS, IdentId::_INDEX_ASSIGN)
+        && !vm.dispatch_redefined_op(globals, HASH_CLASS, IdentId::_INDEX_ASSIGN)
     {
         // `Hash#[]=` without a method lookup: the same steps as the
         // `index_assign` builtin (the fresh-String-key dup/freeze, the

@@ -4897,6 +4897,10 @@ pub(super) fn change_visi(
         .map(|n| !globals.store[class_id].has_own_method(*n))
         .collect();
     globals.change_method_visibility_for_class(class_id, &names, visi)?;
+    if globals.store.basic_op_redefined() {
+        let loc = vm.nearest_caller_location(&globals.store);
+        vm.warn_redefined_basic_ops(globals, loc)?;
+    }
     for (name, was_missing) in names.iter().zip(was_missing_locally) {
         if was_missing && globals.store[class_id].has_own_method(*name) {
             vm.invoke_method_added(globals, class_id, *name, None)?;
