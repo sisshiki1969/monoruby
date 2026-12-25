@@ -3806,7 +3806,11 @@ fn io_arg(vm: &mut Executor, globals: &Globals, io: MrValue) -> Option<Value> {
     } else {
         set_err(
             vm,
-            MonorubyErr::typeerr(format!("{} is not an IO", v.get_real_class_name(&globals.store))),
+            MonorubyErr::typeerr(format!(
+                "{} is not an IO",
+                v.get_real_class_name(&globals.store)
+            ))
+            .quoting(&globals.store, v),
         );
         None
     }

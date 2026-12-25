@@ -183,7 +183,8 @@ fn to_h_inner(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<Valu
                 return Err(MonorubyErr::typeerr(format!(
                     "wrong element type {} (expected array)",
                     pair.builtin_class_name(&globals.store),
-                )));
+                ))
+                .quoting(&globals.store, pair));
             };
             if ary.len() != 2 {
                 return Err(MonorubyErr::argumenterr(format!(
@@ -261,7 +262,8 @@ fn deconstruct_keys_inner(
         return Err(MonorubyErr::typeerr(format!(
             "wrong argument type {} (expected Array or nil)",
             keys.get_real_class_name(&globals.store)
-        )));
+        ))
+        .quoting(&globals.store, keys));
     };
     let len = self_val.as_struct().len();
     if keys.len() > len {

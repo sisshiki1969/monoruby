@@ -839,7 +839,8 @@ fn write_special_check(
                 Err(MonorubyErr::typeerr(format!(
                     "{n} must have write method, {} given",
                     val.get_real_class_name(&globals.store)
-                )))
+                ))
+                .quoting(&globals.store, val))
             }
         }
         // `$VERBOSE` normalizes any truthy assignment to `true`
@@ -1042,7 +1043,8 @@ pub fn init_builtin_gvars(globals: &mut Globals) {
             Err(MonorubyErr::typeerr(format!(
                 "wrong argument type {} (expected MatchData)",
                 val.builtin_class_name(&globals.store)
-            )))
+            ))
+            .quoting(&globals.store, val))
         }
     }
 

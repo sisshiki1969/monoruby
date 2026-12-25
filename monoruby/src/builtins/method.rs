@@ -402,7 +402,7 @@ fn check_bind_receiver(globals: &mut Globals, owner: ClassId, recv: Value) -> Re
     }
     Err(MonorubyErr::typeerr(format!(
         "bind argument must be an instance of {}",
-        globals.store.get_class_name(owner)
+        super::module::class_name_quoted(&globals.store, owner)
     )))
 }
 

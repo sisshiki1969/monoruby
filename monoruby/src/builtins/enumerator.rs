@@ -471,7 +471,8 @@ fn check_not_frozen(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Resul
             self_val.get_real_class_name(&globals.store),
             String::from_utf8_lossy(inspect.as_rstring_inner().as_bytes()),
         ),
-    ))
+    )
+    .quoting(&globals.store, self_val))
 }
 
 ///
@@ -658,7 +659,8 @@ fn enum_init_method(
         return Err(MonorubyErr::frozenerr(format!(
             "can't modify frozen {}",
             self_val.get_real_class_name(&globals.store)
-        )));
+        ))
+        .quoting(&globals.store, self_val));
     }
     let method = arg1.expect_symbol_or_to_str(vm, globals)?;
     let args: Vec<Value> = arg2.as_array().iter().copied().collect();
@@ -1142,7 +1144,8 @@ fn generator_new(
                 return Err(MonorubyErr::typeerr(format!(
                     "wrong argument type {} (expected Proc)",
                     body.get_real_class_name(&globals.store)
-                )));
+                ))
+                .quoting(&globals.store, *body));
             };
             if lfp.block().is_some() {
                 vm.ruby_warn_caller(globals, "warning: given block not used")?;

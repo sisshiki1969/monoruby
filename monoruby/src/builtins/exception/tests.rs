@@ -1141,3 +1141,124 @@ fn inspect_of_a_message_with_a_newline() {
         "##,
     );
 }
+
+/// A message that shows a class name in another encoding than UTF-8
+/// keeps its bytes and takes its encoding; inside an `inspect` form it
+/// is escaped (#3084).
+#[test]
+fn message_with_a_class_name_not_in_utf8() {
+    run_test_once(
+        r##"
+        $VERBOSE = nil
+        Encoding.default_external = "UTF-8"
+        def msg
+          yield
+          "no error"
+        rescue Exception => e
+          m = e.message
+          [e.class.to_s, m.encoding.to_s, m.b.gsub(/0x\h{8,}/n, "0x").inspect]
+        end
+        name = "Ａあ".encode("EUC-JP")
+        klass = Object.const_set(name, Class.new)
+        wide = Object.const_set("Ａあ", Class.new { def to_str() = 1 })
+        conv = Object.const_set("Ｂい".encode("EUC-JP"), Class.new do
+          def to_str() = Object.const_get("Ａあ".encode("EUC-JP")).new
+          def to_int() = to_str
+          def to_ary() = 1
+          def to_hash() = 1
+          def to_proc() = 1
+          def coerce(_) = 1
+        end)
+        o = klass.new
+        c = conv.new
+        res = [
+          msg { Integer(o) }, msg { Float(o) }, msg { Rational(o) }, msg { Complex(o) },
+          msg { [1][o] }, msg { "a" + o }, msg { [1] + o }, msg { {a: 1}.merge(o) },
+          msg { 1 + o }, msg { 1.0 * o }, msg { [1, 2].first(o) }, msg { [3, o].max },
+          msg { [3, o].sort }, msg { [o, 3].sort }, msg { 1 < o }, msg { (o..1) },
+          msg { Class.new(o) }, msg { o.extend(klass) }, msg { Module.new.include(klass) },
+          msg { klass.const_get(:Zz) }, msg { klass::Zz }, msg { klass.const_get("Zq") },
+          msg { klass.const_get("あ".encode("EUC-JP")) rescue raise },
+          msg { klass.const_missing("え".encode("EUC-JP")) },
+          msg { o.freeze.instance_variable_set(:@a, 1) },
+          msg { o.send(o) }, msg { o.singleton_method(:q) },
+          msg { klass.instance_method(:zz).bind(1) },
+          msg { klass.class_eval { def zz = 1 }; klass.instance_method(:zz).bind(1) },
+          msg { [o].to_h }, msg { [[o]].to_h }, msg { [o].pack("C") }, msg { format("%d", o) },
+          msg { Process.kill(o, 1) }, msg { trap(o) {} }, msg { SignalException.new(o) },
+          msg { Time.at(o) }, msg { sleep(o) }, msg { Hash[[o]] }, msg { o.method_missing(o) },
+          msg { "a" + c }, msg { [1][c] }, msg { [1] + c }, msg { [1].map(&c) }, msg { 1 + c },
+          msg { {a: 1}.merge(c) }, msg { "a" + wide.new },
+          # Another result encoding.
+          (Encoding.default_external = "EUC-JP"; msg { klass.new.freeze.instance_variable_set(:@a, 1) }),
+          (Encoding.default_external = "US-ASCII"; msg { wide.new.freeze.instance_variable_set(:@a, 1) }),
+          msg { wide.new.send(wide.new) }, msg { wide.new.singleton_method(:q) },
+        ]
+        Encoding.default_external = "UTF-8"
+        res
+        "##,
+    );
+}
+
+/// The same of a name given as a String: its bytes in its encoding,
+/// also where they would be UTF-8 text (#3084).
+#[test]
+fn message_with_a_string_not_in_utf8() {
+    run_test_once(
+        r##"
+        $VERBOSE = nil
+        Encoding.default_external = "UTF-8"
+        def msg
+          yield
+          "no error"
+        rescue Exception => e
+          m = e.message
+          [e.class.to_s, m.encoding.to_s, m.b.gsub(/0x\h{8,}/n, "0x").inspect]
+        end
+        names = ["a\0é".b, "Qé".b, "あx".encode("EUC-JP"), "é1".encode("ISO-8859-1"), "Qé"]
+        names.map do |n|
+          [
+            msg { Object.const_get(n) }, msg { Object.new.instance_variable_get(n) },
+            msg { Object.class_variable_get(n) }, msg { Object.new.public_send(n) },
+            msg { Object.new.method(n) }, msg { Struct.new(n) }, msg { Object.const_set(n, 1) },
+            msg { Object.new.remove_instance_variable("@".b + n) },
+            msg { Object.send(:remove_const, n) }, msg { Object.send(:remove_method, n) },
+            msg { {}.fetch(n) }, msg { Module.new.autoload(n, "x") },
+            msg { Integer(n) }, msg { Integer(n, 16) }, msg { Integer("1".b + n) },
+            msg { Float(n) }, msg { Float("1".b + n) }, msg { Rational(n) }, msg { Complex(n) },
+            msg { Rational(n, 2) }, msg { format("%d", n) }, msg { format("%f", n) },
+            Integer(n, exception: false).inspect, Float(n, exception: false).inspect,
+            msg { ENV.fetch(n) }, msg { throw n }, msg { Encoding.find(n) },
+            msg { "a".force_encoding(n) }, msg { Encoding.default_external = n },
+            msg { "a".unicode_normalize(n) },
+            msg { Struct.new(:a).new(1)[n] }, msg { Class.new.remove_class_variable(n) },
+            msg { def self.kw(a:) = a; kw(a: 1, n.to_sym => 2) },
+            msg { kw(**{a: 1, n.to_sym => 2}) },
+            msg { Process.kill(n, 0) }, msg { trap(n) {} }, msg { SignalException.new(n) },
+          ]
+        end
+        "##,
+    );
+}
+
+/// `signm2signo`, shared by `Process.kill`, `trap` and
+/// `SignalException.new`.
+#[test]
+fn signal_name_messages() {
+    run_test(
+        r##"
+        def msg
+          yield.class.to_s
+        rescue Exception => e
+          [e.class.to_s, e.message.encoding.to_s, e.message]
+        end
+        named = Object.new
+        def named.to_str() = "FOO"
+        ["FOO", :FOO, "SIGFOO", "-FOO", "-SIGFOO", "", "SIG", "-", "SIGSIGINT", "int", "EXIT",
+         "a\0b", "FOO".encode("UTF-16LE"), named].map do |s|
+          [msg { Process.kill(s, 0) }, msg { SignalException.new(s) }, s == "EXIT" ? 0 : msg { trap(s) {} }]
+        end + [SignalException.new("INT"), SignalException.new(:SIGTERM)].map { |e| [e.message, e.signo] } +
+          [Process.kill("-CONT", Process.getpgrp)]
+        "##,
+    );
+}

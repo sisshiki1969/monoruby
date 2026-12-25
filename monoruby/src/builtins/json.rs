@@ -207,7 +207,8 @@ fn exception_err(globals: &Globals, ex: Value) -> MonorubyErr {
         None => MonorubyErr::typeerr(format!(
             "exception class/object expected, got {}",
             ex.get_real_class_name(&globals.store)
-        )),
+        ))
+        .quoting(&globals.store, ex),
     }
 }
 
@@ -1738,7 +1739,8 @@ fn convert_to_proc(vm: &mut Executor, globals: &mut Globals, val: Value) -> Resu
         return Err(MonorubyErr::typeerr(format!(
             "no implicit conversion of {} into Proc",
             val.builtin_class_name(&globals.store)
-        )));
+        ))
+        .quoting(&globals.store, val));
     }
     let proc = vm.invoke_method_inner(globals, IdentId::TO_PROC, val, &[], None, None)?;
     if proc.is_proc().is_none() {
@@ -1746,7 +1748,8 @@ fn convert_to_proc(vm: &mut Executor, globals: &mut Globals, val: Value) -> Resu
         return Err(MonorubyErr::typeerr(format!(
             "can't convert {cname} to Proc ({cname}#to_proc gives {})",
             proc.get_real_class_name(&globals.store)
-        )));
+        ))
+        .quoting_both(&globals.store, val, proc));
     }
     Ok(proc)
 }
@@ -2473,7 +2476,8 @@ impl Generator {
             return Err(MonorubyErr::typeerr(format!(
                 "can't convert {cname} to String ({cname}#to_s gives {})",
                 s.get_real_class_name(&globals.store)
-            )));
+            ))
+            .quoting_both(&globals.store, key, s));
         }
         Ok(s)
     }

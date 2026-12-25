@@ -843,7 +843,8 @@ pub(crate) fn pack(
                 return Err(MonorubyErr::typeerr(format!(
                     "buffer must be String, not {}",
                     buf_val.get_real_class_name(&globals.store)
-                )));
+                ))
+                .quoting(&globals.store, buf_val));
             }
         }
     }

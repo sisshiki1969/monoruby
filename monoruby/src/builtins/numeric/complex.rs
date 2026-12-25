@@ -390,7 +390,8 @@ fn coerce(
     Err(MonorubyErr::typeerr(format!(
         "{} can't be coerced into Complex",
         other.get_real_class_name(globals)
-    )))
+    ))
+    .quoting(globals, other))
 }
 
 ///
@@ -1228,7 +1229,8 @@ fn f_divide(
         None => Err(MonorubyErr::typeerr(format!(
             "{} can't be coerced into Complex",
             other.coerce_failed_name(&globals.store)
-        ))),
+        ))
+        .quoting(&globals.store, other)),
     }
 }
 

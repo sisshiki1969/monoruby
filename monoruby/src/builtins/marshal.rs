@@ -1404,6 +1404,7 @@ impl<'a> MarshalReader<'a> {
                     "expect true as Set value: {}",
                     val.get_real_class_name(&globals.store)
                 ))
+                .quoting(&globals.store, val)
                 .into());
             }
             let mut set = obj.as_hash();

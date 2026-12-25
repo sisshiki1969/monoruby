@@ -460,8 +460,14 @@ fn nameerr_showing(
         )),
         None => {
             let shown = vm.obj_as_string(globals, name)?;
-            let shown = String::from_utf8_lossy(shown.as_rstring_inner().as_bytes()).into_owned();
-            Value::new_exception_from(format!("{before}{shown}{after}"), NAME_ERROR_CLASS)
+            let shown = shown.as_rstring_inner();
+            Value::new_exception(MonorubyErr::nameerr_with_bytes(
+                &globals.store,
+                &before,
+                shown.as_bytes(),
+                shown.encoding(),
+                &after,
+            ))
         }
     };
     globals.store.set_ivar(exc, IdentId::_NAME, name)?;

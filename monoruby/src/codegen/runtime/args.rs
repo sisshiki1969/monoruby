@@ -1074,7 +1074,8 @@ fn coerce_hash_splat_args(
                         v.get_real_class_name(globals),
                         v.get_real_class_name(globals),
                         bad.get_real_class_name(globals),
-                    )));
+                    ))
+                    .quoting_both(globals, v, bad));
                 }
                 None => {
                     return Err(MonorubyErr::no_implicit_conversion(
@@ -2135,7 +2136,7 @@ fn bind_keywords(
                 } else if has_kw_rest {
                     kw_rest.insert_sym(RubySymbol::new(name), v);
                 } else {
-                    unknowns.push(format!(":{name}"));
+                    unknowns.push(Value::symbol(name).inspect(&globals.store));
                 }
             }
             (h, KwElem::Splat) => {
@@ -2166,7 +2167,7 @@ fn bind_keywords(
                         // (`unknown keyword: "b"`); a Symbol key uses
                         // `:name`. Collected and reported together, after
                         // missing keys.
-                        Some(sym) => unknowns.push(format!(":{sym}")),
+                        Some(_) => unknowns.push(k.inspect(&globals.store)),
                         None => unknowns.push(k.inspect(&globals.store)),
                     }
                 }

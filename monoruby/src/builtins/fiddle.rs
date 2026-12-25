@@ -2123,6 +2123,7 @@ fn expect_closure<'a>(globals: &Globals, v: &'a Value) -> Result<&'a FiddleClosu
             "wrong argument type {} (expected Fiddle::ClosureHandle)",
             v.get_real_class_name(&globals.store)
         ))
+        .quoting(&globals.store, *v)
     })
 }
 

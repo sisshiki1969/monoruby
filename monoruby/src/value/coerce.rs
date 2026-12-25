@@ -485,8 +485,7 @@ impl Value {
                 // octal, and underscore separators. Routing through the
                 // shared parser keeps the behaviour aligned.
                 must_asciicompat(globals, s)?;
-                let s = s.check_utf8()?;
-                let v = crate::builtins::parse_kernel_integer(s, 0)?;
+                let v = crate::builtins::parse_kernel_integer(globals, s, 0)?;
                 return Ok(match v.unpack() {
                     RV::Fixnum(i) => IntegerBase::Fixnum(i),
                     RV::BigInt(b) => IntegerBase::BigInt(b.clone()),
@@ -513,7 +512,8 @@ impl Value {
         Err(MonorubyErr::typeerr(format!(
             "can't convert {} into Integer",
             self.builtin_class_name(&globals.store)
-        )))
+        ))
+        .quoting(&globals.store, *self))
     }
 
     /// Convert `self` to f64 for sprintf.
@@ -530,8 +530,7 @@ impl Value {
                 // float specifiers (%e/%E/%f/%g/%G/%a/%A) accept hex
                 // floats and underscore separators consistently.
                 must_asciicompat(globals, s)?;
-                let s = s.check_utf8()?;
-                let v = crate::builtins::parse_kernel_float(s)?;
+                let v = crate::builtins::parse_kernel_float(globals, s)?;
                 if let RV::Float(f) = v.unpack() {
                     return Ok(f);
                 }
@@ -891,7 +890,8 @@ impl Value {
                         self.get_real_class_name(&globals.store),
                         self.get_real_class_name(&globals.store),
                         result.get_real_class_name(&globals.store),
-                    )));
+                    ))
+                    .quoting_both(&globals.store, *self, result));
                 }
                 // Then try String coercion via to_str.
                 if let Some(func_id) = globals.check_method(*self, IdentId::TO_STR) {
@@ -905,7 +905,8 @@ impl Value {
                         self.get_real_class_name(&globals.store),
                         self.get_real_class_name(&globals.store),
                         result.get_real_class_name(&globals.store),
-                    )));
+                    ))
+                    .quoting_both(&globals.store, *self, result));
                 }
                 // CRuby uses two slightly different message templates:
                 //   "no implicit conversion from nil to integer"  (nil)
@@ -921,7 +922,8 @@ impl Value {
                     let class_name = self.builtin_class_name(&globals.store);
                     Err(MonorubyErr::typeerr(format!(
                         "no implicit conversion of {class_name} into Integer"
-                    )))
+                    ))
+                    .quoting(&globals.store, *self))
                 }
             }
         }
