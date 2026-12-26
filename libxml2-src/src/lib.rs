@@ -544,6 +544,10 @@ pub struct xmlXPathParserContext {
 pub struct xmlSaveCtxt {
     _opaque: [u8; 0],
 }
+#[repr(C)]
+pub struct xmlOutputBuffer {
+    _opaque: [u8; 0],
+}
 /// `xmlCharEncodingHandler`: only the leading `name` is declared.
 #[repr(C)]
 pub struct xmlCharEncodingHandler {
@@ -600,6 +604,18 @@ pub type xmlOutputWriteCallback = Option<
     unsafe extern "C" fn(context: *mut c_void, buffer: *const c_char, len: c_int) -> c_int,
 >;
 pub type xmlOutputCloseCallback = Option<unsafe extern "C" fn(context: *mut c_void) -> c_int>;
+/// Whether `node` is part of the canonical form (`parent` for a namespace
+/// or an attribute, which do not lead there).
+pub type xmlC14NIsVisibleCallback = Option<
+    unsafe extern "C" fn(
+        user_data: *mut c_void,
+        node: *mut xmlNode,
+        parent: *mut xmlNode,
+    ) -> c_int,
+>;
+pub const XML_C14N_1_0: c_int = 0;
+pub const XML_C14N_EXCLUSIVE_1_0: c_int = 1;
+pub const XML_C14N_1_1: c_int = 2;
 pub type xmlFreeFunc = Option<unsafe extern "C" fn(mem: *mut c_void)>;
 pub type xmlMallocFunc = Option<unsafe extern "C" fn(size: usize) -> *mut c_void>;
 pub type xmlReallocFunc = Option<unsafe extern "C" fn(mem: *mut c_void, size: usize) -> *mut c_void>;
@@ -659,6 +675,13 @@ unsafe extern "C" {
     pub fn xmlDocSetRootElement(doc: *mut xmlDoc, root: *mut xmlNode) -> *mut xmlNode;
     pub fn xmlNewDocFragment(doc: *mut xmlDoc) -> *mut xmlNode;
     pub fn xmlCreateIntSubset(
+        doc: *mut xmlDoc,
+        name: *const xmlChar,
+        ExternalID: *const xmlChar,
+        SystemID: *const xmlChar,
+    ) -> *mut xmlDtd;
+    /// A DTD that becomes the document's external subset.
+    pub fn xmlNewDtd(
         doc: *mut xmlDoc,
         name: *const xmlChar,
         ExternalID: *const xmlChar,
@@ -1116,6 +1139,27 @@ unsafe extern "C" {
     pub fn xmlSaveTree(ctxt: *mut xmlSaveCtxt, node: *mut xmlNode) -> c_long;
     pub fn xmlSaveFlush(ctxt: *mut xmlSaveCtxt) -> c_int;
     pub fn xmlSaveClose(ctxt: *mut xmlSaveCtxt) -> c_int;
+    pub fn xmlOutputBufferCreateIO(
+        iowrite: xmlOutputWriteCallback,
+        ioclose: xmlOutputCloseCallback,
+        ioctx: *mut c_void,
+        encoder: *mut xmlCharEncodingHandler,
+    ) -> *mut xmlOutputBuffer;
+    pub fn xmlOutputBufferClose(out: *mut xmlOutputBuffer) -> c_int;
+
+    // ---- canonicalization, XInclude ----
+    /// `mode` is an `xmlC14NMode` (`XML_C14N_*`); the prefixes are a
+    /// NULL-terminated list, or NULL.
+    pub fn xmlC14NExecute(
+        doc: *mut xmlDoc,
+        is_visible_callback: xmlC14NIsVisibleCallback,
+        user_data: *mut c_void,
+        mode: c_int,
+        inclusive_ns_prefixes: *mut *mut xmlChar,
+        with_comments: c_int,
+        buf: *mut xmlOutputBuffer,
+    ) -> c_int;
+    pub fn xmlXIncludeProcessTreeFlags(tree: *mut xmlNode, flags: c_int) -> c_int;
 }
 
 // ---------------------------------------------------------------------

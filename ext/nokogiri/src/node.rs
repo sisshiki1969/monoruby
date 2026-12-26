@@ -35,6 +35,13 @@ pub(crate) fn init(ctx: &mut Ctx, c: &Classes) {
         3,
         0,
     );
+    ctx.define_method(
+        n,
+        "create_external_subset",
+        method!(create_external_subset),
+        3,
+        0,
+    );
     ctx.define_method(n, "data_ptr?", method!(data_ptr), 0, 0);
     ctx.define_method(n, "document", method!(document), 0, 0);
     ctx.define_method(n, "element_children", method!(element_children), 0, 0);
@@ -112,6 +119,21 @@ pub(crate) fn init(ctx: &mut Ctx, c: &Classes) {
         MR_METHOD_PRIVATE,
     );
     ctx.define_method(n, "compare", method!(compare), 1, MR_METHOD_PRIVATE);
+    ctx.define_method(
+        n,
+        "process_xincludes",
+        method!(process_xincludes),
+        1,
+        MR_METHOD_PRIVATE,
+    );
+    // (protected in the gem, which the extension API has no flag for)
+    ctx.define_method(
+        n,
+        "safe_process_xinclude",
+        method!(safe_process_xinclude),
+        1,
+        0,
+    );
     ctx.define_method(n, "get", method!(get), 1, MR_METHOD_PRIVATE);
     ctx.define_method(n, "set", method!(set), 2, MR_METHOD_PRIVATE);
     ctx.define_method(
@@ -1003,6 +1025,125 @@ fn create_internal_subset(
         xml::xmlCreateIntSubset(doc, cptr(&name), cptr(&external_id), cptr(&system_id))
     };
     wrap_node_or_nil(ctx, dtd as *mut xml::xmlNode)
+}
+
+/// Node#create_external_subset(name, external_id, system_id) -> DTD | nil
+fn create_external_subset(
+    ctx: &mut Ctx,
+    this: Value,
+    args: &[Value],
+    block: Block,
+) -> Result<Value> {
+    let node = recv(ctx, this)?;
+    // SAFETY: a live node of a live document.
+    let doc = unsafe { (*node).doc };
+    // SAFETY: as above.
+    if !unsafe { (*doc).extSubset }.is_null() {
+        return Err(ctx.runtime_error("Document already has an external subset"));
+    }
+    let name = opt_cstr(args[0], ctx)?;
+    let external_id = opt_cstr(args[1], ctx)?;
+    let system_id = opt_cstr(args[2], ctx)?;
+    // SAFETY: a live document, which owns the new DTD; NUL-terminated
+    // strings or NULL.
+    let dtd = unsafe { xml::xmlNewDtd(doc, cptr(&name), cptr(&external_id), cptr(&system_id)) };
+    wrap_node_or_nil(ctx, dtd as *mut xml::xmlNode)
+}
+
+// ---- XInclude ----
+
+/// Substitute the XInclude elements at and below `node`, raising what
+/// libxml2 reports (`_noko_xml_node_process_xinclude_subtree`).
+fn process_xinclude_subtree(ctx: &mut Ctx, node: *mut xml::xmlNode, options: c_int) -> Result<()> {
+    let mut errors: Vec<ErrorRecord> = vec![];
+    // SAFETY: a live node; the error list is registered for the call only.
+    // With `NONET` the loader that refuses the network is installed for the
+    // call and the former one put back: libxml2 before 2.15.4 does not pass
+    // the option on for `parse="text"`.
+    let status = unsafe {
+        xml::xmlSetStructuredErrorFunc(&mut errors as *mut _ as *mut c_void, Some(collect_error));
+        let saved_loader = xml::xmlGetExternalEntityLoader();
+        if options & xml::XML_PARSE_NONET != 0 {
+            xml::xmlSetExternalEntityLoader(Some(xml::xmlNoNetExternalEntityLoader));
+        }
+        let status = xml::xmlXIncludeProcessTreeFlags(node, options);
+        xml::xmlSetExternalEntityLoader(saved_loader);
+        xml::xmlSetStructuredErrorFunc(std::ptr::null_mut(), None);
+        status
+    };
+    if status >= 0 {
+        return Ok(());
+    }
+    let rb_errors = errors_to_array(ctx, &errors)?;
+    let klass = classes(ctx).xml_syntax_error;
+    let ex = ctx.funcall(klass, "aggregate", &[rb_errors], None)?;
+    Err(if ex.truthy() {
+        raise(ctx, ex)
+    } else {
+        ctx.runtime_error("Could not perform xinclude substitution")
+    })
+}
+
+/// Whether `node` is an `<xi:include>` in the 2001 or 2003 namespace.
+unsafe fn is_xinclude_element(node: *mut xml::xmlNode) -> bool {
+    // SAFETY: a live node; the names are NUL-terminated.
+    unsafe {
+        if (*node).type_ != xml::XML_ELEMENT_NODE || (*node).ns.is_null() {
+            return false;
+        }
+        let href = (*(*node).ns).href;
+        !href.is_null()
+            && CStr::from_ptr((*node).name as *const c_char) == c"include"
+            && [
+                c"http://www.w3.org/2003/XInclude",
+                c"http://www.w3.org/2001/XInclude",
+            ]
+            .contains(&CStr::from_ptr(href as *const c_char))
+    }
+}
+
+/// Node#process_xincludes(options) -> self: substitute every XInclude
+/// element below the node, in place.
+fn process_xincludes(ctx: &mut Ctx, this: Value, args: &[Value], block: Block) -> Result<Value> {
+    let node = recv(ctx, this)?;
+    // SAFETY: a live node.
+    if unsafe { (*node).parent.is_null() && is_xinclude_element(node) } {
+        return Err(ctx.runtime_error("cannot process XInclude on an unlinked <xi:include> node"));
+    }
+    let options = ctx.int(args[0])? as c_int;
+    process_xinclude_subtree(ctx, node, options)?;
+    Ok(this)
+}
+
+/// Node#safe_process_xinclude(options) -> nil: substitute this one
+/// `<xi:include>` on an unwrapped copy of it put in its place, which
+/// libxml2 then frees; the node itself is unlinked and stays with the
+/// document, since Ruby objects may refer to it or to what is below it.
+fn safe_process_xinclude(
+    ctx: &mut Ctx,
+    this: Value,
+    args: &[Value],
+    block: Block,
+) -> Result<Value> {
+    let node = recv(ctx, this)?;
+    let options = ctx.int(args[0])? as c_int;
+    // SAFETY: a live node of a live document.
+    let copy = unsafe {
+        if (*node).parent.is_null() {
+            return Err(
+                ctx.runtime_error("cannot process XInclude on an unlinked <xi:include> node")
+            );
+        }
+        let copy = xml::xmlDocCopyNode(node, (*node).doc, 1);
+        if copy.is_null() {
+            return Err(ctx.runtime_error("Could not copy node for xinclude substitution"));
+        }
+        xml::xmlReplaceNode(node, copy);
+        pin_node(ctx, node);
+        copy
+    };
+    process_xinclude_subtree(ctx, copy, options)?;
+    Ok(Value::nil())
 }
 
 /// Node#initialize_copy_with_args(other, level, new_parent_doc) -> self:

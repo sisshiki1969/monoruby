@@ -28,6 +28,14 @@ pub(crate) fn init(ctx: &mut Ctx, c: &Classes) {
     ctx.define_method(d, "url", method!(url), 0, 0);
     ctx.define_method(
         d,
+        "canonicalize",
+        method!(canonicalize),
+        MR_ARGC_VARIADIC,
+        0,
+    );
+    ctx.define_method(d, "remove_namespaces!", method!(remove_namespaces), 0, 0);
+    ctx.define_method(
+        d,
         "initialize_copy_with_args",
         method!(doc_initialize_copy_with_args),
         2,
@@ -416,6 +424,180 @@ fn doc_initialize_copy_with_args(
         },
     )?;
     Ok(self_val)
+}
+
+/// The block of a running `canonicalize`.
+struct C14nBlock {
+    ctx: *mut MrContext,
+    block: Block,
+    /// The exception the block raised: nothing is visible from there on,
+    /// and it is re-raised once libxml2 has returned.
+    error: Option<Value>,
+}
+
+/// Ask the block whether `node` is part of the canonical form
+/// (`block_caller`): `block.call(node, parent)`, where `node` may be a
+/// namespace declaration.
+unsafe extern "C" fn c14n_visible(
+    data: *mut c_void,
+    node: *mut xml::xmlNode,
+    parent: *mut xml::xmlNode,
+) -> c_int {
+    // SAFETY: `data` is the `C14nBlock` of the running `canonicalize`; the
+    // nodes are live ones of its document.
+    unsafe {
+        let call = &mut *(data as *mut C14nBlock);
+        if call.error.is_some() {
+            return 0;
+        }
+        let mut cx = Ctx::from_raw(call.ctx);
+        let visible = (|| {
+            let rb_node = if (*node).type_ == xml::XML_NAMESPACE_DECL {
+                wrap_namespace(&mut cx, node as *mut xml::xmlNs, (*parent).doc)?
+            } else {
+                wrap_node(&mut cx, node)?
+            };
+            let rb_parent = wrap_node_or_nil(&mut cx, parent)?;
+            cx.yield_block(call.block, &[rb_node, rb_parent])
+        })();
+        match visible {
+            Ok(v) => v.truthy() as c_int,
+            Err(_) => {
+                call.error = Some(stash_error(&mut cx));
+                0
+            }
+        }
+    }
+}
+
+/// Document#canonicalize(mode = XML_C14N_1_0, inclusive_namespaces = nil,
+/// with_comments = false) { |node, parent| .. } -> String
+fn canonicalize(ctx: &mut Ctx, this: Value, args: &[Value], block: Block) -> Result<Value> {
+    check_arity(ctx, args, 0, 3)?;
+    let arg = |i: usize| args.get(i).copied().unwrap_or_default();
+    let mode = if arg(0).is_nil() {
+        xml::XML_C14N_1_0
+    } else if ctx.type_of(arg(0)) == MrType::Integer {
+        ctx.int(arg(0))? as c_int
+    } else {
+        let given = builtin_type_name(ctx, arg(0));
+        return Err(ctx.type_error(format!("wrong argument type {given} (expected Integer)")));
+    };
+    let mut prefixes: Option<Vec<CString>> = None;
+    let namespaces = arg(1);
+    if !namespaces.is_nil() {
+        if ctx.type_of(namespaces) != MrType::Array {
+            let given = builtin_type_name(ctx, namespaces);
+            return Err(ctx.type_error(format!("wrong argument type {given} (expected Array)")));
+        }
+        if mode == xml::XML_C14N_1_0 || mode == xml::XML_C14N_1_1 {
+            return Err(ctx.runtime_error("This canonicalizer does not support this operation"));
+        }
+        let mut list = vec![];
+        for i in 0..ctx.ary_len(namespaces) {
+            // A `to_str` may have shortened the array.
+            let entry = ctx.ary_get(namespaces, i).unwrap_or_default();
+            list.push(cstr(entry, ctx)?);
+        }
+        prefixes = Some(list);
+    }
+    let mut prefix_ptrs: Option<Vec<*mut xml::xmlChar>> = prefixes.as_ref().map(|list| {
+        list.iter()
+            .map(|p| p.as_ptr() as *mut xml::xmlChar)
+            .chain(std::iter::once(std::ptr::null_mut()))
+            .collect()
+    });
+
+    let doc = recv(ctx, this)?;
+    let string_io = ctx
+        .const_get(Value::UNDEF, "StringIO")
+        .ok_or_else(|| ctx.runtime_error("StringIO is not loaded"))?;
+    let io = ctx.funcall(string_io, "new", &[], None)?;
+    // The trampoline unwinds the temp stack after the method.
+    ctx.temp_push(io);
+    let mut ioctx = IoCtx::new(ctx, io);
+    let mut call = C14nBlock {
+        ctx: ctx.raw(),
+        block,
+        error: None,
+    };
+    // SAFETY: a live document; the prefixes, the IO context and the block's
+    // state outlive the call, and closing the buffer flushes and frees it.
+    let status = unsafe {
+        let out = xml::xmlOutputBufferCreateIO(
+            Some(io_write),
+            Some(io_close),
+            &mut ioctx as *mut IoCtx as *mut c_void,
+            std::ptr::null_mut(),
+        );
+        if out.is_null() {
+            return Err(ctx.runtime_error("canonicalization failed"));
+        }
+        let status = xml::xmlC14NExecute(
+            doc,
+            if block.is_given() {
+                Some(c14n_visible)
+            } else {
+                None
+            },
+            &mut call as *mut C14nBlock as *mut c_void,
+            mode,
+            prefix_ptrs
+                .as_mut()
+                .map_or(std::ptr::null_mut(), |p| p.as_mut_ptr()),
+            arg(2).truthy() as c_int,
+            out,
+        );
+        xml::xmlOutputBufferClose(out);
+        status
+    };
+    if let Some(e) = call.error {
+        return Err(raise(ctx, e));
+    }
+    if status < 0 {
+        return Err(ctx.runtime_error("canonicalization failed"));
+    }
+    ctx.funcall(io, "string", &[], None)
+}
+
+/// Document#remove_namespaces! -> self
+/// (`recursively_remove_namespaces_from_node`, on a stack of its own
+/// rather than the machine's). The declarations stay with the document, as
+/// `Namespace` objects may refer to them.
+fn remove_namespaces(ctx: &mut Ctx, this: Value, args: &[Value], block: Block) -> Result<Value> {
+    let doc = recv(ctx, this)?;
+    let mut stack = vec![doc as *mut xml::xmlNode];
+    while let Some(node) = stack.pop() {
+        // SAFETY: live nodes of a live document; `ns`, `nsDef` and
+        // `properties` are read of elements only (and of the XInclude
+        // marks, which have the same layout).
+        unsafe {
+            let mut child = (*node).children;
+            while !child.is_null() {
+                stack.push(child);
+                child = (*child).next;
+            }
+            let ty = (*node).type_;
+            let element = ty == xml::XML_ELEMENT_NODE;
+            if element {
+                (*node).ns = std::ptr::null_mut();
+                let mut attr = (*node).properties;
+                while !attr.is_null() {
+                    (*attr).ns = std::ptr::null_mut();
+                    attr = (*attr).next;
+                }
+            }
+            if element || ty == xml::XML_XINCLUDE_START || ty == xml::XML_XINCLUDE_END {
+                let mut ns = (*node).nsDef;
+                while !ns.is_null() {
+                    pin_namespace(ctx, ns, (*node).doc);
+                    ns = (*ns).next;
+                }
+                (*node).nsDef = std::ptr::null_mut();
+            }
+        }
+    }
+    Ok(this)
 }
 
 /// Document#url -> String | nil

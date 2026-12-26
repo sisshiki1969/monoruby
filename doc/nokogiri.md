@@ -240,18 +240,18 @@ libxml2 のポインタを包むオブジェクトはネイティブオブジェ
 - `XML::Document`: `parse` / `read_memory` / `read_io`（Ruby の IO を
   コールバックで読む）/ `new` / `root` / `root=` / `encoding` / `version` /
   `url`、`errors`、strict モードの `SyntaxError`（message / line / column /
-  domain / code / level / file / str1..3 / int1 が CRuby と一致）。
-- `XML::Node` の 54 のネイティブのうち `dup` 系（`initialize_copy_with_args`）、
-  `canonicalize`、`process_xincludes`、
-  `html_standard_serialize`（HTML5）、`prepend_newline?`、`create_external_subset`
-  以外: 走査、属性（`get` / `set` / `key?` / `attribute_nodes`）、名前空間、
+  domain / code / level / file / str1..3 / int1 が CRuby と一致）、
+  `canonicalize`（C14N 1.0 / 排他的 / 1.1、`Node#canonicalize` が使う
+  ブロック付きも）、`remove_namespaces!`。
+- `XML::Node` のネイティブ: 走査、属性（`get` / `set` / `key?` / `attribute_nodes`）、名前空間、
   `content` / `native_content=`、`path` / `line`、`unlink`、`add_child` /
   `add_next_sibling` / `add_previous_sibling` / `replace`（`reparent_node_with`
   と `relink_namespace` の移植: 別ドキュメントやテキストノードの複製、
   隣接テキストの併合、名前空間の再結合）、`in_context`（`DocumentFragment`、
   `Node#parse`、`inner_html=`、`add_child(String)`）、`native_write_to`
   （`to_xml` / `to_html` / `to_s`、インデント、エンコーディング指定）、
-  `dump_html`。`Text` / `Comment` / `CDATA` / `ProcessingInstruction` / `Attr`
+  `dump_html`、`do_xinclude`（`process_xincludes` / `safe_process_xinclude`）、
+  `create_external_subset`。`Text` / `Comment` / `CDATA` / `ProcessingInstruction` / `Attr`
   / `DocumentFragment` のコンストラクタ、`Attr#value=`、`Namespace`。
 - `XML::NodeSet`（`&` `|` `-` `[]` `slice` `delete` `include?` `length` `push`
   `to_a` `unlink` `initialize_copy`）、`XML::XPathContext`（`evaluate` /

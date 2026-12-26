@@ -1841,3 +1841,160 @@ fn nokogiri_from_another_thread() {
         "##,
     );
 }
+
+/// `Document#canonicalize` and `Node#canonicalize`, which goes through it
+/// with a block (#3168).
+#[test]
+fn nokogiri_canonicalize() {
+    compare(
+        r##"
+        def err = begin; yield; rescue Exception => e; [e.class, e.message]; end
+        d = Nokogiri::XML(<<~X)
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE a [<!ENTITY e "ent"><!ATTLIST b def CDATA "dv">]>
+          <?pi x?>
+          <a z="1" b='2' xmlns:n="urn:n" xmlns="urn:d" xmlns:u="urn:unused"><!-- c --><b/>
+            <n:c n:y="&lt;&#10;" x='"'>&amp;あ&#13;<![CDATA[<x>]]></n:c><d xmlns=""><e xmlns:n="urn:n"/></d></a>
+          <!-- after -->
+        X
+        x = Nokogiri::XML
+        puts d.canonicalize, d.canonicalize.encoding, d.canonicalize(nil, nil, true)
+        [x::XML_C14N_1_0, x::XML_C14N_EXCLUSIVE_1_0, x::XML_C14N_1_1].each do |mode|
+          puts d.canonicalize(mode), d.canonicalize(mode, nil, true)
+          puts d.root.canonicalize(mode), d.root.element_children.map { |n| n.canonicalize(mode, nil, true) }
+        end
+        c = d.at_xpath("//n:c", "n" => "urn:n")
+        puts d.canonicalize(1, ["u", "n"]), c.canonicalize(1, ["u"]), c.canonicalize(1, [])
+        o = Object.new
+        def o.to_str = "u"
+        puts c.canonicalize(1, [o])
+        # what the block is given, and what it leaves out
+        seen = []
+        s = d.canonicalize { |n, parent| seen << [n.class, (n.name rescue n.prefix), parent.class, parent&.name]; true }
+        p s == d.canonicalize, seen
+        puts d.canonicalize { |n, _| !(n.is_a?(x::Element) && n.name == "c") }
+        puts d.canonicalize { |n, _| !n.is_a?(x::Namespace) }
+        p d.canonicalize { nil }, d.canonicalize { |n, _| n.is_a?(x::Element) ? 0 : false }
+        # arguments
+        p err { d.canonicalize("1") }, err { d.canonicalize(1.0) }, err { d.canonicalize(true) }
+        p err { d.canonicalize(0, "u") }, err { d.canonicalize(1, "u") }, err { d.canonicalize(1, [1]) }
+        p err { d.canonicalize(0, []) }, err { d.canonicalize(2, ["u"]) }, err { d.canonicalize(1, ["a\0b"]) }
+        p err { d.canonicalize(1, [nil]) }, err { d.canonicalize(9) }, err { d.canonicalize(0, nil, false, 1) }
+        p err { Nokogiri::XML::Document.allocate.canonicalize }
+        # leaving the block
+        count = 0
+        p err { d.canonicalize { count += 1; raise "no" } }, count
+        p err { d.canonicalize { Integer("x") } }
+        p catch(:t) { d.canonicalize { throw :t, 1 } }
+        p d.canonicalize { break :b }
+        def m(d) = d.canonicalize { return :r }
+        p m(d), d.canonicalize.size
+        # nested, and with the document searched inside
+        p d.canonicalize { |n, _| d.canonicalize.size > 0 && d.xpath("//b").size == 0 } == d.canonicalize
+        # larger than the output buffer, and other kinds of document
+        big = Nokogiri::XML("<r>" + (1..3000).map { |i| "<i n='#{i}' a='é'>t#{i}</i>" }.join + "</r>")
+        p big.canonicalize.size, big.canonicalize.sum, big.root.canonicalize == big.canonicalize
+        p Nokogiri::XML::Document.new.canonicalize
+        puts Nokogiri::HTML4("<p b=1 a=2>x<br>y").canonicalize
+        puts Nokogiri::HTML5("<p b=1 a=2>x<br>y").at("p").canonicalize
+        GC.start
+        puts d.to_xml
+        "##,
+    );
+}
+
+/// `Node#do_xinclude`, in place and on copies, and the `XINCLUDE` parse
+/// option (#3168).
+#[test]
+fn nokogiri_xinclude() {
+    compare(
+        r##"
+        require "tmpdir"
+        def err = begin; yield; rescue Exception => e; [e.class, e.message]; end
+        x = Nokogiri::XML
+        Dir.mktmpdir do |dir|
+          Dir.chdir(dir)
+          File.write("inc.xml", "<inc a='1'><p>one</p><p>two</p></inc>")
+          File.write("text.txt", "some <text> &\n")
+          File.write("bad.xml", "<inc><p></inc>")
+          File.write("nested.xml", %{<n xmlns:xi="http://www.w3.org/2003/XInclude"><xi:include href="inc.xml"/></n>})
+          doc = ->(body, ns = "2003") { %{<r xmlns:xi="http://www.w3.org/#{ns}/XInclude">#{body}</r>} }
+          inc = '<xi:include href="inc.xml"/>'
+          fallback = '<xi:include href="none.xml"><xi:fallback><f>gone</f></xi:fallback></xi:include>'
+          bodies = [inc, '<xi:include href="text.txt" parse="text"/>', '<xi:include href="nested.xml"/>',
+            '<xi:include href="inc.xml" xpointer="xpointer(//p)"/>', fallback, "a#{inc}b#{fallback}c#{inc}",
+            '<xi:include href="none.xml"/>', '<xi:include href="bad.xml"/>', '<xi:include/>', "plain",
+            '<xi:include href="http://localhost:1/x.xml"/>',
+            '<xi:include href="http://localhost:1/x.txt" parse="text"/>']
+          bodies.product(["2001", "2003"]).each do |body, ns|
+            xml = doc.(body, ns)
+            p body
+            p err { d = x.parse(xml, "base.xml") { |c| c.xinclude }; [d.to_xml, d.errors.map(&:to_s)] }
+            p err { d = x.parse(xml, "base.xml") { |c| c.strict.xinclude }; d.to_xml }
+            p err { d = x.parse(xml, "base.xml") { |c| c.xinclude.noxincnode.nobasefix }; d.to_xml }
+            d = x.parse(xml, "base.xml")
+            p err { d.do_xinclude.equal?(d) }, d.to_xml
+            d = x.parse(xml, "base.xml")
+            p err { d.root.do_xinclude { |c| c.nobasefix }.name }, d.to_xml
+            d = x.parse(xml, "base.xml")
+            p err { d.root.do_xinclude(x::ParseOptions::DEFAULT_XML, safe_copy: false).name }, d.to_xml
+          end
+          # nodes that have Ruby objects already
+          d = x.parse(doc.(%{<a>#{inc}</a>#{fallback}}), "base.xml")
+          nodes = d.xpath("//*").to_a
+          texts = d.xpath("//text()").to_a
+          d.do_xinclude
+          GC.start
+          p nodes.map { |n| [n.name, n.parent&.name, n.to_xml, n.namespace&.href] }, texts.map(&:text)
+          puts d.to_xml
+          p d.xpath("//p").map(&:text)
+          # an unlinked include
+          d = x.parse(doc.(inc), "base.xml")
+          i = d.root.child.unlink
+          p err { i.do_xinclude }, err { i.do_xinclude(safe_copy: false) }, i.to_xml
+          p err { i.do_xinclude("x", safe_copy: false) }
+          p err { d.root.process_xincludes(0) }
+          p err { d.root.send(:process_xincludes, "x") }
+        end
+        "##,
+    );
+}
+
+/// The two other natives the extension lacked: `Document#remove_namespaces!`
+/// and `Node#create_external_subset`.
+#[test]
+fn nokogiri_remove_namespaces_and_external_subset() {
+    compare(
+        r##"
+        def err = begin; yield; rescue Exception => e; [e.class, e.message]; end
+        xml = <<~X
+          <!DOCTYPE a [<!ENTITY e "<n:q xmlns:n='urn:q'>ent</n:q>">]>
+          <a xmlns="urn:d" xmlns:n="urn:n" n:x="1" y="2"><n:b n:x="3">t</n:b><c xmlns="urn:c"><n:d/>&e;</c><!--c--></a>
+        X
+        [xml, "<a/>", "<n:a xmlns:n='u' n:b='1'/>"].each do |s|
+          d = Nokogiri::XML(s)
+          ns = d.xpath("//namespace::*").to_a
+          defs = d.root.namespace_definitions
+          own = d.root.namespace
+          p d.xpath("//b").size, d.remove_namespaces!.equal?(d), d.xpath("//b").size
+          p d.namespaces, d.root.namespace, d.root.namespace_definitions, d.root.attribute_nodes.map(&:namespace)
+          GC.start
+          p ns.map { |n| [n.prefix, n.href] }, defs.map { |n| [n.prefix, n.href] }, own&.href
+          puts d.to_xml
+        end
+        deep = "<n:a xmlns:n='u'>" * 5000 + "</n:a>" * 5000
+        d = Nokogiri::XML(deep) { |c| c.huge }
+        p d.remove_namespaces!.to_xml(save_with: 0).size
+
+        d = Nokogiri::XML("<a/>")
+        p d.external_subset
+        s = d.create_external_subset("a", "pub", "sys.dtd")
+        p s.class, s.name, s.external_id, s.system_id, d.external_subset.equal?(s), d.internal_subset
+        p err { d.root.create_external_subset("a", nil, nil) }
+        d = Nokogiri::XML("<a/>")
+        p err { d.create_external_subset("a\0", nil, nil) }, err { d.create_external_subset(1, nil, nil) }
+        p d.root.create_external_subset("a", nil, nil).then { [_1.external_id, _1.system_id] }
+        puts d.to_xml
+        "##,
+    );
+}
