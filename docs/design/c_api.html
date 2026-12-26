@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-358b187a.js";
+            window.path_to_searchindex_js = "../searchindex-9f1ffede.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -2040,7 +2040,7 @@ C 拡張は、ビルドし直すまで古い層のまま（動作は変わらず
 x86-64 では Rust 製の拡張の TLS は <code>__tls_get_addr</code> で読まれ、この 512
 バイトは使わない。</p>
 <h3 id="335-ractor-ローカル記憶域-rubyractorh段階-263087"><a class="header" href="#335-ractor-ローカル記憶域-rubyractorh段階-263087">3.35 Ractor ローカル記憶域: <code>ruby/ractor.h</code>（段階 26、#3087）</a></h3>
-<p>monoruby の Ractor は GVL の下のスレッドで、何も隔離しない
+<p>monoruby の Ractor は GVL の下のスレッドで、オブジェクトは隔離しない
 （<code>builtins/ractor.rb</code>）。それでも <code>Ractor.current</code> は Ractor ごとに違うので、
 Ractor ローカル記憶域は本物にした。<code>rb_ractor_local_storage_value*</code> /
 <code>_ptr*</code> の 7 関数、<code>rb_ractor_make_shareable(_copy)</code> / <code>rb_ractor_shareable_p</code>、
@@ -2059,6 +2059,26 @@ Ractor ローカル記憶域は本物にした。<code>rb_ractor_local_storage_v
 マクロを見て static 変数と Ractor ローカル記憶域を切り替える拡張（ffi gem、
 <code>ext/openssl</code> の <code>ossl_bn.c</code>）は後者になり、ffi gem のコールバックは
 作った Ractor のスレッドで走る。</p>
+<h3 id="336-rubyatomich-と-ruby-41-の追加分段階-273146"><a class="header" href="#336-rubyatomich-と-ruby-41-の追加分段階-273146">3.36 <code>ruby/atomic.h</code> と Ruby 4.1 の追加分（段階 27、#3146）</a></h3>
+<p>Ruby 4.1.0 が同梱する C 拡張（date、socket など）は、4.0.9 の層に無い名前を
+使う。どれも足すだけで済み、4.0.9 向けの拡張の動きは変わらないので、pin を
+動かす前に入れた。</p>
+<ul>
+<li><strong><code>ruby/atomic.h</code></strong>: <code>rb_atomic_t</code> と <code>RUBY_ATOMIC_*</code> の一式。CRuby の
+ヘッダは処理系ごとの分岐を持つが、層の対象は GCC / Clang だけなので
+<code>__atomic_*</code> 組み込みだけで書いた。4.1 で増えた <code>RUBY_ATOMIC_SIZE_LOAD</code>
+もある。関数は要らず、インタプリタ側の追加も無い。</li>
+<li><strong><code>rb_len_t</code></strong>: 長さの型（4.1 の新設）。CRuby 4.1 と同じく <code>long</code> と同じ幅で、
+<code>NUM2LEN</code> / <code>LEN2NUM</code>、<code>PRIdLEN</code>、<code>RB_LEN_MAX</code>、<code>HAVE_RB_LEN_T</code> も揃えた。</li>
+<li><strong><code>rb_str_no_gvl_safe_acquire</code> / <code>_release</code></strong>: GVL を放している間に読む
+文字列を固定する。層では凍結した共有コピー（<code>rb_str_new_frozen</code>）で足りる。</li>
+<li><strong><code>RUBY_TYPED_THREAD_SAFE_FREE</code></strong>: 4.1 のフラグ。層は解放を GVL の下で行う
+ので値は 0。</li>
+</ul>
+<p><strong><code>rb_data_type_t</code> の配置は変えていない</strong>。4.1 では構造体の形が変わるので、
+pin を 4.1 に動かすときに一緒に変える。</p>
+<p>テスト: <code>tests/capi/capi_atomic.c</code>（CRuby 4.0.9 と比較。4.0.9 に無い
+マクロは <code>#ifdef</code> の内側）。</p>
 <h2 id="4-abi-への追加mrapi末尾に追記版は据え置き"><a class="header" href="#4-abi-への追加mrapi末尾に追記版は据え置き">4. ABI への追加（<code>MrApi</code>、末尾に追記、版は据え置き）</a></h2>
 <div class="table-wrapper">
 <table>
@@ -2181,6 +2201,7 @@ Encoding オブジェクトは層がインデックスごとにキャッシュ�
 <tr><td>24</td><td>psych gem 5.3.1 の C 拡張を libyaml ごと層でビルドして同梱（Rust の拡張と代役を削除）、例外の隠し ivar <code>mesg</code></td><td>済（§3.32）</td></tr>
 <tr><td>25</td><td>あとから付いた alloc 関数を既存のサブクラスへ、Fiddle から呼ばれた拡張の関数の文脈（ABI <code>foreign_ctx</code>）、<code>long</code> を超える <code>to_int</code> の符号なし変換</td><td>済（§3.33、<code>tests/capi/capi_gaps.c</code>、ffi gem の C 拡張が手直しなしでスペック 5,014 / 5,033 例通過、#2594 #2595 #2596）</td></tr>
 <tr><td>26</td><td><code>ruby/ractor.h</code>: Ractor ローカル記憶域、共有可能オブジェクト、<code>HAVE_RB_EXT_RACTOR_SAFE</code></td><td>済（§3.35、<code>tests/capi/capi_ractor.c</code>、#3087）</td></tr>
+<tr><td>27</td><td><code>ruby/atomic.h</code>、<code>rb_len_t</code> など Ruby 4.1 の拡張が使う追加分</td><td>済（§3.36、<code>tests/capi/capi_atomic.c</code>、#3146）</td></tr>
 </tbody>
 </table>
 </div>
