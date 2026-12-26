@@ -408,6 +408,52 @@ fn fiber_inspect_states() {
     );
 }
 
+/// The file is the block's whole path (#3165), and what surrounds it is
+/// what `Proc#inspect` writes: the class's own name, `(&:sym)` for a
+/// Symbol's block, nothing for a Method's, a non-ASCII path's encoding.
+#[test]
+fn fiber_inspect_names_the_path() {
+    run_test(
+        r##"
+            src = "Fiber.new {}.inspect"
+            sub = Class.new(Fiber)
+            res = [
+              eval(src, binding, "/some/dir/fi.rb", 7),
+              eval(src, binding, "dir/fi.rb", 3),
+              eval(src, binding, "dir/あ.rb", 1),
+              Fiber.new(&:foo).inspect,
+              Fiber.new(&:"a b").inspect,
+              Fiber.new(&1.method(:+)).inspect,
+            ]
+            res << (Fiber.new {}.inspect.include?(" #{__FILE__}:#{__LINE__} (created)>"))
+            res << sub.new {}.inspect.start_with?("#<#{sub.inspect}:0x")
+            res.map { |s| s.is_a?(String) ? [s.sub(/0x\h+/, "0x"), s.encoding.name] : s }
+            "##,
+    );
+}
+
+/// A fiber waiting for the one it resumed is `(suspended by resuming)`;
+/// one that transferred away is only `(suspended)`.
+#[test]
+fn fiber_inspect_by_resuming() {
+    run_test(
+        r##"
+            strip = ->(s) { s.sub(/0x\h+/, "0x").sub(/ \S+:\d+/, "") }
+            root = Fiber.current
+            res = [strip.(Fiber.new { root.inspect }.resume)]
+            outer = Fiber.new { Fiber.new { outer.inspect }.resume }
+            res << strip.(outer.resume)
+            res << strip.(outer.inspect)
+            from = nil
+            inner = Fiber.new { root.transfer(from.inspect) }
+            from = Fiber.new { inner.transfer }
+            res << strip.(from.transfer)
+            res << strip.(root.inspect)
+            res
+            "##,
+    );
+}
+
 /// Fiber-local storage: class-method sugar, `storage:` keyword,
 /// inheritance, and validation.
 #[test]

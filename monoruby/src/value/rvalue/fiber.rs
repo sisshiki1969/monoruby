@@ -203,6 +203,11 @@ impl FiberInner {
         self.executor().fiber_state()
     }
 
+    /// The block the fiber runs, `None` for a root fiber.
+    pub(crate) fn body(&self) -> Option<Proc> {
+        self.proc
+    }
+
     pub fn func_id(&self) -> Option<FuncId> {
         self.proc.as_ref().map(|p| p.func_id())
     }
