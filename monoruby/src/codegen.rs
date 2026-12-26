@@ -1459,6 +1459,7 @@ pub(crate) struct VmHandlers {
     pub block_param_truth: CodePtr,
     pub block_param_yields: CodePtr,
     pub block_param_recv: CodePtr,
+    pub block_param_recheck: CodePtr,
     pub check_cvar: CodePtr,
     pub load_gvar: CodePtr,
     pub store_gvar: CodePtr,
@@ -1625,6 +1626,7 @@ impl Codegen {
         self.dispatch[Opcode::BlockParamTruth.index()] = h.block_param_truth;
         self.dispatch[Opcode::BlockParamYields.index()] = h.block_param_yields;
         self.dispatch[Opcode::BlockParamRecv.index()] = h.block_param_recv;
+        self.dispatch[Opcode::BlockParamRecheck.index()] = h.block_param_recheck;
         self.dispatch[Opcode::CheckCvar.index()] = h.check_cvar;
         self.dispatch[Opcode::LoadGvar.index()] = h.load_gvar;
         self.dispatch[Opcode::StoreGvar.index()] = h.store_gvar;

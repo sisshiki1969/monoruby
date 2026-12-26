@@ -1159,6 +1159,23 @@ impl<'a> JitContext<'a> {
                     }
                 }
             }
+            TraceIr::BlockParamRecheck(ret, ..) => {
+                // `nil`, the `yield` stands, behind a test of the mark.
+                // The exit makes the Proc in the interpreter, and needs no
+                // recompile: with the mark up, no later `BlockParamYields`
+                // comes this way.
+                //
+                // A frameless body runs no code of the program that is not
+                // compiled into it, so what `BlockParamYields` tested
+                // still holds.
+                if !(self.in_frameless_frame() && state.class_version_guard()) {
+                    let deopt = ir.new_deopt(state);
+                    ir.push(AsmInst::GuardProcCall(deopt));
+                }
+                state.def_C(ret, Value::nil());
+                // A load and a compare: transparent.
+                self.restore_unfrozen(Some(ret));
+            }
 
             TraceIr::UnOp {
                 kind,

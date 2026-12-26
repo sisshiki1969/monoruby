@@ -167,6 +167,9 @@ pub(super) enum BytecodeInst {
     BlockParamYields(BcReg, usize, SlotId),
     /// The receiver of `blk.call` when it is not a `yield`.
     BlockParamRecv(BcReg, usize, SlotId),
+    /// After the arguments of a `blk.call` that is a `yield`: `nil`, or
+    /// the block's Proc when one of them redefined `Proc#call`.
+    BlockParamRecheck(BcReg, usize, SlotId),
     LoadDynVar {
         /// return register of the current frame.
         dst: BcReg,

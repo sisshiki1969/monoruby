@@ -587,6 +587,8 @@ impl Codegen {
             block_param_yields: self
                 .vm_block_param_op(runtime::block_param_yields_op as *const () as u64),
             block_param_recv: self.vm_block_param_op(runtime::block_param_recv as *const () as u64),
+            block_param_recheck: self
+                .vm_block_param_op(runtime::block_param_recheck as *const () as u64),
             check_cvar: self.vm_check_cvar(),
             load_gvar: self.vm_load_gvar(),
             store_gvar: self.vm_store_gvar(),

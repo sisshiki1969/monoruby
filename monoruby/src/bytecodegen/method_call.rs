@@ -78,7 +78,38 @@ impl<'a> BytecodeGen<'a> {
         }
     }
 
-        pub(super) fn gen_method_call(
+    /// Can evaluating the arguments run no code of the program? Only what
+    /// is a load or a copy counts; a splat converts its operand, a constant
+    /// may be autoloaded, and any operator is a method.
+    fn args_run_no_code(arglist: &ArgList) -> bool {
+        fn inert(node: &Node) -> bool {
+            match &node.kind {
+                NodeKind::SelfValue
+                | NodeKind::Nil
+                | NodeKind::Bool(_)
+                | NodeKind::Integer(_)
+                | NodeKind::Bignum(_)
+                | NodeKind::Float(_)
+                | NodeKind::Imaginary(_)
+                | NodeKind::Rational(_)
+                | NodeKind::RImaginary(_)
+                | NodeKind::Symbol(_)
+                | NodeKind::String(_)
+                | NodeKind::Bytes(_)
+                | NodeKind::EncodedString(..)
+                | NodeKind::LocalVar(..)
+                | NodeKind::InstanceVar(_) => true,
+                NodeKind::Array(elems, _) => elems.iter().all(inert),
+                _ => false,
+            }
+        }
+        !arglist.splat
+            && arglist.hash_splat.is_empty()
+            && arglist.args.iter().all(inert)
+            && arglist.kw_args.iter().all(|(_, node)| inert(node))
+    }
+
+    pub(super) fn gen_method_call(
         &mut self,
         method: IdentId,
         receiver: Option<Node>,
@@ -182,10 +213,16 @@ impl<'a> BytecodeGen<'a> {
         //         %r = block_param_recv      ; `true` when %c
         //         <arguments>
         //         condnotbr %c, call
+        //         %r = block_param_recheck   ; `nil`, or the receiver
+        //         condbr %r, call
         //         %dst = yield <arguments>
         //         br merge
         //   call: %dst = %r.call(<arguments>)
         //   merge:
+        //
+        // CRuby looks `call` up after the arguments, so one that redefines
+        // `Proc#call` is asked about again after them
+        // (`BlockParamRecheck`), unless none of them can run any code.
         //
         // See `doc/block_param.md`.
         //
@@ -218,10 +255,11 @@ impl<'a> BytecodeGen<'a> {
             self.emit(BytecodeInst::BlockParamYields(cond, outer, slot), loc);
             let recv: BcReg = self.push().into();
             self.emit(BytecodeInst::BlockParamRecv(recv, outer, slot), loc);
-            (cond, recv)
+            let recheck = (!Self::args_run_no_code(&arglist)).then_some((outer, slot));
+            (cond, recv, recheck)
         });
         let recv = match receiver {
-            _ if let Some((_, recv)) = yields => recv,
+            _ if let Some((_, recv, _)) = yields => recv,
             Some(receiver) => {
                 if receiver.kind == NodeKind::SelfValue {
                     BcReg::Self_
@@ -329,7 +367,7 @@ impl<'a> BytecodeGen<'a> {
             callid.class_new_init = true;
         }
 
-        if let Some((cond, _)) = yields {
+        if let Some((cond, recv, recheck)) = yields {
             let call = self.new_label();
             let merge = self.new_label();
             let mut site = callid.clone();
@@ -339,6 +377,10 @@ impl<'a> BytecodeGen<'a> {
             // them.
             let args_temp = self.temp;
             self.emit_condbr(cond, call, false, false);
+            if let Some((outer, slot)) = recheck {
+                self.emit(BytecodeInst::BlockParamRecheck(recv, outer, slot), loc);
+                self.emit_condbr(recv, call, true, false);
+            }
             self.temp = old_temp;
             if push_flag {
                 self.push();

@@ -208,6 +208,8 @@ impl Codegen {
             self.a64_op_block_param(runtime::block_param_yields_op as *const () as u64);
         let block_param_recv =
             self.a64_op_block_param(runtime::block_param_recv as *const () as u64);
+        let block_param_recheck =
+            self.a64_op_block_param(runtime::block_param_recheck as *const () as u64);
         let check_cvar = self.a64_op_check_cvar();
         let check_kw_rest = self.a64_op_check_kw_rest();
 
@@ -260,6 +262,7 @@ impl Codegen {
             block_param_truth,
             block_param_yields,
             block_param_recv,
+            block_param_recheck,
             check_cvar,
             load_gvar,
             store_gvar,

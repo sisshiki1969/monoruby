@@ -104,6 +104,11 @@ opcodes! {
     /// The receiver of that call when it is not a `yield`, as `BlockArg`
     /// answers it; a placeholder (`true`) when it is.
     BlockParamRecv = 47,
+    /// After the arguments of that call, when it is a `yield` and an
+    /// argument may have run code: `nil` while `Proc#call` is still the
+    /// builtin, else the Proc of the block the method was given, whose
+    /// `call` is the program's. Operands as `BlockArg`.
+    BlockParamRecheck = 48,
 
     DefinedYield = 64,
     DefinedConst = 65,
