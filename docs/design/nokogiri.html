@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-7bfd6527.js";
+            window.path_to_searchindex_js = "../searchindex-a0b6f057.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -389,11 +389,11 @@ HTML / XML を両方でパースして <code>to_xml</code> / <code>xpath</code> 
 （<code>doc/c_api.md</code>）の <code>TypedData</code> / <code>Data</code> も同じコアのネイティブペイロードに
 載っている。</p>
 <h2 id="6-実装状況"><a class="header" href="#6-実装状況">6. 実装状況</a></h2>
-<p><code>libxml2-src/</code>（libxml2 2.13.9 + nokogiri 1.19.7 の patches、<code>cc</code> でビルド、
+<p><code>libxml2-src/</code>（libxml2 2.13.9 + nokogiri 1.19.8 の patches、<code>cc</code> でビルド、
 <code>config.h</code> は手書き、<code>xmlversion.h</code> は build.rs が生成）、
 <code>ext/nokogiri/</code>（Rust 側、monoruby 拡張 <code>nokogiri_native</code>。<code>monoruby_ext</code> の
 <code>Ctx</code> 越しに書かれている、<code>doc/native_extension_loading.md</code>）、
-<code>monoruby/gem/nokogiri/</code>（gem 1.19.7 の Ruby 半分をそのまま +
+<code>monoruby/gem/nokogiri/</code>（gem 1.19.8 の Ruby 半分をそのまま +
 <code>nokogiri/nokogiri.rb</code> のスタブ、拡張を <code>require</code> する）。
 <code>gem_tests/tests/gems/nokogiri.rs</code> が CRuby の nokogiri gem と同じスクリプトを走らせて出力を
 突き合わせる（gem が無ければ skip、CI は入れる）。</p>
