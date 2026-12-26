@@ -585,7 +585,7 @@ pub(crate) fn doc_ptr(ctx: &mut Ctx, v: Value) -> Result<*mut xml::xmlDoc> {
 
 /// An object of a wrapper class made by `allocate`, with no libxml2
 /// struct behind it (`_noko_data_ptr`, nokogiri 1.19.4).
-fn uninitialized(ctx: &mut Ctx, v: Value) -> Error {
+pub(crate) fn uninitialized(ctx: &mut Ctx, v: Value) -> Error {
     let name = ctx.class_name(v);
     ctx.runtime_error(format!("Uninitialized {name} struct (null data pointer)"))
 }

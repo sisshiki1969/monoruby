@@ -1210,7 +1210,7 @@ fn nokogiri_element_description() {
     compare(
         r##"
         r = []
-        %w[a p br img table td html font center frame applet div span input nope].each do |tag|
+        %w[a p br img table td html font center frame applet div span input meta map param style textarea optgroup bdo form nope].each do |tag|
           d = Nokogiri::HTML4::ElementDescription[tag]
           if d.nil?
             r << [tag, nil]
@@ -1727,6 +1727,93 @@ fn nokogiri_1_19_reader_xpath_io_changes() {
         begin; Nokogiri::XML::Node.allocate.name; rescue => e; p [e.class, e.message]; end
         begin; Nokogiri::XML::Document.allocate.root; rescue => e; p [e.class, e.message]; end
         p Nokogiri::XML::Node.allocate.data_ptr?
+        "##,
+    );
+}
+
+/// 1.19.8: context-free fragments (top-level entity references are kept,
+/// `<body` at the start of a line), the limit on gumbo's cloned formatting
+/// elements, text moved out of a table, a transform that stops without a
+/// result or a message, no node beside an `Attr`, arguments that do not
+/// convert, a push parser made by `allocate`, and a schema compiled from a
+/// document whose comments and PIs have Ruby objects.
+#[test]
+fn nokogiri_1_19_8_changes() {
+    compare(
+        r##"
+        def err = (yield; :none) rescue [$!.class, $!.message]
+        # context-free fragments
+        ["a&foo;b<c>&bar;</c>", "<!--1-->x<?pi y?><a/>z<![CDATA[q]]>", "", "&amp;&lt;", "<a>", "  \n <b/> "].each do |x|
+          f = Nokogiri::XML::DocumentFragment.parse(x)
+          p [x, f.children.map { |c| [c.class, c.name, c.text] }, f.to_xml, f.errors.map(&:to_s)]
+        end
+        ["<body class='x'>a</body>", " \t<body>a<p>b", "x\n\n <BODY id=1>a</BODY>", "t<body>u</body>v", "<!--1-->x<!--2--><p>y</p>z", ""].each do |x|
+          f = Nokogiri::HTML4::DocumentFragment.parse(x)
+          p [x, f.children.map(&:name), f.to_html, f.errors.map(&:to_s)]
+        end
+        f = Nokogiri::XML::DocumentFragment.parse("<!--c-->t" * 5000)
+        p [f.children.size, f.children.last.text]
+        f = Nokogiri::HTML4::DocumentFragment.parse("<!--c-->t" * 5000)
+        p [f.children.size, f.children.last.text]
+        # HTML5: cloned formatting elements
+        html = "<p>" + (1..350).map { |x| "<b class=#{x}>" }.join + "<p>x" * 1000
+        p err { Nokogiri.HTML5(html) }
+        p err { Nokogiri::HTML5.fragment(html) }
+        small = "<p>" + (1..5).map { |x| "<b class=#{x}>" }.join + "<p>x" * 3
+        puts Nokogiri::HTML5(small).to_html
+        puts Nokogiri::HTML5(small, max_tree_depth: -1).to_html
+        p err { Nokogiri::HTML5("<b>" * 500) }
+        p err { Nokogiri::HTML5("<b a b c>", max_attributes: 1) }
+        # HTML5: text foster-parented out of a table
+        d = Nokogiri::HTML5("<table>" + (1..300).map { |i| "t#{i}<tr>" }.join + "<td>in</td></table>after")
+        p d.at("body").children.map(&:name), d.at("body").children.first.text.size, d.at("body").children.first.text[-8..]
+        puts Nokogiri::HTML5("<table> a <tr> b\u3042 <td>c</td> d </table>").to_html
+        # XSLT: no result, no message
+        xsl = ->(body) { Nokogiri::XSLT(%{<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="/">#{body}</xsl:template></xsl:stylesheet>}) }
+        doc = Nokogiri::XML("<a> <b/> </a>")
+        p err { xsl.('<xsl:message terminate="yes"/>').transform(doc) }
+        p err { xsl.('<xsl:message terminate="yes">stop</xsl:message>').transform(doc) }
+        p err { xsl.('<o/><xsl:message>note</xsl:message>').transform(doc) }
+        p xsl.('<o/>').transform(doc).to_s
+        # nothing goes beside, or in place of, an Attr
+        d = Nokogiri::XML("<r a='1' b='2'><c/>t</r>")
+        at = d.root.attribute("a")
+        %i[add_next_sibling add_previous_sibling after before replace swap].each do |m|
+          p [m, err { at.send(m, Nokogiri::XML::Node.new("n", d)) }, err { at.send(m, Nokogiri::XML::Text.new("t", d)) },
+             err { at.send(m, d.root.attribute("b")) }]
+        end
+        p err { at.wrap("<w/>") }
+        p err { Nokogiri::XML::Attr.new(d, "free").add_next_sibling(Nokogiri::XML::Comment.new(d, "x")) }
+        at.add_child(Nokogiri::XML::Text.new("more", d))
+        puts d.to_xml
+        # arguments that do not convert
+        x = Nokogiri::XML::Document
+        p err { x.read_memory("<a/>", nil, "UTF\0-8", 0) }, err { x.read_memory("<a/>", "u\0", nil, 0) },
+          err { x.read_memory("<a/>", nil, "e\0", "o") }, err { x.read_memory(1, "u\0", nil, 0) }
+        p err { x.read_io(StringIO.new("<a/>"), nil, "UTF\0-8", 0) }, err { x.read_io(StringIO.new("<a/>"), nil, nil, "o") }
+        p err { d.create_entity("e\0") }, err { d.create_entity("e\0", "t") }, err { d.create_entity("e", 1, nil, nil, "c\0") }
+        p err { d.root.send(:in_context, "<a/>", "o") }, err { d.root.send(:in_context, 1, "o") }
+        p Nokogiri::XML("<a><b></a>").errors.map(&:to_s)
+        # allocate
+        [Nokogiri::XML::SAX::PushParser, Nokogiri::HTML4::SAX::PushParser].each do |c|
+          p err { c.allocate.options }, err { c.allocate.options = 1 }, err { c.allocate.replace_entities },
+            err { c.allocate.replace_entities = true }, err { c.allocate.send(:native_write, "<a/>", true) }
+        end
+        # a schema document whose nodes have Ruby objects
+        s = Nokogiri::XML(<<~X)
+          <?xml version="1.0"?>
+          <!-- top --><?pi one?>
+          <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <!-- in --><?pi two?>
+            <xs:element name="a" type="xs:int"/>
+          </xs:schema>
+        X
+        nodes = s.xpath("//comment() | //processing-instruction()").to_a
+        schema = Nokogiri::XML::Schema.from_document(s)
+        GC.start
+        p nodes.map { |n| [n.class, n.text, n.parent.name] }
+        p schema.validate(Nokogiri::XML("<a>1</a>")), schema.validate(Nokogiri::XML("<a>x</a>")).map(&:to_s)
+        puts s.to_xml
         "##,
     );
 }

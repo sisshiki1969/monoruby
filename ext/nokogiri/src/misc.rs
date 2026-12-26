@@ -229,10 +229,7 @@ fn desc_deprecated_attributes(
     Ok(unsafe { string_list(ctx, (*d).attrs_depr) })
 }
 
-/// ElementDescription#required_attributes -> Array of String. Nokogiri
-/// walks `attrs_req` for as long as `attrs_depr` has entries (a slip in
-/// `required_attributes`); reproduced, bounded by both lists, so the
-/// answers match.
+/// ElementDescription#required_attributes -> Array of String
 fn desc_required_attributes(
     ctx: &mut Ctx,
     this: Value,
@@ -240,20 +237,8 @@ fn desc_required_attributes(
     block: Block,
 ) -> Result<Value> {
     let d = desc(ctx, this)?;
-    let mut out = vec![];
-    // SAFETY: a static description with NULL-terminated lists.
-    unsafe {
-        let req = (*d).attrs_req;
-        let depr = (*d).attrs_depr;
-        if !req.is_null() && !depr.is_null() {
-            let mut i = 0;
-            while !(*depr.add(i)).is_null() && !(*req.add(i)).is_null() {
-                out.push(xml_str(ctx, *req.add(i) as *const xml::xmlChar));
-                i += 1;
-            }
-        }
-    }
-    Ok(ctx.ary_from_vec(out))
+    // SAFETY: a static description.
+    Ok(unsafe { string_list(ctx, (*d).attrs_req) })
 }
 
 /// EncodingHandler[name] -> EncodingHandler | nil

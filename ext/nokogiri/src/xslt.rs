@@ -172,6 +172,24 @@ thread_local! {
     static XSLT_CALL: Cell<*mut XsltCall> = const { Cell::new(std::ptr::null_mut()) };
 }
 
+/// Whether a blank text node of `doc` has a Ruby object: libxslt's
+/// whitespace stripping would free it from under the wrapper
+/// (`noko_xml_document_has_wrapped_blank_nodes_p`).
+unsafe fn has_wrapped_blank_nodes(ctx: &Ctx, doc: *mut xml::xmlDoc) -> bool {
+    // SAFETY: a live document; every cached wrapper's node is live.
+    unsafe {
+        let Some(d) = doc_native(ctx, doc) else {
+            return false;
+        };
+        d.node_cache
+            .iter()
+            .any(|v| match ctx.native::<XmlNode>(*v) {
+                Some(n) => xml::xmlIsBlankNode(n.node) != 0,
+                None => false,
+            })
+    }
+}
+
 /// Stylesheet#transform(document, params = []) -> XML::Document
 fn transform(ctx: &mut Ctx, this: Value, args: &[Value], block: Block) -> Result<Value> {
     check_arity(ctx, args, 1, 2)?;
@@ -218,7 +236,7 @@ fn transform(ctx: &mut Ctx, this: Value, args: &[Value], block: Block) -> Result
         let tc = xml::xsltNewTransformContext(ss, c_document);
         let defensive = !tc.is_null()
             && xml::xsltNeedElemSpaceHandling(tc) != 0
-            && super::schema::has_wrapped_blank_nodes(ctx, c_document);
+            && has_wrapped_blank_nodes(ctx, c_document);
         if !tc.is_null() {
             xml::xsltFreeTransformContext(tc);
         }
@@ -253,7 +271,7 @@ fn transform(ctx: &mut Ctx, this: Value, args: &[Value], block: Block) -> Result
         return Err(ctx.runtime_error(msg));
     }
     if result.is_null() {
-        return Err(ctx.runtime_error("could not apply the stylesheet"));
+        return Err(ctx.runtime_error("could not perform xslt transform on document"));
     }
     wrap_document(ctx, classes(ctx).document, result, &[])
 }

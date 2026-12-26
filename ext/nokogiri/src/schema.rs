@@ -121,23 +121,13 @@ fn from_document_args(
     Ok((doc, options, c_options))
 }
 
-/// Whether a blank text node of `doc` has a Ruby object: the schema
-/// parser would strip it from under the wrapper, so the schema is then
-/// compiled from a copy (`noko_xml_document_has_wrapped_blank_nodes_p`,
-/// nokogiri #2001).
-pub(crate) unsafe fn has_wrapped_blank_nodes(ctx: &Ctx, doc: *mut xml::xmlDoc) -> bool {
-    // SAFETY: a live document; every cached wrapper's node is live.
-    unsafe {
-        let Some(d) = doc_native(ctx, doc) else {
-            return false;
-        };
-        d.node_cache
-            .iter()
-            .any(|v| match ctx.native::<XmlNode>(*v) {
-                Some(n) => xml::xmlIsBlankNode(n.node) != 0,
-                None => false,
-            })
-    }
+/// Whether any node of `doc` has a Ruby object: the schema parser frees
+/// comments, processing instructions, blank text and other nodes, which
+/// would leave the wrapper pointing at freed memory, so the schema is
+/// then compiled from a copy (nokogiri #2001, #3782).
+unsafe fn has_wrapped_nodes(ctx: &Ctx, doc: *mut xml::xmlDoc) -> bool {
+    // SAFETY: a live document.
+    unsafe { doc_native(ctx, doc) }.is_some_and(|d| !d.node_cache.is_empty())
 }
 
 /// The tail of `from_document`: wrap the compiled schema (`@errors`,
@@ -173,7 +163,7 @@ fn schema_from_document(ctx: &mut Ctx, this: Value, args: &[Value], block: Block
     // SAFETY: a live document; the copy (if any), the parser context and
     // the handlers are ours for the call; the entity loader is restored.
     let schema = unsafe {
-        let copied = has_wrapped_blank_nodes(ctx, doc);
+        let copied = has_wrapped_nodes(ctx, doc);
         let doc = if copied { xml::xmlCopyDoc(doc, 1) } else { doc };
         let ctxt = xml::xmlSchemaNewDocParserCtxt(doc);
         let errs = &mut errors as *mut _ as *mut c_void;

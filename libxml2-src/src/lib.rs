@@ -364,7 +364,8 @@ pub struct GumboOutput {
 pub const GUMBO_STATUS_OK: c_int = 0;
 pub const GUMBO_STATUS_TREE_TOO_DEEP: c_int = 1;
 pub const GUMBO_STATUS_TOO_MANY_ATTRIBUTES: c_int = 2;
-pub const GUMBO_STATUS_OUT_OF_MEMORY: c_int = 3;
+pub const GUMBO_STATUS_TOO_MANY_CLONES: c_int = 3;
+pub const GUMBO_STATUS_OUT_OF_MEMORY: c_int = 4;
 /// `GumboNamespaceEnum`.
 pub const GUMBO_NAMESPACE_HTML: c_int = 0;
 pub const GUMBO_NAMESPACE_SVG: c_int = 1;

@@ -162,7 +162,7 @@ def components
       files: %w[libxml2-src/vendor/gumbo-parser/NOTICE.md LICENSE-APACHE],
     ),
     Component.new(
-      name: "nokogiri gem 1.19.7",
+      name: "nokogiri gem 1.19.8",
       license: "MIT",
       what: "Nokogiri's Ruby half (lib/nokogiri*) and the patches applied to libxml2.",
       files: %w[licenses/nokogiri/LICENSE.md],
