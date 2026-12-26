@@ -1072,6 +1072,18 @@ fn method_position_of(
     }
 }
 
+/// The name `__method__` answers in the frame *cfp*, written in the method
+/// whose frame is *home*: the original name of the entry it was dispatched
+/// through. `None` when that cannot be told.
+pub(crate) fn method_original_name(
+    vm: &Executor,
+    globals: &Globals,
+    cfp: executor::Cfp,
+    home: Lfp,
+) -> Option<IdentId> {
+    method_position_of(vm, globals, cfp, home).map(|position| position.name)
+}
+
 /// Record the method entry the method around the frame *lfp* was dispatched
 /// through ([`method_position`]) in that method's frame, if a `super` in a
 /// block may ask for it when the frame is no longer on the stack: *lfp* has
@@ -1134,7 +1146,7 @@ struct SuperTarget {
 fn super_is_static(store: &Store, self_class: ClassId, body: FuncId) -> bool {
     let info = &store[body];
     !info.is_block_style()
-        && !info.meta().is_proc_method()
+        && !info.is_proc_method_body()
         && info
             .name()
             .is_some_and(|name| store.super_occurrences(self_class, body, name) <= 1)
@@ -1193,6 +1205,11 @@ fn super_target(
         self_class = home_class;
     }
     let is_static = super_is_static(store, self_class, func_id);
+    // The same `super` may run in a frame of the method `define_method`
+    // made of the block it is written in, on a receiver of the same class.
+    let shared = store[lfp.func_id()]
+        .is_iseq()
+        .is_some_and(|iseq| store.in_proc_method_body(iseq));
     let position = if is_static {
         None
     } else {
@@ -1206,7 +1223,7 @@ fn super_target(
     Some(SuperTarget {
         name,
         func_id,
-        cacheable: is_static && !foreign,
+        cacheable: is_static && !foreign && !shared,
     })
 }
 

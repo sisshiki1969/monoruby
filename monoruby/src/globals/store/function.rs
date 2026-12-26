@@ -287,14 +287,27 @@ impl Meta {
         self.kind &= !0b100
     }
 
-    /// Set the static `is_proc_method` bit. The runtime wrapper for a
-    /// `FuncKind::Proc` already OR's `PROC_METHOD_MASK` into the LFP at
-    /// call time, but JIT-specialised call sites bypass that wrapper
-    /// and copy the underlying block iseq's static Meta directly. Pre-
-    /// setting the bit here ensures `Lfp::outermost` can detect a
-    /// `define_method` proc body in either call path.
+    /// Set the `is_proc_method` bit of the function's own word, for a
+    /// body that only ever runs as a method (the main script). The body
+    /// `define_method` made a method of is not one: see
+    /// [`Self::as_proc_method`].
     fn set_proc_method(&mut self) {
         self.kind |= 0b0010_0000
+    }
+
+    ///
+    /// The word of a frame that runs this block as the body of the method
+    /// `define_method` made of it.
+    ///
+    /// The bit belongs to the frame, not to the function: the same Proc
+    /// can still be called as the block it is (#3154), and that frame has
+    /// the function's own word. Whoever enters the body for the method
+    /// sets it: the wrapper of the `FuncKind::Proc` (`PROC_METHOD_MASK`)
+    /// and the compiled calls that go past the wrapper.
+    ///
+    pub(crate) fn as_proc_method(mut self) -> Self {
+        self.set_proc_method();
+        self
     }
 
     /// True when this frame is a define_method proc-method entry;
@@ -942,6 +955,10 @@ struct FuncExt {
     /// The two are one definition from then on: CRuby gives no "method
     /// redefined" for either.
     module_function: bool,
+    /// See [`FuncInfo::is_proc_method_body`].
+    proc_method_body: bool,
+    /// See [`FuncInfo::has_several_proc_methods`].
+    several_proc_methods: bool,
     /// `DestLabel` of entry site.
     entry: Option<DestLabel>,
     /// parameter information of this function.
@@ -1124,6 +1141,8 @@ impl FuncInfo {
                 owner: vec![],
                 other_names: Vec::new(),
                 module_function: false,
+                proc_method_body: false,
+                several_proc_methods: false,
                 entry: None,
                 params,
                 effect,
@@ -1415,12 +1434,50 @@ impl FuncInfo {
         self.data.meta.set_method_style();
     }
 
-    /// Mark the underlying iseq's static Meta as a `define_method`
-    /// proc-method body. See `Meta::set_proc_method` — this is what
-    /// makes `Lfp::outermost` (and thus `super`) detect the method
-    /// boundary even when the JIT inlines the call.
+    /// Every frame of this function is a method's: see
+    /// [`Meta::set_proc_method`].
     pub(crate) fn set_proc_method(&mut self) {
         self.data.meta.set_proc_method();
+    }
+
+    ///
+    /// Whether `define_method` made a method of this block, so that a
+    /// frame of it *may* be a method's. Whether one is, its own `Meta`
+    /// says (`Meta::is_proc_method`): the Proc can be called directly too.
+    /// Also true for a body whose every frame is one
+    /// ([`Self::set_proc_method`]).
+    ///
+    pub(crate) fn is_proc_method_body(&self) -> bool {
+        self.ext.proc_method_body || self.meta().is_proc_method()
+    }
+
+    pub(super) fn set_proc_method_body(&mut self) {
+        self.ext.proc_method_body = true;
+    }
+
+    ///
+    /// Whether `define_method` installed this block under more than one
+    /// name, so that [`Self::name`], the first, need not be the one of the
+    /// method running.
+    ///
+    pub(crate) fn has_several_proc_methods(&self) -> bool {
+        self.ext.several_proc_methods
+    }
+
+    ///
+    /// This block is the body of the method *name* of *class_id*, made by
+    /// `define_method`: a frame of the method has the block's `FuncId`,
+    /// and `super` and `__method__` look the method up from it.
+    ///
+    pub(crate) fn add_proc_method(&mut self, name: IdentId, class_id: ClassId) {
+        match self.name() {
+            None => self.set_name(name),
+            Some(first) => self.ext.several_proc_methods |= first != name,
+        }
+        // Once per class: the same Proc may be installed again and again.
+        if !self.owner_class().contains(&class_id) {
+            self.set_owner_class(class_id);
+        }
     }
 
     /// Mark this function's frames as C-equivalent core builtins.
