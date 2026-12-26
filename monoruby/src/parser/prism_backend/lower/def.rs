@@ -63,14 +63,11 @@ impl<'pr> Lowerer<'pr> {
         loc: Loc,
     ) -> Result<BlockInfo, MonorubyErr> {
         let saved = self.enter_prism_scope();
-        if let Err(e) = self.collect_locals(locals) {
-            self.exit_prism_scope(saved);
-            return Err(e);
-        }
         let home_depth = self.flip_flop_homes.len();
         self.push_flip_flop_home();
         let body_res = self
-            .lower_compact_body(body, loc)
+            .collect_locals(locals)
+            .and_then(|()| self.lower_compact_body(body, loc))
             .map(|body| self.pop_flip_flop_home(body, loc));
         // Popped on success only.
         self.flip_flop_homes.truncate(home_depth);
