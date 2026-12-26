@@ -2631,13 +2631,6 @@ pub(super) fn define_method_in(
     // The name accepts Symbol / String and anything `to_str`-convertible
     // (CRuby's `define_method(obj)` with `obj.to_str`).
     let name = defined_method_name(vm, globals, arg0, arg1, block)?;
-    // For proc-based define_method, the runtime LFP has the *block*'s
-    // FuncId (the wrapper jumps directly to the block code, only
-    // tagging the meta with `PROC_METHOD_MASK`). For `super` to work
-    // we need that block FuncId itself to (a) have a `name` we can
-    // look up and (b) have its owner_class registered so
-    // `check_super`'s walk recognises the method's home class.
-    let block_fid_to_decorate: Option<FuncId>;
     // Original definition name to record on the new method entry.
     // Defaults to the installed name; a Method/UnboundMethod source
     // propagates its own original name so `Method#original_name`
@@ -2645,23 +2638,14 @@ pub(super) fn define_method_in(
     let mut original_name = name;
     let func_id = if let Some(method) = arg1 {
         if let Some(proc) = method.is_proc() {
-            let fid = globals.define_proc_method(proc);
-            // A method defined via `define_method` enforces strict arity
-            // (no destructuring of a single Array argument, ArgumentError
-            // on count mismatch), unlike the underlying Proc.
-            globals.store[fid].set_method_style();
-            globals.store[fid].set_name(name);
-            block_fid_to_decorate = Some(proc.func_id());
-            fid
+            globals.define_proc_method(proc, name, class_id)
         } else if let Some(m) = method.is_method() {
             validate_bind_target(globals, m.owner(), class_id)?;
             original_name = m.original_name(&globals.store);
-            block_fid_to_decorate = None;
             m.func_id()
         } else if let Some(umethod) = method.is_umethod() {
             validate_bind_target(globals, umethod.owner(), class_id)?;
             original_name = umethod.original_name(&globals.store);
-            block_fid_to_decorate = None;
             umethod.func_id()
         } else {
             // `rb_mod_define_method` names the argument's *class*, so
@@ -2675,11 +2659,7 @@ pub(super) fn define_method_in(
         }
     } else if let Some(bh) = block {
         let proc = vm.generate_proc(globals, bh, pc)?;
-        let fid = globals.define_proc_method(proc);
-        globals.store[fid].set_method_style();
-        globals.store[fid].set_name(name);
-        block_fid_to_decorate = Some(proc.func_id());
-        fid
+        globals.define_proc_method(proc, name, class_id)
     } else {
         // No body at all: CRuby's `rb_block_lambda` reports the missing
         // block rather than an arity mismatch.
@@ -2728,33 +2708,6 @@ pub(super) fn define_method_in(
             original_name,
         )?;
         globals.store.coverage.method_defined(func_id, class_id, original_name);
-    }
-    // For proc-based define_method: also decorate the block iseq's
-    // FuncInfo with the installed name and owner so `find_super`
-    // (which looks at the runtime LFP's block FuncId, not the
-    // proc-method wrapper FuncId) can resolve correctly.
-    if let Some(block_fid) = block_fid_to_decorate {
-        if globals.store[block_fid].name().is_none() {
-            globals.store[block_fid].set_name(name);
-        }
-        // `set_owner_class` appends — but only push when this owner
-        // isn't already recorded, to avoid an unbounded grow on
-        // repeated re-registration of the same proc under the same
-        // class (e.g. `define_method` inside a hot loop).
-        if !globals.store[block_fid]
-            .owner_class()
-            .contains(&class_id)
-        {
-            globals.store[block_fid].set_owner_class(class_id);
-        }
-        // Tag the block's static Meta with the proc-method bit.
-        // The dynamic OR in `gen_wrapper` only fires for the
-        // unspecialised dispatch path; JIT-specialised calls copy
-        // this static Meta verbatim into LFP_META, so without this
-        // bit `Lfp::outermost` would walk past the method boundary
-        // once JIT compilation kicks in (manifested as
-        // `undefined method '/main'` from `super`).
-        globals.store[block_fid].set_proc_method();
     }
     Ok(Value::symbol(name))
 }

@@ -3929,6 +3929,60 @@ impl Store {
     }
 
     ///
+    /// `define_method` is making a method of the block *body*
+    /// (`FuncInfo::is_proc_method_body`).
+    ///
+    /// From here on a `super` in it depends on the frame, and the JIT
+    /// leaves it to the interpreter. A Proc that was called enough before
+    /// may already be compiled, with the `super` of the method it is
+    /// written in resolved for good: that code goes. Only units compiled
+    /// from the block, or from one written in it, can be entered by the
+    /// new method; one that inlined the block runs it as a block.
+    ///
+    pub(crate) fn set_proc_method_body(&mut self, body: FuncId) {
+        if self[body].is_proc_method_body() {
+            return;
+        }
+        self[body].set_proc_method_body();
+        let Some(body) = self[body].is_iseq() else {
+            return;
+        };
+        if !self[body].has_super {
+            return;
+        }
+        let stale: HashSet<ISeqId> = self
+            .iseqs_where(|info| info.has_super && info.has_jit_code())
+            .into_iter()
+            .filter(|iseq| self.lexical_chain(*iseq).any(|id| id == body))
+            .collect();
+        for iseq in &stale {
+            self[*iseq].evict_jit_code();
+            self.jit_forget_iseq(*iseq);
+        }
+        if !stale.is_empty() {
+            CODEGEN.with(|codegen| {
+                self.revert_evicted_entries(&mut codegen.borrow_mut(), &stale);
+            });
+        }
+    }
+
+    ///
+    /// Whether the code of *iseq* may run in a method `define_method` made
+    /// of it or of a block around it (`FuncInfo::is_proc_method_body`), and
+    /// may as well run in the method it is written in: which one, only the
+    /// frame says.
+    ///
+    pub(crate) fn in_proc_method_body(&self, iseq: ISeqId) -> bool {
+        self.lexical_chain(iseq)
+            .any(|id| self[self[id].func_id()].is_proc_method_body())
+    }
+
+    /// *iseq* and the bodies it is written in, up to the method's.
+    fn lexical_chain(&self, iseq: ISeqId) -> impl Iterator<Item = ISeqId> + '_ {
+        std::iter::successors(Some(iseq), |iseq| self[*iseq].outer)
+    }
+
+    ///
     /// After the compiled code of the iseqs in *stale* was thrown away
     /// (`ISeqInfo::evict_jit_code`): put their entries back so that a call
     /// interprets and warms up again.

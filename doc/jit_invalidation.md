@@ -209,7 +209,9 @@ Two details that are easy to get wrong:
   root), and the salvage asks `check_super(class, super_of, name)` again.
   That needs no frame because the JIT compiles only frame-independent
   `super` sites: not a `define_method` body (its `super` follows the
-  called name) and not a body that occupies several positions in the
+  called name, and the Proc may still be called as a block; code compiled
+  before the block became one is thrown away by
+  `Store::set_proc_method_body`) and not a body that occupies several positions in the
   ancestry (`compile/method_call.rs` deopts both). The method-name index
   files the entry under that body's name. Before this the salvage needed
   the executing frame and failed without it, so every unit with a

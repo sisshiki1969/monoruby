@@ -419,6 +419,8 @@ impl IdentId {
     pub const BINDING: IdentId = id!(232);
     pub const OBJECT_ID: IdentId = id!(233);
     pub const __ID__: IdentId = id!(234);
+    /// Asks for the method entry as a `super` does (`ISeqInfo::has_super`).
+    pub const __METHOD__: IdentId = id!(235);
 
     /// Name ↔ id pairing for the block above — the single source of truth:
     /// `IdentifierTable::new` interns from it, and [`Self::special_gvar_name`]
@@ -713,7 +715,7 @@ impl IdentifierTable {
     /// Slots the predefined ids occupy; new names are numbered after
     /// them. The ASCII range below `IdentId::PREDEFINED_FIRST` holds only
     /// the operators, the other slots there stay unnamed.
-    const PREDEFINED_LEN: usize = 234;
+    const PREDEFINED_LEN: usize = 235;
 
     pub(crate) fn new() -> Self {
         let mut table = IdentifierTable {
@@ -833,6 +835,7 @@ impl IdentifierTable {
         table.set_id("binding", IdentId::BINDING);
         table.set_id("object_id", IdentId::OBJECT_ID);
         table.set_id("__id__", IdentId::__ID__);
+        table.set_id("__method__", IdentId::__METHOD__);
         table
     }
 
