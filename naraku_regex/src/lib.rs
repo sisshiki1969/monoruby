@@ -1,6 +1,7 @@
 //! monoruby's regular expression engine: [naraku], a Ruby regexp engine
 //! written by Hiroya Fujinami, pinned to one commit as the git submodule
-//! `naraku/` (see `build.rs`).
+//! `naraku/` (see `build.rs`). The submodule is [monoruby's fork], which
+//! adds performance patches (`doc/runtime_optimization/regexp.md` §1.1).
 //!
 //! The Rust API is the one the `onigmo-regex` crate gave monoruby when
 //! Onigmo was the engine (`Regex`, `Region`, `Captures`, `OnigmoEncoding`,
@@ -23,6 +24,7 @@
 //! `docs/en/spec/onigmo_bugs/`), the behaviour is naraku's.
 //!
 //! [naraku]: https://github.com/makenowjust/naraku
+//! [monoruby's fork]: https://github.com/sisshiki1969/naraku/tree/monoruby
 
 #![allow(non_upper_case_globals)]
 #![allow(non_camel_case_types)]
