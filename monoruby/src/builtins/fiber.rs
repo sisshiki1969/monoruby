@@ -18,6 +18,13 @@ pub(super) fn init(globals: &mut Globals) {
             .class_method()
             .effect(Effect::CAPTURE),
     );
+    let init_fid = globals.define_builtin(
+        FIBER_CLASS,
+        builtin_sig("initialize", FIBER_INITIALIZE_SIG)
+            .private()
+            .effect(Effect::CAPTURE),
+    );
+    globals.store.record_fiber_initialize_fid(init_fid);
     globals.define_builtin(
         FIBER_CLASS,
         builtin_sig("yield", FIBER_YIELD_SIG)
@@ -158,14 +165,10 @@ fn check_same_thread(vm: &mut Executor, fiber: &FiberInner) -> Result<()> {
 /// Hash-typed, unfrozen, Symbol keys only.
 fn validate_storage(globals: &Globals, hash: Value) -> Result<()> {
     let Some(h) = hash.try_hash_ty() else {
-        return Err(MonorubyErr::typeerr(format!(
-            "no implicit conversion of {} into Hash",
-            hash.builtin_class_name(&globals.store)
-        ))
-        .quoting(&globals.store, hash));
+        return Err(MonorubyErr::typeerr("storage must be a hash"));
     };
     if hash.is_frozen() {
-        return Err(MonorubyErr::frozenerr("can't modify frozen Hash"));
+        return Err(MonorubyErr::frozenerr("storage must not be frozen"));
     }
     for k in h.keys() {
         if k.try_symbol().is_none() {
@@ -248,6 +251,11 @@ fn current_fiber(vm: &mut Executor, _: &mut Globals, _: Lfp, _: BytecodePtr) -> 
 ///
 /// - new(blocking: false, storage: true) {|obj| ... } -> Fiber
 ///
+/// `Class#new` for fibers: allocates one and runs its `initialize`, which
+/// may be a subclass's (#3174). It is a method of its own for speed: the
+/// `(...)` of the one in class.rb costs more than all of this for a native
+/// `initialize` that takes keywords.
+///
 /// [https://docs.ruby-lang.org/ja/latest/method/Fiber/s/new.html]
 #[monoruby_builtin]
 fn fiber_new(
@@ -255,51 +263,104 @@ fn fiber_new(
     globals: &mut Globals,
     lfp: Lfp,
     pc: BytecodePtr,
-    arg0: Option<Value>,
+    #[variadic] args: &[Value],
+    #[kw_rest] kw: Option<Value>,
+) -> Result<Value> {
+    let class_id = lfp.self_val().as_class_id();
+    let kw = kw.and_then(|kw| kw.try_hash_ty());
+    let obj = fiber_alloc_func(class_id, globals);
+    vm.temp_push(obj);
+    let initialize = globals
+        .store
+        .check_method_for_class(class_id, IdentId::INITIALIZE)
+        .and_then(|entry| entry.func_id());
+    let res = if kw.is_none() && initialize == globals.store.fiber_initialize_fid() {
+        initialize_fiber(vm, globals, obj, lfp.block(), pc, None, None)
+    } else {
+        vm.invoke_method_inner(globals, IdentId::INITIALIZE, obj, args, lfp.block(), kw)
+    };
+    vm.temp_pop();
+    res?;
+    Ok(obj)
+}
+
+///
+/// ### Fiber#initialize
+///
+/// - initialize(blocking: false, storage: true) {|obj| ... } -> self
+///
+/// Gives an allocated fiber its body. One whose subclass's `initialize`
+/// never gets here stays uninitialized (#3174). Positional arguments are
+/// ignored, as in CRuby.
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/Fiber/s/new.html]
+#[monoruby_builtin]
+fn fiber_initialize(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    pc: BytecodePtr,
+    #[variadic] _args: &[Value],
+    #[kw] blocking: Option<Value>,
+    #[kw] storage: Option<Value>,
+) -> Result<Value> {
+    initialize_fiber(
+        vm,
+        globals,
+        lfp.self_val(),
+        lfp.block(),
+        pc,
+        blocking,
+        storage,
+    )
+}
+
+/// The work of [`fiber_initialize`], for the fiber *self_val*.
+fn initialize_fiber(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    mut self_val: Value,
+    bh: Option<BlockHandler>,
+    pc: BytecodePtr,
+    blocking: Option<Value>,
+    storage: Option<Value>,
 ) -> Result<Value> {
     // CRuby's `rb_block_proc()`.
-    let Some(bh) = lfp.block() else {
+    let Some(bh) = bh else {
         return Err(MonorubyErr::create_proc_no_block());
     };
-    // Keywords (`blocking:`, `storage:`) arrive as a trailing hash.
-    let mut blocking = false;
-    let mut storage_kw: Option<Value> = None;
-    if let Some(arg) = arg0
-        && let Some(h) = arg.try_hash_ty()
-    {
-        if let Some(v) = h.get(Value::symbol(IdentId::get_id("blocking")), vm, globals)? {
-            blocking = v.as_bool();
-        }
-        if let Some(v) = h.get(Value::symbol(IdentId::get_id("storage")), vm, globals)? {
-            storage_kw = Some(v);
-        }
-    }
-    let storage = match storage_kw {
+    let storage = match storage {
         // `storage: nil` — start empty, lazily materialized; no inheritance.
         Some(v) if v.is_nil() => None,
-        Some(v) => {
+        Some(v) if v != Value::bool(true) => {
             validate_storage(globals, v)?;
             Some(v.dup())
         }
         // Default: inherit a copy of the creating fiber's storage.
-        None => current_fiber_storage(vm, globals)?,
+        _ => current_fiber_storage(vm, globals)?,
     };
+    if !self_val.as_fiber_inner().is_uninit() {
+        return Err(MonorubyErr::runtimeerr("cannot initialize twice"));
+    }
     let proc = vm.generate_proc(globals, bh, pc)?;
     let owner = crate::scheduler::current_thread(vm).id();
-    let thread_root = Some(vm.thread_root_or_self());
-    let mut inner = FiberInner::new(proc, owner, thread_root);
-    inner.executor_mut().set_fiber_blocking(blocking);
+    let thread_root = vm.thread_root_or_self();
+    // The fiber may be an old object by now, and the proc is a new one.
+    self_val.rvalue_mut().write_barrier(proc.as_val());
+    let inner = self_val.as_fiber_inner_mut();
+    inner.set_body(proc, owner, thread_root);
+    inner
+        .executor_mut()
+        .set_fiber_blocking(blocking.is_some_and(|v| v.as_bool()));
     // A fiber made by a TracePoint hook raises no event, ever: CRuby
     // copies the execution context it is made in, "inside a hook"
     // included. That is also what keeps a `:fiber_switch` hook that
     // runs a fiber from calling itself without end.
     inner.executor_mut().trace_active = vm.trace_active;
-    let class_id = lfp.self_val().as_class_id();
-    let obj = Value::new_fiber_with_class(inner, class_id);
     if let Some(st) = storage {
-        globals.store.set_ivar(obj, storage_ivar_id(), st)?;
+        globals.store.set_ivar(self_val, storage_ivar_id(), st)?;
     }
-    Ok(obj)
+    Ok(self_val)
 }
 
 ///
