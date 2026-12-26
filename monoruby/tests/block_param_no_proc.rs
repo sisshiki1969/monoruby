@@ -1261,3 +1261,111 @@ fn computed_arguments_with_proc_call_redefined() {
         "##
     ));
 }
+
+/// Redefines `Proc#call` when an argument is evaluated for the `$at`-th
+/// time (#3003). Each definition of `r_*` runs it from another kind of
+/// argument.
+const REDEFINING: &str = r##"
+    $n = 0
+    def redefine
+      Proc.class_eval do
+        alias_method :__r_call, :call
+        def call(*a, **k) = [:redefined, __r_call(*a, **k)]
+      end
+    end
+    def at(x)
+      redefine if ($n += 1) == $at
+      x
+    end
+    class RSplat
+      def initialize(x) = @x = x
+      def to_a = [at(@x), 1]
+    end
+    class RPlus
+      def +(o) = at(o)
+    end
+    class RStr
+      def to_s = at("s")
+    end
+    def r_call(x, &b) = b.call(at(x))
+    def r_safe(x, &b) = b&.call(at(x))
+    def r_kw(x, &b) = b.call(x, k: at(x))
+    def r_kwsplat(x, &b) = b.call(x, **{ k: at(x) })
+    def r_splat(x, &b) = b.call(*x)
+    def r_op(x, &b) = b.call(x + 1)
+    def r_str(x, &b) = b.call("a#{x}")
+    def r_nested(x, &b) = [x, 1].map { |z| b.call(at(z)) }
+    def r_twice(x, &b) = b.call(b.call(at(x)))
+    def r_assign(x, &b) = b.call((b = proc { :other }; at(x)))
+    def r_read(x, &b) = b.call((b.arity; at(x)))
+    def r_loop(n, &b)
+      i = 0
+      r = []
+      while i < n
+        r << b.call(at(i))
+        i += 1
+      end
+      r
+    end
+    # In the first call, in warm code, and in a compiled loop: `n` calls,
+    # `Proc#call` redefined in the middle and put back afterwards.
+    def rounds
+      [2, 60, 300].map do |n|
+        $n = 0
+        $at = n / 2
+        r = yield(n)
+        Proc.class_eval do
+          alias_method :call, :__r_call
+          remove_method :__r_call
+        end
+        [r.index { |x| x.is_a?(Array) && x[0] == :redefined }, r]
+      end
+    end
+"##;
+
+macro_rules! redefined_by_an_argument {
+    ($($name:ident: $code:expr;)*) => {$(
+        /// `Proc#call` redefined by an argument of the very
+        /// `blk.call(..)` that is being evaluated is the method called.
+        #[test]
+        fn $name() {
+            run_test_once(&format!("{REDEFINING}\nrounds {{ |n| {} }}", $code));
+        }
+    )*};
+}
+
+redefined_by_an_argument! {
+    argument_redefines_proc_call: "(0...n).map { |i| r_call(i) { |y| y } }";
+    argument_redefines_proc_call_safe_navigation: "(0...n).map { |i| r_safe(i) { |y| y } }";
+    argument_redefines_proc_call_keyword: "(0...n).map { |i| r_kw(i) { |y, k:| [y, k] } }";
+    argument_redefines_proc_call_double_splat: "(0...n).map { |i| r_kwsplat(i) { |y, k: 0| [y, k] } }";
+    argument_redefines_proc_call_splat: "(0...n).map { |i| r_splat(RSplat.new(i)) { |y, z| [y, z] } }";
+    argument_redefines_proc_call_operator: "o = RPlus.new; (0...n).map { |i| r_op(o) { |y| y } }";
+    argument_redefines_proc_call_interpolation: "o = RStr.new; (0...n).map { |i| r_str(o) { |y| y } }";
+    argument_redefines_proc_call_in_a_block: "(0...n).flat_map { |i| r_nested(i) { |y| y } }";
+    argument_redefines_proc_call_nested_call: "(0...n).map { |i| r_twice(i) { |y| y } }";
+    argument_redefines_proc_call_and_assigns: "(0...n).map { |i| r_assign(i) { |y| [:given, y] } }";
+    argument_redefines_proc_call_and_reads: "(0...n).map { |i| r_read(i) { |y| [:given, y] } }";
+    argument_redefines_proc_call_symbol: "(0...n).map { |i| r_call(i, &:succ) }";
+    argument_redefines_proc_call_proc: "pr = proc { |y| y }; (0...n).map { |i| r_call(i, &pr) }";
+    argument_redefines_proc_call_loop: "r_loop(n) { |y| y }";
+    argument_redefines_proc_call_outer_local: "t = 0; r = (0...n).map { |i| r_call(i) { |y| t += y } }; r << t";
+}
+
+/// The same with a module prepended to `Proc` by the argument.
+#[test]
+fn argument_prepends_to_proc() {
+    run_test_once(
+        r##"
+        module RShadow
+          def call(*a) = [:prepended, super]
+        end
+        def shadow(x, now)
+          Proc.prepend(RShadow) if now
+          x
+        end
+        def r_p(x, now, &b) = b.call(shadow(x, now))
+        (0...80).map { |i| r_p(i, i == 50) { |y| y } }
+        "##,
+    );
+}

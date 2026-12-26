@@ -555,6 +555,16 @@ impl<'a> BytecodeGen<'a> {
                     slot.0,
                 ))
             }
+            BytecodeInst::BlockParamRecheck(dst, outer, slot) => {
+                // 48
+                let op1 = self.slot_id(&dst);
+                Bytecode::from(enc_www(
+                    Opcode::BlockParamRecheck.u16(),
+                    op1.0,
+                    outer as u16,
+                    slot.0,
+                ))
+            }
             BytecodeInst::CheckCvar { dst, name } => {
                 // 24
                 let op1 = self.slot_id(&dst);

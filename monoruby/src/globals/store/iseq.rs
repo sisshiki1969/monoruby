@@ -1201,6 +1201,7 @@ impl Store {
                     Opcode::BlockArgProxy
                     | Opcode::BlockArg
                     | Opcode::BlockParamRecv
+                    | Opcode::BlockParamRecheck
                     | Opcode::SuperSimple
                     | Opcode::Super
                     | Opcode::YieldSimple

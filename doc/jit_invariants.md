@@ -213,10 +213,11 @@ VM に戻る必要がない。`self` は変わらず、定数・Float の戻り�
 インライン展開しない。specialize すると `pop_frame` が無いため、昇格後に
 r14 がヒープコピーへ更新されず、以後のローカル読みが tombstone と
 ヒープコピーに分裂する。
-`BlockParamTruth` / `BlockParamYields` / `BlockParamRecv`
+`BlockParamTruth` / `BlockParamYields` / `BlockParamRecv` / `BlockParamRecheck`
 （`doc/block_param.md`）は数えない。前の二つはハンドラを値として読まず、
-`BlockParamRecv` のコンパイル済みコードは Proc を作る必要が生じると
-deopt する（`runtime::block_param_recv_ready`）ので、コンパイル済みコードが
+`BlockParamRecv` と `BlockParamRecheck` のコンパイル済みコードは Proc を作る
+必要が生じると deopt する（`runtime::block_param_recv_ready`、
+`AsmInst::GuardProcCall`）ので、コンパイル済みコードが
 自分の呼び出し元のフレームを昇格させることはない。
 
 ### 3.6 I6: `eval` 族
