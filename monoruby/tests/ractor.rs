@@ -322,6 +322,44 @@ fn ractor_shareable_proc() {
 }
 
 #[test]
+fn ractor_shareable_proc_edges() {
+    collect(
+        r##"
+        class RactorProc < Proc; end
+        t { a1 = 1; Ractor.shareable_proc(&RactorProc.new { a1 }).class }
+        t { nil.instance_eval { Ractor.make_shareable(RactorProc.new { 1 }).class } }
+        t { RactorProc.new { 1 }.inspect[0, 13] }
+        t { Class.new(Proc).new { 1 }.to_s[0, 10] }
+        t { Ractor.shareable_proc(&1.method(:+)) }
+        # An evaluated source sees the locals and the block parameter of
+        # the scopes around it.
+        def rp1(&blk) = eval("Ractor.shareable_proc { blk }")
+        t { rp1.call }
+        def rp2(&blk) = eval("a = 1; Ractor.shareable_proc { a }")
+        t { rp2 {}.call }
+        t { a2 = 7; [0].map { eval("Ractor.shareable_proc { a2 }").call } }
+        def rp3(&blk) = (b = blk; Ractor.shareable_proc { blk })
+        t { rp3 {} }
+        t { rp3.call }
+        # One side of a condition that is a literal is not compiled.
+        t { a3 = 1; a3 = 2 if false; Ractor.shareable_proc { a3 }.call }
+        t { a4 = 1; a4 = 2 unless 1; Ractor.shareable_proc { a4 }.call }
+        t { a5 = 1; a5 = 2 if true; Ractor.shareable_proc { a5 }.call }
+        t { a6 = 1; Ractor.new { a6 if false; 3 }.value }
+        t { a7 = 1; a7 = 2 while false; Ractor.shareable_proc { a7 }.call }
+        t { a8 = 1; a8 &&= 2; Ractor.shareable_proc { a8 } }
+        t { a9 = 1; Ractor.shareable_proc { a9 &&= 2 } }
+        t { b1 = Object; Ractor.shareable_proc { class << b1; self; end }.call.equal?(Object.singleton_class) }
+        # A block's variable declared after the inner block hides the
+        # outer one from there on only.
+        def rp4(f) = [5].map { r = Ractor.shareable_proc { f }.call; [6].map { |f| f } << r }
+        t { rp4(1) }
+        t { [5].map { r = Ractor.shareable_proc { b2 = 1; b2 }.call; b2 = 9; [r, b2] } }
+        "##,
+    );
+}
+
+#[test]
 fn ractor_make_shareable_objects() {
     collect(
         r##"

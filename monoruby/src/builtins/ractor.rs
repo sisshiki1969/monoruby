@@ -29,14 +29,7 @@ fn setup_ractor(
     _: BytecodePtr,
     ractor: Value,
 ) -> Result<Value> {
-    let Some(ractor) = ractor.is_class_or_module() else {
-        return Err(MonorubyErr::wrong_argument_type(
-            &globals.store,
-            ractor,
-            "Class",
-        ));
-    };
-    let class_id = ractor.id();
+    let class_id = ractor.expect_class_or_module(&globals.store)?.id();
     for (name, func) in [
         ("shareable_proc", shareable_proc as BuiltinFn),
         ("shareable_lambda", shareable_lambda),
@@ -264,12 +257,8 @@ fn proc_for_ractor(
     };
     let new = inner.for_ractor(isolated, self_val);
     if copy.as_bool() {
-        let mut res: Value = Proc::from_inner(new).into();
-        let class_id = proc.class();
-        if class_id != PROC_CLASS {
-            res.change_class_fresh(class_id);
-        }
-        Ok(res)
+        // A plain Proc even for one of a subclass, as in CRuby.
+        Ok(Proc::from_inner(new).into())
     } else {
         *proc.as_proc_inner_mut() = new;
         proc.write_barrier_bulk();

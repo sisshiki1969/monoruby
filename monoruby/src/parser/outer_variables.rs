@@ -211,6 +211,25 @@ impl Walker {
         })
     }
 
+    /// Which way a condition written as a literal goes. CRuby compiles only
+    /// that side of an `if`, so what the other one does with a variable
+    /// does not count.
+    fn static_condition(node: &prism::Node<'_>) -> Option<bool> {
+        use prism::Node::*;
+        match node {
+            NilNode { .. } | FalseNode { .. } => Some(false),
+            TrueNode { .. }
+            | IntegerNode { .. }
+            | FloatNode { .. }
+            | RationalNode { .. }
+            | ImaginaryNode { .. }
+            | StringNode { .. }
+            | SymbolNode { .. }
+            | RegularExpressionNode { .. } => Some(true),
+            _ => None,
+        }
+    }
+
     /// Whether the default value of a keyword parameter is one the
     /// compiler keeps with the parameter, without code that assigns it.
     fn is_literal_default(node: &prism::Node<'_>) -> bool {
@@ -291,6 +310,36 @@ impl<'pr> Visit<'pr> for Walker {
                 w.visit(&body);
             }
         });
+    }
+
+    fn visit_if_node(&mut self, node: &prism::IfNode<'pr>) {
+        let condition = Self::static_condition(&node.predicate());
+        self.visit(&node.predicate());
+        if condition != Some(false)
+            && let Some(body) = node.statements()
+        {
+            self.visit_statements_node(&body);
+        }
+        if condition != Some(true)
+            && let Some(rest) = node.subsequent()
+        {
+            self.visit(&rest);
+        }
+    }
+
+    fn visit_unless_node(&mut self, node: &prism::UnlessNode<'pr>) {
+        let condition = Self::static_condition(&node.predicate());
+        self.visit(&node.predicate());
+        if condition != Some(true)
+            && let Some(body) = node.statements()
+        {
+            self.visit_statements_node(&body);
+        }
+        if condition != Some(false)
+            && let Some(rest) = node.else_clause()
+        {
+            self.visit_else_node(&rest);
+        }
     }
 
     // A variable that stands alone as a statement whose value nothing
@@ -460,6 +509,22 @@ mod tests {
             ("for a in x; end; f @{ a }$", "a"),
             ("a = 1; f @{ g(a:) }$", "a"),
             ("a = 1; f @{ a }$; f { a }", "a"),
+            ("a = 1; a &&= 2; f @{ a }$", "a!"),
+            ("a = 1; f @{ a &&= 2; a ||= 3 }$", "a=!"),
+            ("a = 1; f @{ module M; a = 1; end }$", ""),
+            ("a = 1; f @{ class << a; a = 1; self; end }$", "a"),
+            ("a = 1; f @{ class C < a; end }$", "a"),
+            ("a = 1; f @{ def a.m; a = 1; end }$", "a"),
+            ("def m(a: g); f @{ a }$; end", "a!"),
+            ("a = 1; g { f @{ a }$; a = 2 }", "a!"),
+            ("a = 1; a = 2 if false; f @{ a }$", "a"),
+            ("a = 1; a = 2 if 1; f @{ a }$", "a!"),
+            ("a = 1; if true; else a = 2; end; f @{ a }$", "a"),
+            ("a = 1; if g; a = 2; else a = 3; end; f @{ a }$", "a!"),
+            ("a = 1; a = 2 unless :x; f @{ a }$", "a"),
+            ("a = 1; unless nil; else a = 2; end; f @{ a }$", "a"),
+            ("a = 1; unless g; 1; else a = 2; end; f @{ a }$", "a!"),
+            ("a = 1; f @{ a if false; 3 }$", ""),
         ] {
             assert_eq!(vars(code, &[]), expected, "{code}");
         }
