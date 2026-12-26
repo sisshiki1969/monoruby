@@ -22,6 +22,26 @@ String 側の表現（共有部分文字列、code range、`regex_view`）は
 `naraku_regex/naraku` で、API の変更に備えて **1 つのコミットに固定**して
 いる。`build.rs` が `cc` でビルドし、bindgen でバインディングを作る。
 
+**フォーク。** サブモジュールは本家ではなく、monoruby 用のフォーク
+[sisshiki1969/naraku](https://github.com/sisshiki1969/naraku/tree/monoruby) の
+ブランチ `monoruby` を指す。本家の `main`（ec39aee2）に次の性能パッチを足した
+もので、公開ヘッダも照合の結果も変わらない。エンジンの性能の問題はこの
+ブランチで直し、naraku のテストを付ける。フォークの `main` は本家に合わせる。
+
+| パッチ | 遅かった形 | 直し方 | naraku 単体の時間（x86-64、GCC 11.4） |
+|---|---|---|---|
+| Look for the needle before the tries of the lines | `.*` で始まるパターン（`.*ERROR.*`）。DFA が 1 行ずつ行末まで読んで、ようやくリテラルが無いと分かる | 先にリテラルを探し、それがある行から試す。リテラルのある行が続く間は探す回数を減らす | 64 バイト × 300 行: 該当なし 22.3 → 0.46 µs、10 行に 1 行 24.8 → 4.7 µs |
+| Try a one-pass program first where its needle is near | グループの後ろにリテラルがある検索（`(\w+)\[(\d+)\]`）。最初の単語を試して失敗し、DFA で探し直す | 最初の試行を、直後にリテラルがあるところで行う | 2,000 バイトの全一致を `nk_match` で順に: 6.6 → 1.8 µs |
+| Try the first position again after a failure in a series of matches | `nk_match_iter` の走査。最初の位置の試行が 1 度失敗すると、残りの一致をすべて前後 2 回の DFA で探す | 失敗の後も試し直す。失敗が続けば 2、4、8、16 回に 1 回と間を空ける | 250 バイト: 2.4 → 1.1 µs |
+| Copy the span of the previous match by its fields | `nk_match_iter` の走査すべて。8 バイトずつ書いた直後の値を 16 バイトで読み、書き込みの完了を待つ | 8 バイトずつ読む | `\d+` `\w+` `\s+` の走査が 11〜18 % 短い |
+
+x86-64 で JIT が受け持つ呼び出しは naraku の照合を通らない。そのため効くのは、
+JIT が naraku に任せる `.*` + リテラル（計測した 26 ケースの幾何平均で 3.8 倍）と、
+JIT がコンパイルする前の呼び出し、JIT の無い aarch64 になる。逆に、長い 1 行の
+後ろの方にリテラルがあると行を 2 度読むので遅い（10 KB の行末の `foo` に
+`.*foo` で 391 → 566 ns）。どの単語の直後にもリテラルがある形（`(\w+)=(\w+)`）も、
+それを確かめる分だけ命令が 5〜6 % 増える。
+
 `Regex` はパターンのバイト列、オプション語、`OnigmoEncoding`、コンパイル時の
 診断 `Vec<String>`（CRuby の文言に直したもの、`messages.rs`）、グループ名、
 naraku の `nk_program_t` を包む `Matcher` を持つ。`nk_pattern_new` で解析し、
@@ -812,6 +832,7 @@ x86-64 では JIT のウォームアップを妨げないよう、JIT または�
 | `value/rvalue/regexp.rs` の `regex_cache_tests` | キャッシュの契約（Ruby だけのビットがキャッシュを分割しない、等） |
 | `builtins/regexp/tests.rs` | `regexp_match_pred_does_not_set_special_vars`、`gsub_block_without_a_match_probes_first`、`regexp_hash_ignores_encoding`、`initialize` の raise |
 | `builtins/string/tests.rs` の `gsub_many_matches_linear` | `splice_all` の線形性 |
+| `tests/regexp_literal_first.rs`、`naraku_regex/src/tests.rs` の `searches_and_walks_agree_with_anchored_matches` | フォークのパッチが変えた経路（§1.1）の結果。CRuby と、また位置を 1 つずつ試した結果と比べる |
 | `builtins/fiber.rs` / `builtins/thread.rs` の svar テスト | `root_svar` の分離 |
 | [`../stack_frame.md`](../stack_frame.md) | `LFP_SVAR` スロットと LEP の所有規則 |
 | [`../gc.md`](../gc.md) | `sp_match_regex` / `sp_match_haystack` の root |

@@ -1208,3 +1208,90 @@ fn native_walk_releases_state_after_timeout() {
     drop(iter);
     assert_eq!(re.find("b").unwrap(), Some((0, 1)));
 }
+
+/// However naraku gets to a match (the literal looked for first, a run of
+/// the first byte's class tried where the literal is near, the DFA), it is
+/// the one that an anchored match at each position in turn finds first, and
+/// a walk that keeps its state goes on to the same matches. None of the
+/// patterns matches the empty string.
+#[test]
+fn searches_and_walks_agree_with_anchored_matches() {
+    const PATTERNS: &[&str] = &[
+        // Every match begins with `.*`: tried once in each line.
+        r".*foo",
+        r".*foo.*",
+        r".*foo.*\n",
+        r"^.*foo$",
+        r"(.*)foo(\d*)",
+        r"(?i).*FOO",
+        r".*(?:foo|bar)\b",
+        r".*[fg]oo",
+        r".*\nfoo",
+        r".*\s+foo",
+        r".*漢",
+        // Groups before a literal.
+        r"(\w+)\[(\d+)\]",
+        r"(\w+)=(\w+)",
+        r"(\d+)-(\d+)",
+        r"(\w+)\(([^)]*)\)",
+        r#""([^"]*)""#,
+    ];
+    const PIECES: &[&str] = &[
+        "foo", "bar", "o", "a1", "12", "é", "漢字", " ", " ", "\n", "\n", "\r\n", "=", "-", "[3]",
+        "[", "(x, y)", "\"",
+    ];
+    // Longer than naraku keeps to its fast compile, which has no DFA.
+    let long = "x\n".repeat(5000);
+    let mut random = 88172645463325252u64;
+    let mut next = |n: usize| {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        (random % n as u64) as usize
+    };
+    let mut region = Region::new();
+    for pattern in PATTERNS {
+        let mut found = 0;
+        let anchored = Regex::new(pattern).unwrap();
+        for _ in 0..60 {
+            let text: String = (0..next(80)).map(|_| PIECES[next(PIECES.len())]).collect();
+            // A new one for each text, to stay below the JIT's threshold.
+            let re = Regex::new(pattern).unwrap();
+            assert_eq!(re.search(&long, 0, long.len(), None).unwrap(), None);
+            let mut expected = vec![];
+            let mut at = 0;
+            while at <= text.len() {
+                if text.is_char_boundary(at)
+                    && let Some(end) = anchored
+                        .match_at_with_region(text.as_bytes(), at, &mut region)
+                        .unwrap()
+                {
+                    expected.push(region.raw().to_vec());
+                    at = end;
+                } else {
+                    at += 1;
+                }
+            }
+            let mut searches = vec![];
+            let mut from = 0;
+            while re
+                .search_with_region(text.as_bytes(), from, &mut region)
+                .unwrap()
+                .is_some()
+            {
+                searches.push(region.raw().to_vec());
+                from = region.pos(0).unwrap().1;
+            }
+            assert_eq!(searches, expected, "searches of /{pattern}/ in {text:?}");
+            let mut storage = MatchStorage::default();
+            let mut walk = vec![];
+            let mut iter = re.match_iter(&text, &mut storage).unwrap();
+            while iter.next_with_region(&mut region).unwrap().is_some() {
+                walk.push(region.raw().to_vec());
+            }
+            assert_eq!(walk, expected, "walk of /{pattern}/ in {text:?}");
+            found += expected.len();
+        }
+        assert!(found > 0, "no match of /{pattern}/");
+    }
+}

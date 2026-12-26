@@ -91,7 +91,8 @@ def components
       name: "naraku#{naraku ? " (commit #{naraku})" : ""}",
       license: "BSD-2-Clause, with third-party data listed in its COPYRIGHT",
       what: "The regular-expression engine, compiled into the monoruby binary " \
-            "(git submodule naraku_regex/naraku, https://github.com/makenowjust/naraku). " \
+            "(git submodule naraku_regex/naraku, https://github.com/sisshiki1969/naraku, a fork " \
+            "of https://github.com/makenowjust/naraku with performance patches). " \
             "Its Onigmo-compatible header is installed as include/ruby/onigmo.h.",
       files: %w[naraku_regex/naraku/LICENSE naraku_regex/naraku/COPYRIGHT],
     ),

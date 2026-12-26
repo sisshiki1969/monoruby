@@ -41,18 +41,31 @@ fn main() {
 /// A fresh clone has an empty `naraku/` until the submodule is checked
 /// out; do it here, as onigmo-regex did for its Onigmo, so that `cargo
 /// build` in a plain `git clone` works.
+///
+/// A new worktree of a clone that is older than the move to monoruby's fork
+/// of naraku has the URL of then in `.git/config`, where a commit of the fork
+/// may not be found, as right after a push. The `sync` takes the URL in
+/// `.gitmodules`.
 fn ensure_submodule(manifest: &Path, naraku: &Path) {
     if naraku.join("include/naraku.h").exists() {
         return;
     }
-    let status = std::process::Command::new("git")
-        .args(["submodule", "update", "--init", "--", "naraku"])
-        .current_dir(manifest)
-        .status()
-        .expect("failed to run `git submodule update` for naraku");
-    if !status.success() || !naraku.join("include/naraku.h").exists() {
+    let submodule = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("submodule")
+            .args(args)
+            .args(["--", "naraku"])
+            .current_dir(manifest)
+            .status()
+            .unwrap_or_else(|e| panic!("failed to run `git submodule` for naraku: {e}"))
+            .success()
+    };
+    let update = || submodule(&["update", "--init"]);
+    let done = update() || (submodule(&["sync"]) && update());
+    if !done || !naraku.join("include/naraku.h").exists() {
         panic!(
-            "naraku sources are missing in {}; run `git submodule update --init naraku_regex/naraku`",
+            "naraku sources are missing in {}; run `git submodule sync naraku_regex/naraku` \
+             and `git submodule update --init naraku_regex/naraku`",
             naraku.display()
         );
     }

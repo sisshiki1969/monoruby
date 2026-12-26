@@ -539,7 +539,12 @@ External crates (fetched from git):
   per-call match state). naraku's C sources are the git submodule `naraku_regex/naraku`,
   **pinned to one commit** against API changes upstream (`build.rs` runs
   `git submodule update --init` when it is missing and compiles it with the
-  `cc` crate; bindgen makes the bindings). It is built with
+  `cc` crate; bindgen makes the bindings). The submodule is **monoruby's
+  fork**, sisshiki1969/naraku: its branch `monoruby` is upstream's `main`
+  plus monoruby's performance patches
+  (`doc/runtime_optimization/regexp.md` §1.1 lists them), and its `main`
+  follows upstream. A performance problem of the engine is fixed there, as a
+  commit with its own test in naraku's suite. It is built with
   `NARAKU_XALLOCATOR` (`naraku_regex/csrc/naraku_xallocator.h`): its
   allocations stay libc's, but their bytes are counted and reported to
   `alloc::count_regexp_heap`, so compiled patterns weigh on the GC's malloc
@@ -550,10 +555,16 @@ External crates (fetched from git):
   error and warning texts are mapped back to CRuby's wording in
   `naraku_regex/src/messages.rs`. Its Unicode tables are 18.0 (CRuby 4.0.9:
   17.0), so `Encoding::UNICODE_VERSION` and RbConfig's `UNICODE_VERSION`
-  say 18.0.0. To move the pin: `git -C naraku_regex/naraku checkout <sha>`,
+  say 18.0.0. To take in upstream's changes, merge upstream's `main` into the
+  fork's branch `monoruby` (no rebase: the commits that older versions of
+  monoruby pin must stay reachable) and run naraku's own tests. To move the
+  pin: `git -C naraku_regex/naraku checkout <sha>`,
   commit the submodule, regenerate `monoruby_capi/include/ruby/onigmo.h` from
-  `include/naraku_onigmo.h` (see its header comment), and re-run the regexp
-  tests.
+  `include/naraku_onigmo.h` (see its header comment), run
+  `bin/third-party-notices` (it names the commit), and re-run the regexp
+  tests. A clone made before the fork keeps upstream's URL for the submodule,
+  where GitHub does not serve the fork's commits right after a push:
+  `git submodule sync naraku_regex/naraku` once.
   On x86-64 a hot program (1,000 calls that could use it) is compiled to
   machine code with monoasm (`naraku_regex/src/jit.rs`, the instructions
   flattened by `csrc/jit_view.c`): anchored matches and forward searches

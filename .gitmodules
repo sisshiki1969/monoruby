@@ -1,3 +1,4 @@
 [submodule "naraku_regex/naraku"]
 	path = naraku_regex/naraku
-	url = https://github.com/makenowjust/naraku.git
+	url = https://github.com/sisshiki1969/naraku.git
+	branch = monoruby
