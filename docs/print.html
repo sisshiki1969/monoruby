@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-a0b6f057.js";
+            window.path_to_searchindex_js = "searchindex-c8919182.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -17699,20 +17699,20 @@ HTML / XML を両方でパースして <code>to_xml</code> / <code>xpath</code> 
 <p><code>XML::Document</code>: <code>parse</code> / <code>read_memory</code> / <code>read_io</code>（Ruby の IO を
 コールバックで読む）/ <code>new</code> / <code>root</code> / <code>root=</code> / <code>encoding</code> / <code>version</code> /
 <code>url</code>、<code>errors</code>、strict モードの <code>SyntaxError</code>（message / line / column /
-domain / code / level / file / str1..3 / int1 が CRuby と一致）。</p>
+domain / code / level / file / str1..3 / int1 が CRuby と一致）、
+<code>canonicalize</code>（C14N 1.0 / 排他的 / 1.1、<code>Node#canonicalize</code> が使う
+ブロック付きも）、<code>remove_namespaces!</code>。</p>
 </li>
 <li>
-<p><code>XML::Node</code> の 54 のネイティブのうち <code>dup</code> 系（<code>initialize_copy_with_args</code>）、
-<code>canonicalize</code>、<code>process_xincludes</code>、
-<code>html_standard_serialize</code>（HTML5）、<code>prepend_newline?</code>、<code>create_external_subset</code>
-以外: 走査、属性（<code>get</code> / <code>set</code> / <code>key?</code> / <code>attribute_nodes</code>）、名前空間、
+<p><code>XML::Node</code> のネイティブ: 走査、属性（<code>get</code> / <code>set</code> / <code>key?</code> / <code>attribute_nodes</code>）、名前空間、
 <code>content</code> / <code>native_content=</code>、<code>path</code> / <code>line</code>、<code>unlink</code>、<code>add_child</code> /
 <code>add_next_sibling</code> / <code>add_previous_sibling</code> / <code>replace</code>（<code>reparent_node_with</code>
 と <code>relink_namespace</code> の移植: 別ドキュメントやテキストノードの複製、
 隣接テキストの併合、名前空間の再結合）、<code>in_context</code>（<code>DocumentFragment</code>、
 <code>Node#parse</code>、<code>inner_html=</code>、<code>add_child(String)</code>）、<code>native_write_to</code>
 （<code>to_xml</code> / <code>to_html</code> / <code>to_s</code>、インデント、エンコーディング指定）、
-<code>dump_html</code>。<code>Text</code> / <code>Comment</code> / <code>CDATA</code> / <code>ProcessingInstruction</code> / <code>Attr</code>
+<code>dump_html</code>、<code>do_xinclude</code>（<code>process_xincludes</code> / <code>safe_process_xinclude</code>）、
+<code>create_external_subset</code>。<code>Text</code> / <code>Comment</code> / <code>CDATA</code> / <code>ProcessingInstruction</code> / <code>Attr</code>
 / <code>DocumentFragment</code> のコンストラクタ、<code>Attr#value=</code>、<code>Namespace</code>。</p>
 </li>
 <li>
