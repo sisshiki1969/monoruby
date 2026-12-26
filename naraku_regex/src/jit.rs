@@ -275,7 +275,7 @@ pub(crate) struct Code {
     weak: bool,
     /// The program begins with a run (`\w+@`, which is one character
     /// and a run): a try that fails can be as long as the subject.
-    pub(crate) run_first: bool,
+    run_first: bool,
     /// Check every result against naraku (`MONORUBY_REGEXP_JIT_VERIFY`).
     pub(crate) verify: bool,
 }

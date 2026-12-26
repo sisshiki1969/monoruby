@@ -1569,3 +1569,34 @@ fn long_class_predicates_route_without_charging_bails() {
         assert_eq!(run(&input[..16]), 0);
     }
 }
+
+/// `scan`, `gsub` and `split` leave a long subject to naraku's walk only
+/// when the JIT has no code for its searches: not while the program is
+/// cold, since those searches have to be counted, and not once it is
+/// compiled, whatever groups or leading run it has.
+#[test]
+fn walks_are_narakus_only_without_code_for_long_searches() {
+    for pattern in [
+        r"(\w+)=(\w+)",
+        r"<(\w+)([^>]*)>",
+        r"(?:abc|def)(\d+)",
+        r"\w+=\w+",
+    ] {
+        let re = Regex::new(pattern).unwrap();
+        assert!(!re.prefer_iter(128), "cold: {pattern}");
+        re.matcher.test_predicate().unwrap();
+        assert!(!re.prefer_iter(128), "compiled: {pattern}");
+    }
+    // A program the JIT declines, as it does a subexpression call.
+    let re = Regex::new(r"(?<w>[a-z]+)-(?<n>\d+)(?:,\g<n>)?").unwrap();
+    assert!(re.matcher.test_predicate().is_none());
+    assert!(re.prefer_iter(128));
+    assert!(!re.prefer_iter(127));
+    // One whose first long search has switched that route off.
+    let re = Regex::new(r"(.*)foo").unwrap();
+    re.is_linear_time(); // The full body, which is searched line by line.
+    re.matcher.test_predicate().unwrap();
+    assert!(!re.prefer_iter(128));
+    assert!(!re.is_match_from(&[b'x'; 200], 0).unwrap());
+    assert!(re.prefer_iter(128));
+}

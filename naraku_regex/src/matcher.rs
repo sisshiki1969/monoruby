@@ -750,7 +750,9 @@ impl Regex {
     /// Leave short strings, byte runs and cheap compiled searches on
     /// their normal paths. Count cold searches normally so they can warm
     /// the JIT. Once a long route has been switched off, reuse the VM
-    /// scratch instead of allocating it again for each matching.
+    /// scratch instead of allocating it again for each matching. Groups
+    /// are no reason to do so earlier: the code finds them along with the
+    /// match, where naraku runs its virtual machine after the DFA.
     pub fn prefer_iter(&self, len: usize) -> bool {
         if len < 128 || self.byte_run.is_some() {
             return false;
@@ -758,12 +760,7 @@ impl Regex {
         #[cfg(target_arch = "x86_64")]
         {
             let jit = &self.matcher.jit;
-            if jit.off.load(Ordering::Relaxed) || jit.prefilter_off.load(Ordering::Relaxed) {
-                return true;
-            }
-            let code = jit.code.load(Ordering::Acquire);
-            // SAFETY: a published Code is immutable and lives with self.
-            self.num_captures != 0 && !code.is_null() && unsafe { (*code).run_first }
+            jit.off.load(Ordering::Relaxed) || jit.prefilter_off.load(Ordering::Relaxed)
         }
         #[cfg(not(target_arch = "x86_64"))]
         true

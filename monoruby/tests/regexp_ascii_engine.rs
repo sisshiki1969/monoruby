@@ -143,6 +143,24 @@ fn regexp_repeated_search_with_captures_and_position_changes() {
 }
 
 #[test]
+fn regexp_repeated_search_of_a_pattern_without_jit_code() {
+    // The regexp JIT declines the subexpression call, so once the pattern
+    // is hot naraku's own walk serves these on x86-64 too.
+    run_test_once(
+        r#"
+        text = "ab-12;cd-3,4;" * 20
+        re = /(?<w>[a-z]+)-(?<n>\d+)(?:,\g<n>)?/
+        90.times { text.scan(re) }
+        [
+          text.scan(re), text.gsub(re, '\k<n>:\k<w>'), $~.to_a,
+          text.split(re, 3), $~.to_a, text.split(re, -1), $~,
+          text.scan(re) { text.scan(re) }, $~.to_a, $~.offset(0)
+        ]
+    "#,
+    );
+}
+
+#[test]
 fn regexp_split_last_empty_match_clears_backref_only_on_exhaustion() {
     run_test_once(
         r#"
