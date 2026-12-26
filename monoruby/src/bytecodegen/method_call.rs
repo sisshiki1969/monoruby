@@ -4,7 +4,7 @@ mod arguments;
 
 impl<'a> BytecodeGen<'a> {
     pub(super) fn emit_call(&mut self, callsite: CallSite, loc: Loc) {
-        if matches!(callsite.name, Some(IdentId::EVAL | IdentId::BINDING)) {
+        if matches!(callsite.name, Some(IdentId::EVAL | IdentId::BINDING | IdentId::__METHOD__)) {
             self.mark_super();
         }
         self.emit(BytecodeInst::MethodCall(Box::new(callsite)), loc);
@@ -20,7 +20,7 @@ impl<'a> BytecodeGen<'a> {
         self.emit(BytecodeInst::InlineCache, loc);
     }
 
-    /// This body, and so the ones around it, has a `super`
+    /// This body, and so the ones around it, has a `super` or the like
     /// (`ISeqInfo::has_super`).
     pub(super) fn mark_super(&mut self) {
         let mut iseq = Some(self.iseq_id);

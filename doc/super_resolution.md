@@ -331,8 +331,10 @@ Enumerator、`Binding#eval` では、`super` の時点でメソッドのフレ�
 
 記録するのは必要なときだけである:
 
-- ブロック自身かその内側に `super` / `defined?(super)` がある
+- ブロック自身かその内側に `super` / `defined?(super)` / `__method__` がある
   (`ISeqInfo::has_super`。バイトコード生成時に外側へ向かって印を付ける)。
+  `__method__` は、一つの Proc が複数の名前のメソッドになっているとき
+  (`FuncInfo::has_several_proc_methods`)に、同じエントリの元の名前を答える。
   `eval` と `binding` の呼び出しも、後から `super` を持ち込めるので同じに
   扱う。Binding は常に対象とする。
 - 本体が `super_is_static` でない。答えは (クラスバージョン, クラス) ごとに
@@ -348,8 +350,8 @@ super の解決結果はコールサイトのインラインキャッシュに
 呼び名や出現位置で行き先が変わる)。そのため:
 
 - **VM**: `find_super` が cacheable フラグを返す。
-  `!is_block_style && !is_proc_method && super_occurrences(...) <= 1` の
-  ときだけキャッシュ可。`is_proc_method` を見るのが必須である:
+  `!is_block_style && !is_proc_method_body && super_occurrences(...) <= 1` の
+  ときだけキャッシュ可。`is_proc_method_body` を見るのが必須である:
   `define_method` は本体を(厳密 arity のために)method-style にするので
   `is_block_style` では捕まらず、これを落とすと最初の呼び名の解決結果が
   サイトに焼き付き、以降どの名前で呼んでも同じ親が呼ばれる(#1346)。
@@ -364,6 +366,22 @@ super の解決結果はコールサイトのインラインキャッシュに
   VM がキャッシュを温めない(タグ 0)ため再コンパイルが収束しない。
 - コンパイル時/キャッシュ更新用の `check_super`(3 引数版)は、出現数 > 1
   なら `None` を返して辞退する。
+
+同じ Proc は、メソッドにした後も Proc として直接呼べる(#3154)。その
+フレームはブロックのフレームで、`super` は書かれた場所のメソッドのもの、
+メソッドの外なら `super called outside of method` になる。区別は次のように付く:
+
+- **フレーム**: `LFP_META` の `is_proc_method` ビット。関数の `Meta` には無く、
+  メソッドとして入る側(`FuncKind::Proc` のラッパーと、ラッパーを通らない JIT の
+  直接呼び出し。`Meta::as_proc_method`)が付ける。
+- **関数**: `FuncInfo::is_proc_method_body`。「メソッドのフレームで走ることが
+  ある」という静的な印で、キャッシュとコンパイルの可否にだけ使う。本体か、
+  それを囲むブロックにこの印があれば(`Store::in_proc_method_body`)、一つの
+  `super` サイトが両方の答えを持ち得るので、VM はキャッシュせず、JIT は
+  plain-deopt にする。
+- 印が付く前にブロックとしてコンパイルされていた本体は、外側のメソッドの
+  `super` を焼き付けている。`Store::set_proc_method_body` が印を付けるときに
+  その本体と内側のブロックのコードを捨てる。
 
 `defined?(super)` (`defined_super`) も同じ `super_target` を使い、実行時
 セマンティクスと一致させている。

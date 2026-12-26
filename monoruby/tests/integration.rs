@@ -304,6 +304,7 @@ mod prism_bridge;
 mod prism_parse_warnings;
 mod private_call_fcall;
 mod proc_compose;
+mod proc_method_direct_call;
 mod protected_call_site;
 mod protected_scope;
 mod protected_callee_float_home;

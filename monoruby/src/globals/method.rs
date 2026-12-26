@@ -492,8 +492,25 @@ impl Globals {
         func_id
     }
 
-    pub(crate) fn define_proc_method(&mut self, proc: Proc) -> FuncId {
+    /// The function of the method *name* of *class_id* that
+    /// `define_method` makes of *proc*: strict about its arguments (no
+    /// spread of a lone Array, ArgumentError on a wrong number), unlike
+    /// the Proc.
+    ///
+    /// The block is told as well: a frame of the method has the block's
+    /// `FuncId`. That has to be done before the method is added, since
+    /// `method_added` can call it.
+    pub(crate) fn define_proc_method(
+        &mut self,
+        proc: Proc,
+        name: IdentId,
+        class_id: ClassId,
+    ) -> FuncId {
         let func_id = self.store.new_proc_method(proc);
+        self.store[func_id].set_method_style();
+        self.store[func_id].set_name(name);
+        self.store.set_proc_method_body(proc.func_id());
+        self.store[proc.func_id()].add_proc_method(name, class_id);
         // Before the wrapper: it counts the call when the block is covered.
         self.store.coverage.bmethod_counter(func_id, proc.func_id());
         self.gen_wrapper(func_id);

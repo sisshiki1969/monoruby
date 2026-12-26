@@ -5234,10 +5234,17 @@ fn method_(vm: &mut Executor, globals: &mut Globals, _lfp: Lfp, _: BytecodePtr) 
     let Some(caller) = calling_ruby_frame(vm) else {
         return Ok(Value::nil());
     };
-    match caller.lfp().enclosing_method(&globals.store) {
-        Some((_, name)) => Ok(Value::symbol(name)),
-        None => Ok(Value::nil()),
-    }
+    let Some((home, name)) = caller.lfp().enclosing_method(&globals.store) else {
+        return Ok(Value::nil());
+    };
+    // One block behind several methods: which one runs, the way it was
+    // entered says.
+    let name = if globals.store[home.func_id()].has_several_proc_methods() {
+        crate::codegen::runtime::method_original_name(vm, globals, caller, home).unwrap_or(name)
+    } else {
+        name
+    };
+    Ok(Value::symbol(name))
 }
 
 ///
@@ -5261,7 +5268,11 @@ fn called_entry(
     let dispatched = dispatched_name(store, method_cfp)?;
     let running = method_cfp.lfp().func_id();
     let reaches = |entry: &MethodTableEntry| {
-        entry.original_name() == def_name || entry.func_id() == Some(running)
+        entry.original_name() == def_name
+            || entry.func_id().is_some_and(|fid| {
+                // A `define_method` runs in a frame of the block.
+                fid == running || store[fid].proc_method_body() == Some(running)
+            })
     };
     let entry = resolves_to_frame(store, dispatched, self_val, running, reaches)?;
     Some((dispatched, entry))
@@ -5645,7 +5656,9 @@ pub(crate) fn frame_method_names(store: &Store, cfp: Cfp) -> Option<(IdentId, Id
     let (outer, name) = cfp.lfp().enclosing_method(store)?;
     let called =
         method_frame(cfp, outer).and_then(|f| called_entry(store, f, outer.self_val(), name));
-    Some((name, called.map_or(name, |(dispatched, _)| dispatched.name)))
+    Some(called.map_or((name, name), |(dispatched, entry)| {
+        (entry.original_name(), dispatched.name)
+    }))
 }
 
 /// The control frame that owns the method body `outer` — for a block,
@@ -7597,29 +7610,18 @@ fn define_singleton_method(
         return Err(MonorubyErr::cant_modify_frozen(&globals.store, self_val));
     }
     let name = super::module::defined_method_name(vm, globals, arg0, arg1, lfp.block())?;
-    // For a proc/block body, the runtime LFP carries the *block*'s
-    // FuncId. `super` resolution (`find_super`) reads that FuncId's
-    // `name`, so it must be set or it panics. Mirror the decoration
-    // that `Module#define_method` performs.
-    let block_fid_to_decorate: Option<FuncId>;
     // As in `Module#define_method`: what `super` in the method searches for.
     let mut original_name = name;
     let func_id = if let Some(method) = arg1 {
         if let Some(proc) = method.is_proc() {
-            let fid = globals.define_proc_method(proc);
-            globals.store[fid].set_method_style();
-            globals.store[fid].set_name(name);
-            block_fid_to_decorate = Some(proc.func_id());
-            fid
+            globals.define_proc_method(proc, name, class_id)
         } else if let Some(m) = method.is_method() {
             super::module::validate_bind_target(globals, m.owner(), class_id)?;
             original_name = m.original_name(&globals.store);
-            block_fid_to_decorate = None;
             m.func_id()
         } else if let Some(m) = method.is_umethod() {
             super::module::validate_bind_target(globals, m.owner(), class_id)?;
             original_name = m.original_name(&globals.store);
-            block_fid_to_decorate = None;
             m.func_id()
         } else {
             return Err(MonorubyErr::wrong_argument_type(
@@ -7630,11 +7632,7 @@ fn define_singleton_method(
         }
     } else if let Some(bh) = lfp.block() {
         let proc = vm.generate_proc(globals, bh, pc)?;
-        let fid = globals.define_proc_method(proc);
-        globals.store[fid].set_method_style();
-        globals.store[fid].set_name(name);
-        block_fid_to_decorate = Some(proc.func_id());
-        fid
+        globals.define_proc_method(proc, name, class_id)
     } else {
         return Err(MonorubyErr::wrong_number_of_arg(2, 1));
     };
@@ -7646,17 +7644,8 @@ fn define_singleton_method(
         Visibility::Public,
         original_name,
     )?;
-    if block_fid_to_decorate.is_some() {
+    if arg1.is_none_or(|body| body.is_proc().is_some()) {
         globals.store.coverage.method_defined(func_id, class_id, name);
-    }
-    if let Some(block_fid) = block_fid_to_decorate {
-        if globals.store[block_fid].name().is_none() {
-            globals.store[block_fid].set_name(name);
-        }
-        if !globals.store[block_fid].owner_class().contains(&class_id) {
-            globals.store[block_fid].set_owner_class(class_id);
-        }
-        globals.store[block_fid].set_proc_method();
     }
     Ok(Value::symbol(name))
 }

@@ -198,7 +198,11 @@ impl<'a> JitContext<'a> {
             // (`runtime::method_position`), which only the frame knows.
             let self_fid = self.iseq().func_id();
             let mother_fid = self.store[self.iseq().mother().0].func_id();
-            let ambiguous = self.store[self_fid].meta().is_proc_method()
+            //
+            // A Proc made a method may still be called as the block it is,
+            // when `super` *is* the enclosing method's. The one compiled
+            // body serves both, so it answers for neither.
+            let ambiguous = self.store.in_proc_method_body(self.iseq_id())
                 || self.store[mother_fid].is_block_style()
                 // A block whose `self` is an object without the method
                 // (`runtime::check_super_site`).
@@ -2257,8 +2261,7 @@ impl<'a> JitContext<'a> {
                 // bmethod extras at the frame: the definition-time outer
                 // LFP (baked into `SetupMethodFrame`, exactly like the
                 // generic path below and the wrapper) and the proc-method
-                // meta bit (pre-set on the block's static Meta at
-                // `define_method` time — see `Meta::set_proc_method`).
+                // meta bit (`Meta::as_proc_method`).
                 //
                 // The arguments are another matter. The block fid and the
                 // entry (`func_id`) carry the same ParamsInfo, but not the
@@ -4838,7 +4841,11 @@ impl AbstractState {
         } else {
             ir.new_error(self)
         };
-        let meta = store[callee_fid].meta();
+        let mut meta = store[callee_fid].meta();
+        if bind_fid != callee_fid {
+            // The call goes past the wrapper, which would set the bit.
+            meta = meta.as_proc_method();
+        }
         ir.push(AsmInst::SetupMethodFrame {
             meta,
             callid,
@@ -5044,9 +5051,12 @@ impl AbstractState {
         self.discard(store[callid].dst);
         self.clear_above_next_sp();
         let error = ir.new_error(self);
-        let meta = store[callee_fid].meta();
-        // A bmethod frame gets its definition-time outer LFP; the
-        // proc-method meta bit is already static on the block's Meta.
+        // A bmethod frame gets its definition-time outer LFP and the
+        // proc-method meta bit, as the wrapper gives it.
+        let mut meta = store[callee_fid].meta();
+        if bmethod_outer.is_some() {
+            meta = meta.as_proc_method();
+        }
         ir.push(AsmInst::SetupMethodFrame {
             meta,
             callid,

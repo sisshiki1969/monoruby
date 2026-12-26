@@ -418,8 +418,9 @@ pub struct ISeqInfo {
     pub(crate) uses_block: bool,
     ///
     /// Whether this body, or a block written in it, has a `super` or a
-    /// `defined?(super)`, or calls `eval` or `binding`, whose code may have
-    /// one: a Proc of it needs the entry of the method around it
+    /// `defined?(super)`, or calls `__method__`, or `eval` or `binding`,
+    /// whose code may have one: a Proc of it needs the entry of the method
+    /// around it
     /// (`runtime::record_super_position`).
     ///
     pub(crate) has_super: bool,
