@@ -41,6 +41,7 @@ mod numeric;
 mod object;
 pub(crate) mod proc;
 pub(crate) mod process;
+mod ractor;
 mod random;
 pub(crate) mod range;
 mod regexp;
@@ -201,6 +202,7 @@ pub(crate) fn init_builtins(globals: &mut Globals) {
     thread::init(globals);
     gc::init(globals);
     warning::init(globals);
+    ractor::init(globals);
     random::init(globals);
     symbol::init(globals);
     binding::init(globals);

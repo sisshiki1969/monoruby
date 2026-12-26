@@ -2830,7 +2830,11 @@ pub(super) extern "C" fn concatenate_regexp(
         globals.store.compile_warnings.extend(warnings);
         vm.flush_compile_warnings(globals);
     }
-    Some(Value::regexp(inner))
+    // An interpolated literal is frozen like a plain one (`rb_reg_new_ary`
+    // ends in `rb_obj_freeze`).
+    let mut regexp = Value::regexp(inner);
+    regexp.set_frozen();
+    Some(regexp)
 }
 
 ///

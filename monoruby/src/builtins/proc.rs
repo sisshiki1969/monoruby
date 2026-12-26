@@ -651,6 +651,9 @@ fn binding_(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
     {
         return Err(MonorubyErr::argumenterr("Can't create Binding from C level Proc"));
     }
+    if proc.is_isolated() {
+        return Err(MonorubyErr::argumenterr("Can't create Binding from isolated Proc"));
+    }
     // For a Method#to_proc proc, the outer self is the Method object;
     // its binding's receiver must be the *method's* receiver (CRuby).
     if proc.func_id() == METHOD_TO_PROC_BODY_FUNCID

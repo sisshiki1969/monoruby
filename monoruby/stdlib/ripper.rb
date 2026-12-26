@@ -29,6 +29,10 @@ require "ripper/lexer_errors"
 Ripper = Prism::Translation::Ripper
 
 class Prism::Translation::Ripper
+  # `RIPPER_VERSION` of CRuby's `ext/ripper/ripper_init.c`, a US-ASCII
+  # string that is not frozen there either.
+  Version = "0.1.0".dup.force_encoding(Encoding::US_ASCII)
+
   # CRuby's Ripper reports parse.y's wording, which differs from prism's
   # for some diagnostics; `on_parse_error` receives the parse.y text for
   # the error types listed here (keyed by prism's error type).

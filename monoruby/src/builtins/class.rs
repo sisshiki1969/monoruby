@@ -288,6 +288,9 @@ fn expect_class_for_superclass(val: Value, globals: &Globals) -> Result<Module> 
         Some(class) if is_uninitialized(globals, class) => Err(MonorubyErr::typeerr(
             "can't inherit uninitialized class",
         )),
+        Some(class) if class.id() == CLASS_CLASS => {
+            Err(MonorubyErr::typeerr("can't make subclass of Class"))
+        }
         Some(class) if class.is_singleton().is_none() => Ok(class),
         Some(_) => Err(MonorubyErr::typeerr(
             "can't make subclass of singleton class",
@@ -347,11 +350,7 @@ fn class_initialize(
         return Err(MonorubyErr::typeerr("already initialized class"));
     }
     let superclass = if let Some(arg) = arg0 {
-        let sc = expect_class_for_superclass(arg, globals)?;
-        if sc.id() == CLASS_CLASS {
-            return Err(MonorubyErr::typeerr("can't make subclass of Class"));
-        }
-        sc
+        expect_class_for_superclass(arg, globals)?
     } else {
         globals.store.object_class()
     };
