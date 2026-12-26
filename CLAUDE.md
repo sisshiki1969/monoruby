@@ -535,8 +535,8 @@ External crates (fetched from git):
 - `monoasm` / `monoasm_macro` — dynamic assembler (`aarch` branch; x86-64 + aarch64)
 - The regexp engine is **naraku** (makenowjust/naraku, BSD-2-Clause), wrapped
   by the workspace crate `naraku_regex` over naraku's native API
-  (`nk_pattern_new` / `nk_search*`; one cached match state per compiled
-  pattern). naraku's C sources are the git submodule `naraku_regex/naraku`,
+  (`nk_pattern_new` / `nk_match` / `nk_match_backward`; naraku manages the
+  per-call match state). naraku's C sources are the git submodule `naraku_regex/naraku`,
   **pinned to one commit** against API changes upstream (`build.rs` runs
   `git submodule update --init` when it is missing and compiles it with the
   `cc` crate; bindgen makes the bindings). It is built with

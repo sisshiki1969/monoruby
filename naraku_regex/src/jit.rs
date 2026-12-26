@@ -188,8 +188,75 @@ enum Filter {
     Table(Box<[bool; 257]>),
 }
 
+/// Long existence searches only. Naraku vectorizes class runs and can
+/// filter two adjacent sets before entering the VM. Keep the compiled
+/// predicate for short subjects and likely constant-time answers.
+pub(super) const RUN_THRESHOLD: usize = 256;
+const RUN_PREFIX: usize = 8;
+const RUN_CHECK: usize = 128;
+const _: () = assert!(RUN_PREFIX <= RUN_CHECK && RUN_CHECK <= RUN_THRESHOLD && RUN_CHECK % 64 == 0);
+
+struct RunProbe {
+    anchored: bool,
+    table: [bool; 257],
+    mask: mask::Mask,
+}
+
+impl RunProbe {
+    fn new(view: &View, literals: bool, weak: bool) -> Option<Box<Self>> {
+        let mut insns = view
+            .insns
+            .iter()
+            .filter(|i| i.op != NARAKU_JIT_NOP)
+            .peekable();
+        let anchored = insns.peek()?.op == NARAKU_JIT_BEGIN_STRING;
+        if anchored {
+            insns.next();
+        }
+        let first = insns.next()?;
+        let run = insns.next()?;
+        if first.op != NARAKU_JIT_SET
+            || run.op != NARAKU_JIT_LOOP_SET
+            || first.a != run.a
+            || view.set_high(first.a)
+        {
+            return None;
+        }
+        // Restrict unanchored searches to SET+ SET with a strong
+        // literals prefilter. This excludes dot-star and literal tails.
+        if !anchored
+            && !(literals
+                && !weak
+                && insns.next()?.op == NARAKU_JIT_SET
+                && insns.next()?.op == NARAKU_JIT_MATCH)
+        {
+            return None;
+        }
+        let mut table = [false; 257];
+        table[..128].copy_from_slice(&view.set(first.a).map(|v| v != 0));
+        Some(Box::new(Self {
+            anchored,
+            mask: mask::Mask::new(&table),
+            table,
+        }))
+    }
+
+    // The same constant-time hint is emitted in predicate::emit. It
+    // chooses between two complete searches, never answers the match.
+    fn prefer_engine(&self, s: &[u8]) -> bool {
+        if self.anchored {
+            s[..RUN_CHECK]
+                .chunks_exact(64)
+                .all(|chunk| self.mask.of(&self.table, chunk) == u64::MAX)
+        } else {
+            !self.table[s[0] as usize]
+        }
+    }
+}
+
 /// A compiled program.
 pub(crate) struct Code {
+    run_probe: Option<Box<RunProbe>>,
     entry: Entry,
     pub(crate) predicate: predicate::Predicate,
     filter: Filter,
@@ -208,9 +275,15 @@ pub(crate) struct Code {
     weak: bool,
     /// The program begins with a run (`\w+@`, which is one character
     /// and a run): a try that fails can be as long as the subject.
-    run_first: bool,
+    pub(crate) run_first: bool,
     /// Check every result against naraku (`MONORUBY_REGEXP_JIT_VERIFY`).
     pub(crate) verify: bool,
+}
+
+impl Code {
+    pub(crate) fn prefer_engine(&self, s: &[u8]) -> bool {
+        s.len() >= RUN_THRESHOLD && self.run_probe.as_ref().is_some_and(|p| p.prefer_engine(s))
+    }
 }
 
 /// The outcome of a call.
@@ -427,8 +500,7 @@ impl Code {
         };
         // Where the probe is all there is, naraku is no DFA either
         // (`.*foo` takes it three times as long), and behind a weak
-        // prefilter it is slower than any number of tries (`\s+\d` in
-        // indented code: 5 ns a byte).
+        // prefilter it may be slower than the byte filter alone.
         *costly = !alone
             && !self.weak
             && used > COSTLY_STEPS
@@ -527,8 +599,7 @@ impl Code {
         // there with the original start, for the prefilter's anchor
         // semantics. Where the byte filter let the probe try more than
         // one position, such positions are close together here, and a
-        // prefilter of several literals stops at each of them (`\s+\d`
-        // in a text is 10 times slower through it): the byte filter
+        // weak prefilter of several literals can stop at each one. The byte filter
         // picks the candidates of the first window by itself. A search
         // of one literal is asked all the same: it is cheap, and it may
         // know better than the first byte (`[a-z_]+\(` looks for `(`).
@@ -1071,7 +1142,8 @@ pub(crate) fn compile(
     }
     let before = area.jit.get_current();
     let entry = Gen::new(&mut area.jit, &view).emit();
-    let predicate = predicate::emit(&mut area.jit, entry.clone(), &filter);
+    let run_probe = RunProbe::new(&view, literals, weak);
+    let predicate = predicate::emit(&mut area.jit, entry.clone(), &filter, run_probe.as_deref());
     area.jit.finalize();
     area.bytes += area.jit.get_current().saturating_sub(before);
     let addr = area.jit.get_label_address(&entry);
@@ -1085,6 +1157,7 @@ pub(crate) fn compile(
         _ => None,
     };
     Ok(Code {
+        run_probe,
         entry,
         predicate,
         filter,

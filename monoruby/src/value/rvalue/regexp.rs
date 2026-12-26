@@ -3275,6 +3275,47 @@ impl RegexpInner {
         Ok(Some(Subject::bytes(inner, native)))
     }
 
+    /// Only for loops that never yield to Ruby. The caller owns storage
+    /// and drops the cursor before any block can re-enter this regexp.
+    pub(crate) fn begin_walk<'a>(
+        &'a self,
+        subject: &'a Subject<'_>,
+        storage: &'a mut naraku_regex::MatchStorage,
+    ) -> Option<naraku_regex::MatchIter<'a>> {
+        let text = subject.as_text()?;
+        let re = self.engine_for(text, Some(subject.is_ascii()));
+        if re.prefer_iter(text.len()) {
+            re.match_iter(text, storage)
+        } else {
+            None
+        }
+    }
+
+    /// After a nonempty match Ruby and Naraku both resume at its end.
+    /// After an empty match Ruby controls the next position (split may
+    /// retry), and `\K` can separate the span from the attempted start.
+    /// Drop the cursor, releasing its lock, before any manual continuation.
+    pub(crate) fn walk_spans(
+        &self,
+        subject: &Subject,
+        pos: usize,
+        region: &mut naraku_regex::Region,
+        walk: &mut Option<naraku_regex::MatchIter<'_>>,
+    ) -> Result<bool> {
+        let Some(iter) = walk else {
+            return self.find_spans(subject, pos, region);
+        };
+        let _deadline = self.deadline();
+        let Some(at) = iter.next_with_region(region).map_err(search_failed)? else {
+            return Ok(false);
+        };
+        let (begin, end) = region.pos(0).unwrap();
+        if begin >= end || begin != at {
+            *walk = None;
+        }
+        Ok(true)
+    }
+
     /// Search `subject` from byte offset `pos`, recording the match's
     /// registers into `region`. Never touches `$~`.
     pub(crate) fn find_spans(
@@ -4121,17 +4162,12 @@ impl RegexpInner {
         let mut ary = vec![];
         let mut last: Option<Spans> = None;
         vm.clear_capture_special_variables();
-        // Walk the haystack manually rather than via `captures_iter`, which
-        // drops zero-width matches the CRuby scan is expected to yield — the
-        // empty position between two non-empty matches, and the empty match
-        // at end-of-string after a non-empty one (e.g.
-        // `"foo".scan(/(?~foo)/) == ["fo", "o", ""]`). Same loop as
-        // `replace_repeat`: advance past a non-empty match, and by one
-        // character past an empty one (past EOS to terminate).
+        let mut storage = naraku_regex::MatchStorage::default();
+        let mut walk = self.begin_walk(subject, &mut storage);
         let mut region = ScratchRegion::take();
         let mut pos = 0usize;
         while pos <= subject.len() {
-            if !self.find_spans(subject, pos, &mut region)? {
+            if !self.walk_spans(subject, pos, &mut region, &mut walk)? {
                 break;
             }
             let spans = spans_of(&region);
@@ -4153,6 +4189,7 @@ impl RegexpInner {
             last = Some(spans);
             pos = Self::next_walk_pos(subject, start, end);
         }
+        drop(walk);
 
         if let Some(spans) = last {
             save_spans(vm, subject, &spans, snapshot, origin);
@@ -4177,13 +4214,6 @@ impl RegexpInner {
         replace: &RStringInner,
         origin: MatchOrigin,
     ) -> Result<(RStringInner, bool)> {
-        // Walk the haystack manually rather than relying on
-        // `captures_iter`, which can skip the zero-width match that
-        // sits between two non-empty matches (e.g.
-        // `"¿por qué?".gsub(/([a-z\d]*)/, "*")` — the empty position
-        // immediately after `"por"` is observable in CRuby but the
-        // bundled iterator collapses it). For empty matches we
-        // advance by one character so the loop terminates.
         // The result is built in one forward pass, as CRuby's `str_gsub`
         // builds it: the stretch up to each match and the match's
         // expansion appended in turn, and the encoding settled as they
@@ -4197,10 +4227,12 @@ impl RegexpInner {
         let mut copied = 0usize;
         vm.clear_capture_special_variables();
         let mut last: Option<Spans> = None;
+        let mut storage = naraku_regex::MatchStorage::default();
+        let mut walk = self.begin_walk(subject, &mut storage);
         let mut region = ScratchRegion::take();
         let mut pos = 0usize;
         while pos <= subject.len() {
-            if !self.find_spans(subject, pos, &mut region)? {
+            if !self.walk_spans(subject, pos, &mut region, &mut walk)? {
                 break;
             }
             let spans = spans_of(&region);
@@ -4212,6 +4244,7 @@ impl RegexpInner {
             last = Some(spans);
             pos = Self::next_walk_pos(subject, start, end);
         }
+        drop(walk);
         let is_empty = last.is_none();
         buf.append_stretch(store, &bytes[copied..], enc, seven_bit)?;
         let res = buf.finish();

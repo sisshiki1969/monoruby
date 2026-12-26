@@ -1468,7 +1468,7 @@ fn predicate_entries_match_naraku() {
         for s in &subjects {
             // SAFETY: live owner, its published entry and an ASCII slice.
             let result = unsafe { call(&re.matcher, s.as_ptr(), s.len()) };
-            assert!((-2..=1).contains(&result));
+            assert!((-3..=1).contains(&result));
             let oracle = PredicateSite(&re.matcher)
                 .finish(s.as_bytes(), result)
                 .unwrap();
@@ -1529,5 +1529,43 @@ fn predicate_long_hands_tries_back_to_naraku() {
             assert!((-1..=1).contains(&result), "{pattern:?} {result}");
             assert!(site.finish(s.as_bytes(), result).unwrap());
         }
+    }
+}
+
+#[test]
+fn long_class_predicates_route_without_charging_bails() {
+    for (pattern, input, early, hit) in [
+        (
+            r"\A[a-z]+-[0-9]+\z",
+            "a".repeat(300) + "-1",
+            "0".repeat(300),
+            0,
+        ),
+        (r"\s+\d", "word ".repeat(70) + "9", " 1".repeat(150), 1),
+    ] {
+        let re = Regex::new(pattern).unwrap();
+        re.is_linear_time();
+        let call = re.matcher.test_predicate().unwrap();
+        let site = re.predicate_site().unwrap();
+        // SAFETY: the matcher and the ASCII subject are live.
+        let run = |s: &str| unsafe { call(&re.matcher, s.as_ptr(), s.len()) };
+        let cutoff = crate::jit::RUN_THRESHOLD;
+        assert_ne!(run(&input[..cutoff - 1]), -3);
+        assert_eq!(run(&input[..cutoff]), -3);
+        for _ in 0..80 {
+            let result = run(&input);
+            assert_eq!(result, -3, "{pattern}");
+            assert!(site.finish(input.as_bytes(), result).unwrap());
+            assert!(re.is_match_from(input.as_bytes(), 0).unwrap());
+        }
+        assert_eq!(run(&early), hit);
+        if pattern.starts_with(r"\A") {
+            for i in 0..128 {
+                let mut prefix = input.clone().into_bytes();
+                prefix[i] = b'!';
+                assert_eq!(run(std::str::from_utf8(&prefix).unwrap()), 0);
+            }
+        }
+        assert_eq!(run(&input[..16]), 0);
     }
 }

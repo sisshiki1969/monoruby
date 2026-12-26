@@ -1089,8 +1089,8 @@ fn heap_hook_follows_the_patterns() {
         "{PATTERNS} patterns hold {compiled} bytes"
     );
     for (i, re) in patterns.iter().enumerate() {
-        // (The first matching makes the match state, freed with the
-        // pattern too.)
+        // A search may populate program caches, freed with the
+        // pattern too.
         assert!(
             re.captures(&format!("foo12bar{}", i + 1))
                 .unwrap()
@@ -1103,4 +1103,108 @@ fn heap_hook_follows_the_patterns() {
     assert!(heap_bytes() as isize >= held);
     drop(patterns);
     assert_eq!(SEEN.get(), before, "bytes left of {held}");
+}
+
+#[test]
+fn restricted_starts_preserve_tried_at_and_captures() {
+    // The bounds apply to attempts, including both ends. `\K` changes
+    // the reported span, but the search still returns the attempted start.
+    let re = Regex::new(r"(a)\K(b)(c)?").unwrap();
+    let s = "éabc ab";
+    let mut region = Region::new();
+    assert_eq!(re.search(s, 0, 2, Some(&mut region)).unwrap(), Some(2));
+    assert_eq!(region.raw(), &[3, 5, 2, 3, 3, 4, 4, 5]);
+    assert_eq!(re.search(s, 2, 2, None).unwrap(), Some(2));
+    assert_eq!(re.search(s, 3, 5, None).unwrap(), None);
+    assert_eq!(re.search(s, 8, 6, Some(&mut region)).unwrap(), Some(6));
+    assert_eq!(region.raw(), &[7, 8, 6, 7, 7, 8, UNSET, UNSET]);
+    assert_eq!(re.search(s, 5, 3, None).unwrap(), None);
+    let bytes = s.as_bytes();
+    assert_eq!(
+        re.match_at_with_region(bytes, 0, &mut region).unwrap(),
+        None
+    );
+    assert_eq!(
+        re.match_at_with_region(bytes, 2, &mut region).unwrap(),
+        Some(5)
+    );
+}
+
+#[test]
+fn position_anchor_and_empty_match_at_end() {
+    let re = Regex::new(r"\G(ab)").unwrap();
+    let mut region = Region::new();
+    assert_eq!(re.search("xabab", 4, 1, None).unwrap(), None);
+    assert_eq!(
+        re.search("xabab", 3, 1, Some(&mut region)).unwrap(),
+        Some(3)
+    );
+    assert_eq!(region.raw(), &[3, 5, 3, 5]);
+    assert!(!re.is_match_from(b"xabab", 0).unwrap());
+    assert!(re.is_match_from(b"xabab", 1).unwrap());
+    let empty = Regex::new(r"\z").unwrap();
+    assert!(empty.is_match_from(b"ab", 2).unwrap());
+    assert_eq!(
+        empty.search("ab", 2, 2, Some(&mut region)).unwrap(),
+        Some(2)
+    );
+    assert_eq!(region.raw(), &[2, 2]);
+}
+
+#[test]
+fn native_walk_reuses_regions_and_releases_the_program() {
+    let re = Regex::new(r"(a)(b)?").unwrap();
+    let mut storage = MatchStorage::default();
+    let mut other = MatchStorage::default();
+    let mut region = Region::new();
+    let mut it = re.match_iter("éaba", &mut storage).unwrap();
+    assert!(re.match_iter("a", &mut other).is_none());
+    assert_eq!(it.next_with_region(&mut region).unwrap(), Some(2));
+    assert_eq!(region.raw(), &[2, 4, 2, 3, 3, 4]);
+    assert_eq!(it.next_with_region(&mut region).unwrap(), Some(4));
+    assert_eq!(region.raw(), &[4, 5, 4, 5, UNSET, UNSET]);
+    for _ in 0..2 {
+        assert_eq!(it.next_with_region(&mut region).unwrap(), None);
+    }
+    drop(it);
+    let mut it = re.match_iter("aba", &mut storage).unwrap();
+    assert_eq!(it.next_with_region(&mut region).unwrap(), Some(0));
+    drop(it);
+    assert_eq!(
+        re.search_with_region(b"xa", 0, &mut region).unwrap(),
+        Some(1)
+    );
+}
+
+#[test]
+fn native_walk_empty_keep_and_position_anchor() {
+    let mut storage = MatchStorage::default();
+    let mut region = Region::new();
+    for (pattern, text, spans) in [
+        (r"\G(a)", "aaba", &[(0, 1), (1, 2)][..]),
+        (r"(a)\K(b)", "abab", &[(1, 2), (3, 4)][..]),
+        (r"(?:)", "éa", &[(0, 0), (2, 2), (3, 3)][..]),
+    ] {
+        let re = Regex::new(pattern).unwrap();
+        let mut it = re.match_iter(text, &mut storage).unwrap();
+        for &span in spans {
+            assert!(it.next_with_region(&mut region).unwrap().is_some());
+            assert_eq!(region.pos(0), Some(span));
+        }
+        assert!(it.next_with_region(&mut region).unwrap().is_none());
+    }
+}
+
+#[test]
+fn native_walk_releases_state_after_timeout() {
+    let re = Regex::new(r"\A(a*)*\1b").unwrap();
+    let text = "a".repeat(5000);
+    let mut storage = MatchStorage::default();
+    let mut region = Region::new();
+    let mut iter = re.match_iter(&text, &mut storage).unwrap();
+    let deadline = set_timeout(Some(std::time::Duration::from_millis(20)));
+    assert!(iter.next_with_region(&mut region).unwrap_err().is_timeout());
+    drop(deadline);
+    drop(iter);
+    assert_eq!(re.find("b").unwrap(), Some((0, 1)));
 }

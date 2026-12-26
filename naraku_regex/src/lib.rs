@@ -5,15 +5,11 @@
 //! The Rust API is the one the `onigmo-regex` crate gave monoruby when
 //! Onigmo was the engine (`Regex`, `Region`, `Captures`, `OnigmoEncoding`,
 //! `OnigmoError`, `set_timeout`, …), so the interpreter's call sites did
-//! not have to change shape. Underneath, every match goes through naraku's
-//! *native* API (`naraku/engine.h`) rather than its Onigmo-compatible one:
-//! that layer is built for C extensions that match one regex from several
-//! threads at once, so it fully compiles every pattern up front and makes a
-//! new match state for each call, which costs about five times the
-//! matching itself on a short subject. Here a [`Regex`] keeps one match
-//! state for its program, used under a lock (see [`Matcher`]), and the
-//! program is compiled in naraku's tiers (fast first, upgraded when a
-//! subject is long or a match runs long).
+//! not have to change shape. A [`Regex`] keeps a compiled program behind
+//! a [`Matcher`]. Calls into naraku use the native API (`naraku/engine.h`):
+//! `nk_match` and `nk_match_backward` manage their own per-call state.
+//! The program can still change when a search populates its caches or
+//! upgrades the fast compile to a full compile, so we serialize access.
 //!
 //! The Onigmo-compatible C API (`naraku_onigmo.h`) is linked too, and its
 //! items (`regex_t`, `onig_new`, `onig_search`, `OnigRegion`, …) are
@@ -55,6 +51,7 @@ pub use timeout::{DeadlineGuard, deadline, set_deadline, set_timeout};
 use matcher::Matcher;
 #[cfg(target_arch = "x86_64")]
 pub use matcher::PredicateSite;
+pub use matcher::{MatchIter, MatchStorage};
 
 pub mod OnigmoOption {
     pub const None: u32 = crate::ONIG_OPTION_NONE;
@@ -303,7 +300,7 @@ pub(crate) enum Search {
 }
 
 /// The bytes naraku holds on the C heap, process-wide: the compiled
-/// patterns, their match states and the encodings' tables. naraku
+/// patterns, active match states and the encodings' tables. naraku
 /// allocates with libc's `malloc`, so none of this goes through Rust's
 /// global allocator (`csrc/naraku_xallocator.h` counts it).
 pub fn heap_bytes() -> usize {
@@ -481,9 +478,8 @@ impl Regex {
     }
 
     /// The bytes this regex takes outside of itself, as it was compiled:
-    /// the program, the pattern and the group names. The state of its
-    /// matches and the machine code of a hot one come later and are not in
-    /// it.
+    /// the program, the pattern and the group names. Later caches and
+    /// machine code are not included.
     pub fn memsize(&self) -> usize {
         let names: usize = self
             .names
@@ -564,12 +560,14 @@ impl Regex {
     /// byte classes have their own path and need not warm a JIT slot.
     #[cfg(target_arch = "x86_64")]
     pub fn predicate_site(&self) -> Option<PredicateSite<'_>> {
-        self.byte_run.is_none().then_some(PredicateSite(&self.matcher))
+        self.byte_run
+            .is_none()
+            .then_some(PredicateSite(&self.matcher))
     }
 
     /// Whether there is a match starting at or after `from`, without the
-    /// groups (`Regexp#match?`; naraku's `nk_search_exists`, which may
-    /// answer from its DFA without running the backtracker).
+    /// groups (`Regexp#match?`). Passing a null match to `nk_match`
+    /// allows naraku to answer directly from its DFA.
     pub fn is_match_from(&self, heystack: &[u8], from: usize) -> Result<bool, OnigmoError> {
         if from > heystack.len() {
             return Ok(false);

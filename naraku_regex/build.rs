@@ -16,7 +16,8 @@
 //! for its own development (and GCC 13 trips over it), so none of it is
 //! passed here. The flags that matter are `-std=c99` and `-O2`, which is
 //! forced even in a debug build: the test suite matches a great many
-//! regexps, and an `-O1` engine only makes it slower.
+//! regexps, and an `-O1` engine only makes it slower. `-fno-ipa-ra`, on
+//! x86-64, works around a GCC bug (see `compile`).
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -99,6 +100,16 @@ fn compile(naraku: &Path, include: &Path, csrc: &Path) {
         .file(csrc.join("xcheck.c"))
         .file(csrc.join("xallocator.c"))
         .file(csrc.join("jit_view.c"));
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
+        // GCC 11.4 (Ubuntu 22.04's) takes the upper halves of the vector
+        // registers to be clean after a call that `-fipa-ra` has found not
+        // to touch them, and returns without a `vzeroupper` (GCC bug
+        // 112891). naraku's AVX2 search for several literals
+        // (`ink_teddy_find_avx2`) then leaves them dirty, which slows the
+        // SSE code that runs next: `/(?:abc|def)([0-9]+)/` took twice as
+        // long on a 100-byte string.
+        cc.flag_if_supported("-fno-ipa-ra");
+    }
     cc.compile("naraku");
 }
 

@@ -117,3 +117,40 @@ fn ascii_engine_shares_binary_subject_compile() {
         "##,
     );
 }
+
+#[test]
+fn regexp_repeated_search_with_captures_and_position_changes() {
+    run_test_once(
+        r#"
+        text = "ab-12;cd-3;" * 20
+        re = /([a-z]+)-(\d+)/
+        90.times { text.scan(re) }
+        a = text.scan(re)
+        b = text.gsub(re, '\2:\1')
+        c = text.split(re, 3)
+        last = $~.to_a
+        d = text.split(re, -1)
+        e = text.scan(re) { text.scan(re) }
+        pieces = ("a!ab!" * 40)
+        [
+          a,b,c,last,d,e, pieces.scan(/(a+)\Kb?/),
+          pieces.gsub(/(a*)/, '*'), pieces.split(/(a*)/, -1),
+          ("a" * 200 + "b").scan(/\G(a+)/),
+          ("a" * 200 + "b").gsub(/(a|aa)+b/, 'x')
+        ]
+    "#,
+    );
+}
+
+#[test]
+fn regexp_split_last_empty_match_clears_backref_only_on_exhaustion() {
+    run_test_once(
+        r#"
+        [0, -1, 2, 3].map do |limit|
+          /(seed)/.match("seed")
+          fields = "ab".split(/(b*)/, limit)
+          [fields, $&, $1, $~ && $~.offset(0)]
+        end
+    "#,
+    );
+}
