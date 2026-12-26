@@ -18,9 +18,7 @@ impl Fiber {
     /// keeps sharing its creator's `$~` / `$_` — see
     /// `FiberInner::svar_isolated`.
     pub(crate) fn from(proc: Proc) -> Self {
-        Fiber(Value::new_fiber(FiberInner::with_svar_isolation(
-            proc, 0, None, false,
-        )))
+        Fiber(Value::new_fiber(FiberInner::internal(proc)))
     }
 }
 
@@ -76,33 +74,12 @@ impl alloc::GC<RValue> for FiberInner {
 }
 
 impl FiberInner {
-    pub(crate) fn new(
-        proc: Proc,
-        owner_thread: u64,
-        thread_root: Option<std::ptr::NonNull<Executor>>,
-    ) -> Self {
-        Self::with_svar_isolation(proc, owner_thread, thread_root, true)
-    }
-
-    /// [`new`](Self::new) with an explicit choice of svar scoping; see
-    /// [`svar_isolated`](Self::svar_isolated).
-    pub(crate) fn with_svar_isolation(
-        proc: Proc,
-        owner_thread: u64,
-        thread_root: Option<std::ptr::NonNull<Executor>>,
-        svar_isolated: bool,
-    ) -> Self {
-        let mut vm = Executor::default();
-        if let Some(root) = thread_root {
-            vm.set_thread_root(root);
-        }
-        let handle = Box::new(vm);
+    /// The fiber of an enumerator's external iteration ([`Fiber::from`]).
+    fn internal(proc: Proc) -> Self {
         Self {
-            handle: FiberHandle::Owned(handle),
             proc: Some(proc),
-            stack: None,
-            owner_thread,
-            svar_isolated,
+            svar_isolated: false,
+            ..Self::uninit()
         }
     }
 
@@ -117,6 +94,18 @@ impl FiberInner {
             owner_thread: 0,
             svar_isolated: true,
         }
+    }
+
+    /// Give [`Self::uninit`]'s fiber its body (`Fiber#initialize`).
+    pub(crate) fn set_body(
+        &mut self,
+        proc: Proc,
+        owner_thread: u64,
+        thread_root: std::ptr::NonNull<Executor>,
+    ) {
+        self.executor_mut().set_thread_root(thread_root);
+        self.proc = Some(proc);
+        self.owner_thread = owner_thread;
     }
 
     /// Whether this is [`Self::uninit`]'s fiber: only a root fiber has no

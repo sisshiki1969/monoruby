@@ -97,6 +97,10 @@ pub(super) struct WellKnown {
     /// constructor is still this one and writes the arguments straight
     /// into the new object's slots.
     struct_initialize_fid: Option<FuncId>,
+    /// `FuncId` of the native `Fiber#initialize`, recorded at
+    /// registration: `Fiber.new` does its work without a call when a
+    /// class's `initialize` is still this one.
+    fiber_initialize_fid: Option<FuncId>,
     /// The ids of the `Errno::*` classes `errno::init` defines, which it
     /// defines one after another, and each one's errno by
     /// `id - errno_classes.start` (0 for an id in between that is not
@@ -198,6 +202,7 @@ impl WellKnown {
             hash_each_fid: None,
             class_new_refined_fid: None,
             struct_initialize_fid: None,
+            fiber_initialize_fid: None,
             errno_classes: 0..0,
             errno_numbers: vec![],
             errno_ivar: None,
@@ -421,6 +426,16 @@ impl Store {
     /// The native `Struct#initialize`'s `FuncId`.
     pub(crate) fn struct_initialize_fid(&self) -> Option<FuncId> {
         self.well_known.struct_initialize_fid
+    }
+
+    /// Record the native `Fiber#initialize`. Called at its registration.
+    pub(crate) fn record_fiber_initialize_fid(&mut self, fid: FuncId) {
+        self.well_known.fiber_initialize_fid = Some(fid);
+    }
+
+    /// The native `Fiber#initialize`'s `FuncId`.
+    pub(crate) fn fiber_initialize_fid(&self) -> Option<FuncId> {
+        self.well_known.fiber_initialize_fid
     }
 
     /// Record a builtin `send` / `__send__`. Called at registration

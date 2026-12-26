@@ -1201,3 +1201,86 @@ fn nested_source_is_lowered_within_a_fiber_s_stack() {
         "##,
     );
 }
+
+/// `Fiber.new` is `Class#new`, so a subclass's `initialize` runs, and a
+/// fiber it does not pass on to `Fiber#initialize` has no body (#3174).
+#[test]
+fn fiber_subclass_initialize() {
+    run_test_with_prelude(
+        r##"
+            res = []
+            t = ->(&b) { res << (begin; b.call; rescue => e; [e.class, e.message]; end) }
+            t.() { FibArg.new(1) { |x| [x, Fiber.current.a, Fiber.current.class] }.resume(9) }
+            t.() { FibNoSuper.new(1) { 3 }.resume }
+            t.() { FibNoSuper.new(1).alive? }
+            t.() { FibOwnBlock.new.resume(4) }
+            t.() { FibWrap.new { 41 }.resume }
+            t.() { FibForward.new(blocking: true) { Fiber.current.blocking? }.resume }
+            t.() { FibForward.new(storage: { a: 1 }) { Fiber[:a] }.resume }
+            t.() { FibTwice.new { 1 } }
+            t.() { FibThread.new { 41 }.resume }
+            GC.start
+            t.() { FibLate.new { 41 }.resume }
+            t.() { [FibPlain.new(1) { 5 }.resume, FibPlain.new(storage: { a: 6 }) { Fiber[:a] }.resume] }
+            t.() do
+              f = -> { FibRedefined.new { 7 }.resume }
+              a = f.()
+              FibRedefined.class_eval { def initialize(&b) = super { b.call + 1 } }
+              b = f.()
+              FibRedefined.class_eval { remove_method :initialize }
+              [a, b, f.()]
+            end
+            res
+        "##,
+        r##"
+            class FibArg < Fiber
+              def initialize(a, k: 2, &b) = (@a = [a, k]; super(&b))
+              attr_reader :a
+            end
+            class FibNoSuper < Fiber; def initialize(a); end; end
+            class FibOwnBlock < Fiber; def initialize = super() { |x| [:own, x] }; end
+            class FibWrap < Fiber; def initialize(&b) = super { b.call + 1 }; end
+            class FibForward < Fiber; def initialize(*, **) = super; end
+            class FibTwice < Fiber; def initialize(&b) = (super; super); end
+            class FibThread < Fiber; def initialize(&b) = Thread.new { super(&b) }.join; end
+            class FibLate < Fiber
+              def initialize(&b) = (3.times { GC.start }; super; 3.times { GC.start(full_mark: false) })
+            end
+            class FibPlain < Fiber; end
+            class FibRedefined < Fiber; end
+        "##,
+    );
+}
+
+/// What `Fiber#initialize` takes and refuses (#3174).
+#[test]
+fn fiber_initialize_arguments() {
+    run_test(
+        r##"
+            res = []
+            t = ->(&b) { res << (begin; b.call; rescue => e; [e.class, e.message]; end) }
+            t.() { Fiber.new(1, 2) { 3 }.resume }
+            t.() { Fiber.new({ blocking: true }) { Fiber.current.blocking? }.resume }
+            t.() { Fiber.new(blocking: nil) { Fiber.current.blocking? }.resume }
+            t.() { Fiber.new(foo: 1, bar: 2) {} }
+            t.() { Fiber.new("a" => 1) {} }
+            t.() { Fiber.new(foo: 1) }
+            t.() { Fiber.new(storage: 1) }
+            t.() { Fiber.new(storage: 1) {} }
+            t.() { Fiber.new(storage: { "a" => 1 }) {} }
+            t.() { Fiber.new(storage: { a: 1 }.freeze) {} }
+            Fiber.new(storage: { q: 1 }) do
+              t.() { [{}, { storage: true }, { storage: nil }].map { |o| Fiber.new(**o) { Fiber[:q] }.resume } }
+            end.resume
+            t.() { Fiber.new { 1 }.send(:initialize) { 2 } }
+            t.() { Fiber.current.send(:initialize) { 2 } }
+            t.() { f = Fiber.allocate; [f.send(:initialize) { 5 }.equal?(f), f.resume] }
+            t.() { f = Fiber.new { 1 }.dup; f.send(:initialize) { 5 }; f.resume }
+            t.() { Fiber.new(&:to_s).resume(3) }
+            t.() { Fiber.new(&->(a, b) { [a, b] }).resume(1) }
+            res << Fiber.private_instance_methods(false).include?(:initialize)
+            res << Fiber.instance_method(:initialize).arity
+            res
+        "##,
+    );
+}
