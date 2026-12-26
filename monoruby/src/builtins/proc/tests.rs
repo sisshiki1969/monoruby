@@ -11,6 +11,12 @@ fn proc_to_s() {
                (-> () {}).to_s.include?(" (lambda)"),
                :foo.to_proc.to_s.include?("(&:foo)"),
                proc { }.inspect.start_with?("#<Proc:0x")]"##,
+        // A subclass goes by its own name.
+        r##"class ProcToS < Proc; end
+            class CProcトゥエス < Proc; end
+            [ProcToS, CProcトゥエス, Class.new(Proc)].map { |c|
+              s = c.new { }.inspect
+              [s.encoding.to_s, s[/\A#<(#<Class)?[^:]*/]] }"##,
     ]);
 }
 

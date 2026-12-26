@@ -95,6 +95,22 @@ ruby -e 'Gem::Specification.default_stubs.map(&:to_spec).each { |s| s.executable
   cp "$GEM_BASE/gems/$rel" "$SPECS_DEST/gems/$rel"
 done
 
+# `unicode_normalize/tables.rb` refuses to load unless
+# `Encoding::UNICODE_VERSION` is the version it was generated for. That
+# constant is the regexp engine's here (naraku's Unicode 18, against the
+# pinned release's 17), and the tables do not depend on the engine: they
+# spell their character classes out. Leave the check out (#3145), and stop
+# if it has moved, so that a new pin does not lose the edit silently.
+TABLES="$DEST/unicode_normalize/tables.rb"
+ruby -e '
+  src = File.binread(ARGV[0])
+  src.sub!(/^Encoding::UNICODE_VERSION == "[\d.]+" or\n  raise "Unicode version mismatch: .*"\n/,
+           "# monoruby: the check of Encoding::UNICODE_VERSION is left out by\n" \
+           "# bin/vendor-ruby-stdlib (#3145).\n") or
+    abort "#{ARGV[0]}: the Unicode version check was not found"
+  File.binwrite(ARGV[0], src)
+' "$TABLES"
+
 echo "$RUBY_VER" > "$DEST/.ruby-version"
 # RUBY_RELEASE_DATE (and the year in RUBY_COPYRIGHT) of the same release,
 # baked by globals.rs so the two constants cannot drift apart.

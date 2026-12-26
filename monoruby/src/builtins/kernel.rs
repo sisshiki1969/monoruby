@@ -4316,6 +4316,14 @@ fn encode_ospath<'a>(
     }
 }
 
+/// Whether *path* is one an `eval` without a file name gets, which is no
+/// place in the file system: CRuby's `rb_f_require_relative` goes by
+/// the name (`eval_default_path`).
+fn is_made_up_eval_name(path: &std::path::Path) -> bool {
+    let name = super::file::pathbuf_bytes(path);
+    name.starts_with(b"(eval at ") && name.ends_with(b")")
+}
+
 ///
 /// ### Kernel.#require_relative
 ///
@@ -4331,7 +4339,19 @@ fn require_relative(
     arg0: Value,
 ) -> Result<Value> {
     let mut file_name: std::path::PathBuf = globals.current_source_path(vm).into();
+    if is_made_up_eval_name(&file_name) {
+        return Err(MonorubyErr::loaderr(
+            "cannot infer basepath",
+            std::path::PathBuf::new(),
+        ));
+    }
     file_name.pop();
+    // The name of an `eval` may be relative: it is from here then.
+    if file_name.is_relative()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        file_name = cwd.join(file_name);
+    }
     let (feature, enc) = feature_arg(vm, globals, arg0)?;
     file_name.extend(&feature);
     // No extension munging here: the shared resolution appends `.rb`
@@ -4483,8 +4503,7 @@ fn eval(
     let fname = if let Some(f) = arg2 {
         crate::builtins::eval_file_name(vm, globals, f)?
     } else {
-        let caller_loc = globals.store.get_caller_loc(caller_cfp, Some(pc));
-        format!("(eval at {})", caller_loc)
+        crate::builtins::default_eval_file_name(globals, caller_cfp, pc)
     };
     let lineno: i64 = if let Some(l) = arg3 {
         l.num2long(vm, globals)?
@@ -5205,28 +5224,6 @@ fn calling_ruby_frame(vm: &Executor) -> Option<Cfp> {
 }
 
 ///
-/// Resolve the method (or `define_method` body) that lexically encloses
-/// `caller`, returning `(the frame that owns the method body, its name)`.
-/// `None` when the frame is not inside a method at all — `__method__`
-/// and `__callee__` both report `nil` there.
-///
-fn enclosing_method(store: &Store, caller: Cfp) -> Option<(Lfp, IdentId)> {
-    let outer = caller.outermost_lfp();
-    let fid = outer.func_id();
-    // A `define_method` body is a Proc-typed function (not
-    // `FuncType::Method`) but runs in a frame tagged `proc_method` and
-    // carries the installed method name, so accept those too.
-    if !store[fid].is_method() && !outer.meta().is_proc_method() {
-        return None;
-    }
-    // The main script's body carries the internal `/main` label (and,
-    // running inside TOPLEVEL_BINDING, a proc_method-tagged frame) —
-    // but the top level is not a method: report nil, as CRuby does.
-    let name = store[fid].name().filter(|sym| *sym != IdentId::_MAIN)?;
-    Some((outer, name))
-}
-
-///
 /// Kernel.#__method__
 ///
 /// - __method__ -> Symbol | nil
@@ -5237,7 +5234,7 @@ fn method_(vm: &mut Executor, globals: &mut Globals, _lfp: Lfp, _: BytecodePtr) 
     let Some(caller) = calling_ruby_frame(vm) else {
         return Ok(Value::nil());
     };
-    match enclosing_method(&globals.store, caller) {
+    match caller.lfp().enclosing_method(&globals.store) {
         Some((_, name)) => Ok(Value::symbol(name)),
         None => Ok(Value::nil()),
     }
@@ -5345,7 +5342,7 @@ fn dispatched_name(store: &Store, method_cfp: Cfp) -> Option<Dispatched> {
         // original name of the entry that method was called through (its
         // definition name, unless it is a core twin: `collect_concat`
         // running `flat_map`'s body supers to `collect_concat`, #2282).
-        let (outer, def_name) = enclosing_method(store, caller)?;
+        let (outer, def_name) = caller.lfp().enclosing_method(store)?;
         let name = method_frame(caller, outer)
             .and_then(|f| called_entry(store, f, outer.self_val(), def_name))
             .map_or(def_name, |(_, entry)| entry.original_name());
@@ -5614,7 +5611,7 @@ fn calling_method_name(
     let Some(caller) = calling_ruby_frame(vm) else {
         return Value::nil();
     };
-    let Some((outer, name)) = enclosing_method(&globals.store, caller) else {
+    let Some((outer, name)) = caller.lfp().enclosing_method(&globals.store) else {
         return Value::nil();
     };
     let frame = method_frame(caller, outer);
@@ -5645,7 +5642,7 @@ pub(crate) fn frame_method_names(store: &Store, cfp: Cfp) -> Option<(IdentId, Id
         let name = store[cfp.lfp().func_id()].name()?;
         return Some((name, name));
     }
-    let (outer, name) = enclosing_method(store, cfp)?;
+    let (outer, name) = cfp.lfp().enclosing_method(store)?;
     let called =
         method_frame(cfp, outer).and_then(|f| called_entry(store, f, outer.self_val(), name));
     Some((name, called.map_or(name, |(dispatched, _)| dispatched.name)))

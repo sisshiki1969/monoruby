@@ -1,6 +1,7 @@
 use super::*;
 use jitgen::asmir::AsmIr;
 use jitgen::{AbstractState, JitContext};
+use std::os::unix::ffi::OsStrExt;
 
 //
 // Proc class
@@ -581,8 +582,9 @@ fn source_location(
 /// - to_s -> String
 /// - inspect -> String
 ///
-/// Returns `#<Proc:0xADDR FILE:LINE>` (plus ` (lambda)` for a lambda).
-/// The result has BINARY (ASCII-8BIT) encoding, matching CRuby.
+/// Returns `#<Proc:0xADDR FILE:LINE>` with the class's own name (plus ` (lambda)` for a lambda).
+/// The result has BINARY (ASCII-8BIT) encoding, matching CRuby, or that
+/// of the class name or FILE when it is not ASCII.
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Proc/i/to_s.html]
 #[monoruby_builtin]
@@ -591,7 +593,15 @@ fn to_s(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
     let proc = Proc::new(self_);
     let func_id = proc.func_id();
     let is_lambda = !globals[func_id].is_block_style();
-    let mut s = format!("#<Proc:0x{:016x}", self_.id());
+    let class_name = globals
+        .store
+        .get_class_name(self_.real_class(&globals.store).id());
+    let mut s = format!("#<{class_name}:0x{:016x}", self_.id()).into_bytes();
+    let mut encoding = if class_name.is_ascii() {
+        crate::value::Encoding::Ascii8
+    } else {
+        crate::value::Encoding::UTF8
+    };
     if func_id == SYMBOL_TO_PROC_BODY_FUNCID {
         // `:foo.to_proc` renders as `#<Proc:0x..(&:foo) (lambda)>`. The
         // proc a `&:foo` written under refinements becomes is a C lambda
@@ -604,7 +614,7 @@ fn to_s(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
             // The symbol as `#inspect` has it (`"(&%+"PRIsVALUE")"`):
             // `:"a b".to_proc` is `(&:"a b")`.
             let sym = crate::value::inspect_symbol(sym, globals.store.inspect_escape());
-            s.push_str(&format!("(&{})", sym));
+            s.extend_from_slice(format!("(&{sym})").as_bytes());
         }
     } else if func_id == METHOD_TO_PROC_BODY_FUNCID {
         // A `Method#to_proc` proc has no block of its own to locate
@@ -612,21 +622,20 @@ fn to_s(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
         // `source_location` is the method's.
     } else if let Some(iseq) = globals.store.resolve_iseq(func_id) {
         let info = &globals.store[iseq];
-        s.push_str(&format!(
-            " {}:{}",
-            info.sourceinfo.file_name(),
-            info.sourceinfo.get_line(&info.loc)
-        ));
+        let path = info.sourceinfo.path.as_os_str().as_bytes();
+        if !path.is_ascii() {
+            encoding = info.sourceinfo.path_encoding();
+        }
+        s.push(b' ');
+        s.extend_from_slice(path);
+        s.extend_from_slice(format!(":{}", info.sourceinfo.get_line(&info.loc)).as_bytes());
     }
     if is_lambda {
-        s.push_str(" (lambda)");
+        s.extend_from_slice(b" (lambda)");
     }
-    s.push('>');
+    s.push(b'>');
     Ok(Value::string_from_inner(
-        crate::value::rvalue::RStringInner::from_encoding(
-            s.as_bytes(),
-            crate::value::Encoding::Ascii8,
-        ),
+        crate::value::rvalue::RStringInner::from_encoding(&s, encoding),
     ))
 }
 
@@ -648,6 +657,9 @@ fn binding_(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
         || proc.func_id() == SYMBOL_TO_PROC_BODY_FUNCID
     {
         return Err(MonorubyErr::argumenterr("Can't create Binding from C level Proc"));
+    }
+    if proc.is_isolated() {
+        return Err(MonorubyErr::argumenterr("Can't create Binding from isolated Proc"));
     }
     // For a Method#to_proc proc, the outer self is the Method object;
     // its binding's receiver must be the *method's* receiver (CRuby).

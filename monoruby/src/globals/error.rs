@@ -38,6 +38,11 @@ pub(crate) const OS_ERRNO_PAYLOAD: &str = "os_errno";
 /// parse: the path String of that source, `SyntaxError#path`.
 pub(crate) const SYNTAX_PATH_PAYLOAD: &str = "syntax_path";
 
+/// The `payload` tag of a SyntaxError of the bytecode compiler
+/// ([`MonorubyErr::compile_error`]): the same String, which is the whole
+/// backtrace as well.
+pub(crate) const COMPILE_ERROR_PAYLOAD: &str = "compile_error";
+
 /// The `payload` tag of a NameError whose `#name` is not the Symbol of
 /// its kind but the Value carried here — the String `undef_method`
 /// reports (see [`MonorubyErr::undef_method_name_error`]).
@@ -102,7 +107,7 @@ fn write_report_line(prefix: &str, message: &[u8]) {
 /// ivar: installed by `#set_backtrace` / the third `raise` argument, or
 /// memoized by `Exception#backtrace`). `None` when absent, cleared, or
 /// not an array of strings.
-fn backtrace_strings(store: &Store, obj: Value) -> Option<Vec<String>> {
+pub(crate) fn backtrace_strings(store: &Store, obj: Value) -> Option<Vec<String>> {
     let bt = store.get_ivar(obj, IdentId::get_id("/backtrace"))?;
     let arr = bt.try_array_ty()?;
     let v: Vec<String> = arr
@@ -1415,13 +1420,33 @@ impl MonorubyErr {
         )
     }
 
-    pub(crate) fn syntax(
-        msg: String,
-        loc: Loc,
-        sourceinfo: SourceInfoRef,
-        func_id: FuncId,
-    ) -> MonorubyErr {
-        MonorubyErr::new_with_loc(MonorubyErrKind::Syntax, msg, loc, sourceinfo, func_id)
+    /// A SyntaxError the bytecode compiler finds in a source that did
+    /// parse (a `yield` outside of a method in an `eval`). CRuby raises
+    /// what its own compiler finds with the source's name for the whole
+    /// backtrace (`finish_iseq_build`): nothing of the source runs yet,
+    /// so there is no frame of it, and no Location.
+    pub(crate) fn compile_error(msg: &str, loc: Loc, source: SourceInfoRef) -> MonorubyErr {
+        let message = Self::message_at(msg, loc, &source);
+        let mut err = MonorubyErr::new(MonorubyErrKind::Syntax, String::from_utf8_lossy(&message));
+        // CRuby formats it with no encoding given, whatever the name is in.
+        err.raw_message = Some((message, crate::value::Encoding::Ascii8));
+        let mut path = crate::globals::source_path_value(&source);
+        path.set_frozen();
+        err.payload = Some((path, COMPILE_ERROR_PAYLOAD));
+        err
+    }
+
+    /// "FILE:LINE: " and *msg*, in the encoding of the source's name.
+    fn message_at(msg: &str, loc: Loc, source: &SourceInfoRef) -> Vec<u8> {
+        let line = source.get_line(&loc);
+        let mut message = match crate::globals::non_utf8_path(source) {
+            Some(raw) => raw.to_vec(),
+            None => crate::globals::display_path(source)
+                .into_owned()
+                .into_bytes(),
+        };
+        message.extend_from_slice(format!(":{line}: {msg}").as_bytes());
+        message
     }
 
     /// The SyntaxError of a regexp literal that does not compile.
@@ -1431,19 +1456,13 @@ impl MonorubyErr {
     /// is "FILE:LINE: " and Onigmo's, with no source quoted, and
     /// `#path` names the source.
     pub(crate) fn regexp_literal(msg: &str, loc: Loc, source: SourceInfoRef) -> MonorubyErr {
-        let line = source.get_line(&loc);
-        let mut message = match crate::globals::non_utf8_path(&source) {
-            Some(raw) => raw.to_vec(),
-            None => crate::globals::display_path(&source)
-                .into_owned()
-                .into_bytes(),
-        };
-        message.extend_from_slice(format!(":{line}: {msg}").as_bytes());
+        let message = Self::message_at(msg, loc, &source);
         let mut err = MonorubyErr::new(MonorubyErrKind::Syntax, String::from_utf8_lossy(&message));
-        if message.is_ascii() {
+        // CRuby formats it with no encoding given, so only a regexp that is
+        // not ASCII, appended to a name that is, brings its own.
+        let name = &message[..message.len() - msg.len()];
+        if msg.is_ascii() || !name.is_ascii() {
             err.raw_message = Some((message, crate::value::Encoding::Ascii8));
-        } else if std::str::from_utf8(&message).is_err() {
-            err.raw_message = Some((message, source.path_encoding()));
         }
         err.payload = Some((
             crate::globals::source_path_value(&source),
@@ -1614,6 +1633,18 @@ impl MonorubyErr {
     ///
     pub(crate) fn super_method_not_found(store: &Store, name: IdentId, obj: Value) -> MonorubyErr {
         Self::not_method(store, "super: no superclass method '", name, obj)
+    }
+
+    /// The `NoMethodError` of a `super` where there is no method: it has no
+    /// `#name`, `#receiver` or `#args`.
+    pub(crate) fn super_outside_of_method() -> MonorubyErr {
+        MonorubyErr::new(
+            MonorubyErrKind::NotMethod {
+                name: None,
+                receiver: None,
+            },
+            "super called outside of method",
+        )
     }
 
     pub(crate) fn method_not_found_for_class(

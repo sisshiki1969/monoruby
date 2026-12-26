@@ -25,6 +25,11 @@ impl Proc {
             pc,
         )))
     }
+
+    /// A Proc of the state *inner*.
+    pub(crate) fn from_inner(inner: ProcInner) -> Self {
+        Proc(Value::new_proc(inner))
+    }
 }
 
 /// Offsets of a Proc's outer frame and FuncId from its `RValue`, for the
@@ -40,6 +45,12 @@ const _: () = assert!(PROC_OUTER_OFFSET % 8 == 0 && PROC_FUNCID_OFFSET % 4 == 0)
 pub struct ProcInner {
     outer_lfp: Option<Lfp>,
     func_id: FuncId,
+    /// The frames around the block are copies of its own
+    /// (`builtins/ractor.rs`): no Binding can be made of it.
+    isolated: bool,
+    /// `Ractor.shareable?` answers true for it, frozen or not (`dup` of a
+    /// shareable Proc is one).
+    shareable: bool,
     self_value: Value,
     pc: BytecodePtr,
 }
@@ -65,9 +76,32 @@ impl ProcInner {
         ProcInner {
             outer_lfp,
             func_id,
+            isolated: false,
+            shareable: false,
             self_value,
             pc,
         }
+    }
+
+    /// The Proc for another ractor made of this one: with *outer_lfp*,
+    /// copies of the frames around it, when it is a block written in Ruby.
+    pub(crate) fn for_ractor(&self, outer_lfp: Option<Lfp>, self_value: Value) -> Self {
+        ProcInner {
+            isolated: outer_lfp.is_some(),
+            shareable: true,
+            outer_lfp: outer_lfp.or(self.outer_lfp),
+            func_id: self.func_id,
+            self_value,
+            pc: self.pc,
+        }
+    }
+
+    pub(crate) fn is_isolated(&self) -> bool {
+        self.isolated
+    }
+
+    pub(crate) fn is_shareable(&self) -> bool {
+        self.shareable
     }
 
     pub fn func_id(&self) -> FuncId {

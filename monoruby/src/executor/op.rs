@@ -564,7 +564,16 @@ impl Executor {
         if self.dispatch_redefined_op(globals, lhs.class(), IdentId::_EQ) {
             return self.at_site(|vm| {
                 let set = vm.site_refinements(globals);
-                vm.invoke_method_in(globals, IdentId::_EQ, lhs, &[rhs], None, None, true, set)
+                vm.invoke_method_in(
+                    globals,
+                    IdentId::_EQ,
+                    lhs,
+                    &[rhs],
+                    None,
+                    None,
+                    is_func_call,
+                    set,
+                )
             });
         }
         // The String arms below are `String#==`'s own; an instance of a

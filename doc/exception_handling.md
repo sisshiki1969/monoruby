@@ -156,13 +156,17 @@ current frame's `FuncKind`:
 
 1. **Retry/Redo** — take the error and `goto` the
    begin-region / loop start encoded in the instruction. No trace, no object.
-   Only the interpreter raises `Redo`: compiled code lowers the `Redo`
+   Both are back edges of a loop that may have no other safepoint, so this
+   step polls first (`poll_flag::armed`, `execute_gc`); an exception the poll
+   raises is handled as raised at the instruction (steps below).
+   Only the interpreter raises them: compiled code lowers the `Redo`
    instruction to a side exit whose resume pc is the `redo` target (the
    frame is written back in full, suspended callers of an inlined callee
    are converted by the chain walk), so an iseq containing `redo` is
    compiled like any other and its liveness tables count every local as
    live (`SlotAnalysis::all_live`). `Retry` occurs only in handler blocks,
-   which are never compiled.
+   which are compiled only as part of a loop inside one; there it is a side
+   exit to the instruction itself.
 2. **MethodReturn** — if this frame is the target `lfp`,
    return the value here; if an `ensure` sits in the way, defer the unwind
    across it; otherwise keep propagating. `$!` is restored from the

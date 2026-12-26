@@ -416,15 +416,14 @@ impl<'a> BytecodeGen<'a> {
                 // 11
                 let op1 = self.slot_id(&src);
                 let base = parent.map(|base| self.slot_id(&base));
-                let source_info = self.iseq().sourceinfo.clone();
-                let file = source_info.file_name().into_owned();
-                let line = source_info.get_line(&inst_loc) as u32;
+                let source = self.iseq().sourceinfo.clone();
+                let line = source.get_line(&inst_loc);
                 let op2 = self.store.new_constsite_with_loc(
                     base,
                     name,
                     prefix,
                     toplevel,
-                    Some((file, line)),
+                    Some(ConstLoc { source, line }),
                 );
                 Bytecode::from(enc_wl(Opcode::StoreConst.u16(), op1.0, op2.0))
             }

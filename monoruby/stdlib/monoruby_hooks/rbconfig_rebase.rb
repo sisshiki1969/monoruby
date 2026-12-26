@@ -92,12 +92,7 @@ unless host_configured
   end
 end
 
-# The host CRuby's own library directory (`<rubylibprefix>/<api>`). It is
-# *not* RbConfig's `rubylibdir` (that is monoruby's own library, below),
-# but it is what the gem-prelude tail of `$LOAD_PATH` carries.
-host_rubylibdir = nil
 if host_rubylibprefix && !host_rubylibprefix.empty? && ruby_api_version && !ruby_api_version.empty?
-  host_rubylibdir = "#{host_rubylibprefix}/#{ruby_api_version}"
   RbConfig::CONFIG['rubylibprefix']  = host_rubylibprefix
   RbConfig::CONFIG['sitedir']        = "#{host_rubylibprefix}/site_ruby"
   RbConfig::CONFIG['vendordir']      = "#{host_rubylibprefix}/vendor_ruby"

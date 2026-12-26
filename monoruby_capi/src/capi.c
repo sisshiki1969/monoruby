@@ -2867,7 +2867,7 @@ rb_undef_method(VALUE klass, const char *name)
         rb_class_modify_check(klass);
         return;
     }
-    BCALL(rb_cModule, "undef_method", klass, 1, sym);
+    BCALL(rb_cModule, "__undef_method", klass, 1, sym);
 }
 
 void
@@ -10904,6 +10904,30 @@ rb_str_tmp_frozen_release(VALUE orig, VALUE tmp)
 {
     (void)orig;
     (void)tmp;
+}
+
+/* CRuby 4.1's two functions for a String handed to a call that runs
+ * without the GVL. What they guard against there is a buffer embedded in
+ * a heap slot, which the compactor may protect or move; the collector here
+ * does neither, so a frozen String is enough. */
+VALUE
+rb_str_no_gvl_safe_acquire(VALUE orig)
+{
+    return rb_str_new_frozen(orig);
+}
+
+void
+rb_str_no_gvl_safe_release(VALUE orig, VALUE tmp)
+{
+    (void)orig;
+    (void)tmp;
+}
+
+/* internal/string.h: moves an embedded buffer out of its heap slot. */
+void
+rb_str_make_heap(VALUE str)
+{
+    (void)str;
 }
 
 /* ---- the fiber scheduler -------------------------------------------- */

@@ -101,14 +101,7 @@ impl<'pr> Lowerer<'pr> {
         Ok({
             let n = node.as_singleton_class_node().unwrap();
             let singleton = self.lower_node(&n.expression())?;
-            let saved = self.enter_prism_scope();
-            if let Err(e) = self.collect_locals(&n.locals()) {
-                self.exit_prism_scope(saved);
-                return Err(e);
-            }
-            let info_res = self.lower_class_body(n.body(), loc);
-            self.exit_prism_scope(saved);
-            let info = info_res?;
+            let info = self.lower_class_body(&n.locals(), n.body(), loc)?;
             Node {
                 kind: NodeKind::SingletonClassDef {
                     singleton: Box::new(singleton),

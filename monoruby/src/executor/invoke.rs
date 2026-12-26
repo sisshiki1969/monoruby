@@ -76,8 +76,44 @@ impl Executor {
         // `EMPTY` — every scope in a program that never refines anything
         // — takes the same path as before.
         let set = self.site_refinements(globals);
-        let fid = self.find_method_in_for(globals, recv, func_name, is_func_call, set, by_caller)?;
+        let fid = match self.find_method_in_for(
+            globals,
+            recv,
+            func_name,
+            is_func_call,
+            set,
+            by_caller,
+        ) {
+            Ok(fid) => fid,
+            Err(err) => match self.core_method_for_core(globals, recv, func_name) {
+                Some(fid) => fid,
+                None => return Err(err),
+            },
+        };
         Ok(globals.store.site_target(func_name, set, fid))
+    }
+
+    ///
+    /// The builtin that a call written in the Ruby-written core reaches
+    /// although the program made it private: in CRuby the caller is C, which
+    /// runs the function of `Array#[]=` whatever its visibility is.
+    ///
+    #[cold]
+    fn core_method_for_core(
+        &self,
+        globals: &Globals,
+        recv: Value,
+        func_name: IdentId,
+    ) -> Option<FuncId> {
+        if !self.in_internal_builtin() {
+            return None;
+        }
+        let entry = globals
+            .store
+            .check_method_for_class(recv.class(), func_name)?;
+        entry
+            .func_id()
+            .filter(|fid| globals.store.is_builtin_func(*fid))
     }
 
     ///

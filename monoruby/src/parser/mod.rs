@@ -18,10 +18,12 @@ use crate::globals::MonorubyErr;
 use crate::HashMap;
 
 mod branch_sites;
+mod outer_variables;
 mod parse_error;
 mod prism_backend;
 mod trace_lines;
 pub(crate) use branch_sites::{BranchKey, CodePos, branch_bases, kind as branch_kind};
+pub(crate) use outer_variables::{OuterVariables, outer_variables};
 pub(crate) use parse_error::ErrorLevel;
 pub(crate) use trace_lines::{SiteOp, SourceLines};
 
@@ -230,8 +232,7 @@ pub(crate) fn set_loading_file(file: Option<LoadingFile>) {
 /// `SourceInfo::path_encoding`, `SourceInfo::realpath_encoding`). They
 /// differ for one kind of source only, which [`LoadingFile`] describes.
 ///
-/// For an `eval`: BINARY for the `(eval at …)` name it makes up, and the
-/// encoding of the name String for one it was given
+/// For an `eval`: the encoding of the name it was given, or made up
 /// ([`set_eval_name_encoding`]; UTF-8 when the caller left none). For a
 /// file `require` / `load` runs: what [`set_loading_file`] left for it,
 /// which follows the feature String (`require "x".b` makes it the
@@ -251,17 +252,7 @@ pub(crate) fn source_path_encoding(
         return both(crate::builtins::encoding::locale_encoding());
     }
     if is_eval {
-        return both(
-            if path
-                .as_os_str()
-                .as_encoded_bytes()
-                .starts_with(b"(eval at ")
-            {
-                crate::value::Encoding::Ascii8
-            } else {
-                eval_name.unwrap_or(crate::value::Encoding::UTF8)
-            },
-        );
+        return both(eval_name.unwrap_or(crate::value::Encoding::UTF8));
     }
     LOADING_FILE.with(|r| {
         let mut r = r.borrow_mut();

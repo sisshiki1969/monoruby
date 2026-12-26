@@ -1,7 +1,7 @@
 use inline::InlineTable;
 use monoasm::DestLabel;
 
-use crate::ast::{DestructEntry, LvarCollector, ParseResult};
+use crate::ast::{DestructEntry, ParseResult};
 use crate::bytecodegen::{BcLocal, CompileInfo, DestructureInfo, ForParamInfo, OptionalInfo};
 
 use super::*;
@@ -1327,32 +1327,29 @@ impl Store {
         }
     }
 
-    /// Get the caller's file:line location string from a CFP.
+    /// Get the caller's source and line from a CFP, or `None` for a caller
+    /// not written in Ruby.
     ///
     /// If `pc` is provided, uses the sourcemap to resolve the actual call-site
     /// line number instead of the function definition location.
-    pub fn get_caller_loc(&self, cfp: Cfp, pc: Option<BytecodePtr>) -> String {
+    pub fn get_caller_loc(
+        &self,
+        cfp: Cfp,
+        pc: Option<BytecodePtr>,
+    ) -> Option<(&SourceInfoRef, i64)> {
         let func_id = cfp.lfp().func_id();
-        if let Some(iseq_id) = self[func_id].is_iseq() {
-            let iseq = &self[iseq_id];
-            // The pc is only meaningful if it actually points into this
-            // frame's bytecode. It may not: when the call was reached
-            // through a JIT-inlined dispatch (`send`), the frame we land
-            // on is the inliner's, not the one whose pc we were handed.
-            // Fall back to the function's own location there rather than
-            // indexing the sourcemap out of range.
-            let loc = match pc.filter(|pc| iseq.contains_pc(*pc)) {
-                Some(pc) => iseq.sourcemap[iseq.get_pc_index(Some(pc)).to_usize()],
-                None => iseq.loc,
-            };
-            format!(
-                "{}:{}",
-                iseq.sourceinfo.file_name(),
-                iseq.sourceinfo.get_line(&loc)
-            )
-        } else {
-            "<internal>:0".to_string()
-        }
+        let iseq = &self[self[func_id].is_iseq()?];
+        // The pc is only meaningful if it actually points into this
+        // frame's bytecode. It may not: when the call was reached
+        // through a JIT-inlined dispatch (`send`), the frame we land
+        // on is the inliner's, not the one whose pc we were handed.
+        // Fall back to the function's own location there rather than
+        // indexing the sourcemap out of range.
+        let loc = match pc.filter(|pc| iseq.contains_pc(*pc)) {
+            Some(pc) => iseq.sourcemap[iseq.get_pc_index(Some(pc)).to_usize()],
+            None => iseq.loc,
+        };
+        Some((&iseq.sourceinfo, iseq.sourceinfo.get_line(&loc)))
     }
 }
 
@@ -1432,6 +1429,26 @@ pub(crate) fn source_path_value(source: &SourceInfoRef) -> Value {
     }
 }
 
+/// Where a constant was assigned, or its `autoload` was registered: what
+/// `Module#const_source_location` answers.
+#[derive(Clone, Debug)]
+pub struct ConstLoc {
+    pub(crate) source: SourceInfoRef,
+    pub(crate) line: i64,
+}
+
+impl PartialEq for ConstLoc {
+    fn eq(&self, other: &Self) -> bool {
+        std::rc::Rc::ptr_eq(&self.source, &other.source) && self.line == other.line
+    }
+}
+
+impl std::fmt::Display for ConstLoc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.source.file_name(), self.line)
+    }
+}
+
 /// The encoding of the path String a backtrace line read from *source*
 /// starts with: the source's own (`SourceInfo::path_encoding`), fixed
 /// when it was parsed (`parser::source_path_encoding`).
@@ -1495,7 +1512,7 @@ impl Store {
         let info = BlockInfo {
             params: vec![],
             body: Box::new(result.node),
-            lvar: LvarCollector::new(),
+            lvar: result.lvar,
             loc: Loc::default(),
             is_lambda: false,
             delegator: false,
@@ -1640,7 +1657,7 @@ impl Store {
         let info = BlockInfo {
             params: vec![],
             body: Box::new(result.node),
-            lvar: LvarCollector::new(),
+            lvar: result.lvar,
             loc,
             is_lambda: false,
             delegator: false,

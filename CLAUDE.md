@@ -31,6 +31,8 @@ monoruby/                   # Workspace root
 │   │   │   │                    #   on the stack once per nesting level of the source);
 │   │   │   │                    #   delegator = which `def f(*a, **k, &b) = g(*a, **k, &b)`
 │   │   │   │                    #   are compiled as `(...)` (doc/arg_forwarding_jit.md §3.8)
+│   │   │   ├── outer_variables.rs # Which outer locals a block reads or writes, for
+│   │   │   │                    #   `Ractor.new` / `Ractor.shareable_proc`, parsed again only then
 │   │   │   ├── trace_lines.rs   # Where TracePoint's `:line` and `Coverage`'s lines go
 │   │   │   │                    #   (prism's newline flag), parsed again only then
 │   │   │   └── branch_sites.rs  # `Coverage`'s branches: the conditionals in the order

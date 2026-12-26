@@ -24,6 +24,11 @@ impl SuperPosition {
         }
     }
 
+    /// The class or module of the chain.
+    pub(crate) fn module_id(self) -> ClassId {
+        self.module.id()
+    }
+
     /// The two halves as Ruby values, for a frame to keep
     /// (`Lfp::set_super_entry`).
     pub(crate) fn to_values(self) -> (Value, Value) {
@@ -508,7 +513,7 @@ pub struct ClassInfo {
     /// the runtime (e.g. via `define_class_inner` from Rust builtins) have
     /// no entry and `const_source_location` returns `nil` for them.
     ///
-    constant_locations: HashMap<IdentId, (String, u32)>,
+    constant_locations: HashMap<IdentId, ConstLoc>,
     ///
     /// class variable table (insertion-ordered).
     ///
@@ -808,7 +813,7 @@ impl ClassInfo {
             + table(self.constants.capacity(), size_of::<(IdentId, ConstState)>())
             + table(
                 self.constant_locations.capacity(),
-                size_of::<(IdentId, (String, u32))>(),
+                size_of::<(IdentId, ConstLoc)>(),
             )
             + self.class_variables.as_ref().map_or(0, |vars| {
                 table(vars.capacity(), size_of::<usize>())
@@ -1235,7 +1240,7 @@ impl ClassInfo {
         self.mark_dirty();
     }
 
-    pub(crate) fn record_constant_location(&mut self, name: IdentId, file: String, line: u32) {
+    pub(crate) fn record_constant_location(&mut self, name: IdentId, location: ConstLoc) {
         // An assignment made by the thread running this constant's
         // autoload is deferred along with the value it belongs to, so
         // that `const_source_location` in every other thread keeps
@@ -1244,13 +1249,13 @@ impl ClassInfo {
             && let ConstStateKind::Autoload(entry) = &mut state.kind
             && entry.loading_here()
         {
-            entry.location = Some((file, line));
+            entry.location = Some(location);
             return;
         }
-        self.constant_locations.insert(name, (file, line));
+        self.constant_locations.insert(name, location);
     }
 
-    pub(crate) fn get_constant_location(&self, name: IdentId) -> Option<(&str, u32)> {
+    pub(crate) fn get_constant_location(&self, name: IdentId) -> Option<&ConstLoc> {
         // The loading thread sees where the file actually assigned the
         // constant; everyone else still sees the `autoload` line.
         if let Some(entry) = self
@@ -1258,13 +1263,11 @@ impl ClassInfo {
             .get(&name)
             .and_then(|state| state.autoload_entry())
             && entry.loading_here()
-            && let Some((file, line)) = &entry.location
+            && let Some(location) = &entry.location
         {
-            return Some((file.as_str(), *line));
+            return Some(location);
         }
-        self.constant_locations
-            .get(&name)
-            .map(|(f, l)| (f.as_str(), *l))
+        self.constant_locations.get(&name)
     }
 
     /// Returns true if a constant `name` is defined directly on this
@@ -2031,6 +2034,8 @@ impl ClassInfoTable {
                             visibility,
                             ..entry.clone()
                         });
+                    } else if entry.visibility == Visibility::Undefined {
+                        return None;
                     }
                 }
             }
@@ -3217,11 +3222,59 @@ impl Store {
     }
 
     ///
+    /// The body of the method *name* of *class_id* itself that a new
+    /// definition (with the body *new*) discards, None when nothing is lost
+    /// by it: CRuby warns "method redefined" for no other.
+    ///
+    /// That is an alias, or a body that some entry still names after the
+    /// change: an alias of it, or the method made of its `Method` object.
+    /// The core's twins (`collect` / `map`) are methods of their own.
+    ///
+    pub(crate) fn replaced_definition(
+        &self,
+        class_id: ClassId,
+        name: IdentId,
+        new: Option<FuncId>,
+    ) -> Option<FuncId> {
+        let entry = self.classes[class_id].methods.get(&name)?;
+        let old = entry.func_id().filter(|old| Some(*old) != new)?;
+        let original_name = entry.original_name();
+        if entry.is_visibility_shadow() || original_name != name {
+            return None;
+        }
+        // `alias x x` is how a program says that it means to replace `x`.
+        if entry.is_alias() && self[old].name() == Some(name) || self[old].is_module_function() {
+            return None;
+        }
+        let owners = self[old].owner_class();
+        let shared = owners.iter().any(|owner| {
+            self.classes[*owner].methods.iter().any(|(other, entry)| {
+                entry.func_id() == Some(old)
+                    && entry.original_name() == original_name
+                    && !entry.is_visibility_shadow()
+                    && (*owner, *other) != (class_id, name)
+            })
+        });
+        (!shared).then_some(old)
+    }
+
+    ///
     /// Remove method.
     ///
     /// This fn increments class version.
     ///
     pub(crate) fn remove_method(&mut self, class_id: ClassId, func_name: IdentId) -> Result<()> {
+        // Undefining a method leaves an entry, but there is no method in it
+        // to remove.
+        if self.classes[class_id]
+            .methods
+            .get(&func_name)
+            .is_none_or(|entry| entry.func_id().is_none())
+        {
+            return Err(MonorubyErr::method_not_defined_in(
+                self, func_name, class_id,
+            ));
+        }
         self.method_table_changed(func_name);
         // Removal invalidates a fast path exactly as replacement does —
         // `Integer.remove_method(:+)` must make `1 + 2` raise NoMethodError,
@@ -3232,14 +3285,9 @@ impl Store {
         }
         self.check_refined_basic_op(class_id, func_name);
         self.remember_original_builtin(class_id, func_name, None);
-        if self.classes[class_id].methods.remove(&func_name).is_none() {
-            Err(MonorubyErr::method_not_defined_in(
-                self, func_name, class_id,
-            ))
-        } else {
-            self.check_proc_call(class_id, func_name);
-            Ok(())
-        }
+        self.classes[class_id].methods.remove(&func_name);
+        self.check_proc_call(class_id, func_name);
+        Ok(())
     }
 
     ///
@@ -3431,6 +3479,7 @@ impl Store {
                 .and_then(|e| e.func_id());
             match self.classes[class_id].methods.get_mut(name) {
                 Some(entry) => {
+                    let changed = entry.visibility != visibility;
                     entry.visibility = visibility;
                     if entry.visibility_shadow
                         && let Some(fid) = inherited_fid
@@ -3438,6 +3487,13 @@ impl Store {
                         entry.func_id = Some(fid);
                     }
                     self.method_table_changed(*name);
+                    // The fast paths answer without asking who may call.
+                    if changed {
+                        if self.basic_ops.contains(class_id, *name) {
+                            self.set_bop_redefine(class_id, *name);
+                        }
+                        self.check_refined_basic_op(class_id, *name);
+                    }
                     self.check_proc_call(class_id, *name);
                 }
                 None => {
@@ -3495,6 +3551,11 @@ impl Store {
         }
         let fid = self.classes[class_id].methods.get(&name)?.func_id()?;
         self.classes.builtin_funcs.contains(&fid).then_some(fid)
+    }
+
+    /// Whether *func_id* is one of monoruby's builtins.
+    pub(crate) fn is_builtin_func(&self, func_id: FuncId) -> bool {
+        self.classes.builtin_funcs.contains(&func_id)
     }
 
     pub(crate) fn builtin_func_count(&self) -> usize {
@@ -4617,17 +4678,57 @@ impl Store {
     /// only re-declares visibility is looked through.
     ///
     pub(crate) fn definition_class(&self, class_id: ClassId, name: IdentId) -> Option<ClassId> {
-        let mut module = Some(self.get_module(method_class(class_id)));
+        let (class_id, entry) =
+            self.definition_from(self.get_module(method_class(class_id)), name)?;
+        Some(entry.alias_of().unwrap_or(class_id))
+    }
+
+    /// The first entry of *name* from *module* on that is a definition, not
+    /// a re-declared visibility, and the class it is in.
+    fn definition_from(
+        &self,
+        module: Module,
+        name: IdentId,
+    ) -> Option<(ClassId, &MethodTableEntry)> {
+        let mut module = Some(module);
         while let Some(m) = module {
             if !m.has_origin()
                 && let Some(entry) = self[m.id()].methods.get(&name)
                 && !entry.is_visibility_shadow()
             {
-                return Some(entry.alias_of().unwrap_or(m.id()));
+                return Some((m.id(), entry));
             }
             module = m.superclass();
         }
         None
+    }
+
+    ///
+    /// The class the body of a Method object was defined in (CRuby's
+    /// `defined_class` of the method entry), for the method *name* found
+    /// in *owner*'s own table with the body *func_id*. That is *owner*
+    /// unless its entry only re-declares the visibility of an inherited
+    /// method, or is an alias of one.
+    ///
+    pub(crate) fn body_class(&self, owner: ClassId, name: IdentId, func_id: FuncId) -> ClassId {
+        match self[owner].methods.get(&name) {
+            Some(own) if own.is_visibility_shadow() => {
+                // Up from *owner* itself, past what is prepended to it.
+                let start = match self[owner].refined_class() {
+                    Some(refined) => self.get_module(refined),
+                    None => {
+                        let module = self.get_module(owner);
+                        module.origin().unwrap_or(module)
+                    }
+                };
+                self.definition_from(start, name)
+                    .map(|(class_id, entry)| entry.alias_of().unwrap_or(class_id))
+            }
+            // Not where the method was redefined after the object was made.
+            Some(own) if own.func_id() == Some(func_id) => own.alias_of(),
+            _ => None,
+        }
+        .unwrap_or(owner)
     }
 
     ///
@@ -4664,6 +4765,44 @@ impl Store {
             }
         }
         n
+    }
+
+    ///
+    /// Whether the method *body* is one of *class* or of an ancestor of it.
+    ///
+    pub(crate) fn inherits_method_body(&self, class: ClassId, body: FuncId) -> bool {
+        let owner = self[body].owner_class();
+        let in_refinements = self.is_in_refinement(body);
+        let mut module = Some(self.get_module(class));
+        while let Some(m) = module {
+            if owner.contains(&m.id())
+                || in_refinements && self.refinements_with(m, body).next().is_some()
+            {
+                return true;
+            }
+            module = m.superclass();
+        }
+        false
+    }
+
+    ///
+    /// The class of the ancestor chain of *class* that brings the method at
+    /// *position* in: the one that defines it, or that includes the module
+    /// that does.
+    ///
+    pub(crate) fn includer_of(&self, class: ClassId, position: SuperPosition) -> ClassId {
+        let mut includer = position.module;
+        let mut module = Some(self.method_search_start(class));
+        while let Some(m) = module {
+            if !m.is_iclass() {
+                includer = m;
+            }
+            if m.as_val().id() == position.module.as_val().id() {
+                break;
+            }
+            module = m.superclass();
+        }
+        includer.id()
     }
 
     ///

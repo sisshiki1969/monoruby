@@ -1,4 +1,9 @@
 use super::*;
+use std::{
+    ffi::OsString,
+    os::unix::ffi::{OsStrExt, OsStringExt},
+    path::PathBuf,
+};
 
 pub(crate) mod argf;
 mod arithmetic_sequence;
@@ -36,13 +41,14 @@ mod numeric;
 mod object;
 pub(crate) mod proc;
 pub(crate) mod process;
+mod ractor;
 mod random;
 pub(crate) mod range;
 mod regexp;
 pub(crate) use module::{autoload_feature_in_flight, autoload_pending, autoload_running_here};
 pub(crate) use exception::{mesg_value, set_mesg_or_default};
 pub(crate) use regexp::{
-    check_match_encoding, check_regexp_preprocess, regexp_inner_from_parts,
+    check_match_encoding, check_regexp_preprocess, prepare_match, regexp_inner_from_parts,
     regexp_inner_from_string,
 };
 mod set;
@@ -107,16 +113,37 @@ pub(crate) fn eval_src_encoding(code: Value) -> Option<String> {
 /// The file name argument of an `eval` (`Kernel#eval`, `Binding#eval`,
 /// `instance_eval`, `class_eval`), with its encoding left for the parse
 /// that follows: the eval'd code's path — `__FILE__`, its backtrace
-/// lines — is that String, in the encoding it came in (#2096).
+/// lines — is that String, in the encoding it came in (#2096), whether its
+/// bytes are UTF-8 text or not (#3150).
 pub(crate) fn eval_file_name(
     vm: &mut Executor,
     globals: &mut Globals,
     name: Value,
-) -> Result<String> {
-    let encoding = name.is_rstring_inner().map(|s| s.encoding());
-    let name = name.coerce_to_str(vm, globals)?;
-    crate::parser::set_eval_name_encoding(encoding);
-    Ok(name)
+) -> Result<PathBuf> {
+    let name = name.coerce_to_rstring(vm, globals)?;
+    crate::parser::set_eval_name_encoding(Some(name.encoding()));
+    Ok(OsString::from_vec(name.as_bytes().to_vec()).into())
+}
+
+/// The file name of an `eval` that is given none: `(eval at FILE:LINE)`,
+/// from the call in the frame *caller*. It is BINARY unless FILE is not
+/// ASCII, and then in the encoding of that.
+pub(crate) fn default_eval_file_name(globals: &Globals, caller: Cfp, pc: BytecodePtr) -> PathBuf {
+    let mut name = b"(eval at ".to_vec();
+    let mut encoding = Encoding::Ascii8;
+    match globals.store.get_caller_loc(caller, Some(pc)) {
+        Some((source, line)) => {
+            let file = source.path.as_os_str().as_bytes();
+            if !file.is_ascii() {
+                encoding = source.path_encoding();
+            }
+            name.extend_from_slice(file);
+            name.extend_from_slice(format!(":{line})").as_bytes());
+        }
+        None => name.extend_from_slice(b"<internal>:0)"),
+    }
+    crate::parser::set_eval_name_encoding(Some(encoding));
+    OsString::from_vec(name).into()
 }
 
 /// The source bytes of an `eval` argument. A String's bytes are taken
@@ -175,6 +202,7 @@ pub(crate) fn init_builtins(globals: &mut Globals) {
     thread::init(globals);
     gc::init(globals);
     warning::init(globals);
+    ractor::init(globals);
     random::init(globals);
     symbol::init(globals);
     binding::init(globals);

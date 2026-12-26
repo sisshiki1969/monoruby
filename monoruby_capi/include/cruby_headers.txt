@@ -4,7 +4,6 @@
 # ($(hdrdir)/ruby/internal/...), and make stops on a prerequisite that does not
 # exist. See doc/c_api.md §3.17.
 ruby/assert.h
-ruby/atomic.h
 ruby/backward/2/assume.h
 ruby/backward/2/attributes.h
 ruby/backward/2/bool.h

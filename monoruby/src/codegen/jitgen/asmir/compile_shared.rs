@@ -1319,8 +1319,12 @@ impl Codegen {
             }
             // Runtime-call definition ops (undef a method / alias a global var).
             // aarch64 bails when an fpr pool register is live (no fpr save yet).
-            AsmInst::UndefMethod { undef, using_fpr } => {
-                self.emit_undef_method(undef, using_fpr);
+            AsmInst::UndefMethod {
+                undef,
+                pc,
+                using_fpr,
+            } => {
+                self.emit_undef_method(undef, using_fpr, pc);
             }
             AsmInst::CheckExit {
                 kind,
@@ -1355,9 +1359,10 @@ impl Codegen {
             AsmInst::AliasMethod {
                 new,
                 old,
+                pc,
                 using_fpr,
             } => {
-                self.emit_alias_method(new, old, using_fpr);
+                self.emit_alias_method(new, old, using_fpr, pc);
             }
             // defined? runtime-call family.
             AsmInst::DefinedYield { dst, using_fpr } => {
@@ -1523,15 +1528,11 @@ impl Codegen {
                 let error = labels[error].clone();
                 self.emit_singleton_method_def(obj, name, func_id, using_fpr, &error);
             }
-            // Exception / non-local control flow (raise / retry / redo / ensure).
+            // Exception / non-local control flow (raise / ensure).
             // All branch into the shared entry_raise unwind path.
             AsmInst::Raise => {
                 let loop_jit_spill_bytes = frame.loop_jit_spill_bytes;
                 self.emit_raise(loop_jit_spill_bytes);
-            }
-            AsmInst::Retry(pc) => {
-                let loop_jit_spill_bytes = frame.loop_jit_spill_bytes;
-                self.emit_retry(pc, loop_jit_spill_bytes);
             }
             AsmInst::EnsureEnd {
                 pc,
@@ -2341,9 +2342,14 @@ impl Codegen {
     }
 
     /// `undef`: `runtime::undef_method(vm, globals, id)`.
-    fn emit_undef_method(&mut self, undef: IdentId, using_fpr: UsingFpr) {
+    fn emit_undef_method(&mut self, undef: IdentId, using_fpr: UsingFpr, pc: BytecodePtr) {
         let args = vec![LArg::Executor, LArg::Globals, LArg::Imm(undef.get() as u64)];
-        self.call_runtime(runtime::undef_method as *const () as u64, args, using_fpr);
+        self.call_runtime_at(
+            runtime::undef_method as *const () as u64,
+            args,
+            using_fpr,
+            pc,
+        );
     }
 
     /// `CheckExit`: `runtime::check_nonlocal_exit(vm, globals, kind, val)`.
@@ -2379,14 +2385,25 @@ impl Codegen {
 
     /// `alias new old`: `runtime::alias_method(vm, globals, old, new)`, the
     /// names read from frame slots.
-    fn emit_alias_method(&mut self, new: SlotId, old: SlotId, using_fpr: UsingFpr) {
+    fn emit_alias_method(
+        &mut self,
+        new: SlotId,
+        old: SlotId,
+        using_fpr: UsingFpr,
+        pc: BytecodePtr,
+    ) {
         let args = vec![
             LArg::Executor,
             LArg::Globals,
             LArg::Mem(LMem::LfpSlot(old)),
             LArg::Mem(LMem::LfpSlot(new)),
         ];
-        self.call_runtime(runtime::alias_method as *const () as u64, args, using_fpr);
+        self.call_runtime_at(
+            runtime::alias_method as *const () as u64,
+            args,
+            using_fpr,
+            pc,
+        );
     }
 
     /// result <- @@name, through `runtime::check_class_var(vm, globals, name,

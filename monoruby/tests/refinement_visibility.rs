@@ -203,3 +203,60 @@ fn module_function_of_the_class_s_method() {
         "##,
     );
 }
+
+/// `undef_method` in a `refine` block undefines the class's method for the
+/// calls of the scope, and `super` does not reach it either (#3123).
+/// Left out: `send`, `respond_to?`, `method` and other lookups by name, which
+/// in CRuby 4.0.9 still reach the class's method.
+#[test]
+fn undefined_in_a_refinement() {
+    run_test_once(
+        r##"
+        eval(<<~'RUBY', TOPLEVEL_BINDING)
+          class RuC
+            def un = [:un]; def hi = [:hi]; def cu = un; def ==(o) = :eq
+          end
+          class RuD < RuC; def un = [:D, super]; end
+          class RuE < RuC; end
+          class RuF < RuC; public :un; end
+          class RuMm < RuC; def method_missing(n, *) = [:mm, n]; end
+          module RuI; def im = [:im]; end
+          class RuG; include RuI; def self.s = :s; end
+          module RuV
+            refine(RuC) { undef_method :un; undef hi; undef_method :== }
+            refine(RuI) { undef_method :im }
+            refine(RuG.singleton_class) { undef_method :s }
+            refine(String) { undef_method :upcase }
+            refine(Integer) { undef_method :+; undef_method :succ }
+          end
+          module RuBack
+            refine(RuC) { undef_method :un; def un = [:back, super] }
+          end
+          $ru = [[RuC.new.un, 1 + 2, "a".upcase]]
+          using RuV
+          class RuC; def cu2 = un; def su2 = self.un; end
+          class RuH < RuC; def hi = [:H, super]; end
+          def ru_try
+            yield
+          rescue NameError => e
+            e.message[/\A[^\n]*/].sub(/#<.*>/, "obj")
+          end
+          i = 0
+          while i < 100
+            i = i.next
+            a = RuC.new
+            r = [
+              ru_try { a.un }, ru_try { a&.un }, ru_try { a.cu }, ru_try { a.cu2 }, ru_try { a.su2 },
+              ru_try { RuE.new.hi }, ru_try { RuD.new.un }, ru_try { RuF.new.un }, ru_try { RuH.new.hi },
+              ru_try { RuMm.new.un }, ru_try { RuG.new.im }, ru_try { RuG.s }, ru_try { "a".upcase },
+              ru_try { 1 + 2 }, ru_try { 1.succ }, ru_try { a == 1 },
+            ]
+          end
+          $ru << r
+          using RuBack
+          $ru << ru_try { a.un }
+        RUBY
+        $ru
+        "##,
+    );
+}

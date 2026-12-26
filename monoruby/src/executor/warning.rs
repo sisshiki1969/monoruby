@@ -4,6 +4,35 @@
 
 use super::*;
 
+/// What changes the method table (`Executor::warn_method_redefinition`).
+#[derive(Clone, Copy)]
+pub(crate) enum MethodChange {
+    /// This body: `def`, `define_method`.
+    Body(FuncId),
+    /// Another name for this body.
+    Alias(Option<FuncId>),
+    /// `attr_reader` and its like, a Struct's member.
+    Attribute,
+    /// `undef`.
+    Undef,
+}
+
+/// The methods CRuby warns about when they are redefined, undefined or
+/// removed.
+fn is_vital_method(name: IdentId) -> bool {
+    name == IdentId::OBJECT_ID || name == IdentId::__ID__ || name == IdentId::__SEND__
+}
+
+/// Whether *source* is a Ruby file of the interpreter itself (its builtins
+/// or one of its stand-ins for a C extension).
+fn is_own_file(source: &SourceInfoRef) -> bool {
+    own_dirs().iter().any(|dir| source.path.starts_with(dir))
+}
+
+fn own_dirs() -> [&'static std::path::Path; 2] {
+    [crate::globals::builtins_dir(), crate::globals::stub_dir()]
+}
+
 impl Executor {
     ///
     /// Emit warnings buffered during bytecode compilation
@@ -59,9 +88,9 @@ impl Executor {
         let mut msgs = vec![format!(
             "{prefix}warning: already initialized constant {qual}\n"
         )];
-        if let Some((file, line)) = globals.store[parent].get_constant_location(name) {
+        if let Some(location) = globals.store[parent].get_constant_location(name) {
             msgs.push(format!(
-                "{file}:{line}: warning: previous definition of {name} was here\n"
+                "{location}: warning: previous definition of {name} was here\n"
             ));
         }
         for msg in msgs {
@@ -96,6 +125,169 @@ impl Executor {
             globals,
             format!("{prefix}warning: redefining constant {parent_name}::{name}\n"),
         );
+    }
+
+    ///
+    /// The warnings CRuby's `rb_method_entry_make` prints when the method
+    /// *name* is defined on *class_id*, to be called just before the
+    /// method table changes as *change* says.
+    ///
+    /// - Unless `$VERBOSE` is nil: a definition the interpreter itself
+    ///   relies on is replaced (`object_id`, `__send__`, ..., and
+    ///   `Object#initialize` and its like).
+    /// - When `$VERBOSE` is true: the class had a method of that name,
+    ///   which nothing else refers to. An alias, a method an alias or a
+    ///   `Method` object shares its body with, and a mere change of an
+    ///   inherited method's visibility are replaced silently.
+    ///
+    pub(crate) fn warn_method_redefinition(
+        &mut self,
+        globals: &mut Globals,
+        class_id: ClassId,
+        name: IdentId,
+        change: MethodChange,
+    ) {
+        let endless = class_id == OBJECT_CLASS
+            && (name == IdentId::INITIALIZE
+                || name == IdentId::METHOD_MISSING
+                || name == IdentId::RESPOND_TO_MISSING_);
+        let new = match change {
+            MethodChange::Body(func_id) => Some(func_id),
+            MethodChange::Alias(func_id) => func_id,
+            MethodChange::Attribute | MethodChange::Undef => None,
+        };
+        let old = match change {
+            MethodChange::Undef => None,
+            _ => globals.store.replaced_definition(class_id, name, new),
+        };
+        // A native body put under the name as it is (`define_method` with a
+        // `Method`, a C extension's `rb_define_method`) is trusted.
+        let native =
+            matches!(change, MethodChange::Body(f) if globals.store[f].native_address().is_some());
+        let vital = is_vital_method(name)
+            && !native
+            // (An entry that undefines it counts too.)
+            && (globals.store.own_method_entry(class_id, name).is_some()
+                || globals
+                    .store
+                    .check_instance_method(class_id, name, RefinementSetId::EMPTY)
+                    .is_some());
+        if !(endless || old.is_some() || vital) {
+            return;
+        }
+        let verbose = globals.get_gvar(IdentId::get_id("$VERBOSE"));
+        let Some(verbose) = verbose.filter(|v| !v.is_nil()) else {
+            return;
+        };
+        let old = old.filter(|_| verbose == Value::bool(true));
+        let Some(location) = self.definition_location(globals, change) else {
+            return;
+        };
+        let mut msgs = vec![];
+        if endless {
+            msgs.push(format!(
+                "{location}: warning: redefining Object#{name} may cause infinite loop\n"
+            ));
+        }
+        if let Some(old) = old {
+            msgs.push(format!(
+                "{location}: warning: method redefined; discarding old {name}\n"
+            ));
+            // A body written in Ruby has a place of its own to show, unless
+            // that is one of the interpreter's own files.
+            let body = globals.store[old].proc_method_body().unwrap_or(old);
+            if let Some(iseq) = globals.store[body].is_iseq()
+                && let info = &globals.store[iseq]
+                && !is_own_file(&info.sourceinfo)
+            {
+                let file = info.sourceinfo.file_name();
+                let line = info.sourceinfo.get_line(&info.loc);
+                msgs.push(format!(
+                    "{file}:{line}: warning: previous definition of {name} was here\n"
+                ));
+            }
+        }
+        if vital {
+            msgs.push(format!(
+                "{location}: warning: redefining '{name}' may cause serious problems\n"
+            ));
+        }
+        for msg in msgs {
+            self.write_warning(globals, msg);
+        }
+    }
+
+    ///
+    /// The warnings of `undef` for the method *name* of *class_id*, which
+    /// come before the check that there is one.
+    ///
+    pub(crate) fn warn_undefining_method(
+        &mut self,
+        globals: &mut Globals,
+        class_id: ClassId,
+        name: IdentId,
+    ) {
+        self.warn_method_removal(globals, name, "undefining");
+        if globals
+            .store
+            .find_instance_method(class_id, name, RefinementSetId::EMPTY)
+            .is_ok()
+        {
+            self.warn_method_redefinition(globals, class_id, name, MethodChange::Undef);
+        }
+    }
+
+    ///
+    /// "undefining 'initialize' may cause serious problems" and the same
+    /// for `remove_method`: *doing* is the participle.
+    ///
+    pub(crate) fn warn_method_removal(
+        &mut self,
+        globals: &mut Globals,
+        name: IdentId,
+        doing: &str,
+    ) {
+        if (is_vital_method(name) || name == IdentId::INITIALIZE)
+            && Self::warnings_enabled(globals)
+            && let Some(location) = self.definition_location(globals, MethodChange::Undef)
+        {
+            self.write_warning(
+                globals,
+                format!("{location}: warning: {doing} '{name}' may cause serious problems\n"),
+            );
+        }
+    }
+
+    /// The `file:line` of *change*. None when it is made by one of the
+    /// interpreter's own Ruby files, whose definitions are C functions in
+    /// CRuby.
+    fn definition_location(&self, globals: &Globals, change: MethodChange) -> Option<String> {
+        let store = &globals.store;
+        let Some(iseq) = store[self.cfp().lfp().func_id()].is_iseq() else {
+            // Made by a native method (`define_method`, `attr_reader`,
+            // ...): it is where that was called.
+            return self.nearest_caller_location(store).filter(|location| {
+                let path = std::path::Path::new(location);
+                !own_dirs().iter().any(|dir| path.starts_with(dir))
+            });
+        };
+        let (source, loc) = if let MethodChange::Body(func_id) = change {
+            let info = &store[store[func_id].is_iseq()?];
+            (&info.sourceinfo, info.loc)
+        } else {
+            // `alias` and `undef` leave their pc behind.
+            let info = &store[iseq];
+            // SAFETY: only compared with the bounds of the bytecode before
+            // it is used.
+            let pc = unsafe { BytecodePtr::from_raw(self.site_pc() as *mut _) }
+                .filter(|pc| info.contains_pc(*pc));
+            let loc = match pc {
+                Some(_) => info.sourcemap[info.get_pc_index(pc).to_usize()],
+                None => info.loc,
+            };
+            (&info.sourceinfo, loc)
+        };
+        (!is_own_file(source)).then(|| format!("{}:{}", source.file_name(), source.get_line(&loc)))
     }
 
     ///

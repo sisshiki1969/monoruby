@@ -790,6 +790,7 @@ fn try_prism_inner(
 
     Ok(ParseResult {
         node: body,
+        lvar: lowerer.lvars,
         source_info,
         warnings,
         data_offset,
@@ -1143,7 +1144,7 @@ fn stderr_highlight() -> u8 {
     }
 }
 
-fn location_to_loc(loc: &Location<'_>) -> Loc {
+pub(super) fn location_to_loc(loc: &Location<'_>) -> Loc {
     let start = loc.start() as usize;
     let end = loc.end() as usize;
     Loc(start, end.saturating_sub(1).max(start))

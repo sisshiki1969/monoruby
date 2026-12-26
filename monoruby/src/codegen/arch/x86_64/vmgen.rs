@@ -1124,6 +1124,9 @@ impl Codegen {
             movq rdi, rbx;
             movq rsi, r12;
             movl rdx, [r13 - 16];
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            lea  rax, [r13 - 16];
+            movq [rbx + (EXECUTOR_SITE_PC)], rax;
             movq rax, (runtime::undef_method);
             call rax;
         };
@@ -1153,6 +1156,9 @@ impl Codegen {
             movq rcx, r15;  // new
             movq rdi, rbx;
             movq rsi, r12;
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            lea  rax, [r13 - 16];
+            movq [rbx + (EXECUTOR_SITE_PC)], rax;
             movq rax, (runtime::alias_method);
             call rax;
         };

@@ -19,6 +19,7 @@ pub(crate) use class_context::{DefinitionContext, ScopeWord};
 pub use codegen::*;
 pub use frame::*;
 pub use op::*;
+pub(crate) use warning::MethodChange;
 
 use crate::ast::{Loc, SourceInfoRef};
 
@@ -283,7 +284,7 @@ pub(crate) enum MethodMissingStyle {
 #[derive(Clone, Debug)]
 pub(crate) enum HookSite {
     Loc(SourceInfoRef, Loc),
-    Line(String, u32),
+    Line(SourceInfoRef, i64),
 }
 
 impl HookSite {
@@ -294,7 +295,7 @@ impl HookSite {
             HookSite::Loc(site, loc) => (crate::globals::display_path(site)
                 == crate::globals::display_path(source))
             .then(|| site.get_line(loc)),
-            HookSite::Line(file, line) => (*file == source.file_name()).then_some(*line as i64),
+            HookSite::Line(site, line) => (site.path == source.path).then_some(*line),
         }
     }
 }
@@ -361,7 +362,8 @@ pub struct Executor {
     /// generic helper (`executor::op::cmp_eq_values`, `add_values`,
     /// `neg_value`, …), `[]` / `[]=` (`runtime::get_index` /
     /// `set_index`), string and regexp interpolation, `when *list`, a
-    /// splat (`to_a`) and a multiple assignment (`expand_array`). A
+    /// splat (`to_a`), a multiple assignment (`expand_array`), `alias` and
+    /// `undef`. A
     /// helper that has to call a method for the instruction has the
     /// invoker ([`Self::at_site`]) put it where a send would have put the
     /// call site's pc: in the callee's cont-frame slot

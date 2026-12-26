@@ -538,6 +538,9 @@ pub struct Globals {
     /// each time put a heap-frame allocation on every element of
     /// `ary.map(&:to_s)`.
     symbol_proc_frames: HashMap<IdentId, Lfp>,
+    /// What the blocks handed to a Ractor or made shareable take from the
+    /// scopes around them (`builtins/ractor.rs`).
+    pub(crate) outer_variables: HashMap<FuncId, std::rc::Rc<crate::parser::OuterVariables>>,
     /// The entry of `symbol_proc_frames` answered last: a loop yielding to
     /// one `&:sym` block asks for the same frame at every yield.
     last_symbol_proc_frame: Option<(IdentId, Lfp)>,
@@ -1315,6 +1318,7 @@ impl Globals {
         let mut globals = Self {
             main_object,
             symbol_proc_frames: HashMap::default(),
+            outer_variables: HashMap::default(),
             last_symbol_proc_frame: None,
             symbol_procs: HashMap::default(),
             refined_symbol_procs: HashMap::default(),

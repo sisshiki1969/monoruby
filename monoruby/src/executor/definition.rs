@@ -446,6 +446,7 @@ impl Executor {
         visibility: Visibility,
     ) -> Result<()> {
         globals.store.class_modify_check(class_id)?;
+        self.warn_method_redefinition(globals, class_id, name, MethodChange::Body(func_id));
         globals.add_method(class_id, name, func_id, visibility);
         // Evict stale on-stack JIT frames *after* the store mutation and
         // *before* the `method_added` hook: if this definition redefined a
@@ -474,6 +475,7 @@ impl Executor {
         original_name: IdentId,
     ) -> Result<()> {
         globals.store.class_modify_check(class_id)?;
+        self.warn_method_redefinition(globals, class_id, name, MethodChange::Body(func_id));
         globals.add_method_with_original(class_id, name, func_id, visibility, original_name, None);
         // BOP-redefinition eviction — see `add_method`.
         Codegen::check_bop_redefine(self.cfp());
@@ -502,6 +504,10 @@ impl Executor {
         twin: bool,
     ) -> Result<()> {
         globals.store.class_modify_check(class_id)?;
+        if let Some(source) = globals.store.method_for_body(class_id, old_name) {
+            let change = MethodChange::Alias(source.func_id());
+            self.warn_method_redefinition(globals, class_id, new_name, change);
+        }
         globals.alias_method_for_class(class_id, new_name, old_name, twin)?;
         // BOP-redefinition eviction (`alias_method :+, :other`) — see `add_method`.
         Codegen::check_bop_redefine(self.cfp());
@@ -517,6 +523,7 @@ impl Executor {
         visi: Visibility,
     ) -> Result<IdentId> {
         globals.store.class_modify_check(class_id)?;
+        self.warn_method_redefinition(globals, class_id, method_name, MethodChange::Attribute);
         let ivar_name = self.attr_ivar_name(&globals.store, method_name);
         let (name, func_id) = globals.define_attr_reader_of(class_id, method_name, ivar_name, visi);
         self.record_attr_def_site(globals, func_id);
@@ -533,6 +540,8 @@ impl Executor {
         visi: Visibility,
     ) -> Result<IdentId> {
         globals.store.class_modify_check(class_id)?;
+        let writer = IdentId::add_assign_postfix(method_name);
+        self.warn_method_redefinition(globals, class_id, writer, MethodChange::Attribute);
         let ivar_name = self.attr_ivar_name(&globals.store, method_name);
         let (name, func_id) = globals.define_attr_writer_of(class_id, method_name, ivar_name, visi);
         self.record_attr_def_site(globals, func_id);
@@ -750,7 +759,8 @@ impl Executor {
     }
 
     /// Validate the `class X < expr` superclass operand: it must be a
-    /// Class (not merely a Module), and not a singleton class.
+    /// Class (not merely a Module), and neither a singleton class nor
+    /// `Class` itself (CRuby's `rb_check_inheritable`).
     pub(super) fn expect_superclass(globals: &Globals, superclass: Value) -> Result<Module> {
         let m = superclass.is_class().ok_or_else(|| {
             MonorubyErr::typeerr(format!(
@@ -763,6 +773,9 @@ impl Executor {
             return Err(MonorubyErr::typeerr(
                 "can't make subclass of singleton class",
             ));
+        }
+        if m.id() == CLASS_CLASS {
+            return Err(MonorubyErr::typeerr("can't make subclass of Class"));
         }
         Ok(m)
     }
@@ -809,14 +822,12 @@ impl Executor {
                 // X was here`); a constant with no recorded location
                 // (defined natively) leaves both fields empty there.
                 let mismatch = |globals: &Globals, kind: &str| {
-                    let (file, line) = [parent, OBJECT_CLASS]
+                    let location = [parent, OBJECT_CLASS]
                         .into_iter()
                         .find_map(|class| globals.store[class].get_constant_location(name))
-                        .map_or((String::new(), String::new()), |(file, line)| {
-                            (file.to_string(), line.to_string())
-                        });
+                        .map_or(":".to_string(), |loc| loc.to_string());
                     MonorubyErr::typeerr(format!(
-                        "{name} is not a {kind}\n{file}:{line}: previous definition of {name} was here"
+                        "{name} is not a {kind}\n{location}: previous definition of {name} was here"
                     ))
                 };
                 let val = if is_module {
@@ -886,14 +897,9 @@ impl Executor {
 
     /// Consume the mark left by `define_class` and record *loc* as the
     /// new constant's source location. See `pending_const_loc`.
-    pub(crate) fn record_pending_const_loc(
-        &mut self,
-        globals: &mut Globals,
-        file: String,
-        line: u32,
-    ) {
+    pub(crate) fn record_pending_const_loc(&mut self, globals: &mut Globals, location: ConstLoc) {
         if let Some((parent, name)) = self.pending_const_loc.take() {
-            globals.store[parent].record_constant_location(name, file, line);
+            globals.store[parent].record_constant_location(name, location);
         }
     }
 }

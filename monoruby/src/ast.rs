@@ -50,6 +50,9 @@ pub trait LocalsContext: Sized {
 #[derive(Debug)]
 pub struct ParseResult {
     pub node: Node,
+    /// The locals of the program's own scope, in order of first appearance
+    /// (for a `binding.eval`, after the ones the binding already had).
+    pub lvar: LvarCollector,
     pub source_info: SourceInfoRef,
     /// Parse-time warnings forwarded from prism, already formatted as
     /// `path:line: warning: message`. The `bool` is `true` for

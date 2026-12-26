@@ -1886,10 +1886,12 @@ impl<'a> JitContext<'a> {
                 return Ok(CompileResult::Raise);
             }
             TraceIr::Retry => {
-                state.flush_gp(ir);
-                state.locals_to_S(ir);
-                ir.push(AsmInst::Retry(pc));
-                return Ok(CompileResult::Raise);
+                // Reached only by a loop inside a rescue clause (a handler
+                // block is not compiled otherwise): the interpreter runs
+                // the `retry` itself, with its safepoint (`handle_error`).
+                let exit = ir.new_deopt_with_pc(state, pc);
+                ir.push(AsmInst::Deopt(exit));
+                return Ok(CompileResult::Cease);
             }
             TraceIr::Redo => {
                 // A side exit like any other, whose resume pc is the
@@ -2828,7 +2830,12 @@ impl<'a> JitContext<'a> {
         // for super
         let mother = self.iseq().mother().0;
         let mother_fid = self.store[mother].func_id();
-        let func_name = self.store[mother_fid].name().unwrap();
+        // The body of a script or of a class is no method, whatever its name
+        // is (`runtime::check_super_site`).
+        if !self.store[mother_fid].is_method() {
+            return None;
+        }
+        let func_name = self.store[mother_fid].name()?;
         let func_id = self.store.check_super(
             recv_class.id(),
             mother_fid,

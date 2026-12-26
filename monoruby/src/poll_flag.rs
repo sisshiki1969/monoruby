@@ -153,6 +153,13 @@ pub(crate) fn gc_requested() -> bool {
     with_flag(|f| f.load(Ordering::Relaxed) & GC_LANE_MASK != 0).unwrap_or(true)
 }
 
+/// Whether any lane is armed: what a poll site compares before it calls
+/// `execute_gc`, for a safepoint written in Rust. `true` when no flag is
+/// registered on this thread, as for [`gc_requested`].
+pub(crate) fn armed() -> bool {
+    with_flag(|f| f.load(Ordering::Relaxed) != 0).unwrap_or(true)
+}
+
 /// `gc-stress` builds force a collection at every safepoint. This guard
 /// re-arms the GC lane on drop, so `execute_gc` leaves the poll word
 /// non-zero on every exit path (normal, deferred, or error) and the next

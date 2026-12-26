@@ -235,20 +235,17 @@ pub struct RegexpInner {
     /// `u`/`e`/`s`/`n` modifier or by non-ASCII content in the
     /// source. Returned by `Regexp#fixed_encoding?`.
     fixed_encoding: bool,
-    /// `false` for the empty pattern handed out by
-    /// `Regexp.allocate` (never run through `Regexp.new` /
-    /// literal construction); `true` once the regex carries a
-    /// user-supplied source. CRuby raises `TypeError` when
-    /// methods that need the source (`#match`, etc.) are called on
-    /// the unallocated form.
-    initialized: bool,
     /// Whether the `n` modifier (or the `NOENCODING` option) was given
     /// at construction. CRuby's `ARG_ENCODING_NONE` is a property of
     /// how the regexp was *written*, not of the encoding it ended up
     /// with: `Regexp.new("\xff".b)` is ASCII-8BIT without it, and
     /// `Regexp.new("ab", Regexp::NOENCODING)` carries it while staying
     /// US-ASCII (#1516).
-    noencoding: bool,
+    ///
+    /// `None` when it was not. Else the encoding the regexp was last
+    /// matched in, US-ASCII to begin with, to warn once about a String it
+    /// reads as bytes ([`reads_as_binary`](Self::reads_as_binary)).
+    noencoding: std::cell::Cell<Option<Encoding>>,
     /// The source bytes compiled under a native (non-UTF-8) Onigmo codec
     /// (`native_enc`) for byte matching against a subject in that
     /// encoding, cached per regexp so the per-match lookup is a pointer
@@ -258,15 +255,19 @@ pub struct RegexpInner {
     /// to keep the payload within the RValue cell.
     native: std::cell::OnceCell<Arc<Regex>>,
     native_enc: std::cell::Cell<OnigmoEncoding>,
-    /// A lazily settled fact, in a byte kept to fit the payload within
-    /// the RValue cell. Bits 0–1 are unused (they said whether a
-    /// US-ASCII compile stood in for `regex` on 7-bit subjects, which
-    /// naraku does not need; see [`engine_for`](Self::engine_for)).
-    /// Bits 2–3: whether the source can
+    /// Two facts in a byte, to fit the payload within the RValue cell.
+    ///
+    /// Bit 0 ([`Self::UNINITIALIZED`]) is set for the empty pattern
+    /// handed out by `Regexp.allocate` (never run through `Regexp.new` /
+    /// literal construction). CRuby raises `TypeError` when
+    /// methods that need the source (`#match`, etc.) are called on
+    /// the unallocated form.
+    ///
+    /// Bits 2–3, settled lazily: whether the source can
     /// read differently in another encoding (see
     /// [`source_reads_bytes`](Self::source_reads_bytes)): 0 = not decided
     /// yet, [`Self::SRC_PLAIN`], [`Self::SRC_BYTES`].
-    ascii_state: std::cell::Cell<u8>,
+    flags: std::cell::Cell<u8>,
     /// This regexp's own `Regexp.new(src, timeout:)`, in nanoseconds;
     /// 0 when it has none and the global `Regexp.timeout` applies
     /// instead. It lives here rather than in an ivar because the
@@ -455,7 +456,7 @@ impl RegexpInner {
     /// construction path; false for the empty placeholder
     /// returned by `Regexp.allocate`.
     pub fn initialized(&self) -> bool {
-        self.initialized
+        self.flags.get() & Self::UNINITIALIZED == 0
     }
 
     /// Mark the receiver as the "uninitialized" placeholder used
@@ -464,12 +465,12 @@ impl RegexpInner {
     /// source — `#match`, `#=~`, `#match?` — surface a
     /// `TypeError` to callers.
     pub fn mark_uninitialized(&mut self) {
-        self.initialized = false;
+        self.flags.set(self.flags.get() | Self::UNINITIALIZED);
     }
 
     pub fn option(&self) -> u32 {
         let mut opt = self.regex.option();
-        if self.noencoding {
+        if self.noencoding.get().is_some() {
             opt |= Self::NOENCODING;
         }
         if self.fixed_encoding {
@@ -480,6 +481,28 @@ impl RegexpInner {
             opt |= Self::FIXEDENCODING;
         }
         opt
+    }
+
+    fn noencoding_state(noencoding: bool) -> std::cell::Cell<Option<Encoding>> {
+        std::cell::Cell::new(noencoding.then_some(Encoding::UsAscii))
+    }
+
+    /// Whether a match of this regexp against *subject* is CRuby's
+    /// "historical binary regexp match": a `/n` regexp on a String that is
+    /// neither ASCII only nor BINARY. CRuby keeps the pattern compiled for
+    /// the encoding it last met, and says so only when it compiles it
+    /// again, so this is false for the next such String.
+    pub(crate) fn reads_as_binary(&self, subject: &RStringInner) -> bool {
+        let Some(last) = self.noencoding.get() else {
+            return false;
+        };
+        let encoding = subject.encoding();
+        let ascii_only = subject.is_ascii_only();
+        if encoding == last || (ascii_only && last == Encoding::UsAscii) {
+            return false;
+        }
+        self.noencoding.set(Some(encoding));
+        !ascii_only && encoding != Encoding::Ascii8
     }
 
     /// Returns the raw onigmo option without Ruby encoding flags.
@@ -1888,11 +1911,10 @@ impl RegexpInner {
                     encoding,
                     declared_encoding,
                     fixed_encoding,
-                    initialized: true,
-                    noencoding,
+                    noencoding: Self::noencoding_state(noencoding),
                     native: Default::default(),
                     native_enc: std::cell::Cell::new(OnigmoEncoding::UTF8),
-                    ascii_state: std::cell::Cell::new(0),
+                    flags: std::cell::Cell::new(0),
                     timeout: 0,
                 })
             }
@@ -1930,11 +1952,10 @@ impl RegexpInner {
                             encoding,
                             declared_encoding,
                             fixed_encoding,
-                            initialized: true,
-                            noencoding,
+                            noencoding: Self::noencoding_state(noencoding),
                             native: Default::default(),
                     native_enc: std::cell::Cell::new(OnigmoEncoding::UTF8),
-                    ascii_state: std::cell::Cell::new(0),
+                    flags: std::cell::Cell::new(0),
                     timeout: 0,
                         })
                     }
@@ -2066,11 +2087,10 @@ impl RegexpInner {
             encoding,
             declared_encoding,
             fixed_encoding,
-            initialized: true,
-            noencoding,
+            noencoding: Self::noencoding_state(noencoding),
             native: Default::default(),
             native_enc: std::cell::Cell::new(OnigmoEncoding::UTF8),
-            ascii_state: std::cell::Cell::new(0),
+            flags: std::cell::Cell::new(0),
             timeout: 0,
         })
     }
@@ -2146,6 +2166,7 @@ impl RegexpInner {
         &self.regex.engine
     }
 
+    const UNINITIALIZED: u8 = 0b0001;
     const SRC_PLAIN: u8 = 0b0100;
     const SRC_BYTES: u8 = 0b1000;
 
@@ -2157,13 +2178,13 @@ impl RegexpInner {
     /// encoding and none in another. Settled once per regexp.
     #[inline]
     pub(crate) fn source_reads_bytes(&self) -> bool {
-        let state = self.ascii_state.get();
+        let state = self.flags.get();
         match state & (Self::SRC_PLAIN | Self::SRC_BYTES) {
             Self::SRC_PLAIN => false,
             Self::SRC_BYTES => true,
             _ => {
                 let bytes = !self.source.is_ascii() || has_escape(&self.source, b"x01234567cCM");
-                self.ascii_state
+                self.flags
                     .set(state | if bytes { Self::SRC_BYTES } else { Self::SRC_PLAIN });
                 bytes
             }
@@ -3226,8 +3247,9 @@ impl RegexpInner {
     /// view, so its source is not the raw bytes a native compile needs.
     pub(crate) fn native_subject<'a>(
         &self,
+        vm: &mut Executor,
+        globals: &mut Globals,
         inner: &'a RStringInner,
-        store: &Store,
         regexp_pattern: bool,
     ) -> Result<Option<Subject<'a>>> {
         if !regexp_pattern {
@@ -3238,7 +3260,7 @@ impl RegexpInner {
         // `UTF8_VARIANTS` member other than UTF-8 holds UTF-8 bytes,
         // so it reads through the `&str` path below while CRuby
         // refuses to match a UTF-8 regexp against it (#1562).
-        crate::builtins::check_match_encoding(store, self, inner)?;
+        crate::builtins::prepare_match(vm, globals, self, inner)?;
         let Some(native) = Self::native_codec_for(inner) else {
             return Ok(None);
         };
@@ -3550,7 +3572,7 @@ impl RegexpInner {
             let first = {
                 let inner = recv.as_rstring_inner();
                 let view;
-                let subject = match re.native_subject(inner, &globals.store, regexp_pattern)? {
+                let subject = match re.native_subject(vm, globals, inner, regexp_pattern)? {
                     Some(subject) => subject,
                     None => {
                         view = inner.regex_view()?;
@@ -3609,7 +3631,7 @@ impl RegexpInner {
         // subject and the matched views stay valid across `invoke_block`.
         let inner = snapshot.as_rstring_inner();
         let view;
-        let subject = match self.native_subject(inner, &globals.store, regexp_pattern)? {
+        let subject = match self.native_subject(vm, globals, inner, regexp_pattern)? {
             Some(subject) => subject,
             None => {
                 view = inner.regex_view()?;
@@ -3927,7 +3949,7 @@ impl RegexpInner {
         let inner = snapshot.as_rstring_inner();
         let view;
         let regexp_pattern = re_val.is_regex().is_some();
-        let subject = match self.native_subject(inner, &globals.store, regexp_pattern)? {
+        let subject = match self.native_subject(vm, globals, inner, regexp_pattern)? {
             Some(subject) => subject,
             None => {
                 view = inner.regex_view()?;
@@ -4077,7 +4099,7 @@ impl RegexpInner {
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn predicate_site(&self) -> Option<naraku_regex::PredicateSite<'_>> {
         use crate::value::Encoding;
-        if !self.initialized
+        if !self.initialized()
             || self.timeout != 0
             || self.option() & Self::NOENCODING != 0
             || self.encoding != OnigmoEncoding::UTF8

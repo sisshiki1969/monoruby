@@ -1099,8 +1099,8 @@ fn fire(vm: &mut Executor, globals: &mut Globals, arg: TraceArg) -> Result<()> {
                     || at_entry(globals, *cfp, *pc)) =>
         {
             Some(HookFrameSite::Line(crate::executor::HookSite::Line(
-                source.file_name().into_owned(),
-                *line as u32,
+                source.clone(),
+                *line as i64,
             )))
         }
         (Some((None, cfp, pc)), _) if *cfp == vm.cfp() => {

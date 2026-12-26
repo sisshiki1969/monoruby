@@ -54,6 +54,13 @@
   が後から差し込まれた場合は `append_features` / `prepend_features` →
   `check_mixin_basic_ops(module)`。
 
+- **可視性の変更** — `class String; private :==; end` も再定義として扱う
+  （#3124、CRuby の `rb_export_method` と同じで、警告も出る）。fast path は
+  誰が呼んだかを問わずに答えるので、残しておくと private な演算子が呼べて
+  しまう。`change_method_visibility_for_class` が、クラス自身のエントリの
+  可視性が変わったときに組を落とす。継承したメソッドの可視性の変更は
+  エントリの挿入なので `insert_method` が検知する。
+
 mixin で問うのは「モジュールがその名前を定義しているか」ではなく
 「**そのクラスは今もビルトインに解決するか**」である。`Comparable` は
 `<` `<=` `>` `>=` `==` を定義し、`Integer` はブートストラップ以来それを
@@ -216,6 +223,11 @@ CRuby 自身にも Ruby で書かれたコアメソッドがあり、`Integer#ti
 `<internal:numeric>` のループで `succ` と `<` を呼ぶ。そのため CRuby では
 `Integer#<` を再定義すると `5.times` が `[]` を返すが、monoruby の
 `Integer#times` はこの再定義の影響を受けない。CRuby のこの瑕疵は再現しない。
+
+可視性も同じである。CRuby の C は `private :[]=` された `Array#[]=` を関数
+として呼び続けるので、内部ビルトインのフレームからの呼び出しは、private に
+されたのがビルトインのメソッドであるかぎり通す
+（`Executor::core_method_for_core`。呼び出しが失敗するときにだけ見る）。
 
 フレーム単位の束縛は「このファイルの演算子は全部ビルトイン束縛」としか
 言えず、ライブラリ自身の帳簿（`i += 1`）と呼び出し側のための演算（`sort` の
