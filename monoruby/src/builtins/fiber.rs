@@ -964,7 +964,9 @@ fn storage_set(
 ///
 /// ### Fiber#inspect
 ///
-/// `#<Fiber:0x.... file:line (status)>`; the root fiber has no location.
+/// `#<Fiber:0x.... FILE:LINE (status)>`, FILE as `__FILE__` has it and the
+/// class's own name for a subclass; the root fiber has no location. The
+/// status of a fiber waiting for one it resumed ends in ` by resuming`.
 ///
 #[monoruby_builtin]
 fn inspect(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
@@ -979,15 +981,22 @@ fn inspect(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
             FiberState::Terminated => "terminated",
         }
     };
-    let loc = fiber
-        .func_id()
-        .and_then(|fid| globals.store[fid].is_iseq())
-        .map(|iseq| globals.store[iseq].get_location());
-    let s = match loc {
-        Some(loc) => format!("#<Fiber:0x{:016x} {} ({})>", obj.id(), loc, state),
-        None => format!("#<Fiber:0x{:016x} ({})>", obj.id(), state),
+    let by_resuming = if fiber.executor().resuming_fiber().is_some() {
+        " by resuming"
+    } else {
+        ""
     };
-    Ok(Value::string_sprintf(s))
+    let info = format!(" ({state}{by_resuming})");
+    if let Some(proc) = fiber.body() {
+        return Ok(proc::block_to_s(globals, obj, proc, &info));
+    }
+    let class_name = globals
+        .store
+        .get_class_name(obj.real_class(&globals.store).id());
+    Ok(Value::string_sprintf(format!(
+        "#<{class_name}:0x{:016x}{info}>",
+        obj.id()
+    )))
 }
 
 #[cfg(test)]
