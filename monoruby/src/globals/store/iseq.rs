@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     basic_block::{BasicBlockId, BasicBlockInfo},
     bytecodegen::BcIndex,
+    codegen::jitgen::{trace_ir::TraceIr, yielder_escape::YielderUse},
 };
 
 mod jit_state;
@@ -334,6 +335,13 @@ pub struct ISeqInfo {
     pub(crate) slot_analysis:
         std::cell::OnceCell<Box<crate::codegen::jitgen::slot_analysis::SlotAnalysis>>,
     ///
+    /// For the body of an `Enumerator.new`: what it does with its yielder,
+    /// and the class version at which `Enumerator::Yielder#<<` and `#yield`
+    /// were last seen to be the builtin ones, which the former assumes.
+    /// See [`Store::yielder_use`].
+    ///
+    yielder_use: std::cell::Cell<Option<(YielderUse, u32)>>,
+    ///
     /// Map for BcIndex to CallsiteId.
     ///
     pub(super) callsite_map: HashMap<BcIndex, CallSiteId>,
@@ -636,6 +644,7 @@ impl ISeqInfo {
             jit: ISeqJitState::default(),
             bb_info: BasicBlockInfo::default(),
             slot_analysis: Default::default(),
+            yielder_use: Default::default(),
             callsite_map: HashMap::default(),
             hint: ISeqHint::Normal,
             uses_block: false,
@@ -1432,6 +1441,57 @@ impl BlockArity {
             self.without_block
         };
         min as usize..=max as usize
+    }
+}
+
+impl Store {
+    ///
+    /// Whether *fid* returns what its call *callid* answered, in *dst*,
+    /// right away.
+    ///
+    pub(crate) fn is_tail_call(&self, fid: FuncId, callid: CallSiteId, dst: SlotId) -> bool {
+        let Some(iseq_id) = self[fid].is_iseq() else {
+            return false;
+        };
+        let iseq = &self[iseq_id];
+        // The `InlineCache` words of the call come first. A body ends in a
+        // `Ret` or in a jump, so there is an instruction after them.
+        (self[callid].bc_pos.to_usize() + 1..iseq.bytecode().len())
+            .map(|i| iseq.get_pc(BcIndex::from(i)))
+            .find(|pc| pc.op() != Some(Opcode::InlineCache))
+            .is_some_and(|pc| {
+                matches!(pc.op(), Some(Opcode::Ret))
+                    && matches!(TraceIr::from_pc(pc, self), TraceIr::Ret(slot) if slot == dst)
+            })
+    }
+
+    ///
+    /// What the generator body *body* does with the yielder it is called
+    /// with. See `codegen/jitgen/yielder_escape.rs`.
+    ///
+    pub(crate) fn yielder_use(&self, body: FuncId) -> YielderUse {
+        let Some(iseq_id) = self[body].is_iseq() else {
+            return YielderUse::Escapes;
+        };
+        let cell = &self[iseq_id].yielder_use;
+        let version = Globals::class_version();
+        let cached = cell.get();
+        if let Some((found, seen)) = cached
+            && seen == version
+        {
+            return found;
+        }
+        // A program's own `<<` may do anything with its receiver.
+        let builtin = self.yielder_methods_are_builtin();
+        if !builtin {
+            return YielderUse::Escapes;
+        }
+        let found = match cached {
+            Some((found, _)) => found,
+            None => YielderUse::of_body(self, body),
+        };
+        cell.set(Some((found, version)));
+        found
     }
 }
 

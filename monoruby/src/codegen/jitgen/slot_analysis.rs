@@ -60,7 +60,6 @@ impl SlotSet {
         set
     }
 
-    #[cfg(test)]
     pub(crate) fn contains(&self, slot: SlotId) -> bool {
         word_contains(&self.words, slot)
     }
@@ -70,8 +69,14 @@ impl SlotSet {
         word_insert(&mut self.words, slot);
     }
 
+    pub(crate) fn remove(&mut self, slot: SlotId) {
+        let i = slot.0 as usize;
+        if let Some(w) = self.words.get_mut(i / 64) {
+            *w &= !(1u64 << (i % 64));
+        }
+    }
+
     /// `self |= other`; whether anything changed.
-    #[cfg(test)]
     pub(crate) fn union_with(&mut self, other: &SlotSet) -> bool {
         word_union(&mut self.words, &other.words)
     }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::codegen::jitgen::yielder_escape::YielderUse;
 
 //
 // Enumerator class
@@ -1057,8 +1058,9 @@ fn yielder_yield(
     yielder_call(vm, globals, lfp.self_val(), args, kw)
 }
 
-/// The hidden slot of a Yielder made by `Yielder.new { }`: its block, as
-/// a Proc (the `proc` field of CRuby's `struct yielder`).
+/// The hidden slot of a Yielder with a block of its own, as a Proc (the
+/// `proc` field of CRuby's `struct yielder`): one made by
+/// `Yielder.new { }`, or by a `Generator#each` it may outlive.
 fn yielder_proc_slot() -> IdentId {
     IdentId::get_id("/__proc")
 }
@@ -1079,18 +1081,24 @@ fn yielder_initialize(
 ) -> Result<Value> {
     let bh = lfp.expect_block()?;
     let proc = vm.generate_proc(globals, bh, pc)?;
-    let mut self_val = lfp.self_val();
-    // A field of the C struct in CRuby: written on a frozen Yielder too.
-    let id = globals
-        .store
-        .get_ivar_id(self_val.class(), yielder_proc_slot());
-    self_val.rvalue_mut().set_ivar_by_ivarid(id, proc.into());
+    let self_val = lfp.self_val();
+    set_yielder_block(globals, self_val, proc.into());
     Ok(self_val)
 }
 
+/// Give *yielder* the block it calls: a Proc, or `nil` for the one a
+/// `Generator#each` without a block makes.
+fn set_yielder_block(globals: &mut Globals, mut yielder: Value, block: Value) {
+    let id = globals
+        .store
+        .get_ivar_id(yielder.class(), yielder_proc_slot());
+    // A field of the C struct in CRuby: written on a frozen Yielder too.
+    yielder.rvalue_mut().set_ivar_by_ivarid(id, block);
+}
+
 /// Hand `args` to the block of the `Generator#each` call this yielder
-/// belongs to, or to the block the yielder was made with
-/// (`Yielder.new { }`).
+/// belongs to while that runs, or to the block the yielder has of its own
+/// (`Yielder.new { }`, and see `generator_each`).
 fn yielder_call(
     vm: &mut Executor,
     globals: &mut Globals,
@@ -1110,8 +1118,8 @@ fn yielder_call(
         Some(proc) if let Some(proc) = proc.is_proc() => {
             vm.invoke_proc_with_block(globals, &proc, args, None, kw)
         }
-        // `Yielder.allocate`, and a yielder used after the `each` that
-        // made it has returned.
+        Some(none) if none.is_nil() => Err(MonorubyErr::need_block()),
+        // `Yielder.allocate`.
         _ => Err(MonorubyErr::argumenterr("uninitialized yielder")),
     }
 }
@@ -1167,7 +1175,7 @@ fn generator_each(
     vm: &mut Executor,
     globals: &mut Globals,
     lfp: Lfp,
-    _: BytecodePtr,
+    pc: BytecodePtr,
     #[rest] rest: Array,
 ) -> Result<Value> {
     let self_val = Generator::new(lfp.self_val());
@@ -1180,24 +1188,96 @@ fn generator_each(
     // under every `#each`, cut the generator body off from the caller's
     // backtrace and `ensure` handling, and cost two extra context
     // switches per element.
+    //
+    // CRuby's yielder holds a Proc of this call's block, and so outlives
+    // the call. Making one costs a heap copy of the caller's frame, so it
+    // is made only for a body that may let the yielder go: up front if it
+    // may put it anywhere, and once the body has returned if only its value
+    // may be the yielder (`YielderUse`).
+    let body = self_val.body();
+    let yielder_use = globals.store.yielder_use(body.func_id());
     // A body that never uses its yielder needs no block.
-    let data = match lfp.block() {
-        Some(bh) => Some(vm.get_block_data(globals, bh)?),
-        None => None,
+    let (data, proc) = match lfp.block() {
+        Some(bh) if yielder_use == YielderUse::Escapes => {
+            let proc = keep_block(vm, globals, bh, pc)?;
+            (Some(ProcData::from_proc(&proc)), Some(proc.into()))
+        }
+        Some(bh) => (Some(vm.get_block_data(globals, bh)?), None),
+        None => (None, Some(Value::nil())),
     };
     let yielder = Value::yielder_object();
     vm.temp_push(yielder);
+    if let Some(proc) = proc {
+        set_yielder_block(globals, yielder, proc);
+    }
     vm.push_adapter_block(yielder, data);
-    let body = ProcData::from_proc(&self_val.body());
+    let body = ProcData::from_proc(&body);
     // `g.each(*args)` calls the body as `body.(yielder, *args)` (CRuby's
     // `generator_each`). `Enumerator::Lazy`'s head stage relies on this to
     // pass `#force`'s arguments through to the source's `each`.
     let mut block_args = vec![yielder];
     block_args.extend(rest.iter().copied());
-    let res = vm.invoke_block(globals, &body, &block_args);
-    vm.temp_pop();
+    let mut res = vm.invoke_block(globals, &body, &block_args);
     vm.pop_adapter_block();
+    if yielder_use == YielderUse::Returned
+        && res.as_ref().is_ok_and(|v| v.id() == yielder.id())
+        && let Some(bh) = lfp.block()
+        && generator_value_used(vm, globals)
+    {
+        match keep_block(vm, globals, bh, pc) {
+            Ok(proc) => set_yielder_block(globals, yielder, proc.into()),
+            Err(err) => res = Err(err),
+        }
+    }
+    vm.temp_pop();
     res
+}
+
+/// A Proc of *bh*, the block of the running `Generator#each`, for its
+/// yielder to call after it.
+fn keep_block(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    bh: BlockHandler,
+    pc: BytecodePtr,
+) -> Result<Proc> {
+    vm.keep_adapter_blocks(globals, pc, |globals, yielder, proc| {
+        if globals
+            .store
+            .get_ivar(yielder, yielder_proc_slot())
+            .is_none()
+        {
+            set_yielder_block(globals, yielder, proc.into());
+        }
+    })?;
+    vm.generate_proc(globals, bh, pc)
+}
+
+/// Whether someone may read what the running `Generator#each` answers: not
+/// if it ends up, handed on by the callers, as the value of a call that is
+/// a statement of its own.
+fn generator_value_used(vm: &Executor, globals: &Globals) -> bool {
+    let mut cfp = vm.cfp();
+    while let Some(prev) = cfp.prev() {
+        let caller = prev.lfp().func_id();
+        // `Enumerator#each` answers what `Generator#each` does, which
+        // answers what the body does.
+        if !globals.store.is_generator_each(caller) && !globals.store.is_enumerator_each(caller) {
+            let Some((_, callid)) = crate::codegen::runtime::entered_by(globals, cfp) else {
+                // A native caller may do anything with it.
+                return true;
+            };
+            let Some(dst) = globals.store[callid].dst else {
+                return false;
+            };
+            // `def m = e.each { }`, `Enumerator.new { |y| e.each { } }`
+            if !globals.store.is_tail_call(caller, callid, dst) {
+                return true;
+            }
+        }
+        cfp = prev;
+    }
+    true
 }
 
 #[cfg(test)]

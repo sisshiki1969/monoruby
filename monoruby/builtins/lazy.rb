@@ -91,6 +91,9 @@ class Enumerator
       @__lazy_base = base
       @__lazy_chain = chain
       @__lazy_empty = empty
+      # See `__lazy_ends_in_flat_map`; set here because reading a variable
+      # an object does not have leaves compiled code.
+      @__lazy_to_flat = false
       # External iteration (`next`, `peek`) and the natives that call the
       # payload reach the chain through `each`.
       __enumerator_init__(size) { |y| each { |v| y << v } }
@@ -121,6 +124,10 @@ class Enumerator
     private def __lazy_y1(v)
       yield v
     end
+
+    # A `flat_map` block's result with no element in it (see `each`).
+    FLAT_EMPTY = ::Object.new
+    private_constant :FLAT_EMPTY
 
     # `rb_enum_values_pack`.
     private def __lazy_pack(vals)
@@ -153,7 +160,27 @@ class Enumerator
       @__lazy_method = meth
       @__lazy_args = nil
       @__lazy_flat = mapped
+      @__lazy_flat_chained = false
+      mapped.__send__(:__lazy_ends_in_flat_map)
+      @__lazy_base = Lazy.allocate.__send__(:__lazy_flat_base, mapped)
       __enumerator_init__(nil) { |y| each { |v| y << v } }
+      self
+    end
+
+    # This chain ends in the block of a `flat_map`, and only that
+    # `flat_map` walks it.
+    private def __lazy_ends_in_flat_map
+      @__lazy_to_flat = true
+    end
+
+    # What a chain on top of a `flat_map` walks in place of the `flat_map`
+    # Lazy. The two differ in what they answer the source of an element
+    # (`memo_value` in CRuby): the last value the `flat_map` yielded, but
+    # with a chain on top, that value as the chain left it, which is what
+    # the chain's block answers. A consumer's block has no say in it.
+    private def __lazy_flat_base(mapped)
+      @__lazy_flat = mapped
+      @__lazy_flat_chained = true
       self
     end
 
@@ -166,16 +193,33 @@ class Enumerator
       unless chain
         flat = @__lazy_flat
         return super unless flat && block_given?
+        chained = @__lazy_flat_chained
+        # What this block answers is what `mapped` answers its source;
+        # `FLAT_EMPTY` stands for the source's own element.
         flat.each do |r|
+          v = FLAT_EMPTY
           if r.is_a?(::Array)
-            r.each { |e| yield e }
+            ary = r
           elsif r.respond_to?(:force) && r.respond_to?(:each)
-            r.each { |*es| yield __lazy_pack(es) }
+            # A chain on top sees that several values came.
+            r.each do |*es|
+              if chained
+                v = yield(*es)
+              else
+                v = __lazy_pack(es)
+                yield v
+              end
+            end
+            next v
           elsif (ary = __check_ary(r)).nil?
-            yield r
-          else
-            ary.each { |e| yield e }
+            v = yield r
+            next chained ? v : r
           end
+          ary.each do |e|
+            v = yield e
+            v = e unless chained
+          end
+          v
         end
         return nil
       end
@@ -183,6 +227,7 @@ class Enumerator
       return nil if @__lazy_empty
       n = chain.size
       st = ::Array.new(n)
+      to_flat = @__lazy_to_flat
       @__lazy_base.each do |*vals|
         if vals.size == 1
           v = vals[0]
@@ -201,6 +246,7 @@ class Enumerator
           kind = chain[i]
           if kind == 0 # map
             f = chain[i + 1]
+            given = v
             v = packed ? f.call(*v) : __lazy_y1(v, &f)
             packed = false
           elsif kind == 1 # select
@@ -307,11 +353,16 @@ class Enumerator
           end
           i += 3
         end
-        yield v unless skip
+        r = yield v unless skip
         break if brk
         # What the source's `yield` answers: the value as the chain left
-        # it (`lazy_yielder_result`).
-        v
+        # it (`lazy_yielder_result`), which for the chain in front of a
+        # `flat_map` is up to the flattening.
+        if to_flat && !skip
+          FLAT_EMPTY.equal?(r) ? given : r
+        else
+          v
+        end
       end
       nil
     end
