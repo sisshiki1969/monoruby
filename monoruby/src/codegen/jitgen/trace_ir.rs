@@ -147,6 +147,9 @@ pub(crate) enum TraceIr {
     BlockParamYields(SlotId, usize, SlotId),
     /// The receiver of `blk.call` when it is not a `yield`.
     BlockParamRecv(SlotId, usize, SlotId),
+    /// `nil` while that `yield` stands after its arguments ran, else the
+    /// receiver of the call (an argument redefined `Proc#call`).
+    BlockParamRecheck(SlotId, usize),
 
     LoadConst(SlotId, ConstSiteId),
     StoreConst(SlotId, ConstSiteId),
@@ -500,6 +503,10 @@ impl TraceIr {
                 Opcode::BlockParamRecv => {
                     let (dst, outer, slot) = dec_www(op1);
                     TraceIr::BlockParamRecv(SlotId::new(dst), outer as usize, SlotId::new(slot))
+                }
+                Opcode::BlockParamRecheck => {
+                    let (dst, outer, _) = dec_www(op1);
+                    TraceIr::BlockParamRecheck(SlotId::new(dst), outer as usize)
                 }
                 Opcode::CheckCvar => TraceIr::CheckCvar {
                     dst: SlotId::new(op1_w),
@@ -941,6 +948,7 @@ impl TraceIr {
             | TraceIr::BlockParamTruth(..)
             | TraceIr::BlockParamYields(..)
             | TraceIr::BlockParamRecv(..)
+            | TraceIr::BlockParamRecheck(..)
             | TraceIr::LoadDynVar(..)
             | TraceIr::StoreDynVar(..)
             | TraceIr::LoadIvar(..)
@@ -1029,6 +1037,7 @@ impl TraceIr {
             | TraceIr::BlockParamTruth(dst, ..)
             | TraceIr::BlockParamYields(dst, ..)
             | TraceIr::BlockParamRecv(dst, ..)
+            | TraceIr::BlockParamRecheck(dst, ..)
             | TraceIr::BlockCode { dst, .. } => Some(*dst),
             TraceIr::BinOp { dst, .. } | TraceIr::BinCmp { dst, .. } => *dst,
             TraceIr::ConcatStr(dst, ..) => *dst,
@@ -1072,6 +1081,7 @@ impl TraceIr {
             | TraceIr::BlockParamTruth(..)
             | TraceIr::BlockParamYields(..)
             | TraceIr::BlockParamRecv(..)
+            | TraceIr::BlockParamRecheck(..)
             | TraceIr::LoadConst(..)
             | TraceIr::LoadDynVar(..)
             | TraceIr::LoadIvar(..)
@@ -1359,6 +1369,9 @@ impl TraceIr {
             }
             TraceIr::BlockParamRecv(dst, outer, slot) => {
                 format!("{:?} = block_param_recv({outer}, {:?})", dst, slot)
+            }
+            TraceIr::BlockParamRecheck(dst, outer) => {
+                format!("{:?} = block_param_recheck({outer})", dst)
             }
             TraceIr::LoadDynVar(dst, src) => {
                 format!("{:?} = {:?}", dst, src)

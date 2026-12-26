@@ -1798,6 +1798,30 @@ pub(super) extern "C" fn block_param_recv(
     block_param(vm, globals, lfp, pc, false)
 }
 
+/// `BlockParamRecheck`: after the arguments of a `blk.call(..)` that is a
+/// `yield` so far. `nil` while `Proc#call` is the builtin, which leaves it
+/// one; when an argument redefined it, the receiver of the call that takes
+/// its place: the Proc of the block the frame was given, whatever the
+/// arguments assigned to the parameter.
+pub(super) extern "C" fn block_param_recheck(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    pc: BytecodePtr,
+) -> Option<Value> {
+    if !globals.store.proc_call_redefined {
+        return Some(Value::nil());
+    }
+    let (owner, _) = block_param_owner(lfp, pc);
+    match vm.block_param_proc(globals, owner, pc) {
+        Ok(v) => Some(v),
+        Err(err) => {
+            vm.set_error(err);
+            None
+        }
+    }
+}
+
 /// The out-of-line half of compiled `BlockParamRecv`: the receiver when it
 /// is at hand, an assigned parameter, `nil` without a block, or the
 /// block's Proc. `None` (no error) when a Proc would have to be made: the

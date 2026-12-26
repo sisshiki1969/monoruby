@@ -34,7 +34,7 @@ assignment can never be mistaken for the empty state.
 | assignment (`block = v`, from this frame or a nested block) | a plain local store | the slot is no longer 0 |
 | read as a value (`block`, `block.call`) | `BlockArg(dst, outer, slot)` | the slot's value if non-zero; else the handler materialized into a `Proc` (`Executor::block_param_proc`), **cached back into `LFP_BLOCK`** so every read answers the same object (`b.equal?(b)`) |
 | truth test (`if block`, `unless block`, `block ? a : b`, `while block`, an operand of `&&` / `\|\|` in a condition) | `BlockParamTruth(dst, outer, slot)` | the slot's value if non-zero; else `true` / `nil` by whether the frame has a block. **No Proc** |
-| `block.call(args)` (also `block&.call`, `block.()`) | `BlockParamYields` + `BlockParamRecv` + a `yield` and a call (below) | a block literal or a `&:sym` is yielded to. **No Proc** |
+| `block.call(args)` (also `block&.call`, `block.()`) | `BlockParamYields` + `BlockParamRecv` (+ `BlockParamRecheck`) + a `yield` and a call (below) | a block literal or a `&:sym` is yielded to. **No Proc** |
 | `&block` forwarding | `BlockArgProxy(dst, outer, slot)` | the slot's value if non-zero; else the handler, a proxy re-encoded with the extra frame depth: +1 for `outer == 0`, and for a nested block the live control frames between it and the method, counted at run time (`Executor::forward_block_param`), so forwarding never materializes a Proc or promotes a frame (it falls back to the Proc only when the depth overflows a proxy) |
 | `yield` / `block_given?` | unchanged | the frame's block handler, never the local (CRuby: `yield` after `b = proc {}` still calls the original block) |
 | `binding.local_variable_get(:block)` | `Binding#local_variable_get` | an empty slot answers `block_param_proc` |
@@ -69,6 +69,8 @@ compiled as both a `yield` and a call, chosen at run time:
   %r = block_param_recv              ; the receiver, if it cannot
   <arguments>
   condnotbr %c, call
+  %r = block_param_recheck           ; only if an argument can run code
+  condbr %r, call
   %dst = yield <arguments>
   br merge
 call:
@@ -92,10 +94,18 @@ wrapper, since the two instructions are ahead of the arguments by
 themselves. What an argument does to the parameter therefore does not change
 which block is called: `blk.call(blk = other)` calls the block the method
 was given, and an argument that reads `blk` as a value makes the Proc, which
-is then the frame's handler and the one the `yield` goes to. The one
-difference from CRuby is in the order of the test: *`Proc#call` is the
-builtin* is decided here, before the arguments, and by CRuby at the call, so
-an argument that itself redefines `Proc#call` is not seen by this one call.
+is then the frame's handler and the one the `yield` goes to.
+
+What an argument can change is *`Proc#call` is the builtin*, which CRuby asks
+at the call. `BlockParamRecheck` asks it again after the arguments (#3003):
+it answers `nil`, and the `yield` stands, or the Proc of the block the frame
+was given (its handler, not the parameter an argument may have assigned),
+which then takes the call. It is left out when no argument can run code of
+the program (`BytecodeGen::args_run_no_code`: locals, instance variables,
+`self` and literals). Compiled code tests the byte inline and leaves the Proc
+to the interpreter; in a frameless body nothing the unit does not contain
+runs between the two tests, and the second one folds.
+
 (Until #2971 the wrapper hid the receiver from the rule, and every such call
 made the Proc: 1,246 instructions for `blk.call(x + 1)` against 32 for
 `blk.call(x)`.)
@@ -113,7 +123,7 @@ from the literal. A `block_param_recv` whose slow path would have to make
 the Proc deopts instead (`runtime::block_param_recv_ready`): compiled code
 never moves its own caller's frame.
 
-Not counted in `ISeqInfo::has_block_arg`: neither instruction reads the
+Not counted in `ISeqInfo::has_block_arg`: none of the instructions reads the
 handler as a value, so a method using only these can still be specialized
 for its block.
 
@@ -135,7 +145,9 @@ b.call(x)` with a block literal 1,141 → 108 with the instructions above and
 1,246 → 32, `b.call(a[0])` 1,254 → 46, `b.call(*a)` 1,276 → 64
 (`yield(*a)` is 61; a frameless body takes the `*a` of this call as it takes
 a `yield`'s, an Array as it is and an exit for anything else),
-`b.call(i + 1)` in a `while` loop 158 → 17 an iteration.
+`b.call(i + 1)` in a `while` loop 158 → 17 an iteration. The second test
+(#3003) is two instructions in a method that has a frame, none in a frameless
+one.
 
 ## Cost
 

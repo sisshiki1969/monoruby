@@ -199,15 +199,15 @@
 //! A method that names its block (`def each(&blk)`) runs frameless like
 //! one that does not, as long as it only tests the parameter or calls it
 //! (`if blk`, `blk.call(x)`: `BlockParamTruth`, `BlockParamYields` /
-//! `BlockParamRecv`, see `doc/block_param.md`) and never assigns it, in
-//! its own body or from a block in it (`block_param_assigned`). Anything
-//! else needs the Proc, which needs the frame (`BlockArg`,
-//! `BlockArgProxy`: not in `body_ok`).
+//! `BlockParamRecv` / `BlockParamRecheck`, see `doc/block_param.md`) and
+//! never assigns it, in its own body or from a block in it
+//! (`block_param_assigned`). Anything else needs the Proc, which needs the
+//! frame (`BlockArg`, `BlockArgProxy`: not in `body_ok`).
 //!
 //! The parameter's slot then stays empty for the whole call — a frameless
 //! body makes no call that could reach its window behind the compiler's
 //! back — so the block of the call site, a literal one or none
-//! (`call_site_ok`), is all the three instructions ask about, and the
+//! (`call_site_ok`), is all these instructions ask about, and the
 //! compiler answers them (`JitContext::frameless_block_param`): the test
 //! is a constant, and `blk.call(x)` is the frameless `yield` of an
 //! iterator, after one test that `Proc#call` is still the builtin
@@ -607,7 +607,8 @@ fn body_ok(store: &Store, iseq_id: ISeqId, block: bool, given: bool) -> bool {
             // (`TraceIr::ToA` in `compile_instruction`), until one has
             // been met there. Any other splat is an argument of a call
             // that needs a frame. `blk.call(*xs)` on the method's `&blk`
-            // has the branch between its `yield` and its call in between
+            // has the branches between its `yield` and its call in between,
+            // one before and one after `BlockParamRecheck`
             // (`doc/block_param.md`).
             TraceIr::ToA { .. } => {
                 let at = |i: usize| {
@@ -627,14 +628,17 @@ fn body_ok(store: &Store, iseq_id: ISeqId, block: bool, given: bool) -> bool {
                     && !pc.impure_helper()
                     && (splat_yield(i + 1)
                         || (matches!(at(i + 1), Some(TraceIr::CondBr(_, _, _, BrKind::BrIfNot)))
-                            && splat_yield(i + 2)))
+                            && matches!(at(i + 2), Some(TraceIr::BlockParamRecheck(..)))
+                            && matches!(at(i + 3), Some(TraceIr::CondBr(..)))
+                            && splat_yield(i + 4)))
             }
             TraceIr::LoadDynVar(..) | TraceIr::StoreDynVar(..) => block,
             // The method's own `&block` parameter, read in place: what the
             // call site passes (`JitContext::frameless_block_param`).
             TraceIr::BlockParamTruth(_, 0, _)
             | TraceIr::BlockParamYields(_, 0, _)
-            | TraceIr::BlockParamRecv(_, 0, _) => !block,
+            | TraceIr::BlockParamRecv(_, 0, _)
+            | TraceIr::BlockParamRecheck(_, 0) => !block,
             // Only a frameless `yield` compiles (a block frame is a frame),
             // and only to the literal block of the call site.
             TraceIr::Yield { .. } => !block && given,
