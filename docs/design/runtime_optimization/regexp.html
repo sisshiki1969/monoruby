@@ -35,7 +35,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-9f1ffede.js";
+            window.path_to_searchindex_js = "../../searchindex-d6dda40a.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2dc4913e.js"></script>
@@ -197,13 +197,11 @@ String 側の表現（共有部分文字列、code range、<code>regex_view</cod
 <p><code>Regex</code> はパターンのバイト列、オプション語、<code>OnigmoEncoding</code>、コンパイル時の
 診断 <code>Vec&lt;String&gt;</code>（CRuby の文言に直したもの、<code>messages.rs</code>）、グループ名、
 naraku の <code>nk_program_t</code> を包む <code>Matcher</code> を持つ。<code>nk_pattern_new</code> で解析し、
-プログラムを作ったらパターンは捨てる（naraku のコンパイルは遅延で、
-<code>Regexp.linear_time?</code> が聞かれたときだけ全体をコンパイルする）。</p>
-<p>照合の状態（<code>nk_match_state_t</code>）はパターンごとに 1 つ、初回の照合で作って
-使い回す。naraku の Onigmo 互換層は C 拡張のスレッド安全のために照合ごとに
-状態を作り直し、それが 1 回あたりの主なコストだった。monoruby は GVL の
-下で照合するので、<code>Matcher</code> のスピンロック 1 つで足りる（ロックが取れない
-再入は起きない）。</p>
+プログラムを作ったらパターンは捨てる。</p>
+<p>照合の状態は naraku が呼び出しごとに管理する。プログラムにはキャッシュの
+構築や fast compile から full compile への切り替えで書き込みが発生するため、
+<code>Matcher</code> のスピンロックで保護する。開始位置の範囲 <code>starts</code> は両端を含む。
+後方検索でも <code>{下限, 上限}</code> の順で渡す。一致結果の範囲は終端を含まない。</p>
 <p>照合の入口:</p>
 <div class="table-wrapper">
 <table>
@@ -211,11 +209,11 @@ naraku の <code>nk_program_t</code> を包む <code>Matcher</code> を持つ。
 <tr><th>入口</th><th>naraku</th><th>Region</th></tr>
 </thead>
 <tbody>
-<tr><td><code>captures_from_pos</code></td><td><code>nk_search</code> / <code>nk_search_in_span</code></td><td>呼び出しごとに新規</td></tr>
-<tr><td><code>match_at_with_region</code></td><td><code>nk_match_at</code>（アンカー）</td><td>呼び出し側が持つ再利用 <code>Region</code></td></tr>
-<tr><td><code>search_with_region</code></td><td><code>nk_search</code></td><td>同上</td></tr>
-<tr><td><code>search_backward_with_region</code> / <code>rcaptures_*</code></td><td><code>nk_search_backward</code></td><td><code>String#rindex</code> / <code>#byterindex</code>（§3）</td></tr>
-<tr><td><code>is_match_from</code></td><td><code>nk_search_exists</code></td><td>持たない</td></tr>
+<tr><td><code>captures_from_pos</code></td><td><code>nk_match</code></td><td>呼び出しごとに新規</td></tr>
+<tr><td><code>match_at_with_region</code></td><td><code>nk_match</code>（開始位置は <code>{at, at}</code>）</td><td>呼び出し側が持つ再利用 <code>Region</code></td></tr>
+<tr><td><code>search_with_region</code></td><td><code>nk_match</code></td><td>同上</td></tr>
+<tr><td><code>search_backward_with_region</code> / <code>rcaptures_*</code></td><td><code>nk_match_backward</code></td><td><code>String#rindex</code> / <code>#byterindex</code>（§3）</td></tr>
+<tr><td><code>is_match_from</code></td><td><code>nk_match</code>（<code>match = NULL</code>）</td><td>持たない</td></tr>
 </tbody>
 </table>
 </div>
@@ -345,7 +343,7 @@ UTF-8 の仲間に限る。Shift_JIS・Big5・GBK・GB18030 は ASCII バイト�
 その距離をそれより安く走査する）。戻った窓は 64 バイトから始め、
 窓の終わりで尋ねた候補がまた近ければ 4,096 バイトまで倍にする。</li>
 <li>プリフィルタが弱い Teddy（リテラルがバケット数 8 を超え、指紋が
-1 バイト。<code>\s+\d</code> は空白 × 数字の 51 リテラルになる）のときは、
+1 バイト。更新前の naraku の <code>\s+\d</code> がこの形だった）のときは、
 先頭バイトが頻出する区間で照合が 1 バイト 12 ns まで落ちる。この
 形では、最初の候補を尋ねる前の 16 バイトに表の候補があるときと、
 表の候補が 64 バイトに 1 つ以上あった窓の後は、プリフィルタを呼ばず表で続ける（5,000 バイトの
@@ -732,9 +730,19 @@ DFA より高くついた答え（<code>costly</code>）は <code>run_jit</code>
 後方参照などを含むパターンは JIT の対象外なので、キャプチャ領域に
 null を渡し、初期化・保存・復元の記録を省ける。<code>$~</code> は更新しない。</li>
 <li>1 と 0 はその場で Ruby の真偽値に変換する。−1 は照合の bail を表し、
-Ruby JIT を抜けずに元の先頭から <code>nk_search_exists</code> で一度だけ再試行する。
-−2 は長い探索が無効の場合で、通常経路へ戻す。例外には既存のエラー出口を使う。
-<code>MONORUBY_REGEXP_JIT_VERIFY=trace</code> で答えを naraku と照合し、
+Ruby JIT を抜けずに元の先頭から <code>nk_match</code>（<code>match = NULL</code>） で一度だけ再試行する。
+−2 は長い探索が無効の場合で、通常経路へ戻す。例外には既存のエラー出口を使う。</li>
+<li>先頭からの <code>match?</code> は 256 バイト以上で、ASCII 文字クラスの
+<code>SET</code> と同じ集合の <code>LOOP_SET</code> で始まる形を判定する。先頭固定なら
+先頭 128 バイトがすべて集合に入る場合（先頭 8 バイトで早期棄却し、
+既存の 64 バイトのマスクを 2 回使う）、非固定なら後続が
+<code>SET</code> 1 個で強い複数リテラルのプリフィルタがあり、先頭が集合の外に
+ある場合に、通常の naraku に渡す。これは経路を選ぶヒントで、
+一致の判定そのものは必ず全体に対して行う。直接呼び出しの −3 は
+この選択を表し、bail の統計には含めない。キャプチャを得る照合、
+開始位置の指定（0 以外）、短い入力の選択は変えない。
+ec39aee2 では <code>\s+\d</code> のプリフィルタは 2 バイトの組で候補を絞る。</li>
+<li><code>MONORUBY_REGEXP_JIT_VERIFY=trace</code> で答えを naraku と照合し、
 直接呼び出しの一致・不一致・bail の初回を標準エラーに出す。
 計測例は <code>monoruby benchmark/regexp_predicate.rb anchored</code>。
 前方探索は <code>benchmark/regexp_prefilter.rb</code> と <code>benchmark/regexp_ws.rb</code>
@@ -827,7 +835,7 @@ splice 端点が UTF-8 境界なら変更後の code range 分類を O(1) に短
 <tr><td><code>String#rindex</code></td><td>前方走査ループ。最終的な <code>$~</code> は返す位置での追加 1 プローブで再確立</td></tr>
 <tr><td><code>String#sub</code> / <code>sub!</code></td><td>Hash / 置換 String / ブロックの 3 腕が <code>with_coerced_regexp</code>（Regexp・String（エスケープ）・<code>to_str</code>）に集まる。結果はレシーバのエンコーディングに再タグ</td></tr>
 <tr><td><code>String#gsub</code> / <code>gsub!</code></td><td>ブロック形は <code>replace_all_block</code> が <strong>frozen スナップショットを取る前に生きたレシーバで最初の一致を先行探索</strong>する: 「一致無し」の一般的なケースがスナップショット + splice でなくコピー 1 回で済み、本走査は 0 でなく最初の一致位置から始まる（<code>gsub_block_without_a_match_probes_first</code> テスト）。ブロック結果のエンコーディング互換は文字列化前に検査。<strong><code>$~</code> の MatchData は走査全体で 1 個</strong>（<code>WalkBackref</code>）: ブロックがオブジェクトとして取り出さない限り（<code>$~</code> / <code>Regexp.last_match</code> / <code>rb_backref_get</code> / <code>ObjectSpace.each_object</code> が <code>walk_owned</code> を落とす。<code>$1</code> / <code>$&amp;</code> / <code>Regexp.last_match(1)</code> は取り出しに当たらない）次の一致のスパンを同じ MatchData に書き込む。CRuby の <code>MATCH_BUSY</code> と同じ規則で、一致ごとの MatchData と haystack ビューの確保が消える。走査後の <code>$~</code> は最後の一致（取り出されていれば複製）。ブロックの結果が String ならコピーせず <code>EncBuf</code> に追記。<strong>String パターンはブロック形でも Hash 形でも、<code>sub</code> でも <code>gsub</code> でもエンジンに入らない</strong>（<code>string_pattern_replace_all_by</code> / <code>string_pattern_replace_one_by</code>、CRuby の <code>rb_pat_search0</code>、#2729）: <code>memmem</code>、文字境界を歩くエンコーディングと壊れたレシーバは <code>char_aligned_search_from</code>（直前の一致の終端から歩くので線形）。ブロックに渡るのは一致部分のコピーでなく<strong>パターンのオブジェクトそのもの</strong>で（<code>match0 = pat</code>、#2731）、ブロックがそれを書き換えたら次の探索から新しい内容で探す（答えのたびに探索用のコピーと比べ、違えば取り直す）。空パターンの後は <code>rb_enc_fast_mbclen</code> 分だけ進む（<code>enc_fast_mbclen</code>、#2736）。Hash 形で Ruby が走らない場合（default proc なし・<code>default</code> 未再定義・値が String か nil。CRuby の <code>FAST_MAP</code>）は、一致が常にパターンのバイト列なので引くのは 1 回で、String 置換形と同じ <code>string_pattern_splice</code> に載る。次の探索位置は <code>Subject::after_match</code>（空一致の後だけ 1 文字進む。非空一致の直後の空一致は一致、#2728）。<code>tests/gsub_block_walk.rs</code>（#2680）</td></tr>
-<tr><td><code>String#scan</code></td><td>先に frozen スナップショット。yield する各断片は CoW <code>string_substring</code>。CRuby のゼロ幅一致を落とさないよう <code>captures_iter</code> でなく手動走査。ループ後 <code>$~</code> を<strong>最後の</strong>一致に戻す（終端の不一致で消えるため）</td></tr>
+<tr><td><code>String#scan</code></td><td>先に frozen スナップショット。yield する各断片は CoW <code>string_substring</code>。ブロックなしは条件に応じて <code>nk_match_iter</code> を使用し、空一致の後は手動走査。ループ後 <code>$~</code> を<strong>最後の</strong>一致に戻す（終端の不一致で消えるため）</td></tr>
 <tr><td><code>String#split</code></td><td>区切り <code>SepKind::{Awk, Chars, Str, Re}</code>: <strong>空ソースの Regexp は文字分割、単一スペースのソースはリテラル文字列分割に降格し、どちらもエンジンに入らない</strong>。非 UTF-8 + 空区切りの専用文字経路、<code>limit == 1</code> の短絡、CRuby の <code>split_string</code> を写した空フィールドの遅延カウンタ</td></tr>
 <tr><td><code>String#start_with?</code></td><td>Regexp はエンジン（<code>m.start() == 0</code> でアンカー）。<strong>String は生の <code>starts_with</code> バイト検査</strong> + <code>enc_char_boundary</code> で、エンジンも確保も無し</td></tr>
 <tr><td><code>String#end_with?</code></td><td>Regexp は <code>TypeError</code>（CRuby どおり）。String は <code>ends_with</code> + 境界検査</td></tr>
@@ -857,6 +865,24 @@ splice 端点が UTF-8 境界なら変更後の code range 分類を O(1) に短
 <li><code>$~</code> は触らない（CRuby の C 実装 strscan もレジスタを自分で持つ）。</li>
 </ul>
 <p>計測と経緯は 2026-09 の yjit-bench 調査による。</p>
+<h3 id="37-反復検索での照合状態の寿命"><a class="header" href="#37-反復検索での照合状態の寿命">3.7 反復検索での照合状態の寿命</a></h3>
+<p>ブロックなしの <code>scan</code>、テンプレートを使う <code>gsub</code>、正規表現による
+<code>split</code> のフィールド収集に <code>nk_match_iter</code> を利用する。
+<code>MatchStorage</code> は呼び出し側のスタックに置き、初期化してから
+<code>MatchIter::drop</code> が破棄するまで、排他的に借用して移動を防ぐ。
+プログラムのロックは破棄の後に解放する。別の照合が使っている場合は
+通常経路に戻る。ブロックを呼ぶ前に走査を終了し、同じ正規表現の
+再入を妨げない。各照合の deadline は呼び出しごとに設定する。</p>
+<p>対象はテキストとして扱える 128 バイト以上の入力。
+<code>ByteRun</code>、バイト列専用のエンジン、短い入力は従来の経路を使う。
+x86-64 では JIT のウォームアップを妨げないよう、JIT またはその長い
+探索が無効になった場合と、先頭近くに文字クラスの反復を持つ
+コンパイル済みのキャプチャ付きパターンに絞る。</p>
+<p>開始位置は従来どおり Ruby 側のループが管理する。空一致、または
+<code>\K</code> で試行位置と報告された開始位置が異なる一致を得たら、以後の
+検索はイテレータを破棄してから従来の位置指定で行う。
+<code>split</code> が末尾の空一致を使い切ったときは <code>$~</code> を消し、limit により
+打ち切ったときは最後のマッチを残す。</p>
 <hr>
 <h2 id="4-エンジンとエンコーディングの相互作用"><a class="header" href="#4-エンジンとエンコーディングの相互作用">4. エンジンとエンコーディングの相互作用</a></h2>
 <ul>
@@ -895,8 +921,8 @@ against X string」）、<code>Regexp#match</code> の <code>ArgumentError: inva
 <tr><td><code>$~</code> の格納</td><td>MFP の <code>vm_svar</code></td><td>同じ設計を意図的に写す: LEP の <code>LFP_SVAR</code>、遅延確保の <code>[$~, $_]</code>、ブロック / lambda が <code>outer</code> を辿る。追加で <code>is_internal_builtin</code>（monoruby の Ruby 実装コアメソッド用。CRuby はそれらを C で書くので相当物が無い）</td></tr>
 <tr><td><code>Regexp#match?</code> の <code>MatchData</code> 回避</td><td>あり（<code>rb_reg_match_p</code>）</td><td>あり（<code>match_pred</code>）。CRuby より広く <code>Array#grep</code> / <code>Enumerable#grep</code> も使う</td></tr>
 <tr><td><code>MatchData</code> オブジェクトの再利用</td><td><code>rb_reg_search0</code> が backref スロットの busy でない <code>MatchData</code> を再利用</td><td><code>gsub</code> + ブロックの走査だけは、取り出されていない <code>MatchData</code> を次の一致に使い回す（<code>walk_owned</code>）。ほかは<strong>常に新規確保</strong>。<code>SmallVec&lt;[Span; 2]&gt;</code> の inline 容量、コピー無しの CoW haystack スナップショットで緩和</td></tr>
-<tr><td><code>onig_region</code> の再利用</td><td>照合ごとに再利用</td><td><code>scan</code> / <code>split</code> / <code>sub</code> / <code>gsub</code> / <code>slice!</code> などはスレッドごとのプールから借りる（<code>ScratchRegion</code>）。StringScanner のプリミティブも専用のスレッドローカル <code>Region</code> を使い回す。<code>captures_from_pos</code>（<code>Regexp#match</code> など）は照合ごとに <code>Region</code>（<code>SmallVec</code>、グループ 3 つまではスタック上）を作る。naraku の照合状態はパターンごとに 1 つを使い回す</td></tr>
-<tr><td>リテラル接頭辞の最適探索 / <code>ONIG_OPTION_FIND_NOT_EMPTY</code></td><td>使う</td><td>使わない。代わりに <code>scan</code> / <code>replace_repeat</code> / <code>replace_all_block_inner</code> / <code>scan_block_loop</code> で<strong>手動走査</strong>（クレートの <code>captures_iter</code> は CRuby が yield するはずのゼロ幅一致を落とすため）</td></tr>
+<tr><td><code>onig_region</code> の再利用</td><td>照合ごとに再利用</td><td><code>scan</code> / <code>split</code> / <code>sub</code> / <code>gsub</code> / <code>slice!</code> などはスレッドごとのプールから借りる（<code>ScratchRegion</code>）。StringScanner のプリミティブも専用のスレッドローカル <code>Region</code> を使い回す。<code>captures_from_pos</code>（<code>Regexp#match</code> など）は照合ごとに <code>Region</code>（<code>SmallVec</code>、グループ 3 つまではスタック上）を作る。naraku は呼び出しごとに照合状態を管理する</td></tr>
+<tr><td>リテラル接頭辞の最適探索 / <code>ONIG_OPTION_FIND_NOT_EMPTY</code></td><td>使う</td><td>使わない。ブロックの呼び出しをまたぐ走査は手動。ブロックなしの走査は §3.7 の条件で <code>nk_match_iter</code> に照合状態を保持させる</td></tr>
 <tr><td><code>Regexp.timeout</code></td><td>強制（ReDoS 中断）</td><td>同じ。naraku の割り込み点（<code>interrupt_check</code>）がスレッドローカルの deadline を見て、<code>Regexp::TimeoutError</code> を上げる</td></tr>
 <tr><td>照合の線形時間保証（match cache）</td><td>あり（3.2 以降）。<code>onig_check_linear_time</code> が分類</td><td>naraku の memoization。CRuby より広く線形になる（再帰しない部分式呼び出し、先読み内の捕獲、入れ子の大きい有界反復も <code>Regexp.linear_time?</code> が true）</td></tr>
 <tr><td><code>Regexp#==</code> / <code>#hash</code></td><td><code>hash</code> はエンコーディングフラグを無視、<code>==</code> は無視しない</td><td>同じ非対称を写す: <code>==</code> は <code>REGEXP_EQ_OPTION_MASK</code>（m / i / x）+ <code>declared_encoding</code>、<code>hash</code> はソース + マスクのみ</td></tr>
