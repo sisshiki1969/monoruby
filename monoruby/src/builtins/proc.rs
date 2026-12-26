@@ -591,8 +591,20 @@ fn source_location(
 fn to_s(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let self_ = lfp.self_val();
     let proc = Proc::new(self_);
+    let is_lambda = !globals[proc.func_id()].is_block_style();
+    Ok(block_to_s(
+        globals,
+        self_,
+        proc,
+        if is_lambda { " (lambda)" } else { "" },
+    ))
+}
+
+/// `#<CLASS:0xADDR FILE:LINE...>` for *self_*, an object whose body is
+/// *proc*, with *info* before the closing `>`: what `Proc#inspect` and
+/// `Fiber#inspect` share (CRuby's `rb_block_to_s`).
+pub(super) fn block_to_s(globals: &Globals, self_: Value, proc: Proc, info: &str) -> Value {
     let func_id = proc.func_id();
-    let is_lambda = !globals[func_id].is_block_style();
     let class_name = globals
         .store
         .get_class_name(self_.real_class(&globals.store).id());
@@ -621,21 +633,19 @@ fn to_s(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
         // (`rb_block_to_s` writes nothing for it), although its
         // `source_location` is the method's.
     } else if let Some(iseq) = globals.store.resolve_iseq(func_id) {
-        let info = &globals.store[iseq];
-        let path = info.sourceinfo.path.as_os_str().as_bytes();
+        let iseq = &globals.store[iseq];
+        let path = iseq.sourceinfo.path.as_os_str().as_bytes();
         if !path.is_ascii() {
-            encoding = info.sourceinfo.path_encoding();
+            encoding = iseq.sourceinfo.path_encoding();
         }
         s.push(b' ');
         s.extend_from_slice(path);
-        s.extend_from_slice(format!(":{}", info.sourceinfo.get_line(&info.loc)).as_bytes());
+        s.extend_from_slice(format!(":{}", iseq.sourceinfo.get_line(&iseq.loc)).as_bytes());
     }
-    if is_lambda {
-        s.extend_from_slice(b" (lambda)");
-    }
+    s.extend_from_slice(info.as_bytes());
     s.push(b'>');
-    Ok(Value::string_from_inner(
-        crate::value::rvalue::RStringInner::from_encoding(&s, encoding),
+    Value::string_from_inner(crate::value::rvalue::RStringInner::from_encoding(
+        &s, encoding,
     ))
 }
 
