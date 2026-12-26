@@ -953,8 +953,8 @@ struct BytecodeGen<'a> {
     /// CRuby's per-frame errinfo restore during unwinding.
     ensure: Vec<(Option<Node>, Option<BcReg>, u32)>,
     /// The scope's locals as the parser collected them, taken by
-    /// [`Self::declare_scope_locals`] the first time an `ensure` body is
-    /// replayed (empty afterwards).
+    /// [`Self::declare_scope_locals`] the first time it is needed (empty
+    /// afterwards).
     scope_locals: Vec<String>,
     /// The name of the block param.
     block_param: Option<IdentId>,
@@ -1594,8 +1594,10 @@ impl<'a> BytecodeGen<'a> {
         }
     }
 
-    /// Give every local of the scope its slot now, ahead of a replayed
-    /// `ensure` body.
+    /// Give every local of the scope its slot now: ahead of a replayed
+    /// `ensure` body, and where an arm of an `if` is dropped for its
+    /// literal condition (#3164: a local assigned only there is still one
+    /// that a block or `binding` can name).
     ///
     /// A slot is otherwise allocated when the local is first seen, in
     /// emission order. An `ensure` body is also emitted at each exit that
