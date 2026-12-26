@@ -35,7 +35,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-c8919182.js";
+            window.path_to_searchindex_js = "../../searchindex-eb94219f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2dc4913e.js"></script>
@@ -876,8 +876,9 @@ splice 端点が UTF-8 境界なら変更後の code range 分類を O(1) に短
 <p>対象はテキストとして扱える 128 バイト以上の入力。
 <code>ByteRun</code>、バイト列専用のエンジン、短い入力は従来の経路を使う。
 x86-64 では JIT のウォームアップを妨げないよう、JIT またはその長い
-探索が無効になった場合と、先頭近くに文字クラスの反復を持つ
-コンパイル済みのキャプチャ付きパターンに絞る。</p>
+探索が無効になった場合に絞る。JIT のコードは一致の位置とグループを
+1 回で求めるので、キャプチャ付きのパターンも無効になるまでは
+コードで検索する。</p>
 <p>開始位置は従来どおり Ruby 側のループが管理する。空一致、または
 <code>\K</code> で試行位置と報告された開始位置が異なる一致を得たら、以後の
 検索はイテレータを破棄してから従来の位置指定で行う。
