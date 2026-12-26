@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-aff3eddf.js";
+            window.path_to_searchindex_js = "searchindex-0d10bb6c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -3923,7 +3923,9 @@ the site’s own iseq’s, which for a specialized callee is not the unit’s
 root), and the salvage asks <code>check_super(class, super_of, name)</code> again.
 That needs no frame because the JIT compiles only frame-independent
 <code>super</code> sites: not a <code>define_method</code> body (its <code>super</code> follows the
-called name) and not a body that occupies several positions in the
+called name, and the Proc may still be called as a block; code compiled
+before the block became one is thrown away by
+<code>Store::set_proc_method_body</code>) and not a body that occupies several positions in the
 ancestry (<code>compile/method_call.rs</code> deopts both). The method-name index
 files the entry under that body’s name. Before this the salvage needed
 the executing frame and failed without it, so every unit with a
@@ -11846,8 +11848,10 @@ Enumerator、<code>Binding#eval</code> では、<code>super</code> の時点で�
 あればそれを答える。</p>
 <p>記録するのは必要なときだけである:</p>
 <ul>
-<li>ブロック自身かその内側に <code>super</code> / <code>defined?(super)</code> がある
+<li>ブロック自身かその内側に <code>super</code> / <code>defined?(super)</code> / <code>__method__</code> がある
 (<code>ISeqInfo::has_super</code>。バイトコード生成時に外側へ向かって印を付ける)。
+<code>__method__</code> は、一つの Proc が複数の名前のメソッドになっているとき
+(<code>FuncInfo::has_several_proc_methods</code>)に、同じエントリの元の名前を答える。
 <code>eval</code> と <code>binding</code> の呼び出しも、後から <code>super</code> を持ち込めるので同じに
 扱う。Binding は常に対象とする。</li>
 <li>本体が <code>super_is_static</code> でない。答えは (クラスバージョン, クラス) ごとに
@@ -11861,8 +11865,8 @@ iseq に覚えておく(<code>ISeqInfo::static_super</code>)。</li>
 呼び名や出現位置で行き先が変わる)。そのため:</p>
 <ul>
 <li><strong>VM</strong>: <code>find_super</code> が cacheable フラグを返す。
-<code>!is_block_style &amp;&amp; !is_proc_method &amp;&amp; super_occurrences(...) &lt;= 1</code> の
-ときだけキャッシュ可。<code>is_proc_method</code> を見るのが必須である:
+<code>!is_block_style &amp;&amp; !is_proc_method_body &amp;&amp; super_occurrences(...) &lt;= 1</code> の
+ときだけキャッシュ可。<code>is_proc_method_body</code> を見るのが必須である:
 <code>define_method</code> は本体を(厳密 arity のために)method-style にするので
 <code>is_block_style</code> では捕まらず、これを落とすと最初の呼び名の解決結果が
 サイトに焼き付き、以降どの名前で呼んでも同じ親が呼ばれる(#1346)。
@@ -11877,6 +11881,22 @@ super サイトは <strong>plain-deopt</strong>(VM 実行)にする。<code>Reco
 VM がキャッシュを温めない(タグ 0)ため再コンパイルが収束しない。</li>
 <li>コンパイル時/キャッシュ更新用の <code>check_super</code>(3 引数版)は、出現数 &gt; 1
 なら <code>None</code> を返して辞退する。</li>
+</ul>
+<p>同じ Proc は、メソッドにした後も Proc として直接呼べる(#3154)。その
+フレームはブロックのフレームで、<code>super</code> は書かれた場所のメソッドのもの、
+メソッドの外なら <code>super called outside of method</code> になる。区別は次のように付く:</p>
+<ul>
+<li><strong>フレーム</strong>: <code>LFP_META</code> の <code>is_proc_method</code> ビット。関数の <code>Meta</code> には無く、
+メソッドとして入る側(<code>FuncKind::Proc</code> のラッパーと、ラッパーを通らない JIT の
+直接呼び出し。<code>Meta::as_proc_method</code>)が付ける。</li>
+<li><strong>関数</strong>: <code>FuncInfo::is_proc_method_body</code>。「メソッドのフレームで走ることが
+ある」という静的な印で、キャッシュとコンパイルの可否にだけ使う。本体か、
+それを囲むブロックにこの印があれば(<code>Store::in_proc_method_body</code>)、一つの
+<code>super</code> サイトが両方の答えを持ち得るので、VM はキャッシュせず、JIT は
+plain-deopt にする。</li>
+<li>印が付く前にブロックとしてコンパイルされていた本体は、外側のメソッドの
+<code>super</code> を焼き付けている。<code>Store::set_proc_method_body</code> が印を付けるときに
+その本体と内側のブロックのコードを捨てる。</li>
 </ul>
 <p><code>defined?(super)</code> (<code>defined_super</code>) も同じ <code>super_target</code> を使い、実行時
 セマンティクスと一致させている。</p>
