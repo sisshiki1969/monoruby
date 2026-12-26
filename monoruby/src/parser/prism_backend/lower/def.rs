@@ -58,10 +58,15 @@ impl<'pr> Lowerer<'pr> {
     /// envelope ruruby-parse produces.
     pub(super) fn lower_class_body(
         &mut self,
+        locals: &ConstantList<'pr>,
         body: Option<prism::Node<'pr>>,
         loc: Loc,
     ) -> Result<BlockInfo, MonorubyErr> {
         let saved = self.enter_prism_scope();
+        if let Err(e) = self.collect_locals(locals) {
+            self.exit_prism_scope(saved);
+            return Err(e);
+        }
         let home_depth = self.flip_flop_homes.len();
         self.push_flip_flop_home();
         let body_res = self
@@ -104,19 +109,7 @@ impl<'pr> Lowerer<'pr> {
             Some(s) => Some(Box::new(self.lower_node(&s)?)),
             None => None,
         };
-        // The class body's `locals` list lives on the ClassNode itself
-        // (Prism scopes it to the class definition). Seed the lowerer
-        // with those before lowering the body.
-        let saved = self.enter_prism_scope();
-        if let Err(e) = self.collect_locals(&node.locals()) {
-            self.exit_prism_scope(saved);
-            return Err(e);
-        }
-        let info_res = self.lower_class_body(node.body(), loc);
-        // `lower_class_body` already swapped lvars back — restore the
-        // outer scope from `saved` here regardless of outcome.
-        self.exit_prism_scope(saved);
-        let info = info_res?;
+        let info = self.lower_class_body(&node.locals(), node.body(), loc)?;
         Ok(Node {
             kind: NodeKind::ClassDef {
                 base,
@@ -132,14 +125,7 @@ impl<'pr> Lowerer<'pr> {
     pub(super) fn lower_module(&mut self, node: &ModuleNode<'pr>) -> Result<Node, MonorubyErr> {
         let loc = location_to_loc(&node.location());
         let (base, name) = self.split_class_path(&node.constant_path())?;
-        let saved = self.enter_prism_scope();
-        if let Err(e) = self.collect_locals(&node.locals()) {
-            self.exit_prism_scope(saved);
-            return Err(e);
-        }
-        let info_res = self.lower_class_body(node.body(), loc);
-        self.exit_prism_scope(saved);
-        let info = info_res?;
+        let info = self.lower_class_body(&node.locals(), node.body(), loc)?;
         Ok(Node {
             kind: NodeKind::ClassDef {
                 base,

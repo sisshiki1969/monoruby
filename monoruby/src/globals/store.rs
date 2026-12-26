@@ -1,7 +1,7 @@
 use inline::InlineTable;
 use monoasm::DestLabel;
 
-use crate::ast::{DestructEntry, LvarCollector, ParseResult};
+use crate::ast::{DestructEntry, ParseResult};
 use crate::bytecodegen::{BcLocal, CompileInfo, DestructureInfo, ForParamInfo, OptionalInfo};
 
 use super::*;
@@ -1512,7 +1512,7 @@ impl Store {
         let info = BlockInfo {
             params: vec![],
             body: Box::new(result.node),
-            lvar: LvarCollector::new(),
+            lvar: result.lvar,
             loc: Loc::default(),
             is_lambda: false,
             delegator: false,
@@ -1657,7 +1657,7 @@ impl Store {
         let info = BlockInfo {
             params: vec![],
             body: Box::new(result.node),
-            lvar: LvarCollector::new(),
+            lvar: result.lvar,
             loc,
             is_lambda: false,
             delegator: false,

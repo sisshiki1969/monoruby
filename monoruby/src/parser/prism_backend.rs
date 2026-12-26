@@ -790,6 +790,7 @@ fn try_prism_inner(
 
     Ok(ParseResult {
         node: body,
+        lvar: lowerer.lvars,
         source_info,
         warnings,
         data_offset,

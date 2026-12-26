@@ -846,7 +846,16 @@ impl<'a> BytecodeGen<'a> {
                 // so its lines are no `:line` sites and no `Coverage`
                 // lines.
                 if let Some(truthy) = literal_truthiness(&cond.kind) {
-                    let arm = if truthy { then_ } else { else_ };
+                    let (arm, dropped) = if truthy {
+                        (then_, else_)
+                    } else {
+                        (else_, then_)
+                    };
+                    // The locals assigned in the dropped arm are locals of
+                    // the scope all the same: a block may name them.
+                    if !dropped.is_empty() {
+                        self.declare_scope_locals();
+                    }
                     return self.gen_expr(arm, use_mode);
                 }
                 let else_pos = self.new_label();

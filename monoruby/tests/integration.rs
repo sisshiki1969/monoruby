@@ -101,6 +101,7 @@ mod define_method_arity;
 mod delegator;
 mod digest;
 mod digest_safe_nav_ensure_locals;
+mod dropped_arm_locals;
 mod dup_uncopyable;
 mod encode_big5_family;
 mod encode_cjk_sweep;
