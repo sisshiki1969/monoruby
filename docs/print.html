@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-eb94219f.js";
+            window.path_to_searchindex_js = "searchindex-8c82ea0e.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -14130,6 +14130,30 @@ String 側の表現（共有部分文字列、code range、<code>regex_view</cod
 ネイティブ API を束ねている。naraku の C ソースはサブモジュール
 <code>naraku_regex/naraku</code> で、API の変更に備えて <strong>1 つのコミットに固定</strong>して
 いる。<code>build.rs</code> が <code>cc</code> でビルドし、bindgen でバインディングを作る。</p>
+<p><strong>フォーク。</strong> サブモジュールは本家ではなく、monoruby 用のフォーク
+<a href="https://github.com/sisshiki1969/naraku/tree/monoruby">sisshiki1969/naraku</a> の
+ブランチ <code>monoruby</code> を指す。本家の <code>main</code>（ec39aee2）に次の性能パッチを足した
+もので、公開ヘッダも照合の結果も変わらない。エンジンの性能の問題はこの
+ブランチで直し、naraku のテストを付ける。フォークの <code>main</code> は本家に合わせる。</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>パッチ</th><th>遅かった形</th><th>直し方</th><th>naraku 単体の時間（x86-64、GCC 11.4）</th></tr>
+</thead>
+<tbody>
+<tr><td>Look for the needle before the tries of the lines</td><td><code>.*</code> で始まるパターン（<code>.*ERROR.*</code>）。DFA が 1 行ずつ行末まで読んで、ようやくリテラルが無いと分かる</td><td>先にリテラルを探し、それがある行から試す。リテラルのある行が続く間は探す回数を減らす</td><td>64 バイト × 300 行: 該当なし 22.3 → 0.46 µs、10 行に 1 行 24.8 → 4.7 µs</td></tr>
+<tr><td>Try a one-pass program first where its needle is near</td><td>グループの後ろにリテラルがある検索（<code>(\w+)\[(\d+)\]</code>）。最初の単語を試して失敗し、DFA で探し直す</td><td>最初の試行を、直後にリテラルがあるところで行う</td><td>2,000 バイトの全一致を <code>nk_match</code> で順に: 6.6 → 1.8 µs</td></tr>
+<tr><td>Try the first position again after a failure in a series of matches</td><td><code>nk_match_iter</code> の走査。最初の位置の試行が 1 度失敗すると、残りの一致をすべて前後 2 回の DFA で探す</td><td>失敗の後も試し直す。失敗が続けば 2、4、8、16 回に 1 回と間を空ける</td><td>250 バイト: 2.4 → 1.1 µs</td></tr>
+<tr><td>Copy the span of the previous match by its fields</td><td><code>nk_match_iter</code> の走査すべて。8 バイトずつ書いた直後の値を 16 バイトで読み、書き込みの完了を待つ</td><td>8 バイトずつ読む</td><td><code>\d+</code> <code>\w+</code> <code>\s+</code> の走査が 11〜18 % 短い</td></tr>
+</tbody>
+</table>
+</div>
+<p>x86-64 で JIT が受け持つ呼び出しは naraku の照合を通らない。そのため効くのは、
+JIT が naraku に任せる <code>.*</code> + リテラル（計測した 26 ケースの幾何平均で 3.8 倍）と、
+JIT がコンパイルする前の呼び出し、JIT の無い aarch64 になる。逆に、長い 1 行の
+後ろの方にリテラルがあると行を 2 度読むので遅い（10 KB の行末の <code>foo</code> に
+<code>.*foo</code> で 391 → 566 ns）。どの単語の直後にもリテラルがある形（<code>(\w+)=(\w+)</code>）も、
+それを確かめる分だけ命令が 5〜6 % 増える。</p>
 <p><code>Regex</code> はパターンのバイト列、オプション語、<code>OnigmoEncoding</code>、コンパイル時の
 診断 <code>Vec&lt;String&gt;</code>（CRuby の文言に直したもの、<code>messages.rs</code>）、グループ名、
 naraku の <code>nk_program_t</code> を包む <code>Matcher</code> を持つ。<code>nk_pattern_new</code> で解析し、
@@ -14897,6 +14921,7 @@ against X string」）、<code>Regexp#match</code> の <code>ArgumentError: inva
 <tr><td><code>value/rvalue/regexp.rs</code> の <code>regex_cache_tests</code></td><td>キャッシュの契約（Ruby だけのビットがキャッシュを分割しない、等）</td></tr>
 <tr><td><code>builtins/regexp/tests.rs</code></td><td><code>regexp_match_pred_does_not_set_special_vars</code>、<code>gsub_block_without_a_match_probes_first</code>、<code>regexp_hash_ignores_encoding</code>、<code>initialize</code> の raise</td></tr>
 <tr><td><code>builtins/string/tests.rs</code> の <code>gsub_many_matches_linear</code></td><td><code>splice_all</code> の線形性</td></tr>
+<tr><td><code>tests/regexp_literal_first.rs</code>、<code>naraku_regex/src/tests.rs</code> の <code>searches_and_walks_agree_with_anchored_matches</code></td><td>フォークのパッチが変えた経路（§1.1）の結果。CRuby と、また位置を 1 つずつ試した結果と比べる</td></tr>
 <tr><td><code>builtins/fiber.rs</code> / <code>builtins/thread.rs</code> の svar テスト</td><td><code>root_svar</code> の分離</td></tr>
 <tr><td><a href="#stack-layout-for-the-bytecode-interpreter--jited-code"><code>../stack_frame.md</code></a></td><td><code>LFP_SVAR</code> スロットと LEP の所有規則</td></tr>
 <tr><td><a href="#monoruby-の-gc--機構と実装"><code>../gc.md</code></a></td><td><code>sp_match_regex</code> / <code>sp_match_haystack</code> の root</td></tr>
