@@ -470,7 +470,10 @@ pub struct Executor {
     /// (`#with_index` / `#with_object` used to key here too; their block
     /// now rides in the adapter's own state Array, so it survives an
     /// adapter that outlives the call — see `enum_adapter_call`.)
-    adapter_blocks: Vec<(Value, Option<ProcData>)>,
+    ///
+    /// With each block, the frame of the `Generator#each` it was given to,
+    /// for [`Executor::keep_adapter_blocks`].
+    adapter_blocks: Vec<(Value, Option<ProcData>, Cfp)>,
     /// Stack of `break` barriers: the CFP at each synchronous
     /// thread-body invocation (`Thread#__invoke_body`). A `break`
     /// escaping a block must not resolve its defining frame *across*
@@ -826,7 +829,7 @@ impl alloc::GC<RValue> for Executor {
         // Generator consumer blocks close over their defining frame,
         // which must survive for as long as the generator body can
         // call back into it.
-        for (key, data) in &self.adapter_blocks {
+        for (key, data, _) in &self.adapter_blocks {
             key.mark(alloc);
             if let Some(outer) = data.as_ref().and_then(|data| data.outer()) {
                 outer.mark(alloc);
