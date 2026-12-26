@@ -29,6 +29,8 @@ NORETURN(void rb_syserr_fail_path(int err, VALUE path));
 /* internal/string.h: a frozen view of `str` for a blocking call. */
 VALUE rb_str_tmp_frozen_acquire(VALUE str);
 void rb_str_tmp_frozen_release(VALUE orig, VALUE tmp);
+/* ... and `str`'s own buffer made fit for one (CRuby 4.1). */
+void rb_str_make_heap(VALUE str);
 
 /* internal/io.h, internal/thread.h */
 int rb_reserved_fd_p(int fd);

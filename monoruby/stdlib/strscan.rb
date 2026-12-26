@@ -31,6 +31,8 @@ class StringScanner
 
   # The strscan version CRuby 4.0.2 ships (rexml 3.4 branches on it).
   Version = "3.1.6"
+  Id = "$Id$"
+  deprecate_constant :Id
 
   class Error < StandardError; end
 
@@ -98,7 +100,6 @@ class StringScanner
     _clear_match
     self
   end
-  alias clear terminate
 
   def eos?
     @__pos >= @__str.bytesize
@@ -170,7 +171,6 @@ class StringScanner
     raise ArgumentError, "negative string size (or size too big)" if len < 0
     @__str.byteslice(@__pos, len)
   end
-  alias peep peek
 
   def peek_byte
     @__str.getbyte(@__pos)
@@ -198,7 +198,6 @@ class StringScanner
     @__match_spans = 1
     byte
   end
-  alias getbyte get_byte
 
   def scan_byte
     _clear_match
@@ -370,10 +369,6 @@ class StringScanner
       before = @__pos > 5 ? "...".b << @__str.byteslice(@__pos - 5, 5).b : @__str.byteslice(0, @__pos).b
       "#<#{self.class} #{@__pos}/#{@__str.bytesize} #{before.dump} @ #{rest_part.dump}>"
     end
-  end
-
-  def to_s
-    matched.to_s
   end
 
   # `\A`-anchored counterparts of caller patterns for the MatchData

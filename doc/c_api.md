@@ -1919,7 +1919,7 @@ x86-64 では Rust 製の拡張の TLS は `__tls_get_addr` で読まれ、こ�
 
 ### 3.35 Ractor ローカル記憶域: `ruby/ractor.h`（段階 26、#3087）
 
-monoruby の Ractor は GVL の下のスレッドで、何も隔離しない
+monoruby の Ractor は GVL の下のスレッドで、オブジェクトは隔離しない
 （`builtins/ractor.rb`）。それでも `Ractor.current` は Ractor ごとに違うので、
 Ractor ローカル記憶域は本物にした。`rb_ractor_local_storage_value*` /
 `_ptr*` の 7 関数、`rb_ractor_make_shareable(_copy)` / `rb_ractor_shareable_p`、
@@ -1938,6 +1938,29 @@ Ractor ローカル記憶域は本物にした。`rb_ractor_local_storage_value*
 マクロを見て static 変数と Ractor ローカル記憶域を切り替える拡張（ffi gem、
 `ext/openssl` の `ossl_bn.c`）は後者になり、ffi gem のコールバックは
 作った Ractor のスレッドで走る。
+
+### 3.36 `ruby/atomic.h` と Ruby 4.1 の追加分（段階 27、#3146）
+
+Ruby 4.1.0 が同梱する C 拡張（date、socket など）は、4.0.9 の層に無い名前を
+使う。どれも足すだけで済み、4.0.9 向けの拡張の動きは変わらないので、pin を
+動かす前に入れた。
+
+- **`ruby/atomic.h`**: `rb_atomic_t` と `RUBY_ATOMIC_*` の一式。CRuby の
+  ヘッダは処理系ごとの分岐を持つが、層の対象は GCC / Clang だけなので
+  `__atomic_*` 組み込みだけで書いた。4.1 で増えた `RUBY_ATOMIC_SIZE_LOAD`
+  もある。関数は要らず、インタプリタ側の追加も無い。
+- **`rb_len_t`**: 長さの型（4.1 の新設）。CRuby 4.1 と同じく `long` と同じ幅で、
+  `NUM2LEN` / `LEN2NUM`、`PRIdLEN`、`RB_LEN_MAX`、`HAVE_RB_LEN_T` も揃えた。
+- **`rb_str_no_gvl_safe_acquire` / `_release`**: GVL を放している間に読む
+  文字列を固定する。層では凍結した共有コピー（`rb_str_new_frozen`）で足りる。
+- **`RUBY_TYPED_THREAD_SAFE_FREE`**: 4.1 のフラグ。層は解放を GVL の下で行う
+  ので値は 0。
+
+**`rb_data_type_t` の配置は変えていない**。4.1 では構造体の形が変わるので、
+pin を 4.1 に動かすときに一緒に変える。
+
+テスト: `tests/capi/capi_atomic.c`（CRuby 4.0.9 と比較。4.0.9 に無い
+マクロは `#ifdef` の内側）。
 
 ## 4. ABI への追加（`MrApi`、末尾に追記、版は据え置き）
 
@@ -2056,6 +2079,7 @@ Encoding オブジェクトは層がインデックスごとにキャッシュ�
 | 24 | psych gem 5.3.1 の C 拡張を libyaml ごと層でビルドして同梱（Rust の拡張と代役を削除）、例外の隠し ivar `mesg` | 済（§3.32） |
 | 25 | あとから付いた alloc 関数を既存のサブクラスへ、Fiddle から呼ばれた拡張の関数の文脈（ABI `foreign_ctx`）、`long` を超える `to_int` の符号なし変換 | 済（§3.33、`tests/capi/capi_gaps.c`、ffi gem の C 拡張が手直しなしでスペック 5,014 / 5,033 例通過、#2594 #2595 #2596） |
 | 26 | `ruby/ractor.h`: Ractor ローカル記憶域、共有可能オブジェクト、`HAVE_RB_EXT_RACTOR_SAFE` | 済（§3.35、`tests/capi/capi_ractor.c`、#3087） |
+| 27 | `ruby/atomic.h`、`rb_len_t` など Ruby 4.1 の拡張が使う追加分 | 済（§3.36、`tests/capi/capi_atomic.c`、#3146） |
 
 ## 6. 既知の制約
 

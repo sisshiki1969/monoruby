@@ -87,6 +87,7 @@ mod converter_iso2022jp_cap;
 mod converter_not_found;
 mod converter_partial_input;
 mod copy_propagation;
+mod core_4_0_gaps;
 mod core_gaps;
 mod coverage_module;
 mod count_num2long;

@@ -143,7 +143,7 @@ fn regexp_initialize(
 ) -> Result<Value> {
     let mut self_ = lfp.self_val();
     if self_.is_frozen() {
-        return Err(MonorubyErr::frozenerr("can't modify frozen Regexp"));
+        return Err(MonorubyErr::cant_modify_frozen(&globals.store, self_));
     }
     if self_.as_regexp_inner().initialized() {
         return Err(MonorubyErr::typeerr("already initialized regexp"));

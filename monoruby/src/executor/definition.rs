@@ -759,7 +759,8 @@ impl Executor {
     }
 
     /// Validate the `class X < expr` superclass operand: it must be a
-    /// Class (not merely a Module), and not a singleton class.
+    /// Class (not merely a Module), and neither a singleton class nor
+    /// `Class` itself (CRuby's `rb_check_inheritable`).
     pub(super) fn expect_superclass(globals: &Globals, superclass: Value) -> Result<Module> {
         let m = superclass.is_class().ok_or_else(|| {
             MonorubyErr::typeerr(format!(
@@ -772,6 +773,9 @@ impl Executor {
             return Err(MonorubyErr::typeerr(
                 "can't make subclass of singleton class",
             ));
+        }
+        if m.id() == CLASS_CLASS {
+            return Err(MonorubyErr::typeerr("can't make subclass of Class"));
         }
         Ok(m)
     }

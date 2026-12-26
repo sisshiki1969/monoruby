@@ -18,10 +18,12 @@ use crate::globals::MonorubyErr;
 use crate::HashMap;
 
 mod branch_sites;
+mod outer_variables;
 mod parse_error;
 mod prism_backend;
 mod trace_lines;
 pub(crate) use branch_sites::{BranchKey, CodePos, branch_bases, kind as branch_kind};
+pub(crate) use outer_variables::{OuterVariables, outer_variables};
 pub(crate) use parse_error::ErrorLevel;
 pub(crate) use trace_lines::{SiteOp, SourceLines};
 

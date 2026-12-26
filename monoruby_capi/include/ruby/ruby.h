@@ -122,6 +122,24 @@ typedef st_data_t st_index_t;
 #define PRIuSIZE PRI_SIZE_PREFIX "u"
 #define PRIxSIZE PRI_SIZE_PREFIX "x"
 #define PRIXSIZE PRI_SIZE_PREFIX "X"
+/* CRuby 4.1's type for the length of a String or an Array. It is `long` on
+ * every platform but 64-bit mswin, so an extension written for 4.1 and one
+ * written for 4.0 see the same functions. HAVE_RB_LEN_T is how CRuby says
+ * that the type is there. */
+typedef long rb_len_t;
+typedef unsigned long rb_ulen_t;
+#define HAVE_RB_LEN_T 1
+#define SIZEOF_RB_LEN_T SIZEOF_LONG
+#define RB_LEN_MAX LONG_MAX
+#define RB_LEN_MIN LONG_MIN
+#define RB_ULEN_MAX ULONG_MAX
+#define PRI_LEN_PREFIX "l"
+#define PRIdLEN PRI_LEN_PREFIX "d"
+#define PRIiLEN PRI_LEN_PREFIX "i"
+#define PRIoLEN PRI_LEN_PREFIX "o"
+#define PRIuLEN PRI_LEN_PREFIX "u"
+#define PRIxLEN PRI_LEN_PREFIX "x"
+#define PRIXLEN PRI_LEN_PREFIX "X"
 #define PRIdPTRDIFF PRI_PTRDIFF_PREFIX "d"
 #define PRIiPTRDIFF PRI_PTRDIFF_PREFIX "i"
 #define PRIuPTRDIFF PRI_PTRDIFF_PREFIX "u"
@@ -968,6 +986,21 @@ rb_num2long_inline(VALUE v)
 #define FIX2UINT(x) ((unsigned int)rb_fix2uint((VALUE)(x)))
 #define NUM2SHORT(x) rb_num2short((VALUE)(x))
 #define NUM2USHORT(x) rb_num2ushort((VALUE)(x))
+/* CRuby 4.1's conversions of an rb_len_t (ruby/internal/arithmetic/len_t.h). */
+#define RB_LEN2NUM(v) RB_LONG2NUM(v)
+#define RB_NUM2LEN(x) RB_NUM2LONG(x)
+#define RB_ULEN2NUM(v) RB_ULONG2NUM(v)
+#define RB_NUM2ULEN(x) RB_NUM2ULONG(x)
+#define RB_LEN2FIX(i) RB_INT2FIX(i)
+#define RB_FIX2LEN(x) RB_FIX2LONG(x)
+#define RB_FIX2ULEN(x) FIX2ULONG(x)
+#define LEN2NUM(v) RB_LEN2NUM(v)
+#define NUM2LEN(x) RB_NUM2LEN(x)
+#define ULEN2NUM(v) RB_ULEN2NUM(v)
+#define NUM2ULEN(x) RB_NUM2ULEN(x)
+#define LEN2FIX(i) RB_LEN2FIX(i)
+#define FIX2LEN(x) RB_FIX2LEN(x)
+#define FIX2ULEN(x) RB_FIX2ULEN(x)
 #define NUM2LL(x) rb_num2ll((VALUE)(x))
 #define NUM2ULL(x) rb_num2ull((VALUE)(x))
 #define NUM2SIZET(x) ((size_t)NUM2ULONG(x))
@@ -1055,6 +1088,10 @@ size_t rb_str_capacity(VALUE str);
  * buffer out as it is and checks nothing. */
 VALUE rb_str_locktmp(VALUE str);
 VALUE rb_str_unlocktmp(VALUE str);
+/* CRuby 4.1's: a frozen String with the bytes of `orig`, whose buffer may be
+ * read without the GVL until it is released. */
+VALUE rb_str_no_gvl_safe_acquire(VALUE orig);
+void rb_str_no_gvl_safe_release(VALUE orig, VALUE tmp);
 VALUE rb_str_to_inum(VALUE str, int base, int badcheck);
 VALUE rb_cstr2inum(const char *str, int base);
 VALUE rb_str2inum(VALUE str, int base);
@@ -1338,6 +1375,7 @@ typedef struct rb_data_type_struct rb_data_type_t;
 /* All of these are accepted and none changes anything: the collector is
  * neither generational nor moving, and every payload is freed at sweep. */
 #define RUBY_TYPED_FREE_IMMEDIATELY 1
+#define RUBY_TYPED_THREAD_SAFE_FREE 0 /* CRuby 4.1's */
 #define RUBY_TYPED_WB_PROTECTED 0
 #define RUBY_TYPED_FROZEN_SHAREABLE 0
 #define RUBY_TYPED_EMBEDDABLE 0
