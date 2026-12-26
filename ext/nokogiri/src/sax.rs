@@ -912,7 +912,8 @@ fn ctx_column(ctx: &mut Ctx, this: Value, args: &[Value], block: Block) -> Resul
 fn push_ptr(ctx: &mut Ctx, v: Value) -> Result<*mut xml::xmlParserCtxt> {
     match ctx.native::<XmlSaxPushParser>(v) {
         Some(p) if !p.ctxt.is_null() => Ok(p.ctxt),
-        Some(_) => Err(ctx.runtime_error("push parser is not initialized")),
+        Some(_) => Err(uninitialized(ctx, v)),
+        None if ctx.is_kind_of(v, classes(ctx).sax_push_parser) => Err(uninitialized(ctx, v)),
         None => Err(ctx.argument_error("expected a Nokogiri::XML::SAX::PushParser")),
     }
 }

@@ -2200,7 +2200,7 @@ libxml2-src/vendor/gumbo-parser/NOTICE.md:
 ````text
 # gumbo-parser (vendored)
 
-`src/` is the `gumbo-parser/src` directory of the nokogiri 1.19.7 gem
+`src/` is the `gumbo-parser/src` directory of the nokogiri 1.19.8 gem
 (https://rubygems.org/gems/nokogiri, the platform-independent release),
 nokogiri's fork of the libgumbo HTML5 parser, copied unmodified. It is
 licensed under the Apache License, Version 2.0 (see the header of every
@@ -2450,7 +2450,7 @@ LICENSE-APACHE:
    limitations under the License.
 ````
 
-### nokogiri gem 1.19.7
+### nokogiri gem 1.19.8
 
 License: MIT
 

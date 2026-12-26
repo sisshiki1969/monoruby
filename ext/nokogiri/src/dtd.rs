@@ -436,12 +436,12 @@ fn create_entity(ctx: &mut Ctx, this: Value, args: &[Value], block: Block) -> Re
         )));
     }
     let arg = |i: usize| args.get(i).copied().unwrap_or_default();
-    let name = opt_cstr(arg(0), ctx)?;
     let ty = if arg(1).is_nil() {
         xml::XML_INTERNAL_GENERAL_ENTITY
     } else {
         ctx.int(arg(1))? as c_int
     };
+    let name = opt_cstr(arg(0), ctx)?;
     let external_id = opt_cstr(arg(2), ctx)?;
     let system_id = opt_cstr(arg(3), ctx)?;
     let content = opt_cstr(arg(4), ctx)?;

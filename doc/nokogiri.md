@@ -226,11 +226,11 @@ libxml2 のポインタを包むオブジェクトはネイティブオブジェ
 
 ## 6. 実装状況
 
-`libxml2-src/`（libxml2 2.13.9 + nokogiri 1.19.7 の patches、`cc` でビルド、
+`libxml2-src/`（libxml2 2.13.9 + nokogiri 1.19.8 の patches、`cc` でビルド、
 `config.h` は手書き、`xmlversion.h` は build.rs が生成）、
 `ext/nokogiri/`（Rust 側、monoruby 拡張 `nokogiri_native`。`monoruby_ext` の
 `Ctx` 越しに書かれている、`doc/native_extension_loading.md`）、
-`monoruby/gem/nokogiri/`（gem 1.19.7 の Ruby 半分をそのまま +
+`monoruby/gem/nokogiri/`（gem 1.19.8 の Ruby 半分をそのまま +
 `nokogiri/nokogiri.rb` のスタブ、拡張を `require` する）。
 `gem_tests/tests/gems/nokogiri.rs` が CRuby の nokogiri gem と同じスクリプトを走らせて出力を
 突き合わせる（gem が無ければ skip、CI は入れる）。

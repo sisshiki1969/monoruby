@@ -91,10 +91,11 @@ fn finish_parse(
 /// Document.read_memory(string, url, encoding, options) -> Document
 fn read_memory(ctx: &mut Ctx, this: Value, args: &[Value], block: Block) -> Result<Value> {
     let class = this;
-    let input = ctx.str_vec(args[0])?;
+    // nokogiri converts the arguments in this order (since 1.19.8).
+    let options = ctx.int(args[3])? as c_int;
     let url = opt_cstr(args[1], ctx)?;
     let enc = opt_cstr(args[2], ctx)?;
-    let options = ctx.int(args[3])? as c_int;
+    let input = ctx.str_vec(args[0])?;
     let mut errors: Vec<ErrorRecord> = vec![];
     // SAFETY: the buffers outlive the call; the error list is registered
     // as the (thread-local) structured error handler for the call only.

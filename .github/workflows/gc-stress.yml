@@ -106,7 +106,7 @@ jobs:
         # The same list as rust.yml: the gem tests (`gem_tests`, and the
         # output-equality tests of `monoruby`) load these from the host
         # Ruby, and fail with LoadError without them (#2766).
-        run: gem install hexapdf chunky_png rubocop:1.79.1 rubocop-performance:1.25.0 rubocop-rails:2.32.0 nokogiri:1.19.7 msgpack strptime cool.io zstd-ruby:1.5.7.0 yajl-ruby bcrypt markly strscan ffi json:2.18.0 json:3.1.0 --no-document
+        run: gem install hexapdf chunky_png rubocop:1.79.1 rubocop-performance:1.25.0 rubocop-rails:2.32.0 nokogiri:1.19.8 msgpack strptime cool.io zstd-ruby:1.5.7.0 yajl-ruby bcrypt markly strscan ffi json:2.18.0 json:3.1.0 --no-document
       - name: Free disk space
         # As in rust.yml: the debug build and the C libraries some tests build
         # do not fit in what the runner image leaves free (#3075).

@@ -1219,6 +1219,13 @@ fn reparent(
     let reparented = unsafe {
         let parent = if how == Reparent::Child {
             pivot
+        } else if (*pivot).type_ == xml::XML_ATTRIBUTE_NODE {
+            // libxml2 would link the reparentee into the owning element's
+            // attribute list.
+            return Err(ctx.argument_error(format!(
+                "cannot reparent {} there",
+                class_name(ctx, reparentee_obj)
+            )));
         } else {
             (*pivot).parent
         };
@@ -1357,8 +1364,8 @@ fn replace_node(ctx: &mut Ctx, this: Value, args: &[Value], block: Block) -> Res
 /// document's `errors`.
 fn in_context(ctx: &mut Ctx, this: Value, args: &[Value], block: Block) -> Result<Value> {
     let node = recv(ctx, this)?;
-    let data = ctx.str_vec(args[0])?;
     let options = ctx.int(args[1])? as c_int;
+    let data = ctx.str_vec(args[0])?;
     let mut errors: Vec<ErrorRecord> = vec![];
     // SAFETY: a live node of a live document; the error list is
     // registered for the duration of the parse only.
