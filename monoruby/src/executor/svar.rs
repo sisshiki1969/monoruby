@@ -94,53 +94,6 @@ impl Executor {
         self.root_svar = None;
     }
 
-    /// Park a consumer block, bound to the object that stands for the
-    /// enumerator call. See [`adapter_blocks`](Self::adapter_blocks).
-    ///
-    /// `None` is a call that got no block: the generator body runs all
-    /// the same, and only its use of the yielder is the error.
-    pub(crate) fn push_adapter_block(&mut self, key: Value, data: Option<ProcData>) {
-        let cfp = self.cfp();
-        self.adapter_blocks.push((key, data, cfp));
-    }
-
-    /// The block of the running `Generator#each` is about to be kept past
-    /// that call. It may hold the yielder of a `Generator#each` further
-    /// out (`Enumerator.new { |y| inner.each { |v| y << v } }`), which has
-    /// to outlive its call then: *keep* is called with every such yielder
-    /// and a Proc of its block.
-    pub(crate) fn keep_adapter_blocks(
-        &mut self,
-        globals: &mut Globals,
-        pc: BytecodePtr,
-        mut keep: impl FnMut(&mut Globals, Value, Proc),
-    ) -> Result<()> {
-        for i in 0..self.adapter_blocks.len() {
-            let (key, _, cfp) = self.adapter_blocks[i];
-            if let Some(bh) = cfp.lfp().block() {
-                let proc = self.generate_proc_inner(globals, cfp, bh, pc)?;
-                self.adapter_blocks[i].1 = Some(ProcData::from_proc(&proc));
-                keep(globals, key, proc);
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn pop_adapter_block(&mut self) {
-        self.adapter_blocks.pop();
-    }
-
-    /// The consumer block bound to `key`. Innermost first, so a nested
-    /// enumerator call finds its own. `Some(None)`: the call `key` stands
-    /// for is running, without a block.
-    pub(crate) fn adapter_block(&self, key: Value) -> Option<Option<ProcData>> {
-        self.adapter_blocks
-            .iter()
-            .rev()
-            .find(|(k, ..)| k.id() == key.id())
-            .map(|(_, data, _)| data.clone())
-    }
-
     /// Read the MatchData `Value` (`$~`) from the current MFP's svar
     /// container, or `None` when unset / nil.
     pub(crate) fn current_match_data(&self) -> Option<Value> {

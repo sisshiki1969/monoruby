@@ -452,28 +452,6 @@ pub struct Executor {
     ///
     /// [`root_lep`]: Self::root_lep
     root_svar: Option<Value>,
-    /// Consumer blocks of the `Enumerator::Generator#each` calls
-    /// currently on this context's stack.
-    ///
-    /// Consumer blocks of the enumerator calls currently on this
-    /// context's stack, keyed by the object that stands for the call.
-    ///
-    /// Used wherever a *native* block has to reach the Ruby block its
-    /// enclosing enumerator method was given, because the enumerator
-    /// method runs the source directly rather than through a fiber:
-    /// `Generator#each` keys on the `Yielder` it hands the body.
-    /// Resolution is innermost-first, so nesting
-    /// (`Enumerator.new { |y| other.each { |v| y << v } }`) finds the
-    /// right block instead of whatever ran most recently. Keying on an
-    /// object rather than an ivar keeps `#inspect` free of
-    /// monoruby-only internals (CRuby holds these in C structs).
-    /// (`#with_index` / `#with_object` used to key here too; their block
-    /// now rides in the adapter's own state Array, so it survives an
-    /// adapter that outlives the call — see `enum_adapter_call`.)
-    ///
-    /// With each block, the frame of the `Generator#each` it was given to,
-    /// for [`Executor::keep_adapter_blocks`].
-    adapter_blocks: Vec<(Value, Option<ProcData>, Cfp)>,
     /// Stack of `break` barriers: the CFP at each synchronous
     /// thread-body invocation (`Thread#__invoke_body`). A `break`
     /// escaping a block must not resolve its defining frame *across*
@@ -732,7 +710,6 @@ impl std::default::Default for Executor {
             sp_match_haystack: None,
             root_lep: None,
             root_svar: None,
-            adapter_blocks: Vec::new(),
             break_barriers: Vec::new(),
             pending_const_loc: None,
             autoload_require: false,
@@ -825,15 +802,6 @@ impl alloc::GC<RValue> for Executor {
         // special variables would be collected while it is parked.
         if let Some(v) = self.root_svar {
             v.mark(alloc);
-        }
-        // Generator consumer blocks close over their defining frame,
-        // which must survive for as long as the generator body can
-        // call back into it.
-        for (key, data, _) in &self.adapter_blocks {
-            key.mark(alloc);
-            if let Some(outer) = data.as_ref().and_then(|data| data.outer()) {
-                outer.mark(alloc);
-            }
         }
         // Deferred `MethodReturn` / `Throw` carry packed Values (return
         // value, throw tag/value) and an `Lfp`; keep them alive across

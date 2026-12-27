@@ -2,9 +2,7 @@
 //! the `each` that made it has returned (#2937): `<<` and `yield` still
 //! call the block that `each` was given.
 //!
-//! `Generator#each` makes the Proc this takes only for a body that may let
-//! its yielder go (`codegen/jitgen/yielder_escape.rs`), so the tests go
-//! through the ways out of a body, and through the ways its value travels.
+//! Exercise the ways out of a body and the ways its value travels.
 extern crate monoruby;
 use monoruby::tests::*;
 
@@ -236,5 +234,85 @@ fn an_escaped_yielder_keeps_its_block_alive() {
         y << 2 << 3
         [l, junk.size]
         "##,
+    );
+}
+
+#[test]
+fn iterator_dispatch_keeps_escaped_yielders_alive() {
+    run_test_once_live(include_str!("fixtures/yielder_dispatch.rb"));
+}
+
+#[test]
+fn an_alias_can_capture_the_yielder_after_warmup() {
+    run_test_once_live(
+        r#"
+        class Source
+          def export(text) = nil
+          def generator
+            Enumerator.new { |y| export('$captured = y'); nil }
+          end
+        end
+        g = Source.new.generator
+        300.times { g.each {} }
+        class Source
+          alias export eval
+        end
+        log = []
+        g.each { |x| log << x; :ok }
+        GC.start
+        [$captured.yield(42), log]
+        "#,
+    );
+}
+
+#[test]
+fn an_unreferenced_yielder_is_visible_through_proc_binding() {
+    run_test_once_live(
+        r#"
+        log = []
+        g = Enumerator.new { |y| $closure = proc { nil }; nil }
+        g.each { |x| log << x; :ok }
+        GC.start
+        y = $closure.binding.local_variable_get(:y)
+        [y.yield(7), log]
+        "#,
+    );
+}
+
+#[test]
+fn a_yielder_uses_its_current_block_during_iteration() {
+    run_test_once_live(
+        r#"
+        log = []
+        g = Enumerator.new do |y|
+          y << 1
+          y.send(:initialize) { |x| log << [:second, x] }
+          y << 2
+          y
+        end
+        saved = g.each { |x| log << [:first, x] }
+        saved << 3
+        log
+        "#,
+    );
+}
+
+#[test]
+fn a_symbol_consumer_receives_keywords_before_and_after_each() {
+    run_test_once_live(
+        r#"
+        class Sink
+          def consume(k:) = [:ok, k]
+        end
+        sink = Sink.new
+        log = []
+        g = Enumerator.new do |y|
+          $saved = y
+          log << y.yield(sink, k: 2)
+        end
+        g.each(&:consume)
+        log << $saved.yield(sink, k: 3)
+        log
+        "#,
     );
 }

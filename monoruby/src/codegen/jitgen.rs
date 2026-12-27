@@ -80,7 +80,6 @@ pub(crate) mod slot_analysis;
 mod spec_memo;
 mod state;
 pub mod trace_ir;
-pub(crate) mod yielder_escape;
 
 type JitResult<T> = std::result::Result<T, CompileError>;
 
