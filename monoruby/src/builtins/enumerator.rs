@@ -1107,10 +1107,13 @@ fn yielder_call(
 ) -> Result<Value> {
     // Cache the slot index, never its value. Reinitialization is visible
     // on the next yield. A different class can assign a different index.
-    let block = if yielder.class() == YIELDER_CLASS
+    // The class is read off the object itself: `Value::class` is a call,
+    // and this runs once per element.
+    let block = if let Some(rvalue) = yielder.try_rvalue()
+        && rvalue.class() == YIELDER_CLASS
         && let Some(slot) = globals.store.yielder_slot()
     {
-        yielder.try_rvalue().and_then(|v| v.get_ivar_by_ivarid(slot))
+        rvalue.get_ivar_by_ivarid(slot)
     } else {
         globals.store.get_ivar(yielder, yielder_proc_slot())
     };

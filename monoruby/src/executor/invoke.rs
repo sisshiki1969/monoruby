@@ -1320,6 +1320,9 @@ impl Executor {
         self.invoke_proc_with_block(globals, proc, args, None, None)
     }
 
+    /// Inlined for `Enumerator::Yielder#<<`, which comes here once per
+    /// element.
+    #[inline(always)]
     pub(crate) fn invoke_proc_with_block(
         &mut self,
         globals: &mut Globals,

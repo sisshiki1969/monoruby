@@ -716,11 +716,10 @@ JIT `compile/` trees, the invokers and native wrappers, `Lfp::heap_frame` /
 bytes on *every* frame for something only non-method frames use.
 
 **(B) A side table on the `Executor`, keyed by LEP.** The codebase already
-keys per-frame state this way: `deferred_unwind: Vec<(Lfp, MonorubyErr)>`
-and `adapter_blocks: Vec<(Value, ProcData)>`. Resolving "my scope's cref"
-is the same outer-chain walk to the LEP that `$~` does, followed by a
-lookup. No layout change, per-execution correct, and behind the Stage-2
-global gate a non-refining program never touches it.
+keys per-frame state this way: `deferred_unwind: Vec<(Lfp, MonorubyErr)>`.
+Resolving "my scope's cref" is the same outer-chain walk to the LEP that
+`$~` does, followed by a lookup. No layout change, per-execution correct,
+and behind the Stage-2 global gate a non-refining program never touches it.
 
 What it has to handle: `move_frame_to_heap` changes an `Lfp`'s identity
 (`deferred_unwind` carries the same exposure), entries must be dropped when
