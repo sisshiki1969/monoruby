@@ -35,7 +35,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-ddb0c605.js";
+            window.path_to_searchindex_js = "../../searchindex-f4cb2816.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2dc4913e.js"></script>
@@ -334,8 +334,10 @@ UTF-8 の仲間に限る。Shift_JIS・Big5・GBK・GB18030 は ASCII バイト�
 探索を使う。それより長い探索は次の順に進める。検索長の上限はない。
 <code>^</code> で始まるプログラムは長さによらず行頭だけを試す: 改行を 64 バイト
 ずつのビットマスク（SSE2）で拾い、<code>^</code> の次の命令に先頭バイトの表が
-あればそれでも絞る。プリフィルタもロックも使わない（全位置を試すと
-40 バイトの <code>^\s*$</code> で naraku の 2 倍かかっていた）。
+あればそれでも絞る（全位置を試すと 40 バイトの <code>^\s*$</code> で naraku の
+2 倍かかっていた）。32 バイトを超える探索では、行頭を試す合間に、
+一致に必ず含まれる文字列も探して先へ飛ぶ（下の「<code>^</code> と needle」）。
+ロックは使わない。
 <ol>
 <li>先頭 16 バイトの ASCII 位置をロックなしで試す（先頭バイトの表が
 ないプログラムでも試す。先頭付近で一致する呼び出しは C を呼ばない）。
@@ -388,6 +390,64 @@ naraku に試させて探索を続ける（<code>\G</code> を読むプログラ
 body で決まるので、最初の 1 回でこの経路を止める。timeout のある長い
 探索は naraku に任せる。</li>
 </ol>
+</li>
+</ul>
+</li>
+<li>
+<p><strong><code>^</code> と needle（<code>jit_lines.rs</code>）。</strong> 行頭を順に試すだけでは、一致に必ず
+含まれる文字列（<em>needle</em>。naraku のプリフィルタが探すもので、
+<code>^\s*module\s+(\w+)</code> なら <code>module</code>、<code>^.*ERROR.*$</code> なら <code>ERROR</code>）が
+ない長い文字列で、naraku よりずっと遅かった。naraku は needle がない
+ことを SIMD の走査 1 回で知る。そこで、行頭を試す合間に次の needle を
+探し（<em>look</em>）、一致がありうる最初の行まで飛ぶ。needle が残っていなければ
+探索は終わる。</p>
+<ul>
+<li>
+<p>飛ぶ先。プログラムの先頭から needle の <code>STR</code> か <code>MATCH</code> までの経路が
+読むバイトの集合を、コンパイル時に求めておく（<code>^\s*module</code> なら空白と
+改行、<code>^.*ERROR</code> なら改行以外）。一致の始まりから needle までは
+この集合のバイトだけなので、needle から後ろ向きに集合のバイトが続く
+範囲より前では一致は始まらない。先読みなど経路をこう読めない命令が
+あれば、needle の有無と、naraku の求めた最大距離だけを使う。</p>
+</li>
+<li>
+<p>いつ探すか。look は 1 回 10〜20 ns かかり、ほとんどの行に needle が
+ある文字列（INI ファイルに <code>^(\w+) = </code>）では無駄になる。そこで
+行頭の試行の仕事量（ステップ数と、読んだ 16 バイトにつき 1。約 1 ns）を
+数え、飛んだ区間を試す仕事が look の 24 より多かったときだけ「元が
+取れた」とする。取れれば次の look までの仕事量を半分に（0 まで。
+そのときは 64 バイト試すたびに探す）、取れなければ 2 倍 + 16 にする
+（最大 1,024）。この記録はプログラムごとに持ち、次の探索が続きから
+使う。結果には影響しない。</p>
+</li>
+<li>
+<p>対象。fast compile の body は昇格で入れ替わるので、needle を使うのは
+full compile から作ったコードだけ（full の body はプログラムが生きて
+いる間変わらず、ロックなしで読める）。複数のリテラルや文字集合の
+needle が行頭にある形（<code>(?i)^content-length:</code>）は、先頭バイトの表と
+同じことしか分からないので使わない。</p>
+</li>
+<li>
+<p>効果（<code>match?</code> か <code>=~</code> 1 回の ns、2026-12-27。4,000 バイトの文字列）:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>パターン</th><th>文字列</th><th>行頭だけ</th><th>look あり</th><th>JIT なし</th></tr>
+</thead>
+<tbody>
+<tr><td><code>^#</code></td><td><code>#</code> がない</td><td>293</td><td>63</td><td>106</td></tr>
+<tr><td><code>^null$</code></td><td><code>null</code> がない</td><td>1,250</td><td>85</td><td>129</td></tr>
+<tr><td><code>^\s*module\s+(\w+)</code></td><td><code>module</code> がない</td><td>1,303</td><td>240</td><td>269</td></tr>
+<tr><td>同じ</td><td>最後の行で一致</td><td>1,742</td><td>685</td><td>791</td></tr>
+<tr><td><code>^.*ERROR.*$</code></td><td><code>ERROR</code> がない</td><td>3,811</td><td>85</td><td>132</td></tr>
+<tr><td><code>^(.*?),(.*)$</code></td><td><code>,</code> がない</td><td>7,237</td><td>111</td><td>124</td></tr>
+<tr><td><code>^(\w+) = \d\d\d$</code></td><td><code>=</code> がほとんどの行にあり、一致はない</td><td>3,993</td><td>4,022</td><td>10,324</td></tr>
+<tr><td><code>^\d+ </code></td><td>空白が全行にあり、一致はない</td><td>288</td><td>319</td><td>9,568</td></tr>
+</tbody>
+</table>
+</div>
+<p>needle が多くの行にある形では look は役に立たず、記録と判定の分だけ
+遅くなることがある（測った 27 種類 × 5 長さでは 1 割が最大）。</p>
 </li>
 </ul>
 </li>
