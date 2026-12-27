@@ -526,6 +526,17 @@ impl Matcher {
         let mut answered = 0;
         for s in subjects {
             for start in 0..=s.len() {
+                // A look for the needle goes on past no match.
+                if let Some(next) = code.look(s, start) {
+                    let all = Search::Forward { last: s.len() };
+                    let mut caps = vec![usize::MAX; n];
+                    let first = self.run_engine(s, start, all, caps.as_mut_ptr()).unwrap();
+                    assert!(
+                        first.is_none_or(|at| next.is_some_and(|next| next <= at)),
+                        "look: subject={:?} start={start} next={next:?} match={first:?}",
+                        String::from_utf8_lossy(s)
+                    );
+                }
                 for (search, mode) in [
                     (Search::At, 0),
                     (Search::Forward { last: s.len() }, 0),
@@ -669,6 +680,13 @@ impl Matcher {
         &self,
     ) -> Option<unsafe extern "C" fn(&Matcher, *const u8, usize) -> i64> {
         self.jit_compile(true).map(|c| c.predicate)
+    }
+
+    /// Whether the code of a `^` program looks for a needle.
+    #[cfg(test)]
+    pub(crate) fn jit_looks(&self) -> bool {
+        self.jit_compile(true)
+            .is_some_and(|code| code.look(b"", 0).is_some())
     }
 
     /// Check a full class prefix, only on compiled anchored predicates.

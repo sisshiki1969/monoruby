@@ -8,6 +8,9 @@ use monoruby::tests::*;
 // the literal (tried first where the literal is near, and again after a
 // failure in a walk). A search in more than 4,096 bytes comes first each
 // time, for the full compile, which is the one with a DFA.
+//
+// The last test is about the JIT's search of the patterns that begin with
+// `^`, which goes from line to line and looks for the literal in between.
 
 #[test]
 fn dot_star_before_a_literal() {
@@ -66,6 +69,47 @@ fn groups_before_a_literal() {
             [
               spans.size, spans.first, spans.last, spans.flatten.sum, walk.flatten.join("|").sum(32), last,
               from.size, from.sum, s[re, 1], s.gsub(re, '#').sum(32), s.split(re).size, s.sub(re) { $1.upcase }.sum(32),
+            ]
+          end
+        end
+        "##,
+    );
+}
+
+#[test]
+fn line_start_before_a_literal() {
+    run_test_once(
+        r##"
+        ruby = <<~TEXT * 6
+          class A < B
+            def show(id, format: "html")
+              @user = find(id) || raise(NotFound, "no user")
+
+              render json: { name: @user.name }
+            end
+          end
+        TEXT
+        ini = "name = alice\nage = 30\n\n# note\nlang: ruby\n"
+        far = "a line of words\r\n\r\n" * 30
+        texts = [
+          ruby, ruby + "\n  \n  module Foo\n", "module Foo\n" + ruby, ruby + "x module Foo\nmodule\n\n Bar = 1",
+          ini * 8, ini + far + ini, far, far + "12:00 ERROR: no such file, sorry\n", far + "ERROR",
+          ("w " * 100 + "\n") * 5 + "é = ü, ö\n値 = 1, ERROR\n", "\n" * 300 + "module B\n" + " \n" * 80 + "#",
+          "Host: a\r\n" * 20 + "Content-LENGTH: 12\r\n\r\nx", "module A", "# = :", "\n", "",
+        ]
+        [
+          /^\s*module\s+(\w+)/, /^\s*def\s+(\w+)/, /^module\s*$/, /^#/, /^end$/, /^(\w+) = (.*)$/, /^(\w+) = \d\d\d$/,
+          /^(\w+): (.*)$/, /^([^:]+): /, /^(.*?), (.*)$/, /^.*ERROR.*$/, /^.*(?:ERROR|module)/, /^.*error/i,
+          /^content-length:\s*(\d+)/i, /^(?!.*x)\s*module/, /^(?:x|\s*)\bmodule/, /^.+?\n.*module/, /^.{4}\d ERROR/,
+        ].map do |re|
+          [("x\n" * 2100) =~ re, (1..1100).count { |i| re.match?(texts[i % texts.size]) }] + texts.map do |s|
+            spans = []
+            s.scan(re) { spans << $~.offset(0) << $~.offset($~.size - 1) }
+            walk = s.scan(re)
+            last = $~ && $~.offset(0)
+            [
+              spans.size, spans.first, spans.last, spans.flatten.compact.sum, walk.flatten.join("|").sum(32), last,
+              s =~ re, $1, s.index(re, 40), s.match?(re, 25), s.gsub(re, '<\0>').sum(32), s.split(re).size,
             ]
           end
         end
