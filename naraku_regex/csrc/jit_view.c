@@ -47,6 +47,15 @@ const char* naraku_regex_jit_view(const nk_program_t* prog, naraku_regex_jit_inf
     if (b->repeats[k].max != INK_REPEAT_INFINITE && b->repeats[k].max >= UINT32_MAX) return "op";
   info->num_captures = b->num_captures;
   info->fast_compile = b->fast_compile;
+  /* Several literals or sets right at the start of a match tell little
+     more than the table of the bytes a match begins with. */
+  const ink_prefilter_t* pf = &b->prefilter;
+  bool needle = !b->fast_compile && (pf->kind == INK_PREFILTER_LITERAL ||
+                                     ((pf->kind == INK_PREFILTER_SETS || pf->kind == INK_PREFILTER_LITERALS) &&
+                                      pf->max_distance != 0));
+  info->needle_body = needle ? b : NULL;
+  info->needle_str = pf->kind == INK_PREFILTER_LITERAL ? pf->str : UINT32_MAX;
+  info->needle_max_distance = pf->max_distance;
   size_t n = 0;
   for (size_t pc = 0; pc < b->num_insns;) {
     uint32_t op = ink_insn_op(&in[pc]);
@@ -386,6 +395,12 @@ bool naraku_regex_jit_prefilter_literals(const nk_program_t* prog) {
 
 bool naraku_regex_jit_prefilter_weak(const nk_program_t* prog) {
   return prefilter_slow_when_dense(ink_program_body(prog));
+}
+
+size_t naraku_regex_jit_needle_find(const void* body, const uint8_t* str, size_t len, size_t from) {
+  /* No interrupt point: the scan is shorter than this. */
+  ink_prefilter_cursor_t cur = {.scan_left = SIZE_MAX};
+  return ink_needle_find(body, &cur, str, len, from);
 }
 
 int naraku_regex_jit_prefilter_first(const nk_program_t* prog, const uint8_t* str,

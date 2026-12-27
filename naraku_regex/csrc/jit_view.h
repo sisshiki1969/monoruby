@@ -101,6 +101,16 @@ typedef struct {
   /* A single-byte encoding; otherwise UTF-8 or a kin of it, whose bytes
      0x80..0xBF continue a character. */
   bool single_byte;
+  /* The body, if every match has the needle of its prefilter (what
+     naraku_regex_jit_needle_find looks for), or NULL. Not a fast compile:
+     a full one is not replaced, and lives as long as the program. */
+  const void* needle_body;
+  /* The string of the needle (`a` of the STR that reads it), or
+     UINT32_MAX if it is not one literal. */
+  uint32_t needle_str;
+  /* The most bytes between where a match begins and a needle in it, or
+     UINT32_MAX for no bound. */
+  uint32_t needle_max_distance;
 } naraku_regex_jit_info;
 
 /*
@@ -128,6 +138,10 @@ bool naraku_regex_jit_prefilter_literals(const nk_program_t* prog);
    frequent (more literals than Teddy has buckets, one byte of
    fingerprint). */
 bool naraku_regex_jit_prefilter_weak(const nk_program_t* prog);
+/* The first position at or after `from` where the needle of `body` (the
+   `needle_body` of naraku_regex_jit_info) is, or SIZE_MAX. It reads only
+   what does not change in a full body, so the caller needs no lock. */
+size_t naraku_regex_jit_needle_find(const void* body, const uint8_t* str, size_t len, size_t from);
 /* Peek table `str` of the current body: the ways for each byte, then the end. */
 void naraku_regex_jit_peek(const nk_program_t* prog, uint32_t str, uint8_t out[257]);
 /* String `str` of the current body. */

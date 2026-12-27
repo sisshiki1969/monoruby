@@ -375,6 +375,180 @@ fn jit_line_starts() {
     }
 }
 
+/// The search of a `^` program goes on at the first line that can match
+/// with the next needle, the string every match has: subjects with none,
+/// with one at the end, with one in every line, and with needles in
+/// places where no match begins.
+#[test]
+fn jit_line_needle() {
+    let filler = "  a line of words\n\nand: more = words, 12\n\r\n";
+    let long = "w ".repeat(120);
+    let subjects = [
+        filler.repeat(4),
+        format!("{}  \n\n  module Foo\n", filler.repeat(3)),
+        format!("{}module\nmodule Bar", filler.repeat(3)),
+        format!("module A\n{}x module B\n\tmodule C\n", filler.repeat(3)),
+        format!("{}12:00 ERROR no\nERROR", filler.repeat(3)),
+        format!("{long}ERROR {long}\n{long}\n{long}ERROR!\n"),
+        format!(
+            "foo1foo foo\n{}xfoofoo\n  foobar foo\nfoo2foo",
+            filler.repeat(2)
+        ),
+        format!("{}#\n # x\n# y\n", filler.repeat(3)),
+        "a = 1\nb = 22\n\nc = 333\n# = 4\n".repeat(5),
+        format!("{}é: ü = ö, ß\nmodulé module é\n", filler.repeat(3)),
+        format!(
+            "{}\n\n\n\n  \n\t\n{}module Z",
+            filler.repeat(2),
+            "\n \n".repeat(20)
+        ),
+        format!(
+            "{}Content-LENGTH: 12\r\nETag: x\r\n",
+            "Host: a\r\n".repeat(12)
+        ),
+        format!("{}K\u{212a}k: \u{17f}s\n", "Host: a\n".repeat(12)),
+    ];
+    let subjects: Vec<&[u8]> = subjects.iter().map(|s| s.as_bytes()).collect();
+    let upgrade = "a b c\n".repeat(1000);
+    let mut looked = 0;
+    for pattern in [
+        "^\\s*module\\s+(\\w+)",
+        "^[ \\t]*module\\s+(\\w+)",
+        "^module$",
+        "^#",
+        "^ ?#",
+        "^(\\w+) = (\\d+)$",
+        "^(\\w+) = \\d\\d\\d$",
+        "^([^:]+): (.*)$",
+        "^(.*?), (.*)$",
+        "^.*ERROR.*$",
+        "^.*ERROR$",
+        "^(?:.*ERROR)+!",
+        "^.*(?:ERROR|module).*$",
+        "^foo\\w*foo$",
+        "^(?:x|foo\\w)?foo",
+        "^(?:foo|\\s*bar) foo",
+        "^.{3}foo",
+        "^.{2,5}, ",
+        "^\\w{1,3}(?:=| = )",
+        "^(?:a|b\\w*)? = ",
+        "^\\s*+module",
+        "^(?>\\s*)module",
+        "^(?:(?:\\w+ )*)module",
+        "^(?=.*ERROR)\\d",
+        "^(?!.*ERROR)\\w+: ",
+        "^(?!foo)\\w*foo",
+        "^(?:\\d\\d:)*00 ERROR",
+        "^(?:\\w\\d|\\d:){0,9} ERROR",
+        "^(?:\\d\\d:?){2,9}? ERROR",
+        "^ü|^é: ü",
+        "^\\S*é\\b",
+        "^(?:[^\\n]*\\n)?module",
+        "(?m)^.+module",
+        "(?i)^content-length: (\\d+)",
+        "(?i)^\\s*MODULE",
+        "(?i)^.*error.*$",
+        "(?i)^kkk: ss",
+        "^\\s*module|^#",
+        "(^\\s*module) (?:Foo|Z)",
+    ] {
+        let regex = Regex::new(pattern).unwrap();
+        // The full compile, the only one whose needle is used.
+        let _ = regex.search_with_region(upgrade.as_bytes(), 0, &mut Region::new());
+        let n = regex
+            .matcher
+            .jit_differential(&subjects)
+            .unwrap_or_else(|why| panic!("{pattern:?}: {why}"));
+        assert!(n > 0, "{pattern:?}: no call answered");
+        looked += regex.matcher.jit_looks() as usize;
+    }
+    assert!(looked > 25, "{looked} patterns with a needle");
+}
+
+/// Random programs that begin with `^` against random lines.
+#[test]
+fn jit_line_needle_random() {
+    // xorshift, fixed seed.
+    let mut seed = 0x5eed_11e5_0f4e_ed1eu64;
+    let mut rand = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    fn seq(rand: &mut dyn FnMut(usize) -> usize, depth: usize) -> String {
+        const ATOMS: &[&str] = &[
+            "a", "b", "ab", "foo", "=", " ", "é", ".", "\\w", "\\s", "\\S", "[^=]", "[ab]", "[=é]",
+            "[^\\n]", "\\n", "\\b", "$", "^", "(?i:ab)", "(?=.*b)", "(?!a)",
+        ];
+        const REPEATS: &[&str] = &["", "", "", "*", "+", "?", "*?", "+?", "*+", "{1,2}", "{2}"];
+        let mut s = String::new();
+        for _ in 0..1 + rand(4) {
+            if depth < 2 && rand(5) == 0 {
+                let open = ["(", "(?:", "(?>"][rand(3)];
+                let (one, other) = (seq(rand, depth + 1), seq(rand, depth + 1));
+                s.push_str(&format!("{open}{one}|{other})"));
+            } else {
+                s.push_str(ATOMS[rand(ATOMS.len())]);
+            }
+            s.push_str(REPEATS[rand(REPEATS.len())]);
+        }
+        s
+    }
+    let mut looked = 0;
+    for _ in 0..3000 {
+        let pattern = format!("^{}", seq(&mut rand, 0));
+        let Ok(regex) = Regex::new(&pattern) else {
+            continue;
+        };
+        regex.is_linear_time(); // Ensure the full body.
+        if !regex.matcher.jit_looks() {
+            continue;
+        }
+        looked += 1;
+        // Lines with a character of the needles here and there.
+        let subjects = [4, 12, 40].map(|rare| {
+            let mut s = String::new();
+            while s.len() < 100 {
+                s.push_str(match rand(rare) {
+                    0 => ["foo", "=", "ab", "é", "b", "AB"][rand(6)],
+                    _ => ["a", "x", " ", "\n", "o", "1"][rand(6)],
+                });
+            }
+            s
+        });
+        let subjects: Vec<&[u8]> = subjects.iter().map(|s| s.as_bytes()).collect();
+        if let Err(why) = regex.matcher.jit_differential(&subjects) {
+            panic!("{pattern:?}: {why}");
+        }
+    }
+    assert!(looked > 1000, "{looked} programs with a needle");
+}
+
+/// A long text without the needle, or with one at its end, takes the code
+/// a few steps. Line by line it runs out of them.
+#[test]
+fn jit_line_needle_saves_tries() {
+    let text = "a line of words, with no needle\n".repeat(20_000);
+    for pattern in [
+        r"^(.*?);(.*)$",
+        r"^.*ERROR.*$",
+        r"(?i)^.*error.*$",
+        r"^\w+(?: \w+)* = ",
+    ] {
+        let re = Regex::new(pattern).unwrap();
+        re.is_linear_time(); // Ensure the full body.
+        let call = re.matcher.test_predicate().unwrap();
+        assert!(re.matcher.jit_looks(), "{pattern:?}");
+        for (end, found) in [("", 0), ("no ERROR = ;", 1), ("", 0), ("x\n", 0)] {
+            let s = format!("{text}{end}");
+            // SAFETY: the matcher and the ASCII subject are live.
+            let result = unsafe { call(&re.matcher, s.as_ptr(), s.len()) };
+            assert_eq!(result, found, "{pattern:?} {end:?}");
+        }
+    }
+}
+
 /// Lookarounds and atomic groups: leaving one takes its choices off the
 /// stack but keeps the undo entries of the groups set in it, which a
 /// later failure still has to restore.
