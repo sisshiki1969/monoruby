@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-06de44bc.js";
+            window.path_to_searchindex_js = "../searchindex-10c63025.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -543,7 +543,15 @@ plain-deopt にする。</li>
 その本体と内側のブロックのコードを捨てる。</li>
 </ul>
 <p><code>defined?(super)</code> (<code>defined_super</code>) も同じ <code>super_target</code> を使い、実行時
-セマンティクスと一致させている。</p>
+セマンティクスと一致させている(refinement なしで引くところだけが違う)。
+祖先をたどるのは最初の 1 回で、本体が <code>super_is_static</code> なら答えは
+<code>ISeqInfo::certain_entry</code> に残る(#3219)。</p>
+<p>JIT は、上の ambiguous-super ガードと同じ条件
+(<code>JitContext::super_is_ambiguous</code>)に当たらなければ、答えを定数に畳む
+(<code>fold_defined_super</code>)。クラスバージョンのガードの下に置き、<code>super</code> サイトと
+同じ形の <code>InlineCacheEntry</code> を記録する。違いは「<code>super</code> がない」も記録する
+(<code>func_id: None</code>)ことで、<code>check_super</code> は出現数が 2 以上のときも <code>None</code> を
+返すから、再確認(<code>Store::resolution_holds</code>)では出現数も見る。</p>
 <h3 id="51-refinement3111"><a class="header" href="#51-refinement3111">5.1 refinement(#3111)</a></h3>
 <p><code>super</code> もメソッド呼び出しと同じく、<strong><code>super</code> が書かれたスコープ</strong>で有効な
 refinement を見る。検索は <code>search_method_from</code> に refinement の集合を渡すだけで、
