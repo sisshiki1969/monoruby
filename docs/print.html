@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-10c63025.js";
+            window.path_to_searchindex_js = "searchindex-49ecb6fe.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -17970,7 +17970,9 @@ HTML / XML を両方でパースして <code>to_xml</code> / <code>xpath</code> 
 載っている。</p>
 <h2 id="6-実装状況-1"><a class="header" href="#6-実装状況-1">6. 実装状況</a></h2>
 <p><code>libxml2-src/</code>（libxml2 2.13.9 + nokogiri 1.19.8 の patches、<code>cc</code> でビルド、
-<code>config.h</code> は手書き、<code>xmlversion.h</code> は build.rs が生成）、
+<code>config.h</code> は手書き、<code>xmlversion.h</code> は build.rs が生成。<code>http://</code> を
+読む HTTP クライアント <code>nanohttp.c</code> は gem の libxml2 と同じく含む。zlib は
+含まないので、libxml2 が自分で開く gzip のファイルは展開しない、#3234）、
 <code>ext/nokogiri/</code>（Rust 側、monoruby 拡張 <code>nokogiri_native</code>。<code>monoruby_ext</code> の
 <code>Ctx</code> 越しに書かれている、<code>doc/native_extension_loading.md</code>）、
 <code>monoruby/gem/nokogiri/</code>（gem 1.19.8 の Ruby 半分をそのまま +
