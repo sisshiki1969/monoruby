@@ -1,4 +1,5 @@
 use super::*;
+use crate::value::range_bounds::{RangeMode, RangeResolution};
 #[cfg(target_arch = "x86_64")]
 use jitgen::JitContext;
 #[cfg(target_arch = "aarch64")]
@@ -2465,193 +2466,100 @@ fn fill(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    arg0_: Option<Value>,
-    arg1_: Option<Value>,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
     arg2: Option<Value>,
 ) -> Result<Value> {
-    let mut ary = lfp.self_val().as_array_mut(&globals.store)?;
-
-    if let Some(bh) = lfp.block() {
-        // Block form: fill {}, fill(start) {}, fill(start, length) {}, fill(range) {}
-        // The value comes from the block, so at most two positional args
-        // (start, length) are allowed — a third is an ArgumentError.
-        if arg2.is_some() {
+    // Strip the item first. Both forms then take exactly the same location
+    // arguments, including the distinction between omitted and explicit nil.
+    let (source, start, length) = match (lfp.block(), arg0) {
+        (Some(_), _) if arg2.is_some() => {
             return Err(MonorubyErr::wrong_number_of_arg_range(3, 0..=2));
         }
-        let data = vm.get_block_data(globals, bh)?;
-        let (start, end_idx) = if let Some(arg0) = arg0_ {
-            if let Some(range) = arg0.is_range() {
-                // fill(range) {|index| ... } -> self
-                fill_range_indices(vm, globals, &ary, range)?
-            } else {
-                // fill(start, length = nil) {|index| ... } -> self
-                let start = arg0.num2long(vm, globals)?;
-                let start = if start < 0 {
-                    let s = ary.len() as i64 + start;
-                    if s < 0 { 0i64 } else { s }
-                } else {
-                    start
-                } as usize;
-                if let Some(len_val) = arg1_ {
-                    if len_val.is_nil() {
-                        // nil length means fill to end
-                        (start, ary.len())
-                    } else {
-                        let len = len_val.num2long(vm, globals)?;
-                        if len <= 0 {
-                            return Ok(ary.into());
-                        }
-                        let end_idx = start
-                            .checked_add(len as usize)
-                            .ok_or_else(|| MonorubyErr::argumenterr("argument too big"))?;
-                        (start, end_idx)
-                    }
-                } else {
-                    // fill {|index| ... } -> self
-                    (start, ary.len())
-                }
-            }
-        } else {
-            (0, ary.len())
-        };
-        if end_idx > ary.len() {
-            fill_resize(&mut ary, end_idx)?;
-        }
-        for i in start..end_idx {
-            let val = vm.invoke_block(globals, &data, &[Value::integer(i as i64)])?;
-            ary[i] = val;
-        }
-    } else {
-        // Non-block form: fill(val), fill(val, start), fill(val, start, length), fill(val, range)
-        let val = if let Some(v) = arg0_ {
-            v
-        } else {
-            return Err(MonorubyErr::wrong_number_of_arg_range(0, 1..=3));
-        };
-        if let Some(arg1) = arg1_ {
-            // The range form is `fill(val, range)` only — with a third
-            // (length) argument, `arg1` is a start index, so a Range there
-            // is a TypeError (Range has no `#to_int`), matching CRuby.
-            if let Some(range) = arg1.is_range().filter(|_| arg2.is_none()) {
-                // fill(val, range) -> self
-                let (start, end_idx) = fill_range_indices(vm, globals, &ary, range)?;
-                if end_idx > ary.len() {
-                    fill_resize(&mut ary, end_idx)?;
-                }
-                for i in start..end_idx {
-                    ary[i] = val;
-                }
-            } else {
-                // fill(val, start, length = nil) -> self.
-                // A `nil` start means 0 (CRuby coerces nil to 0 here,
-                // rather than raising as `Integer(nil)` would).
-                let start = if arg1.is_nil() {
-                    0i64
-                } else {
-                    arg1.num2long(vm, globals)?
-                };
-                let start = if start < 0 {
-                    let s = ary.len() as i64 + start;
-                    if s < 0 { 0i64 } else { s }
-                } else {
-                    start
-                } as usize;
-                // Only an *explicit* length extends the array; the
-                // start-only and `nil`-length forms fill existing elements
-                // from `start` to the end and never grow it (so a `start`
-                // past the end is a no-op). `start..len` is an empty range
-                // when `start >= len`, so no bounds check is needed.
-                if let Some(len_val) = arg2
-                    && !len_val.is_nil()
-                {
-                    let len = len_val.num2long(vm, globals)?;
-                    if len <= 0 {
-                        return Ok(ary.into());
-                    }
-                    let end_idx = start
-                        .checked_add(len as usize)
-                        .ok_or_else(|| MonorubyErr::argumenterr("argument too big"))?;
-                    if end_idx > ary.len() {
-                        fill_resize(&mut ary, end_idx)?;
-                    }
-                    for i in start..end_idx {
-                        ary[i] = val;
-                    }
-                } else {
-                    let len = ary.len();
-                    for i in start..len {
-                        ary[i] = val;
-                    }
-                }
-            }
-        } else {
-            // fill(val) -> self
-            ary.fill(val);
-        }
-    }
-    Ok(ary.into())
-}
+        (Some(block), _) => (FillSource::Block(block), arg0, arg1),
+        (None, Some(value)) => (FillSource::Item(value), arg1, arg2),
+        (None, None) => return Err(MonorubyErr::wrong_number_of_arg_range(0, 1..=3)),
+    };
 
-/// Grow the array for `fill`. As in `rb_ary_fill`, an end past
-/// `ARY_MAX_SIZE` is an ArgumentError and a length the allocator refuses
-/// a NoMemoryError (`[1].fill(0, 0, 2**40)`).
-fn fill_resize(ary: &mut Array, new_len: usize) -> Result<()> {
-    if new_len > ARY_MAX_SIZE {
+    let receiver = lfp.self_val();
+    let (start, len) = fill_span(vm, globals, receiver.as_array(), start, length)?;
+    // rb_ary_fill checks mutability after the conversions, even for a
+    // negative length. Zero length, unlike a negative one, may grow the array.
+    let mut ary = receiver.as_array_mut(&globals.store)?;
+    if len < 0 {
+        return Ok(receiver);
+    }
+    let len = len as usize;
+    if start >= ARY_MAX_SIZE || len > ARY_MAX_SIZE - start {
         return Err(MonorubyErr::argumenterr("argument too big"));
     }
-    if new_len > ARY_CAPA_PROBE && !crate::builtins::kernel::array_capa_available(new_len) {
-        return Err(MonorubyErr::nomemoryerr());
+    let end = start + len;
+    if end > ary.len() {
+        if end > ARY_CAPA_PROBE && !crate::builtins::kernel::array_capa_available(end) {
+            return Err(MonorubyErr::nomemoryerr());
+        }
+        ary.resize(end, Value::nil());
     }
-    ary.resize(new_len, Value::nil());
-    Ok(())
+    match source {
+        FillSource::Item(value) if start == 0 && end == ary.len() => ary.fill(value),
+        FillSource::Item(value) => ary[start..end].fill(value),
+        FillSource::Block(block) => {
+            let data = vm.get_block_data(globals, block)?;
+            for i in start..end {
+                let val = vm.invoke_block(globals, &data, &[Value::integer(i as i64)])?;
+                // The block can shrink the receiver. Check after yielding,
+                // before writing, without extending the original iteration.
+                if i >= ary.len() {
+                    break;
+                }
+                ary[i] = val;
+            }
+        }
+    }
+    Ok(receiver)
 }
 
-/// Helper to compute (start, end) indices from a Range for Array#fill.
-fn fill_range_indices(
+enum FillSource {
+    Item(Value),
+    Block(BlockHandler),
+}
+
+/// Return a signed length so an omitted length past the end stays negative.
+/// A Range is possible only with one location argument, even when the
+/// second argument is nil. Scalar starts below -size clamp to zero.
+fn fill_span(
     vm: &mut Executor,
     globals: &mut Globals,
-    ary: &Array,
-    range: &RangeInner,
-) -> Result<(usize, usize)> {
-    let len = ary.len() as i64;
-    // nil begin means 0 (beginless range)
-    let mut start = if range.start().is_nil() {
-        0i64
-    } else {
-        range.start().num2long(vm, globals)?
+    ary: Array,
+    start: Option<Value>,
+    length: Option<Value>,
+) -> Result<(usize, i64)> {
+    let Some(start) = start else {
+        return Ok((0, ary.len() as i64));
     };
-    if start < 0 {
-        start += len;
-        if start < 0 {
-            return Err(MonorubyErr::rangeerr(format!(
-                "{}..{} out of range",
-                range.start().num2long(vm, globals)?,
-                if range.end().is_nil() {
-                    String::new()
-                } else {
-                    range.end().num2long(vm, globals)?.to_string()
-                }
-            )));
+    if length.is_none() {
+        match start.range_beg_len(vm, globals, ary.len(), RangeMode::ArrayWrite)? {
+            RangeResolution::Span { start, len } => return Ok((start, len as i64)),
+            RangeResolution::OutOfBounds => unreachable!("array writes raise RangeError"),
+            RangeResolution::NotRange => {}
         }
     }
-    // nil end means array length (endless range)
-    let end_idx = if range.end().is_nil() {
-        len
+    let start = if start.is_nil() {
+        0
     } else {
-        let mut end_val = range.end().num2long(vm, globals)?;
-        if end_val < 0 {
-            end_val += len;
-        }
-        if range.exclude_end() {
-            end_val
-        } else {
-            end_val + 1
-        }
+        start.num2long(vm, globals)?
     };
-    if end_idx < start {
-        return Ok((start as usize, start as usize));
-    }
-    Ok((start as usize, end_idx as usize))
+    // A conversion can change the receiver's length.
+    let start = if start < 0 {
+        (ary.len() as i64 + start).max(0)
+    } else {
+        start
+    };
+    let len = match length {
+        Some(v) if !v.is_nil() => v.num2long(vm, globals)?,
+        _ => ary.len() as i64 - start,
+    };
+    Ok((start as usize, len))
 }
 
 ///
@@ -4989,7 +4897,7 @@ fn uniq_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// - slice!(nth) -> object | nil
 /// - slice!(start, len) -> Array | nil
-/// - [NOT SUPPORTED]slice!(range) -> Array | nil        
+/// - slice!(range) -> Array | nil
 ///
 /// https://docs.ruby-lang.org/ja/latest/method/Array/i/slice=21.html
 #[monoruby_builtin]
@@ -4999,75 +4907,37 @@ fn slice_(
     lfp: Lfp,
     _: BytecodePtr,
     arg0: Value,
-    arg1_: Option<Value>,
+    arg1: Option<Value>,
 ) -> Result<Value> {
-    let ary = lfp.self_val().as_array_mut(&globals.store)?;
-    if let Some(arg1) = arg1_ {
-        let start = match ary.get_array_index(arg0.num2long(vm, globals)?) {
-            Some(i) => i,
-            None => return Ok(Value::nil()),
-        };
-        let len = arg1.num2long(vm, globals)?;
-        if len < 0 {
-            return Ok(Value::nil());
-        };
-        let len = len as usize;
-        Ok(slice_inner(ary, start, len))
-    } else if let Some(range) = arg0.is_range() {
-        // nil begin means 0 (beginless range)
-        let start = if range.start().is_nil() {
-            0
-        } else {
-            match ary.get_array_index(range.start().num2long(vm, globals)?) {
-                Some(i) => i,
-                None => return Ok(Value::nil()),
-            }
-        };
-        // nil end means array length (endless range)
-        let end = if range.end().is_nil() {
-            ary.len().saturating_sub(1)
-        } else {
-            match ary.get_array_index(range.end().num2long(vm, globals)?) {
-                Some(i) => i,
-                None => return Ok(Value::array_empty()),
-            }
-        };
-        if end < start {
-            return Ok(Value::array_empty());
+    let mut ary = lfp.self_val().as_array_mut(&globals.store)?;
+    let Some(args) = arg0.index_args(vm, globals, arg1, || ary.len(), RangeMode::Read)? else {
+        return Ok(Value::nil());
+    };
+    let Some(start) = ary.get_array_index(args.start) else {
+        return Ok(Value::nil());
+    };
+    match args.len {
+        Some(len) if len < 0 => Ok(Value::nil()),
+        Some(len) => slice_inner(globals, ary, start, len as usize),
+        None if start < ary.len() => {
+            ary.as_val().ensure_not_frozen(&globals.store)?;
+            Ok(ary.remove(start))
         }
-        let len = if range.end().is_nil() {
-            ary.len() - start
-        } else {
-            end - start + if range.exclude_end() { 0 } else { 1 }
-        };
-        Ok(slice_inner(ary, start, len))
-    } else {
-        let index = arg0.num2long(vm, globals)?;
-        let index = match ary.get_array_index(index) {
-            Some(i) if i < ary.len() => i,
-            _ => return Ok(Value::nil()),
-        };
-        let mut ary = ary;
-        let val = ary.remove(index);
-        Ok(val)
+        None => Ok(Value::nil()),
     }
 }
 
-fn slice_inner(mut aref: Array, start: usize, len: usize) -> Value {
-    let ary_len = aref.len();
-    if ary_len < start {
-        return Value::nil();
+fn slice_inner(globals: &Globals, mut ary: Array, start: usize, len: usize) -> Result<Value> {
+    if start > ary.len() {
+        return Ok(Value::nil());
     }
-    if ary_len <= start || len == 0 {
-        return Value::array_empty();
+    let len = len.min(ary.len() - start);
+    if len == 0 {
+        return Ok(Value::array_empty());
     }
-    let end = if ary_len < start + len {
-        ary_len
-    } else {
-        start + len
-    };
-    let iter = aref.drain(start..end);
-    Value::array_from_iter(iter)
+    // A range accessor or to_int can freeze the array after the entry check.
+    ary.as_val().ensure_not_frozen(&globals.store)?;
+    Ok(Value::array_from_iter(ary.drain(start..start + len)))
 }
 
 ///
