@@ -1248,14 +1248,6 @@ impl MonorubyErr {
         .to_string()
     }
 
-    /// Whether this error is a `StopIteration` (or a subclass of it). Returns
-    /// `false` for the internal control-flow kinds (`return`/`throw`/`retry`/
-    /// `redo`), which have no exception class. Used by `Kernel#loop`, which
-    /// terminates on `StopIteration` and any user subclass of it.
-    pub fn is_stop_iteration(&self, store: &Store) -> bool {
-        self.is_kind_of(store, STOP_ITERATION_CLASS)
-    }
-
     /// Whether this error is an `EOFError` (or a subclass of it).
     pub(crate) fn is_eof_error(&self, store: &Store) -> bool {
         store

@@ -208,6 +208,49 @@ fn copy_stream_ends_at_an_eof_error() {
     );
 }
 
+/// `IO.copy_stream` from an offset of a file to an object: its `write`
+/// may end the copy with an EOFError too, and a pipe has no offset.
+#[test]
+fn copy_stream_from_an_offset_to_an_object() {
+    run_test_with_prelude(
+        r#"
+        require "tempfile"
+        Tempfile.create("cs") do |f|
+          f.write("0123456789" * 2000)
+          f.flush
+          f.rewind
+          res = [f, f.path].product([nil, 0, 3, 5000, 20000, 99999], [0, 4, 19998]).map do |src, len, ofs|
+            d = DnDst.new(nil)
+            r = IO.copy_stream(src, d, len, ofs)
+            s = d.a.join
+            [r, s.size, s[0, 6], s[-1], f.pos]
+          end
+          res << [EOFError, IOError].map do |e|
+            d = DnDst.new(e)
+            r = IO.copy_stream(f, d, nil, 1) rescue $!.class
+            [r, d.a.join.size]
+          end
+          r, w = IO.pipe
+          w.close
+          res << (IO.copy_stream(r, DnDst.new(nil), nil, 1) rescue $!.class)
+          r.close
+          res
+        end
+        "#,
+        r#"
+        class DnDst
+          attr_reader :a
+          def initialize(e) = (@a = []; @e = e)
+          def write(s)
+            raise @e if @e && @a.size == 1
+            @a << s.dup
+            s.size
+          end
+        end
+        "#,
+    );
+}
+
 /// The block form of `IO.open` drops the "closed stream" of its own close
 /// and no other error (#3188).
 #[test]
