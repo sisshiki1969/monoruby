@@ -400,65 +400,6 @@ impl Enumerator {
     }
 }
 
-#[monoruby_object]
-pub struct Generator(Value);
-
-impl Generator {
-    pub(crate) fn new(val: Value) -> Self {
-        assert_eq!(val.ty(), Some(ObjTy::GENERATOR));
-        Self(val)
-    }
-
-    /// The generator body (the block `Enumerator.new` was given).
-    pub(crate) fn body(&self) -> Proc {
-        self.proc
-    }
-}
-
-#[derive(Debug)]
-pub struct GeneratorInner {
-    internal: Fiber,
-    proc: Proc,
-    yielder: Value,
-}
-
-impl alloc::GC<RValue> for GeneratorInner {
-    fn mark(&self, alloc: &mut alloc::Allocator<RValue>) {
-        self.internal.mark(alloc);
-        self.proc.mark(alloc);
-        self.yielder.mark(alloc);
-    }
-}
-
-impl GeneratorInner {
-    pub fn new(proc: Proc) -> Self {
-        let internal = Fiber::from(proc);
-        Self {
-            internal,
-            proc,
-            yielder: Value::yielder_object(),
-        }
-    }
-
-    pub fn create_internal(&self) -> Fiber {
-        Fiber::from(self.proc)
-    }
-
-    /// A copy: the same body, with a fiber of its own that has not run
-    /// (CRuby's `generator_init_copy` copies only the proc).
-    pub(crate) fn dup(&self) -> Self {
-        Self::new(self.proc)
-    }
-
-    pub fn yielder(&self) -> Value {
-        self.yielder
-    }
-
-    pub fn rewind(&mut self) {
-        self.internal = self.create_internal();
-    }
-}
-
 impl EnumeratorInner {
     pub(super) fn memsize(&self) -> usize {
         std::mem::size_of::<Self>() + self.args.capacity() * std::mem::size_of::<Value>()
