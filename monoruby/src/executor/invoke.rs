@@ -1193,6 +1193,12 @@ impl Executor {
         kw: Option<Hashmap>,
     ) -> Result<Value> {
         self.block_scope = scope.as_value();
+        if let Some(func_id) = data.func_id()
+            && let Some(iseq) = globals.store[func_id].is_iseq()
+            && globals.store[iseq].late_toggle.is_some()
+        {
+            globals.store[iseq].late_toggle = None;
+        }
         let mark = self.jit_helper_cfp;
         let res = (globals.invokers.block_with_self)(
             self,
@@ -1485,6 +1491,7 @@ impl Executor {
                 from: self.cfp,
                 name: None,
                 place: None,
+                outer: saved_func.as_ref().map(std::ptr::NonNull::from),
             });
         }
         let bh = bh.map(|bh| bh.delegate());
@@ -1655,13 +1662,14 @@ impl Executor {
         bh: Option<BlockHandler>,
         kw_args: Option<Hashmap>,
     ) -> Result<Value> {
-        let noted = InvokedFunc {
+        let saved = self.invoked_func;
+        self.invoked_func = Some(InvokedFunc {
             func_id,
             from: self.cfp,
             name: Some(name),
             place: None,
-        };
-        let saved = self.invoked_func.replace(noted);
+            outer: saved.as_ref().map(std::ptr::NonNull::from),
+        });
         let res = self.invoke_func_inner(globals, func_id, receiver, args, bh, kw_args);
         self.invoked_func = saved;
         res
@@ -1681,22 +1689,41 @@ impl Executor {
         bh: Option<BlockHandler>,
         kw_args: Option<Hashmap>,
     ) -> Result<Value> {
-        let noted = InvokedFunc {
+        let saved = self.invoked_func;
+        self.invoked_func = Some(InvokedFunc {
             func_id,
             from: self.cfp,
             name: Some(found.0),
             place: Some(found.1),
-        };
-        let saved = self.invoked_func.replace(noted);
+            outer: saved.as_ref().map(std::ptr::NonNull::from),
+        });
         let res = self.invoke_func_inner(globals, func_id, receiver, args, bh, kw_args);
         self.invoked_func = saved;
         res
     }
 
-    /// What the innermost invoker dispatch still on the stack that noted
-    /// anything called. If `from` is the frame below a method's, that
-    /// dispatch is what entered the method. See the `invoked_func` field.
-    pub(crate) fn invoked_func(&self) -> Option<InvokedFunc> {
-        self.invoked_func
+    /// The dispatch through an invoker that entered the method whose
+    /// frame's caller is *from*, or else the innermost one that satisfies
+    /// *runs_body*, among those that noted anything and are still on the
+    /// stack. See the `invoked_func` field.
+    pub(crate) fn invoked_func(
+        &self,
+        from: Option<Cfp>,
+        runs_body: impl Fn(FuncId) -> bool,
+    ) -> Option<InvokedFunc> {
+        let mut innermost = None;
+        let mut next = self.invoked_func;
+        while let Some(noted) = next {
+            if runs_body(noted.func_id) {
+                if noted.from == from {
+                    return Some(noted);
+                }
+                innermost.get_or_insert(noted);
+            }
+            // SAFETY: a local of a function of this executor that has not
+            // returned: it puts the note back as it does.
+            next = noted.outer.map(|outer| unsafe { *outer.as_ref() });
+        }
+        innermost
     }
 }

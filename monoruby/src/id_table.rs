@@ -413,14 +413,8 @@ impl IdentId {
     pub const __SEND__: IdentId = id!(228);
     pub const PUBLIC_SEND: IdentId = id!(229);
     pub const CALL: IdentId = id!(230);
-    /// Calls that can bring a `super` into a body that has none written in
-    /// it (`ISeqInfo::has_super`).
-    pub const EVAL: IdentId = id!(231);
-    pub const BINDING: IdentId = id!(232);
-    pub const OBJECT_ID: IdentId = id!(233);
-    pub const __ID__: IdentId = id!(234);
-    /// Asks for the method entry as a `super` does (`ISeqInfo::has_super`).
-    pub const __METHOD__: IdentId = id!(235);
+    pub const OBJECT_ID: IdentId = id!(231);
+    pub const __ID__: IdentId = id!(232);
 
     /// Name ↔ id pairing for the block above — the single source of truth:
     /// `IdentifierTable::new` interns from it, and [`Self::special_gvar_name`]
@@ -831,11 +825,8 @@ impl IdentifierTable {
         table.set_id("__send__", IdentId::__SEND__);
         table.set_id("public_send", IdentId::PUBLIC_SEND);
         table.set_id("call", IdentId::CALL);
-        table.set_id("eval", IdentId::EVAL);
-        table.set_id("binding", IdentId::BINDING);
         table.set_id("object_id", IdentId::OBJECT_ID);
         table.set_id("__id__", IdentId::__ID__);
-        table.set_id("__method__", IdentId::__METHOD__);
         table
     }
 

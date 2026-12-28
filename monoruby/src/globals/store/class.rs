@@ -3664,6 +3664,22 @@ impl Store {
     }
 
     ///
+    /// *class_id* has got a method of the function *func_id*: see
+    /// [`ISeqInfo::entries`].
+    ///
+    pub(super) fn note_method_entry(&mut self, class_id: ClassId, func_id: FuncId) {
+        let is_class = !self[class_id].get_module().is_module();
+        let body = self[func_id].proc_method_body().unwrap_or(func_id);
+        if let Some(iseq) = self.iseq_mut(body) {
+            iseq.entries = match iseq.entries {
+                MethodEntries::None if is_class => MethodEntries::OfClass(class_id),
+                MethodEntries::OfClass(class) if class == class_id => iseq.entries,
+                _ => MethodEntries::Several,
+            };
+        }
+    }
+
+    ///
     /// If the re-defined method is "basic operation", return true.
     ///
     /// This fn increments class version.
@@ -3685,7 +3701,11 @@ impl Store {
         if self[class_id].refined_class().is_some() {
             self.refinements_mut().add_refined_name(name);
         }
+        let func_id = entry.func_id();
         self.classes[class_id].methods.insert(name, entry);
+        if let Some(func_id) = func_id {
+            self.note_method_entry(class_id, func_id);
+        }
         // Membership is on the `(class, method)` pair, not on whatever
         // entry was displaced: `Integer#!` / `#+@` / `#~`, `NilClass#==`
         // and friends have no entry of their own to displace (they are

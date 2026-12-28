@@ -217,17 +217,24 @@ the kind (`SelfClass`, `SelfSingleton`, `Inherit`), the visibility and the
 ### Methods
 
 The frame of a method has no `outer`. Where a `def` in its body goes is
-known when the method is defined: `ISeqInfo::nested_definee`. One `def` may
-run for several classes:
+known when the method is defined, and so is the body whose default visibility
+a bare `private` in it sets: `ISeqInfo::cref`, a `MethodCref` of the two. One
+`def` may run for several classes:
 
 ```ruby
 a, b = 2.times.map { Class.new { def outer; def inner; end; end } }
 a.new.outer   # defines a#inner
 ```
 
-The iseq is shared, so it lists every definee it was given, and
-`method_definee` takes the one that the receiver has the method from. With
-one definee, the usual case, there is nothing to choose.
+The iseq is shared, so from the second scope on it keeps one `MethodCref` per
+class that owns the method (`ISeqInfo::cref_of`), and `method_cref`
+takes the one of the class that the receiver has the method from. The owner of
+`def self.foo` and `def obj.foo` is the singleton class. With one scope, the
+usual case, there is nothing to choose.
+
+`Module#dup` and the singleton class of a `clone` get the methods with the
+definee rewritten to the copy, where it was the original
+(`Store::copy_method_crefs`; CRuby's `rewrite_cref`).
 
 ### Toggles
 
@@ -248,8 +255,25 @@ class C
 end
 ```
 
-works there. Here, the frames of the callers are searched for the one that
-defines into the same class.
+works there. Here, the callers are searched for the frame of the body the
+method was defined in (`MethodCref::home`), running for the same class. Another
+body that defines into that class is not affected.
+
+After the body is over its Procs and Bindings still see the toggle:
+
+```ruby
+class C
+  Q = proc { def z; end }
+  def self.hide = private
+end
+C.hide
+C::Q.call    # C#z is private
+```
+
+There is no frame to write to then, so the toggle is kept on the iseq of the
+body, with the class it ran for (`ISeqInfo::late_toggle`), and `def_scope`
+reads it before the word of the frame. It is forgotten when the body runs
+again, or when a later toggle finds the frame.
 
 Builtins that act on their caller's scope (`private`, `attr_*`,
 `define_method`, `autoload`) find the caller with `def_scope_caller`, which
@@ -291,7 +315,7 @@ from there, except directly in a class body, where it is the frame's
 | Receiver-mode (`instance_eval`) | `CREF_FL_SINGLETON` + `klass_or_self = receiver` | `ScopeKind::SelfSingleton`, the receiver being `self` |
 | `def` definee | `CREF_CLASS_FOR_DEFINITION` (auto-promotes to singleton when flag set) | `def_scope(..).context.definee(..)` |
 | Constant chain | walks `cref.next`, skipping `PUSHED_BY_EVAL` | the iseq's static `lexical_context` |
-| Method body | the method entry's cref | `ISeqInfo::nested_definee` |
+| Method body | the method entry's cref | `ISeqInfo::cref_of(owner)` |
 | Eval cref dup | `vm_cref_dup` | a word of kind `Inherit` with the caller's toggles |
 | Refinements | first-class field on `rb_cref_t` | interned set id on the iseq (`ISeqInfo::refinements`) |
 | `Kernel#load(path, true)` wrap | extra cref above toplevel | the toplevel iseq's `lexical_context` is `[wrap]` |
@@ -300,11 +324,6 @@ from there, except directly in a class body, where it is the frame's
 
 ## Known gaps
 
-- A toggle called in a method reaches a class body only while that body is
-  running, and the one that is found is the nearest caller that defines into
-  the class. CRuby writes to the cref of the very class body the method was
-  written in, which later procs of that body still see.
-- When one `def self.foo` or `def obj.foo` ran for several scopes, the
-  definee of a `def` in its body is told from the receiver only if the
-  receiver is one of the scopes' classes (or inherits from one); otherwise
-  it is the last one.
+- A body has one `ISeqInfo::late_toggle`, the last. When one block ran for
+  several classes (`Class.new` in a loop) and a method of each called
+  `private` after its body was over, only the Procs of the last class see it.
