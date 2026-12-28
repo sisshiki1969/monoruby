@@ -459,9 +459,53 @@ impl Store {
     /// `ClassInfoTable::clone_singleton_class`, followed by the same
     /// bookkeeping as [`Self::get_singleton`].
     pub(crate) fn clone_singleton_class(&mut self, original: Value, copy: Value) -> Result<()> {
+        let from = original.class();
         let res = self.classes.clone_singleton_class(original, copy);
         self.note_instance_singletons();
+        if copy.class() != from && self.classes[from].get_module().is_singleton().is_some() {
+            self.copy_method_crefs(from, copy.class());
+        }
         res
+    }
+
+    /// `ClassInfoTable::duplicate_module`, for the methods too: see
+    /// [`Self::copy_method_crefs`].
+    pub(crate) fn duplicate_module(&mut self, original: ClassId) -> Module {
+        let copy = self.classes.duplicate_module(original);
+        self.copy_method_crefs(original, copy.id());
+        let from = self.classes.get_metaclass(original).id();
+        let to = self.classes.get_metaclass(copy.id()).id();
+        self.copy_method_crefs(from, to);
+        copy
+    }
+
+    /// The class *to* is getting the method *func_id* of *from*, as it is
+    /// (`define_method` with a Method).
+    pub(crate) fn share_cref(&mut self, func_id: FuncId, from: ClassId, to: ClassId) {
+        if let Some(iseq) = self.iseq_mut(func_id)
+            && !iseq.cref_is_unique()
+            && let Some(cref) = iseq.cref_of(from)
+        {
+            iseq.set_cref(to, cref);
+        }
+    }
+
+    /// The class *to* has got the methods of *from*: a `def` in a method
+    /// that defined in *from* defines in *to* there (CRuby's
+    /// `rewrite_cref`).
+    fn copy_method_crefs(&mut self, from: ClassId, to: ClassId) {
+        let funcs: Vec<FuncId> = self.classes[from].own_func_ids().collect();
+        for func_id in funcs {
+            self.note_method_entry(to, func_id);
+            if let Some(iseq) = self.iseq_mut(func_id)
+                && let Some(mut cref) = iseq.cref_of(from).or(iseq.cref())
+            {
+                if cref.definee == from {
+                    cref.definee = to;
+                }
+                iseq.set_cref(to, cref);
+            }
+        }
     }
 
     /// Poison every unit that carried a proof of a class across a call on

@@ -686,7 +686,7 @@ narrow (verified):
 
 A method body therefore only ever needs a **read-only snapshot taken at
 `def`** — which is precisely what `ISeqInfo::lexical_context` and
-`ISeqInfo::nested_definee` already are. Method frames need no new slot.
+`ISeqInfo::cref` already are. Method frames need no new slot.
 
 The same applies to the JIT: it compiles method / block / loop bodies and
 resolves methods at *compile* time, in Rust, with a live frame in hand. It

@@ -347,3 +347,184 @@ fn toplevel_visibility_is_per_file() {
     ));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_toggle_in_a_method_after_the_body_is_over() {
+    // It acts on what the Procs and Bindings of the body define (#3060).
+    check(
+        r##"
+        mk = ->(m = Class) do
+          m.new do
+            const_set(:Q, proc { |n| define_method(n) { }; attr_reader :"#{n}_r" })
+            const_set(:D, proc { def z; end })
+            const_set(:B, binding)
+            const_set(:P, proc { private })
+            def self.hide = private
+            def self.guard = protected
+            def self.show = public
+            def self.in_block = [1].each { private }
+            def from_instance = self.class.send(:private)
+          end
+        end
+        res = []
+        %i[hide guard show in_block].each do |t|
+          k = mk[]
+          k.send(t)
+          k::Q.call(:q)
+          k::D.call
+          k::B.eval("def b; end")
+          res << [t, vis[k, :q], vis[k, :q_r], vis[k, :z], vis[k, :b]]
+        end
+        k = mk[]
+        k.new.from_instance
+        k::D.call
+        res << vis[k, :z]
+        # The later of the two counts, from the body or from a method.
+        k = mk[]
+        k::P.call
+        k.show
+        k::D.call
+        res << vis[k, :z]
+        k.show
+        k::P.call
+        k::D.call
+        res << vis[k, :z]
+        # Another class made by the same block is another scope.
+        k, l = mk[], mk[]
+        k.hide
+        l::D.call
+        k::D.call
+        res << vis[k, :z] << vis[l, :z]
+        # class_eval, and a body that runs again.
+        body = proc { const_set(:E, proc { def e; end }) unless const_defined?(:E, false); def ev; end }
+        k = Class.new
+        k.class_eval(&body)
+        k.define_singleton_method(:nothing) { private }
+        k.nothing
+        k::E.call
+        k.class_eval(&body)
+        res << vis[k, :e] << vis[k, :ev]
+        res
+        "##,
+    );
+}
+
+#[test]
+fn module_function_in_a_method_after_the_body_is_over() {
+    check(
+        r##"
+        m = Module.new do
+          const_set(:Q, proc { def z = 1 })
+          def self.mf = module_function
+        end
+        m.mf
+        m::Q.call
+        [vis[m, :z], m.respond_to?(:z)]
+        "##,
+    );
+}
+
+#[test]
+fn a_toggle_in_a_method_and_another_body_of_the_class() {
+    // Only the body the method is written in shares its scope.
+    check_once(
+        r##"
+        class DefScopeReopened; def self.hide = private; hide; def a; end; end
+        class DefScopeReopened; hide; def b; end; Q = proc { def c; end }; end
+        DefScopeReopened.hide
+        DefScopeReopened::Q.call
+        class DefScopeReopened; def d; end; end
+        %i[a b c d].map { vis[DefScopeReopened, it] }
+        "##,
+    );
+}
+
+#[test]
+fn one_def_that_ran_in_several_scopes() {
+    // The receiver need not have to do with any of the scopes.
+    check(
+        r##"
+        has = ->(ks) { ks.map { |k| k.instance_methods(false).include?(:inner) } }
+        mk = ->(n = 2) do
+          n.times.map do
+            o = Object.new
+            k = Class.new { def self.mk(x); def x.go; def inner; end; end; end }
+            k.mk(o)
+            [k, o]
+          end
+        end
+        res = []
+        3.times do |i|
+          objs = mk[3]
+          objs[i][1].go
+          res << has[objs.map(&:first)]
+        end
+        objs = mk[]
+        objs[0][1].clone.go
+        res << has[objs.map(&:first)]
+        o = Object.new
+        ks = 2.times.map { Class.new { def self.mk(x); def x.go; def inner; end; end; end }.tap { it.mk(o) } }
+        o.go
+        res << has[ks]
+        a, b = 2.times.map { Class.new { def outer; def inner; end; end } }
+        k = Class.new(a) { define_method(:q, a.instance_method(:outer)) }
+        k.new.q
+        res << has[[a, b, k]]
+        # Classes that have the method from another one.
+        by = [
+          ->(k) { k.alias_method(:outer2, :outer); :outer2 },
+          ->(k) { k.send(:public, :outer); :outer },
+          ->(k) { k },
+        ]
+        by.each do |f|
+          a, b = 2.times.map { Class.new { private def outer; def inner; end; end } }
+          k = Class.new(b)
+          f[k]
+          k.new.send(f[k].is_a?(Symbol) ? f[k] : :outer)
+          res << has[[a, b, k]]
+        end
+        a, b = 2.times.map { Module.new { def outer; def inner; end; end } }
+        k = Class.new { define_method(:q, b.instance_method(:outer)) }
+        k.new.q
+        res << has[[a, b, k]]
+        ms = 2.times.map { Module.new { module_function; def outer; def inner; end; end } }
+        ms[0].outer
+        res << has[ms]
+        res
+        "##,
+    );
+}
+
+#[test]
+fn a_method_of_a_copied_class_defines_in_the_copy() {
+    check(
+        r##"
+        has = ->(*ks) { ks.map { |k| k.method_defined?(:inner) } }
+        res = []
+        a = Class.new { def outer; def inner; end; end }
+        b = a.dup
+        b.new.outer
+        res << has[a, b]
+        a = Class.new { def outer; def inner; end; end }
+        b = a.dup
+        a.new.outer
+        res << has[a, b]
+        # A `def self.outer` is written in the original.
+        a = Class.new { def self.outer; def inner; end; end }
+        b = a.dup
+        b.outer
+        res << has[a, b]
+        m = Module.new { def outer; def inner; end; end }
+        n = m.dup
+        Object.new.extend(n).outer
+        res << has[m, n]
+        # The singleton class of a clone.
+        o = Object.new
+        o.instance_eval { def outer; def inner; end; end }
+        c = o.clone
+        c.outer
+        res << [o, c].map { |x| x.respond_to?(:inner) }
+        res
+        "##,
+    );
+}

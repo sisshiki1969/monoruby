@@ -122,6 +122,13 @@ pub(crate) struct DefScope {
     home: Option<Lfp>,
 }
 
+impl DefScope {
+    /// The body whose default visibility this is.
+    pub(crate) fn home_func(&self) -> Option<FuncId> {
+        self.home.map(|home| home.func_id())
+    }
+}
+
 impl Executor {
     /// The wrap module of the wrapped `load` whose top level is running.
     pub(crate) fn top_wrapper(&self) -> Option<Module> {
@@ -144,7 +151,18 @@ impl Executor {
             // SAFETY: a frame that is running, or one that a running or a
             // heap frame is written in: on the stack only while it runs.
             lfp = unsafe { lfp.promoted() }.unwrap_or(lfp);
-            if let Some(word) = lfp.scope_word() {
+            let word = lfp.scope_word();
+            // A `private` of a method that was called after the body of
+            // this frame was left is the later one of the two.
+            let late = || {
+                let iseq = globals.store[lfp.func_id()].is_iseq()?;
+                let (class, late) = globals.store[iseq].late_toggle?;
+                (lfp.self_val().is_class_or_module()?.id() == class).then_some(ScopeWord {
+                    kind: word.map_or(ScopeKind::Inherit, |w| w.kind),
+                    ..late
+                })
+            };
+            if let Some(word) = late().or(word) {
                 toggle.get_or_insert((lfp, word));
                 match word.kind {
                     ScopeKind::SelfClass => {
@@ -204,36 +222,12 @@ impl Executor {
 
     /// The definee of a plain `def` in the body of the method whose frame
     /// is *lfp*: the one the method itself was defined under
-    /// (`ISeqInfo::nested_definee`).
+    /// (`ISeqInfo::cref_of`).
     fn method_definee(globals: &Globals, lfp: Lfp) -> ClassId {
         let fid = lfp.func_id();
         let store = &globals.store;
-        if let Some(iseq) = store[fid].is_iseq()
-            && let Some(latest) = store[iseq].nested_definee()
-        {
-            if store[iseq].nested_definee_is_unique() {
-                return latest;
-            }
-            // One `def` that ran under several scopes (in the block of a
-            // `Class.new` that runs again and again): the class the
-            // receiver has the method from says which one this is. For a
-            // `def self.foo` that is the class whose singleton owns it.
-            let mut module = Some(store[lfp.self_val().class()].get_module());
-            while let Some(m) = module {
-                if store.class_owns_func(m.id(), fid) {
-                    if store[iseq].was_defined_under(m.id()) {
-                        return m.id();
-                    }
-                    if let Some(attached) = m.is_singleton().and_then(|v| v.is_class_or_module())
-                        && store[iseq].was_defined_under(attached.id())
-                    {
-                        return attached.id();
-                    }
-                    break;
-                }
-                module = m.superclass();
-            }
-            return latest;
+        if let Some(cref) = Self::method_cref(store, lfp) {
+            return cref.definee;
         }
         // No captured scope (a body installed outside the normal def
         // paths): approximate with the owner class, falling back to the
@@ -243,6 +237,25 @@ impl Executor {
             Some(&owner) if store[owner].get_module().is_singleton().is_none() => owner,
             _ => fid.lexical_class(store),
         }
+    }
+
+    /// The scope that the method running in the frame *lfp* was defined in.
+    fn method_cref(store: &Store, lfp: Lfp) -> Option<MethodCref> {
+        let fid = lfp.func_id();
+        let info = &store[store[fid].is_iseq()?];
+        if !info.cref_is_unique() {
+            // One `def` that ran in several scopes (in the block of a
+            // `Class.new` that runs again and again): the class the
+            // receiver has the method from says which one this is.
+            let mut module = Some(store[lfp.self_val().class()].get_module());
+            while let Some(m) = module {
+                if let Some(cref) = info.cref_of(m.id()) {
+                    return Some(cref);
+                }
+                module = m.superclass();
+            }
+        }
+        info.cref()
     }
 
     /// The definition scope of the code that is running: the nearest Ruby
@@ -284,10 +297,11 @@ impl Executor {
     /// / `public` / `protected`, or `module_function`, which makes the
     /// instance method private and copies it to the module.
     ///
-    /// Called in a method, it acts on the class body the method was
-    /// defined in while that is still running (`class C; def self.hide =
-    /// private; hide; def foo; end; end`: the two share one cref in
-    /// CRuby), and on nothing otherwise. A warning says so, as in CRuby.
+    /// Called in a method, it acts on the body the method was defined in
+    /// (`class C; def self.hide = private; hide; def foo; end; end`: the
+    /// two share one cref in CRuby). If that has been left, what is defined
+    /// by its Procs and Bindings from then on takes the new default
+    /// (`ISeqInfo::late_toggle`). A warning says so, as in CRuby.
     ///
     pub(crate) fn set_default_visibility(
         &mut self,
@@ -314,24 +328,46 @@ impl Executor {
         let scope = self.def_scope(globals, cfp.lfp());
         let home = match (scope.home, scope.context) {
             (Some(home), _) => home,
-            (None, DefinitionContext::Class(class_id)) => loop {
-                let Some(prev) = cfp.prev() else {
+            (None, DefinitionContext::Class(class_id)) => {
+                let method = cfp.lfp().outermost().0;
+                let Some(home) = Self::method_cref(&globals.store, method).and_then(|s| s.home)
+                else {
                     return Ok(());
                 };
-                cfp = prev;
-                if cfp.lfp().meta().is_native() {
-                    continue;
+                loop {
+                    let Some(prev) = cfp.prev() else {
+                        // The body has been left; a Proc or a Binding of it
+                        // may still define something.
+                        if let Some(iseq) = globals.store[home].is_iseq() {
+                            globals.store[iseq].late_toggle = Some((
+                                class_id,
+                                ScopeWord {
+                                    kind: ScopeKind::Inherit,
+                                    visibility,
+                                    module_function,
+                                },
+                            ));
+                        }
+                        return Ok(());
+                    };
+                    cfp = prev;
+                    if cfp.lfp().func_id() != home {
+                        continue;
+                    }
+                    let scope = self.def_scope(globals, cfp.lfp());
+                    if let Some(home) = scope.home
+                        && let DefinitionContext::Class(id) = scope.context
+                        && id == class_id
+                    {
+                        break home;
+                    }
                 }
-                let scope = self.def_scope(globals, cfp.lfp());
-                if let Some(home) = scope.home
-                    && let DefinitionContext::Class(id) = scope.context
-                    && id == class_id
-                {
-                    break home;
-                }
-            },
+            }
             (None, DefinitionContext::Receiver(_)) => return Ok(()),
         };
+        if let Some(iseq) = globals.store[home.func_id()].is_iseq() {
+            globals.store[iseq].late_toggle = None;
+        }
         let kind = home.scope_word().map_or(ScopeKind::Inherit, |w| w.kind);
         home.set_scope_word(ScopeWord {
             kind,

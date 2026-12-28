@@ -1037,7 +1037,7 @@ fn method_position_of(
         }
         named(called_name(store, callid, caller, home.self_val())?)
     };
-    let noted = vm.invoked_func().filter(|n| runs_body(n.func_id));
+    let noted = vm.invoked_func(cfp.prev(), runs_body);
     let by_noted = || {
         let noted = noted?;
         match (noted.name, noted.place) {
@@ -1085,36 +1085,35 @@ pub(crate) fn method_original_name(
 }
 
 /// Record the method entry the method around the frame *lfp* was dispatched
-/// through ([`method_position`]) in that method's frame, if a `super` in a
-/// block may ask for it when the frame is no longer on the stack: *lfp* has
-/// just been moved to the heap.
+/// through ([`method_position`]) in that method's frame, unless the body and
+/// the receiver say it: *lfp* has just been moved to the heap for a Proc or
+/// a Binding, and a `super` or a `__method__` may ask for the entry when the
+/// frame is no longer on the stack.
 ///
-/// *block* is the block the frame was moved for, `None` for a Binding.
-#[inline]
-pub(crate) fn record_super_position(
-    vm: &Executor,
-    globals: &Globals,
-    lfp: Lfp,
-    block: Option<FuncId>,
-) {
-    let has_super = |fid: FuncId| {
-        globals.store[fid]
-            .is_iseq()
-            .is_some_and(|iseq| globals.store[iseq].has_super)
-    };
-    if block.is_none_or(has_super) {
-        record_super_position_of(vm, globals, lfp.outermost().0);
+/// Whether the block has any of the two does not matter: code can be brought
+/// into it later (`Proc#binding`, `instance_eval`, an `eval` under another
+/// name).
+#[inline(always)]
+pub(crate) fn record_super_position(vm: &Executor, globals: &Globals, lfp: Lfp) {
+    let home = lfp.outermost().0;
+    let info = &globals.store[home.func_id()];
+    if let Some(iseq) = info.is_iseq() {
+        match globals.store[iseq].entries {
+            // The body of a script or of a class.
+            MethodEntries::None => return,
+            MethodEntries::OfClass(_) if !info.has_several_proc_methods() => return,
+            _ => {}
+        }
     }
+    record_super_position_of(vm, globals, home);
 }
 
-#[cold]
 #[inline(never)]
 fn record_super_position_of(vm: &Executor, globals: &Globals, home: Lfp) {
     let store = &globals.store;
     let body = home.func_id();
-    let self_class = home.self_val().class();
-    if super_is_static_cached(store, self_class, body)
-        || !(home.meta().is_proc_method() || store[body].is_method())
+    if !(store[body].is_method() || home.meta().is_proc_method())
+        || entry_is_certain_cached(store, home.self_val().class(), body)
         || home.super_entry().is_some()
     {
         return;
@@ -1147,23 +1146,31 @@ fn super_is_static(store: &Store, self_class: ClassId, body: FuncId) -> bool {
     let info = &store[body];
     !info.is_block_style()
         && !info.is_proc_method_body()
+        && entry_is_certain(store, self_class, body)
+}
+
+/// Whether *self_class* has only one method entry that can have run *body*.
+fn entry_is_certain(store: &Store, self_class: ClassId, body: FuncId) -> bool {
+    let info = &store[body];
+    !info.has_several_proc_methods()
         && info
             .name()
             .is_some_and(|name| store.super_occurrences(self_class, body, name) <= 1)
 }
 
-/// [`super_is_static`], remembering the last answer.
-fn super_is_static_cached(store: &Store, self_class: ClassId, body: FuncId) -> bool {
+/// [`entry_is_certain`], remembering the last answer.
+#[inline]
+fn entry_is_certain_cached(store: &Store, self_class: ClassId, body: FuncId) -> bool {
     let Some(iseq) = store[body].is_iseq() else {
-        return super_is_static(store, self_class, body);
+        return entry_is_certain(store, self_class, body);
     };
     let version = Globals::class_version();
-    let cell = &store[iseq].static_super;
+    let cell = &store[iseq].certain_entry;
     let (v, class, res) = cell.get();
     if v == version && class == Some(self_class) {
         return res;
     }
-    let res = super_is_static(store, self_class, body);
+    let res = entry_is_certain(store, self_class, body);
     cell.set((version, Some(self_class), res));
     res
 }
@@ -1424,6 +1431,7 @@ pub(super) extern "C" fn enter_classdef<'a>(
     if let Some(info) = globals.store.iseq_mut(func_id) {
         info.set_lexical_context(lexical_context);
         info.refinements = Some(outer_refinements);
+        info.late_toggle = None;
     }
     // This body's own iseq is the first place that knows the line of the
     // `class Foo` / `module Foo` keyword itself; `define_class`, running
@@ -4346,6 +4354,7 @@ pub(super) extern "C" fn singleton_define_method(
     }
     vm.instance_eval_cref_refresh(globals);
     let current_func = vm.definition_func_id(globals);
+    let mut cref = None;
     if let Some(iseq) = globals.store[func].is_iseq() {
         // See `Executor::define_method`: the parent frame may be a
         // builtin (string-form `class_eval` inside an mspec wrapper,
@@ -4361,8 +4370,10 @@ pub(super) extern "C" fn singleton_define_method(
         // receiver's singleton: a plain nested `def` in its body
         // targets the scope this definition appears in (CRuby:
         // `def T.m; def nested; end; end` in class C defines C#nested).
-        if let Ok(cref_class) = vm.plain_def_definee(globals) {
-            globals.store[iseq].set_nested_definee(cref_class);
+        let scope = vm.current_def_scope(globals);
+        let home = scope.home_func();
+        if let Ok(definee) = scope.context.definee(globals) {
+            cref = Some((iseq, MethodCref { definee, home }));
         }
     }
     // `def obj.foo` on a frozen object raises FrozenError — except for the
@@ -4394,6 +4405,9 @@ pub(super) extern "C" fn singleton_define_method(
         return None;
     }
     let class_id = singleton.as_class_id();
+    if let Some((iseq, cref)) = cref {
+        globals.store[iseq].set_cref(class_id, cref);
+    }
     match vm.add_public_method(globals, class_id, name, func) {
         Ok(_) => {
             globals.store.coverage.method_defined(func, class_id, name);

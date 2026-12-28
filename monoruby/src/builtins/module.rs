@@ -2642,10 +2642,12 @@ pub(super) fn define_method_in(
         } else if let Some(m) = method.is_method() {
             validate_bind_target(globals, m.owner(), class_id)?;
             original_name = m.original_name(&globals.store);
+            globals.store.share_cref(m.func_id(), m.owner(), class_id);
             m.func_id()
         } else if let Some(umethod) = method.is_umethod() {
             validate_bind_target(globals, umethod.owner(), class_id)?;
             original_name = umethod.original_name(&globals.store);
+            globals.store.share_cref(umethod.func_id(), umethod.owner(), class_id);
             umethod.func_id()
         } else {
             // `rb_mod_define_method` names the argument's *class*, so

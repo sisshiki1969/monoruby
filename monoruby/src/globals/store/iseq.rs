@@ -342,18 +342,24 @@ pub struct ISeqInfo {
     ///
     pub(crate) hint: ISeqHint,
     ///
-    /// The cref class captured when this iseq was installed as a
-    /// method: the definee a plain nested `def` in its body targets
-    /// (CRuby's cref). `def T.m` captures the surrounding lexical
+    /// The scope captured when this iseq was installed as a method, and
+    /// the class it was installed in. `def T.m` captures the surrounding
     /// scope; a `def` inside `instance_eval` captures the receiver's
     /// singleton class. `None` until the iseq is installed.
     ///
-    nested_definee: Option<ClassId>,
+    cref: Option<(ClassId, MethodCref)>,
     ///
-    /// What `nested_definee` was before, for a `def` that ran under
-    /// more than one class.
+    /// For a `def` that ran in several scopes, the one of each method it
+    /// made since the second scope, by the class that has the method.
     ///
-    former_nested_definees: Vec<ClassId>,
+    other_crefs: Option<Box<HashMap<ClassId, MethodCref>>>,
+    ///
+    /// A bare `private` (or the like) called by a method after this body, a
+    /// class body or a block of `class_eval`, was left: the class the
+    /// body ran for, and the default visibility from then on, for the
+    /// Procs and Bindings made in it. Forgotten when the body runs again.
+    ///
+    pub(crate) late_toggle: Option<(ClassId, ScopeWord)>,
     ///
     /// Where a `rescue` clause of this body has matched, for
     /// TracePoint's `:rescue`: the instruction the clause goes on with
@@ -418,17 +424,23 @@ pub struct ISeqInfo {
     pub(crate) uses_block: bool,
     ///
     /// Whether this body, or a block written in it, has a `super` or a
-    /// `defined?(super)`, or calls `__method__`, or `eval` or `binding`,
-    /// whose code may have one: a Proc of it needs the entry of the method
-    /// around it
-    /// (`runtime::record_super_position`).
+    /// `defined?(super)`: machine code of it is of no use once
+    /// `define_method` makes a method of the body
+    /// (`Store::set_proc_method_body`).
     ///
     pub(crate) has_super: bool,
     ///
-    /// `runtime::super_is_static` for the receivers of one class, and the
+    /// `runtime::entry_is_certain` for the receivers of one class, and the
     /// class version it was asked under.
     ///
-    pub(crate) static_super: std::cell::Cell<(u32, Option<ClassId>, bool)>,
+    pub(crate) certain_entry: std::cell::Cell<(u32, Option<ClassId>, bool)>,
+    ///
+    /// The methods this body is or was the body of. Where this names one
+    /// class, a frame of the body says by itself which method entry it was
+    /// called through, whatever its receiver
+    /// (`runtime::record_super_position`).
+    ///
+    pub(crate) entries: MethodEntries,
     ///
     /// `true` when this iseq is a singleton-class body (`class << obj`).
     /// A `return` written in such a body exits the *enclosing method*
@@ -530,34 +542,62 @@ impl alloc::GC<RValue> for ISeqInfo {
     }
 }
 
+/// The method entries of a body (`ISeqInfo::entries`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum MethodEntries {
+    None,
+    /// All of one class, which is no module: at one place of any ancestor
+    /// chain.
+    OfClass(ClassId),
+    Several,
+}
+
+///
+/// The scope a `def` ran in, as far as the body of the method it made goes
+/// (CRuby's method entry has the cref).
+///
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MethodCref {
+    /// Where a plain `def` in the body defines.
+    pub(crate) definee: ClassId,
+    /// The body whose default visibility a bare `private` in the method
+    /// sets: a class body, a block of `class_eval`, a toplevel, …
+    pub(crate) home: Option<FuncId>,
+}
+
 impl ISeqInfo {
-    ///
-    /// The definee of a plain `def` in the body of this method, as the
-    /// last `def` of the method captured it.
-    ///
-    pub(crate) fn nested_definee(&self) -> Option<ClassId> {
-        self.nested_definee
+    /// The scope of the first `def` of this method.
+    pub(crate) fn cref(&self) -> Option<MethodCref> {
+        self.cref.map(|(_, cref)| cref)
     }
 
-    ///
-    /// Has every `def` of this method captured the same definee?
-    ///
-    pub(crate) fn nested_definee_is_unique(&self) -> bool {
-        self.former_nested_definees.is_empty()
+    /// Did every `def` of this method run in the same scope?
+    pub(crate) fn cref_is_unique(&self) -> bool {
+        self.other_crefs.is_none()
     }
 
-    ///
-    /// Did a `def` of this method capture *class_id* as the definee?
-    ///
-    pub(crate) fn was_defined_under(&self, class_id: ClassId) -> bool {
-        self.nested_definee == Some(class_id) || self.former_nested_definees.contains(&class_id)
+    /// The scope of the `def` that made the method *owner* has. `None` if
+    /// none did, as far as is known: *owner* has it from another class
+    /// (`alias_method`, a re-declared visibility).
+    pub(crate) fn cref_of(&self, owner: ClassId) -> Option<MethodCref> {
+        self.other_crefs
+            .as_ref()
+            .and_then(|crefs| crefs.get(&owner).copied())
+            .or_else(|| {
+                self.cref
+                    .and_then(|(first, cref)| (first == owner).then_some(cref))
+            })
     }
 
-    pub(crate) fn set_nested_definee(&mut self, class_id: ClassId) {
-        if let Some(former) = self.nested_definee.replace(class_id)
-            && former != class_id
-        {
-            self.former_nested_definees.push(former);
+    /// The `def` of this method ran in the scope *cref*, and made a method
+    /// of *owner*.
+    pub(crate) fn set_cref(&mut self, owner: ClassId, cref: MethodCref) {
+        match (self.cref, &mut self.other_crefs) {
+            (None, _) => self.cref = Some((owner, cref)),
+            (Some((_, first)), None) if first == cref => {}
+            (_, crefs) => {
+                crefs.get_or_insert_default().insert(owner, cref);
+            }
         }
     }
 
@@ -596,7 +636,10 @@ impl ISeqInfo {
             other: self.exception_map.capacity() * size_of::<ExceptionMapEntry>()
                 + self.replay_spans.capacity() * size_of::<(std::ops::Range<BcIndex>, Vec<u32>)>()
                 + self.lexical_context.capacity() * size_of::<ClassId>()
-                + self.former_nested_definees.capacity() * size_of::<ClassId>()
+                + self
+                    .other_crefs
+                    .as_ref()
+                    .map_or(0, |m| m.capacity() * size_of::<(ClassId, MethodCref)>())
                 + self.jit.class_profile.capacity() * size_of::<(ClassId, u32)>()
                 + self.jit.bop_deps.capacity() * size_of::<(ClassId, IdentId)>()
                 + self.args.args_names.capacity() * size_of::<Option<IdentId>>()
@@ -641,9 +684,11 @@ impl ISeqInfo {
             hint: ISeqHint::Normal,
             uses_block: false,
             has_super: false,
-            static_super: Default::default(),
-            nested_definee: None,
-            former_nested_definees: vec![],
+            certain_entry: Default::default(),
+            entries: MethodEntries::None,
+            cref: None,
+            other_crefs: None,
+            late_toggle: None,
             rescue_sites: Vec::new(),
             detached: Vec::new(),
             covers: 0,

@@ -228,7 +228,7 @@ pub(crate) fn copy_method(
     let (loc, source) = (info.loc, info.sourceinfo.clone());
     let in_singleton_lexical = info.in_singleton_lexical;
     let lexical_context = info.lexical_context.clone();
-    let nested_definee = info.nested_definee();
+    let cref = info.cref();
     let covered = info.covers != 0;
     let Some(def) = sources.find_def(&source, loc) else {
         return Ok(None);
@@ -249,8 +249,8 @@ pub(crate) fn copy_method(
     let info = &mut globals.store[iseq];
     info.in_singleton_lexical = in_singleton_lexical;
     info.set_lexical_context(lexical_context);
-    if let Some(definee) = nested_definee {
-        info.set_nested_definee(definee);
+    if let Some(cref) = cref {
+        info.set_cref(cref.definee, cref);
     }
     if covered {
         globals.store.coverage.rejoin_unit(

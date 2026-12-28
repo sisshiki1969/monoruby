@@ -165,3 +165,111 @@ fn the_entry_and_the_other_things_a_frame_keeps() {
         PRELUDE,
     );
 }
+
+/// Code brought into the block after it was compiled, by ways that nothing
+/// in the block gives away (#3184).
+#[test]
+fn super_brought_into_a_block_later() {
+    run_test_with_prelude(
+        r##"
+        by = {
+          se_def { proc { se_binding } } => ->(q) { q.call.eval("super()") },
+          se_def { proc { 1 } } => ->(q) { q.binding.eval("super()") },
+          se_def { lambda { 1 } } => ->(q) { q.binding.eval("super()") },
+          se_def { proc { proc { 1 } } } => ->(q) { q.call.binding.eval("super()") },
+          se_def { proc { instance_eval("super()") } } => :call.to_proc,
+          se_def { proc { se_eval("super()") } } => :call.to_proc,
+          se_def { proc { send(:eval, "super()") } } => :call.to_proc,
+          se_def { proc { method(:eval).call("super()") } } => :call.to_proc,
+          se_def { proc { se_eval("defined?(super) && [super()]") } } => :call.to_proc,
+          se_def { Thread.new { se_eval("super()") }.value } => :itself.to_proc,
+          se_def { Fiber.new { se_eval("super()") } } => :resume.to_proc,
+        }
+        by.map { |o, f| [f.(o.a), f.(o.b), f.(o.a)] }
+        "##,
+        &format!("{PRELUDE}\nmodule Kernel; alias se_binding binding; alias se_eval eval; end"),
+    );
+}
+
+#[test]
+fn __method___brought_into_a_block_later() {
+    run_test_with_prelude(
+        r##"
+        by = {
+          se_def { proc { __method__ } } => :call.to_proc,
+          se_def { proc { send(:__method__) } } => :call.to_proc,
+          se_def { proc { se_method } } => :call.to_proc,
+          se_def { proc { 1 } } => ->(q) { q.binding.eval("__method__") },
+        }
+        by.map { |o, f| [f.(o.a), f.(o.b), f.(o.a)] }
+        "##,
+        &format!("{PRELUDE}\nmodule Kernel; alias se_method __method__; end"),
+    );
+}
+
+/// Whether a body has one entry can change while its Procs are alive.
+#[test]
+fn an_entry_added_after_the_proc_was_made() {
+    run_test_with_prelude(
+        r##"
+        ask = ->(q) { q.binding.eval("[super(), __method__]") }
+        body = proc { proc { 1 } }
+        k = Class.new(SeA) { define_method(:a, &body) }
+        x = k.new.a
+        k.define_method(:b, &body)
+        y = k.new.b
+        r = [ask[x], ask[y], ask[k.new.a]]
+        # One `def` or body in several classes, or under another name.
+        l = Class.new(SeA) { define_method(:b, &body) }
+        r << ask[l.new.b] << ask[k.new.a]
+        m = Class.new(SeA) { def a = proc { 1 }; define_method(:b, instance_method(:a)) }
+        r << ask[m.new.a] << ask[m.new.b]
+        n = Class.new(m) { alias_method :b, :a }
+        r << ask[n.new.a] << ask[n.new.b]
+        r << ask[m.dup.new.a]
+        r
+        "##,
+        PRELUDE,
+    );
+}
+
+/// One module at two places of a chain: each has its own `super`.
+#[test]
+fn a_proc_of_a_module_that_is_in_the_chain_twice() {
+    run_test_with_prelude(
+        r##"
+        mod = Module.new { def a = proc { 1 } }
+        k = Class.new(SeA) { include mod; prepend mod }
+        q = k.new.a
+        n = 0
+        while q.is_a?(Proc) && n < 5
+          q = q.binding.eval("super()")
+          n += 1
+        end
+        [q, n]
+        "##,
+        PRELUDE,
+    );
+}
+
+/// The entry is that of the call that entered the method, whatever the
+/// method calls through an invoker before it asks.
+#[test]
+fn an_entry_under_another_invoker_dispatch() {
+    run_test_with_prelude(
+        r##"
+        by = [
+          se_def { Thread.new { super() }.value },
+          se_def { Object.new.send(:then) { proc { super() }.call } },
+          se_def { Object.new.then { [1].public_send(:map) { proc { [super(), __method__] }.call } } },
+        ]
+        by.map { |o|
+          [:a, :b].map { |n|
+            [o.send(n), o.__send__(n), o.public_send(n), o.method(n).call,
+             o.class.instance_method(n).bind_call(o), [o].map(&n)]
+          }
+        }
+        "##,
+        PRELUDE,
+    );
+}

@@ -4,9 +4,6 @@ mod arguments;
 
 impl<'a> BytecodeGen<'a> {
     pub(super) fn emit_call(&mut self, callsite: CallSite, loc: Loc) {
-        if matches!(callsite.name, Some(IdentId::EVAL | IdentId::BINDING | IdentId::__METHOD__)) {
-            self.mark_super();
-        }
         self.emit(BytecodeInst::MethodCall(Box::new(callsite)), loc);
         self.emit(BytecodeInst::InlineCache, loc);
     }

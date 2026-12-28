@@ -721,7 +721,15 @@ impl Executor {
         // The freshly installed method captures this cref: a nested
         // `def` in its body lands in the same class.
         if let Some(iseq) = globals.store[func].is_iseq() {
-            globals.store[iseq].set_nested_definee(class_id);
+            let cref = MethodCref {
+                definee: class_id,
+                home: scope.home_func(),
+            };
+            globals.store[iseq].set_cref(class_id, cref);
+            if scope.module_function {
+                let singleton = globals.store.get_metaclass(class_id).id();
+                globals.store[iseq].set_cref(singleton, cref);
+            }
         }
         // Defining a method modifies the target class/module; a frozen one
         // raises FrozenError, about the attached object for a singleton

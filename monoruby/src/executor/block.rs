@@ -151,7 +151,7 @@ impl Executor {
             // call.
             let outer = outer.move_frame_to_heap();
             self.rekey_promoted_deferrals();
-            crate::codegen::runtime::record_super_position(self, globals, outer, Some(fid));
+            crate::codegen::runtime::record_super_position(self, globals, outer);
             self.materialize_escaped_block_handlers(globals, outer, pc);
             return Ok(Proc::from_outer(outer, fid, pc));
         }
@@ -360,7 +360,7 @@ impl Executor {
     ) -> Proc {
         let outer_lfp = self.cfp().lfp().move_frame_to_heap();
         self.rekey_promoted_deferrals();
-        crate::codegen::runtime::record_super_position(self, globals, outer_lfp, Some(func_id));
+        crate::codegen::runtime::record_super_position(self, globals, outer_lfp);
         self.materialize_escaped_block_handlers(globals, outer_lfp, pc);
         Proc::from_outer(outer_lfp, func_id, pc)
     }
@@ -419,7 +419,7 @@ impl Executor {
         // could no longer resolve once `m` had returned (#2889). Make the
         // Procs now, while the frames are live, as a `lambda` / `proc`
         // literal does for the frames it captures.
-        crate::codegen::runtime::record_super_position(self, globals, binding.outer_lfp(), None);
+        crate::codegen::runtime::record_super_position(self, globals, binding.outer_lfp());
         self.materialize_escaped_block_handlers(globals, binding.outer_lfp(), pc);
         binding
     }

@@ -303,6 +303,10 @@ Method / UnboundMethod が持ち、`super_method` はそこから 1 つ先のエ
 位置を求める(`super_method_entry`)。`bind` / `bind_call` は、CRuby と同じく
 最初の出現とする。
 
+メソッドの中からさらに invoker を通ると(`Thread.new` の `initialize` など)、
+記録は上書きされる。退避した記録へは `InvokedFunc::outer` で辿れるので、
+`Executor::invoked_func` は内側から順に見ていく。
+
 記録した CFP が、フレームの 1 つ下の CFP と一致すれば、そのディスパッチがこの
 フレームに入ったものである。ラッパーの `proc.func_id()` が実行中の本体と一致する
 ことも確かめるので、古い記録が残っていても誤用されない。
@@ -333,16 +337,23 @@ Enumerator、`Binding#eval` では、`super` の時点でメソッドのフレ�
 `Lfp::super_entry`)で、フレームの配置は変わらない。`method_position` は記録が
 あればそれを答える。
 
-記録するのは必要なときだけである:
+記録するのは、本体とレシーバからエントリが一つに決まらないときだけである
+(`runtime::entry_is_certain` でないとき)。`__method__` も同じエントリの元の
+名前を答えるので、同じ記録を使う。
 
-- ブロック自身かその内側に `super` / `defined?(super)` / `__method__` がある
-  (`ISeqInfo::has_super`。バイトコード生成時に外側へ向かって印を付ける)。
-  `__method__` は、一つの Proc が複数の名前のメソッドになっているとき
-  (`FuncInfo::has_several_proc_methods`)に、同じエントリの元の名前を答える。
-  `eval` と `binding` の呼び出しも、後から `super` を持ち込めるので同じに
-  扱う。Binding は常に対象とする。
-- 本体が `super_is_static` でない。答えは (クラスバージョン, クラス) ごとに
-  iseq に覚えておく(`ISeqInfo::static_super`)。
+- ほとんどの本体は、一つのクラス(モジュールではない)だけのメソッドで、名前も
+  一つである。クラスは祖先チェーンに一度しか現れないので、レシーバを見なくても
+  決まる。メソッド表に登録するときに FuncId ごとに付ける印
+  (`ISeqInfo::entries`、`Store::note_method_entry`)で判定する。
+- モジュールのメソッドや、複数のクラスに入った `def` は、レシーバのチェーンでの
+  出現を数える。答えは (クラスバージョン, クラス) ごとに iseq に覚えておく
+  (`ISeqInfo::certain_entry`)。
+- 一つの Proc が複数の名前のメソッドになっているとき
+  (`FuncInfo::has_several_proc_methods`)は、必ず記録する。
+
+ブロックに `super` や `__method__` が書かれているかどうかは見ない。`Proc#binding`、
+`instance_eval`、別名の `eval` や `binding` で、後から持ち込めるからである
+(#3184)。呼び出しの名前からは判定できない。
 
 ---
 

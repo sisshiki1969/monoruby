@@ -553,12 +553,12 @@ pub struct Executor {
     /// (`invoke_method_object_func`), which need not be what its name
     /// finds in the receiver's class.
     ///
-    /// Saved and restored around each dispatch rather than pushed and
-    /// popped: a frame reads it while it is running, so the innermost
-    /// noted dispatch still on the stack is its own if it was made from
-    /// the frame below it. One that was not may be another method's; the
-    /// resolution verifies that the function runs the frame's body before
-    /// using it.
+    /// Saved and restored around each dispatch; `InvokedFunc::outer` leads
+    /// to the saved ones. The one that entered a method is the one made
+    /// from the frame below the method's, however many a call in the method
+    /// has added since (`Thread.new { super() }`: `Thread#initialize`). If
+    /// there is none, the innermost may be another method's; the resolution
+    /// verifies that the function runs the frame's body before using it.
     invoked_func: Option<InvokedFunc>,
     require_level: usize,
     /// The wrap module of the `load(path, wrap)` whose top level is
@@ -1285,6 +1285,9 @@ pub(crate) struct InvokedFunc {
     /// For a call through a Method object: where in the ancestor chain of
     /// the receiver's class the method was found.
     pub place: Option<MethodPlace>,
+    /// The dispatch noted before this one, still on the stack: the local of
+    /// the function that noted this one, where it saved the other.
+    outer: Option<std::ptr::NonNull<InvokedFunc>>,
 }
 
 #[derive(Clone, Copy)]
