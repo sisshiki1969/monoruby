@@ -469,14 +469,19 @@ impl Store {
     }
 
     /// `ClassInfoTable::duplicate_module`, for the methods too: see
-    /// [`Self::copy_method_crefs`].
-    pub(crate) fn duplicate_module(&mut self, original: ClassId) -> Module {
+    /// [`Self::copy_method_bodies`], whose functions this answers with the
+    /// copy, and [`Self::copy_method_crefs`]. The methods of the singleton
+    /// class need no bodies of their own: what is written in a
+    /// `class << self` finds its innermost scope by the receiver
+    /// (`Executor::runtime_innermost_cref`).
+    pub(crate) fn duplicate_module(&mut self, original: ClassId) -> (Module, Vec<FuncId>) {
         let copy = self.classes.duplicate_module(original);
+        let funcs = self.copy_method_bodies(original, copy.id());
         self.copy_method_crefs(original, copy.id());
         let from = self.classes.get_metaclass(original).id();
         let to = self.classes.get_metaclass(copy.id()).id();
         self.copy_method_crefs(from, to);
-        copy
+        (copy, funcs)
     }
 
     /// The class *to* is getting the method *func_id* of *from*, as it is
@@ -494,7 +499,7 @@ impl Store {
     /// that defined in *from* defines in *to* there (CRuby's
     /// `rewrite_cref`).
     fn copy_method_crefs(&mut self, from: ClassId, to: ClassId) {
-        let funcs: Vec<FuncId> = self.classes[from].own_func_ids().collect();
+        let funcs: Vec<FuncId> = self.classes[to].own_func_ids().collect();
         for func_id in funcs {
             self.note_method_entry(to, func_id);
             if let Some(iseq) = self.iseq_mut(func_id)

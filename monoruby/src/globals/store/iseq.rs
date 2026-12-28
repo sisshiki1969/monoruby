@@ -93,9 +93,20 @@ impl ISeqId {
 /// (`bytecodegen::compile_lazy`) and goes on into it. See
 /// `doc/lazy_compile.md`.
 ///
-pub(crate) struct LazyBody {
-    pub(crate) deferred: crate::ast::DeferredDef,
-    pub(crate) src_enc: crate::value::Encoding,
+/// So are the methods of a copied class (`Store::copy_method_bodies`), of
+/// whose `def` nothing but its place is kept.
+///
+pub(crate) enum LazyBody {
+    Def {
+        deferred: crate::ast::DeferredDef,
+        src_enc: crate::value::Encoding,
+    },
+    /// The `def` at the place the header names in its source, which is
+    /// parsed again (`bytecodegen::CopySources`).
+    Copy {
+        /// Whether the body it is a copy of has `Coverage`'s counters.
+        covered: bool,
+    },
 }
 
 ///

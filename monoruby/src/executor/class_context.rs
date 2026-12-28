@@ -427,6 +427,10 @@ impl Executor {
             && let Some(top) = nesting.first_mut()
         {
             *top = receiver.class();
+        } else if let Some(top) = nesting.first_mut() {
+            let self_val = self.cfp().nearest_ruby_frame().lfp().self_val();
+            let func_id = globals.store[iseq].func_id();
+            *top = Self::innermost_cref_for(globals, *top, func_id, self_val);
         }
         nesting
     }

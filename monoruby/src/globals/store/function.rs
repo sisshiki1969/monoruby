@@ -1549,6 +1549,14 @@ impl FuncInfo {
         self.ext.ruby2_keywords = true;
     }
 
+    /// Take over what was said of the method *original* after its `def`: this
+    /// is the function of a copy of it (`Store::copy_method_bodies`).
+    pub(super) fn copy_method_flags(&mut self, original: &FuncInfo) {
+        self.ext.ruby2_keywords = original.ext.ruby2_keywords;
+        self.ext.module_function = original.ext.module_function;
+        self.ext.other_names = original.ext.other_names.clone();
+    }
+
     /// See `FuncExt::not_implemented`.
     pub(crate) fn is_not_implemented(&self) -> bool {
         self.ext.not_implemented

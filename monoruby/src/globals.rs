@@ -2661,6 +2661,26 @@ impl Globals {
         }
     }
 
+    /// [`Store::duplicate_module`], with an entry for the methods it made.
+    pub(crate) fn duplicate_module(&mut self, original: ClassId) -> Result<Module> {
+        let (copy, funcs) = self.store.duplicate_module(original);
+        for func_id in funcs {
+            self.gen_wrapper(func_id);
+            // `Coverage` lists a method that is never called as well.
+            let iseq = &self.store[self.store[func_id].as_iseq()];
+            if let Some(LazyBody::Copy { covered: true }) = iseq.lazy.as_deref() {
+                let name = self.store[func_id].name();
+                bytecodegen::compile_lazy(self, func_id)?;
+                if let Some(name) = name {
+                    self.store
+                        .coverage
+                        .method_defined(func_id, copy.id(), name);
+                }
+            }
+        }
+        Ok(copy)
+    }
+
     ///
     /// Move the interpreter to trace mode *level* (`Store::trace_level`;
     /// 0 leaves it). *cfp* is the running frame.

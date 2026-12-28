@@ -236,6 +236,17 @@ usual case, there is nothing to choose.
 definee rewritten to the copy, where it was the original
 (`Store::copy_method_crefs`; CRuby's `rewrite_cref`).
 
+The constants and class variables of a method are looked up from
+`ISeqInfo::lexical_context`, which belongs to the iseq and not to the method
+entry. So a method of a copied class or module whose nesting has the original
+gets an iseq of its own, with the copy in its place
+(`Store::copy_method_bodies`). It is compiled on its first call, from the
+source parsed again (`doc/lazy_compile.md` §8). As in CRuby, `def self.foo`
+and the blocks of `define_method` keep the scope of the original. Methods
+written in `class << self` stay shared: their innermost scope is told from the
+receiver (`Executor::runtime_innermost_cref`), which also covers the singleton
+class of a cloned object.
+
 ### Toggles
 
 `set_default_visibility` implements a bare `public` / `private` /
@@ -324,6 +335,9 @@ from there, except directly in a class body, where it is the frame's
 
 ## Known gaps
 
+- A source that is not UTF-8 is not kept byte for byte
+  (`SourceInfo::is_verbatim`), so its `def`s cannot be found again. A copied
+  class shares those bodies, and they keep the scope of the original.
 - A body has one `ISeqInfo::late_toggle`, the last. When one block ran for
   several classes (`Class.new` in a loop) and a method of each called
   `private` after its body was over, only the Procs of the last class see it.
