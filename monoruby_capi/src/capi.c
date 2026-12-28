@@ -2277,6 +2277,18 @@ ruby_xmalloc2(size_t n, size_t size)
     return ruby_xmalloc(n * size);
 }
 
+void
+ruby_malloc_size_overflow(size_t x, size_t y)
+{
+    rb_raise(rb_eArgError, "malloc: possible integer overflow (%zu*%zu)", x, y);
+}
+
+void
+ruby_malloc_add_size_overflow(size_t x, size_t y)
+{
+    rb_raise(rb_eArgError, "malloc: possible integer overflow (%zu+%zu)", x, y);
+}
+
 void *
 ruby_xcalloc(size_t n, size_t size)
 {

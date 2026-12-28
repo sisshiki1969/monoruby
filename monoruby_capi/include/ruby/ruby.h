@@ -345,6 +345,9 @@ void *ruby_xcalloc(size_t n, size_t size);
 void *ruby_xrealloc(void *ptr, size_t size);
 void *ruby_xrealloc2(void *ptr, size_t n, size_t size);
 void ruby_xfree(void *ptr);
+/* ArgumentError: `x * y` / `x + y` bytes would overflow. */
+NORETURN(void ruby_malloc_size_overflow(size_t x, size_t y));
+NORETURN(void ruby_malloc_add_size_overflow(size_t x, size_t y));
 #define xmalloc ruby_xmalloc
 #define xmalloc2 ruby_xmalloc2
 #define xcalloc ruby_xcalloc

@@ -2013,8 +2013,9 @@ pin を 4.1 に動かすときに一緒に変える。
 Ruby 側は vendored の `cgi/escape.rb` で、CRuby と同じく
 `require 'cgi/escape.so'` する。
 
-足したのは `ruby/util.h` の `ruby_hexdigits` と
-`ruby_digit36_to_number_table` の 2 つだけ。これが無いために、`gem install cgi`
+足したのは `ruby/util.h` の `ruby_hexdigits`・
+`ruby_digit36_to_number_table` と、`ruby_malloc_size_overflow` /
+`ruby_malloc_add_size_overflow` の宣言と本体。前の 2 つが無いために、`gem install cgi`
 の拡張はビルドできても読めなかった（#3204）。
 
 速さ（1 回、`CGI.` の各メソッド、Ir は呼び出し側のループを除く）:
