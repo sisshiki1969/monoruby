@@ -432,6 +432,7 @@ mod thread_wake_pipe;
 mod time_far_year;
 mod time_fractional_offset;
 mod time_interval;
+mod time_regexp_arguments;
 mod time_timezone;
 mod to_c_enum_size_integer_complex_pow_stdout_lazy;
 mod to_hash_conversion;
