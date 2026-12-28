@@ -112,6 +112,32 @@ fn pinned_local_across_a_call_and_nested_loops() {
 }
 
 #[test]
+fn nested_loop_pins_after_integer_arithmetic() {
+    // The outer block leaves results in registers the inner loop wants
+    // to pin. Its analysis must release them just as code generation does.
+    // A contained compile panic would still give the right Ruby result.
+    run_test_once(
+        r#"
+        def nested(n, a, b)
+          k = sum = 0
+          while k < n
+            i = a / b
+            j = a * b
+            while i < 15 && j > 0
+              i += 1
+              j -= 1
+            end
+            sum += i - j
+            k += 1
+          end
+          sum
+        end
+        nested(400, 30, 3)
+        "#,
+    );
+}
+
+#[test]
 fn pinned_local_seen_by_a_thread() {
     // A local the loop pins but a block captures (the frame may be
     // captured): another thread writes it while this one waits at the

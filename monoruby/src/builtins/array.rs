@@ -4265,19 +4265,12 @@ fn all_truthy(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 /// patterns, falls back to `===` via `cmp_teq_values_bool`.
 fn grep_match(vm: &mut Executor, globals: &mut Globals, pattern: Value, v: Value) -> Result<bool> {
     if pattern.is_regex().is_some() {
-        // `grep_regexp_i`: an element that is neither a Symbol nor
-        // convertible to a String is no match; the rest are matched as
-        // `Regexp#match?` matches them, in their own encoding (#2142).
-        let converted = if v.try_symbol().is_some() || v.is_rstring().is_some() {
-            Some(v)
-        } else {
-            crate::coerce::check_funcall(vm, globals, v, IdentId::get_id("to_str"))?
-                .filter(|conv| conv.is_rstring().is_some())
-        };
-        match converted {
-            Some(subject) => super::regexp::reg_match_p(vm, globals, pattern, subject, None),
-            None => Ok(false),
+        // grep_regexp_i checks convertibility, then matches the original
+        // element. The second to_str may return a different String.
+        if v.try_symbol().is_none() && v.check_string_type(vm, globals)?.is_none() {
+            return Ok(false);
         }
+        super::regexp::reg_match_p(vm, globals, pattern, v, None)
     } else {
         cmp_teq_values_bool(vm, globals, pattern, v)
     }
@@ -4367,34 +4360,31 @@ fn grep(
         return Ok(res);
     }
     let self_val = lfp.self_val();
-    if let Some(bh) = lfp.block() {
-        return vm.with_temp_scope(|vm| {
-            let bh = vm.get_block_data(globals, bh)?;
-            // Block return values accumulate into a GC-rooted Array on the
-            // temp_stack so they survive subsequent invoke_block / cmp_teq calls.
-            vm.temp_array_new(Some(self_val.as_array().len()));
-            let mut i = 0;
-            while i < self_val.as_array().len() {
-                let v = self_val.as_array()[i];
-                // With a block, use `===` so `$~` is set for the block to read.
-                if cmp_teq_values_bool(vm, globals, pattern, v)? {
-                    let mapped = vm.invoke_block(globals, &bh, &[v])?;
-                    vm.temp_array_push(mapped);
-                }
-                i += 1;
-            }
-            Ok(vm.temp_pop())
-        });
-    }
-    // The matches go into a rooted Array: `pattern === elem` and `#to_str`
-    // run Ruby that may replace the receiver's elements (#2172).
+    // Root both the results and the current element: ===, to_str or a
+    // warning can remove it from the receiver before we yield or save it.
     vm.with_temp_scope(|vm| {
-        vm.temp_array_new(None);
+        let block = lfp
+            .block()
+            .map(|bh| vm.get_block_data(globals, bh))
+            .transpose()?;
+        vm.temp_array_new(block.as_ref().map(|_| self_val.as_array().len()));
         let mut i = 0;
         while i < self_val.as_array().len() {
             let v = self_val.as_array()[i];
-            if grep_match(vm, globals, pattern, v)? {
-                vm.temp_array_push(v);
+            let result = vm.with_temp_scope(|vm| -> Result<_> {
+                vm.temp_push(v);
+                if let Some(bh) = &block {
+                    // Use === so the block can read $~.
+                    if cmp_teq_values_bool(vm, globals, pattern, v)? {
+                        return vm.invoke_block(globals, bh, &[v]).map(Some);
+                    }
+                    Ok(None)
+                } else {
+                    Ok(grep_match(vm, globals, pattern, v)?.then_some(v))
+                }
+            })?;
+            if let Some(value) = result {
+                vm.temp_array_push(value);
             }
             i += 1;
         }

@@ -1445,15 +1445,33 @@ pub(crate) fn prepare_match(
     regex: &RegexpInner,
     subject: &RStringInner,
 ) -> Result<()> {
+    // String methods already have their receiver in the Ruby frame.
+    prepare_match_with_owner(vm, globals, regex, subject, None)
+}
+
+fn prepare_match_with_owner(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    regex: &RegexpInner,
+    subject: &RStringInner,
+    owner: Option<Value>,
+) -> Result<()> {
     check_match_encoding(&globals.store, regex, subject)?;
     if regex.reads_as_binary(subject) {
         let encoding = subject.encoding().name();
-        vm.ruby_warn_caller(
-            globals,
-            &format!(
-                "warning: historical binary regexp match /.../n against {encoding} string"
-            ),
-        )?;
+        // Warning.warn can run Ruby and collect a fresh String produced by
+        // Symbol conversion or to_str. Only the warning path needs a root.
+        vm.with_temp_scope(|vm| {
+            if let Some(owner) = owner {
+                vm.temp_push(owner);
+            }
+            vm.ruby_warn_caller(
+                globals,
+                &format!(
+                    "warning: historical binary regexp match /.../n against {encoding} string"
+                ),
+            )
+        })?;
     }
     Ok(())
 }
@@ -1466,8 +1484,8 @@ fn prepare_subject_match(
     regex: &RegexpInner,
     subject: Value,
 ) -> Result<()> {
-    if subject.is_rstring().is_some() {
-        prepare_match(vm, globals, regex, &subject.as_rstring_inner())?;
+    if let Some(inner) = subject.is_rstring_inner() {
+        prepare_match_with_owner(vm, globals, regex, inner, Some(subject))?;
     } else if let Some(sym) = subject.try_symbol() {
         // `rb_reg_match` reads a Symbol as its String (US-ASCII when
         // 7-bit, UTF-8 otherwise), so a regexp that cannot match such a
@@ -1822,22 +1840,10 @@ pub(crate) fn reg_match_p(
     pos: Option<Value>,
 ) -> Result<bool> {
     let regex = self_.is_regex().unwrap();
-    let arg0 = reg_operand(vm, globals, subject)?;
+    let (arg0, pos) = match_args(vm, globals, &regex, subject, pos)?;
     if arg0.is_nil() {
         return Ok(false);
     }
-    // A subject String that is invalid in its own encoding can't be
-    // matched — CRuby raises ArgumentError before scanning (as `match`
-    // does here; this path used to read such a subject lossily instead).
-    if let Some(inner) = arg0.is_rstring_inner()
-        && !inner.is_valid_encoding()
-    {
-        return Err(MonorubyErr::argumenterr(format!(
-            "invalid byte sequence in {}",
-            inner.encoding().name()
-        )));
-    }
-    prepare_subject_match(vm, globals, &regex, arg0)?;
     // A subject in a non-UTF-8 encoding Onigmo has a native codec for is
     // matched on its raw bytes, as `match` / `=~` do: read lossily, a
     // BINARY "\xC3" became U+FFFD and `/\xC3/n.match?` answered false.
@@ -1846,7 +1852,7 @@ pub(crate) fn reg_match_p(
         && let Some(native_enc) = RegexpInner::onigmo_encoding_for(rs.encoding())
     {
         let byte_pos = if let Some(pos) = pos {
-            match conv_index(pos.num2long(vm, globals)?, rs.char_length()) {
+            match conv_index(pos, rs.char_length()) {
                 Some(cp) => rs.iter_char_bytes().take(cp).map(|c| c.len()).sum(),
                 None => return Ok(false),
             }
@@ -1875,7 +1881,7 @@ pub(crate) fn reg_match_p(
         }
     };
     let char_pos = if let Some(pos) = pos {
-        match conv_index(pos.num2long(vm, globals)?, given.chars().count()) {
+        match conv_index(pos, given.chars().count()) {
             Some(pos) => pos,
             None => return Ok(false),
         }
@@ -1920,6 +1926,24 @@ fn reg_operand(vm: &mut Executor, globals: &mut Globals, subject: Value) -> Resu
     Ok(subject.coerce_to_rstring(vm, globals)?.as_val())
 }
 
+/// Regexp#match and #match? convert the position first, even for nil.
+/// Finish to_int before creating a temporary String or borrowing its bytes.
+fn match_args(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    regex: &RegexpInner,
+    subject: Value,
+    pos: Option<Value>,
+) -> Result<(Value, Option<i64>)> {
+    let pos = pos.map(|p| p.num2long(vm, globals)).transpose()?;
+    let subject = reg_operand(vm, globals, subject)?;
+    if !subject.is_nil() {
+        // This also checks for an invalid byte sequence before matching.
+        prepare_subject_match(vm, globals, regex, subject)?;
+    }
+    Ok((subject, pos))
+}
+
 fn subject_to_string(store: &Store, subject: Value) -> Result<String> {
     if let Some(sym) = subject.try_symbol() {
         return Ok(sym.get_name());
@@ -1948,24 +1972,12 @@ fn rmatch(
 ) -> Result<Value> {
     let self_ = lfp.self_val();
     let regex = self_.as_regexp();
-    let arg0 = reg_operand(vm, globals, arg0_)?;
+    let (arg0, arg1) = match_args(vm, globals, &regex, arg0_, arg1)?;
     // CRuby's `Regexp#match(nil)` clears `$~` and returns nil.
     if arg0.is_nil() {
         vm.clear_capture_special_variables();
         return Ok(Value::nil());
     }
-    // A subject String that is invalid in its own encoding can't be
-    // matched — CRuby raises ArgumentError before scanning.
-    if arg0.is_rstring().is_some() {
-        let inner = arg0.as_rstring_inner();
-        if !inner.is_valid_encoding() {
-            return Err(MonorubyErr::argumenterr(format!(
-                "invalid byte sequence in {}",
-                inner.encoding().name()
-            )));
-        }
-    }
-    prepare_subject_match(vm, globals, &regex, arg0)?;
     // Subject declared in a non-UTF-8 encoding Onigmo has a native
     // codec for: compile the source under that codec and match the
     // raw bytes, so char boundaries follow the subject's *declared*
@@ -1978,7 +1990,7 @@ fn rmatch(
         && let Some(native_enc) = RegexpInner::onigmo_encoding_for(rs.encoding())
     {
         let byte_pos = if let Some(pos) = arg1 {
-            match match_start_char(pos.num2long(vm, globals)?, rs.char_length()) {
+            match match_start_char(pos, rs.char_length()) {
                 // Convert char index -> byte offset by walking char
                 // boundaries under the native encoding.
                 Some(cp) => rs.iter_char_bytes().take(cp).map(|c| c.len()).sum(),
@@ -2027,7 +2039,7 @@ fn rmatch(
         }
     };
     let char_pos = if let Some(pos) = arg1 {
-        match match_start_char(pos.num2long(vm, globals)?, heystack.chars().count()) {
+        match match_start_char(pos, heystack.chars().count()) {
             Some(pos) => pos,
             // Out-of-range position ⇒ no match. CRuby returns
             // `nil` here (we used to return `false`, which mixed
