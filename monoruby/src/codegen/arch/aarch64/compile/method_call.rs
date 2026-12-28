@@ -2795,8 +2795,8 @@ impl Codegen {
     }
 
     /// Lower the generic `Yield` (block call whose target is resolved at runtime
-    /// via `get_yield_data`). Mirrors x86 `gen_yield`: fetch the block's
-    /// ProcData, build the callee block frame, massage arguments, then call the
+    /// via `get_yield_data`). Mirrors x86 `gen_yield`: resolve the outer frame
+    /// and function ID, build the callee block frame, bind arguments, then call the
     /// block's funcdata indirectly. Like every other machine-level call, the
     /// block call's return address is recorded under `evict` for the following
     /// `ChainExit` (see `emit_call`) — a yielded block can redefine a basic op,

@@ -783,7 +783,7 @@ impl JitModule {
     }
 
     ///
-    /// Get ProcData.
+    /// Get the two return registers of `get_yield_data`.
     ///
     /// ### in
     /// - rbx: &mut Executor
@@ -791,7 +791,7 @@ impl JitModule {
     ///
     /// ### out
     /// - rax: outer_lfp: Option<LFP>
-    /// - rdx: func_id: Option<FuncId>
+    /// - rdx: zero-extended FuncId, or zero for a Symbol block
     ///
     /// ### destroy
     /// - caller save registers
@@ -824,7 +824,7 @@ impl JitModule {
         let skip = self.jit.label();
         monoasm! { &mut self.jit,
             // Skip if outer is NULL (e.g. `get_yield_data` returned
-            // the default ProcData on a no-block-given error). The
+            // the default YieldData on a no-block-given error). The
             // ASM callers handle that via a subsequent error check,
             // but we must not dereference a null lfp here.
             testq R(reg as _), R(reg as _);

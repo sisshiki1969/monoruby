@@ -16,7 +16,7 @@ impl JitModule {
     /// If the outer LFP in `x(reg)` points at a stack frame already promoted to
     /// the heap (its Meta `kind` byte at `[lfp - 1]` has the `invalidated` bit
     /// 0b1000 set), forward the pointer to the live heap copy stored in the
-    /// owning CFP's LFP slot (`[lfp + 8]`). Null `reg` (default ProcData on a
+    /// owning CFP's LFP slot (`[lfp + 8]`). Null `reg` (default YieldData on a
     /// no-block error) is left as-is. Mirrors x86 `resolve_invalidated_outer`.
     ///
     /// ### destroy

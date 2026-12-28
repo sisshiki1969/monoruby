@@ -1560,19 +1560,6 @@ impl ProcData {
         self.func_id
     }
 
-    /// The `ProcData` `get_yield_data` answers for a `&:sym` block: the
-    /// symbol's frame as `outer` (a live heap frame, so the machine code's
-    /// "no block" test on `outer` and its `invalidated` probe both pass)
-    /// and no `func_id`, which tells the yield to dispatch through
-    /// `yield_symbol_proc` instead of building a frame for
-    /// `symbol_to_proc_body`.
-    pub(crate) fn frameless_symbol(outer: Lfp) -> Self {
-        Self {
-            outer: Some(outer),
-            func_id: None,
-        }
-    }
-
     /// The frame this proc closes over — its LEP once resolved with
     /// `Lfp::mfp`. `None` for procs with no captured environment.
     pub(crate) fn outer(&self) -> Option<Lfp> {
@@ -1587,23 +1574,24 @@ impl ProcData {
     }
 }
 
-///
-/// Get *BlockData* for yield.
-///
-/// ### in
-/// - rdi: &mut Executor
-/// - rsi: &mut Globals
-///
-/// ### out
-/// - rax: outer Lfp
-/// - rdx: FuncId
-///
-pub(super) extern "C" fn get_yield_data(vm: &mut Executor, globals: &mut Globals) -> ProcData {
+/// The VM and JIT read two full registers (rax/rdx or x0/x1). Returning
+/// ProcData directly would leave the upper half of the second register
+/// unspecified: Option<FuncId> is only 32 bits, followed by padding.
+#[repr(C)]
+#[derive(Default)]
+pub(super) struct YieldData {
+    /// A missing outer frame signals an error.
+    outer: Option<Lfp>,
+    /// Zero with a live outer frame selects frameless Symbol dispatch.
+    func_id: u64,
+}
+
+pub(super) extern "C" fn get_yield_data(vm: &mut Executor, globals: &mut Globals) -> YieldData {
     let bh = match vm.get_block() {
         Some(data) => data,
         None => {
             vm.set_error(MonorubyErr::no_block_given());
-            return ProcData::default();
+            return YieldData::default();
         }
     };
     // A Proc carries its own (heap) outer frame and a Symbol's frame is
@@ -1616,28 +1604,30 @@ pub(super) extern "C" fn get_yield_data(vm: &mut Executor, globals: &mut Globals
     // `&:sym` pushes no frame of its own, as in CRuby
     // (`vm_yield_with_symbol`): the yield calls the named method directly
     // from the yielding frame — see `yield_symbol_proc`.
-    if let Some(proc) = bh.try_proc()
+    let data = if let Some(proc) = bh.try_proc()
         && let Some(outer) = proc.outer_lfp()
     {
-        let fid = proc.func_id();
-        return if fid == SYMBOL_TO_PROC_BODY_FUNCID {
-            ProcData::frameless_symbol(outer)
-        } else {
-            ProcData::new(outer, fid)
-        };
-    }
-    if let Some(symbol) = bh.try_symbol() {
-        return ProcData::frameless_symbol(globals.symbol_proc_frame(symbol));
-    }
-    match vm.get_block_data(globals, bh) {
-        Ok(data) if data.func_id() == Some(SYMBOL_TO_PROC_BODY_FUNCID) => {
-            ProcData::frameless_symbol(data.outer().unwrap())
+        ProcData::new(outer, proc.func_id())
+    } else if let Some(symbol) = bh.try_symbol() {
+        ProcData::new(
+            globals.symbol_proc_frame(symbol),
+            SYMBOL_TO_PROC_BODY_FUNCID,
+        )
+    } else {
+        match vm.get_block_data(globals, bh) {
+            Ok(data) => data,
+            Err(err) => {
+                vm.set_error(err);
+                return YieldData::default();
+            }
         }
-        Ok(data) => data,
-        Err(err) => {
-            vm.set_error(err);
-            ProcData::default()
-        }
+    };
+    YieldData {
+        outer: data.outer(),
+        func_id: match data.func_id() {
+            Some(id) if id != SYMBOL_TO_PROC_BODY_FUNCID => u64::from(id.get()),
+            _ => 0,
+        },
     }
 }
 
@@ -1645,7 +1635,7 @@ pub(super) extern "C" fn get_yield_data(vm: &mut Executor, globals: &mut Globals
 /// `yield` to a `&:sym` block, from the yielding frame: `args[0].sym(*args[1..])`.
 ///
 /// The `Yield` lowerings (VM and JIT, both backends) come here when
-/// `get_yield_data` answered `ProcData::frameless_symbol`, instead of
+/// `get_yield_data` returned a live outer frame and a zero function ID, instead of
 /// building a block frame for `symbol_to_proc_body`. The named method's
 /// frame then sits directly on the yielding frame, which is what CRuby's
 /// frameless symbol block gives: `Kernel#binding` reached this way sees
