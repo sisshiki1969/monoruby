@@ -126,6 +126,12 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(IO_CLASS, "external_encoding", external_encoding, 0);
     globals.define_builtin_func(IO_CLASS, "internal_encoding", internal_encoding, 0);
     globals.define_builtin(IO_CLASS, builtin_sig("wait", IO_WAIT_SIG));
+    globals.define_builtin(
+        IO_CLASS,
+        builtin_sig("__scheduler_wait", IO_SCHEDULER_WAIT_SIG)
+            .class_method()
+            .private(),
+    );
     globals.define_builtin_func(IO_CLASS, "timeout", io_timeout, 0);
     globals.define_builtin(IO_CLASS, builtin_sig("timeout=", IO_SET_TIMEOUT_SIG));
     globals.define_builtin(IO_CLASS, builtin_sig("wait_readable", IO_WAIT_READABLE_SIG));
@@ -1911,7 +1917,6 @@ fn shl(
     blocking_io_region(vm, globals, lfp.self_val(), libc::POLLOUT, |_store| {
         lfp.self_val().as_io_inner_mut().write(&bytes, &mut done, _store)
     })?;
-    lfp.self_val().as_io_inner_mut().flush(&globals.store)?;
     Ok(lfp.self_val())
 }
 
@@ -2244,9 +2249,16 @@ fn printf(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/i/flush.html]
 #[monoruby_builtin]
-fn flush(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn flush(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let mut self_ = lfp.self_val();
-    self_.as_io_inner_mut().flush(&globals.store)?;
+    if self_.as_io_inner_mut().owes_write() {
+        // The descriptor may be full until another thread or fiber reads.
+        blocking_io_region(vm, globals, self_, libc::POLLOUT, |store| {
+            self_.as_io_inner_mut().flush(store)
+        })?;
+    } else {
+        self_.as_io_inner_mut().flush(&globals.store)?;
+    }
     self_.as_io_inner_mut().give_back_read_ahead();
 
     Ok(lfp.self_val())
@@ -2807,12 +2819,6 @@ pub(crate) fn scheduler_wait_fd(
     io: Value,
     events: i16,
 ) -> Result<bool> {
-    if vm.is_fiber_blocking() {
-        return Ok(false);
-    }
-    let Some(scheduler) = crate::builtins::thread_fiber_scheduler(vm) else {
-        return Ok(false);
-    };
     let mut mask: i64 = 0;
     if events & libc::POLLIN as i16 != 0 {
         mask |= 1;
@@ -2823,15 +2829,9 @@ pub(crate) fn scheduler_wait_fd(
     if events & libc::POLLOUT as i16 != 0 {
         mask |= 4;
     }
-    let args = [io, Value::integer(mask), Value::nil()];
-    let res = vm.invoke_method_inner(
-        globals,
-        IdentId::get_id("io_wait"),
-        scheduler,
-        &args,
-        None,
-        None,
-    )?;
+    let Some(res) = scheduler_io_wait(vm, globals, io, mask, None)? else {
+        return Ok(false);
+    };
     if res.as_bool() {
         return Ok(true);
     }
@@ -2881,7 +2881,11 @@ pub(crate) fn blocking_io_region<T>(
         // shell and other processes, and a non-blocking flag leaked by an
         // abnormal exit mid-operation would corrupt *their* IO — the classic
         // "nonblocking stdout" bug. Std streams keep entry-only parking.
-        let guard = if crate::scheduler::has_other_live_threads()
+        //
+        // With a fiber scheduler to ask, the other fibers are what the
+        // operation must not stop, other threads or not.
+        let guard = if (crate::scheduler::has_other_live_threads()
+            || current_scheduler(vm).is_some())
             && !io.as_io_inner().is_closed()
             && let Ok(fd) = io.as_io_inner().wait_fd_for(events)
             && fd > 2
@@ -3535,6 +3539,60 @@ fn isatty(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
     Ok(Value::bool(lfp.self_val().as_io_inner_mut().isatty()))
 }
 
+/// Close `io` unless it is closed already, letting go of the fibers that
+/// wait on it, and answer the child of a popen stream, not waited for yet.
+///
+/// A flush that fails still closes the stream and is raised afterwards, as
+/// `fptr_finalize_flush` does. One that is interrupted (`Thread#raise`, a
+/// trap that raises) leaves it open, with what it holds.
+fn close_stream(vm: &mut Executor, globals: &mut Globals, mut io: Value) -> Result<Option<u32>> {
+    if io.as_io_inner().is_closed() {
+        return Ok(None);
+    }
+    let failed = flush_for_close(vm, globals, io)?;
+    if io.as_io_inner().is_closed() {
+        // Closed by another thread or fiber while this one waited.
+        return Ok(None);
+    }
+    let (child, kind) = io.as_io_inner_mut().close_detaching(&globals.store)?;
+    let interrupted = interrupt_fiber_waits(vm, globals, io, ANY_EVENT);
+    drop(kind);
+    interrupted?;
+    match failed {
+        Some(err) => Err(err),
+        None => Ok(child),
+    }
+}
+
+/// Write out what `io` still holds, before it is closed, waiting for room
+/// as `IO#write` does. The answer is the `Errno::*` of a write that failed,
+/// the rest of the buffer then being given up; what interrupts the wait is
+/// the `Err`.
+fn flush_for_close(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    mut io: Value,
+) -> Result<Option<MonorubyErr>> {
+    if !io.as_io_inner().is_writable() {
+        return Ok(None);
+    }
+    io.as_io_inner_mut().end_write_conversion();
+    if !io.as_io_inner_mut().owes_write() {
+        return Ok(None);
+    }
+    blocking_io_region(vm, globals, io, libc::POLLOUT, |store| {
+        let inner = io.as_io_inner_mut();
+        match inner.flush_on_close(store) {
+            Ok(()) => Ok(None),
+            Err(err) if err.is_signal_interrupt() || err.is_would_block_interrupt() => Err(err),
+            Err(err) => {
+                inner.discard_write();
+                Ok(Some(err))
+            }
+        }
+    })
+}
+
 ///
 /// ### IO#close
 ///
@@ -3547,17 +3605,10 @@ fn close(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
     // stream is a no-op that returns nil (no IOError). A stream that was
     // never initialized is not a closed one, though.
     lfp.self_val().as_io_inner().check_initialized()?;
-    if lfp.self_val().as_io_inner().is_closed() {
-        return Ok(Value::nil());
-    }
     // The child is reaped outside the GVL: the wait runs as long as the
     // child does, and holding the GVL across it stops every other Ruby
     // thread for that long.
-    let detached = lfp
-        .self_val()
-        .as_io_inner_mut()
-        .close_detaching_child(&globals.store)?;
-    if let Some(pid) = detached
+    if let Some(pid) = close_stream(vm, globals, lfp.self_val())?
         && let Some((_, status_obj)) = crate::builtins::process::wait_popen_child(vm, globals, pid)?
     {
         crate::scheduler::set_last_status(vm, status_obj);
@@ -3571,7 +3622,7 @@ fn close(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 /// ### IO#close_write
 #[monoruby_builtin]
 fn close_write(
-    _vm: &mut Executor,
+    vm: &mut Executor,
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
@@ -3580,7 +3631,14 @@ fn close_write(
     let io = self_.as_io_inner_mut();
     match io.kind() {
         IoKind::Popen(_) => {
-            io.popen_close_write();
+            let failed = flush_for_close(vm, globals, self_)?;
+            let writer = self_.as_io_inner_mut().popen_close_write();
+            let interrupted = interrupt_fiber_waits(vm, globals, self_, 4);
+            drop(writer);
+            interrupted?;
+            if let Some(err) = failed {
+                return Err(err);
+            }
         }
         // CRuby: no-op on an already-closed stream.
         IoKind::Closed(..) => {}
@@ -3591,7 +3649,8 @@ fn close_write(
             return Err(MonorubyErr::ioerr("closing non-duplex IO for writing"));
         }
         _ => {
-            io.close(&globals.store)?;
+            io.check_initialized()?;
+            close_stream(vm, globals, self_)?;
         }
     }
     Ok(Value::nil())
@@ -3600,7 +3659,7 @@ fn close_write(
 /// ### IO#close_read
 #[monoruby_builtin]
 fn close_read(
-    _vm: &mut Executor,
+    vm: &mut Executor,
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
@@ -3609,7 +3668,10 @@ fn close_read(
     let io = self_.as_io_inner_mut();
     match io.kind() {
         IoKind::Popen(_) => {
-            io.popen_close_read();
+            let reader = io.popen_close_read();
+            let interrupted = interrupt_fiber_waits(vm, globals, self_, 1);
+            drop(reader);
+            interrupted?;
         }
         // CRuby: no-op on an already-closed stream.
         IoKind::Closed(..) => {}
@@ -3619,7 +3681,8 @@ fn close_read(
             return Err(MonorubyErr::ioerr("closing non-duplex IO for reading"));
         }
         _ => {
-            io.close(&globals.store)?;
+            io.check_initialized()?;
+            close_stream(vm, globals, self_)?;
         }
     }
     Ok(Value::nil())
@@ -4524,9 +4587,20 @@ fn pipe_body(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<Value
         Some(bh) => {
             let r = vm.invoke_block_once(globals, bh, &[read_io, write_io]);
             // Both ends close at block exit (idempotent for ends the
-            // block already closed), success or raise.
-            let _ = read_io.as_io_inner_mut().close(&globals.store);
-            let _ = write_io.as_io_inner_mut().close(&globals.store);
+            // block already closed), success or raise. What a close
+            // raises takes the place of the block's answer (`rb_ensure`).
+            // A close can run Ruby (a fiber scheduler's hook), so that
+            // answer is rooted.
+            match &r {
+                Ok(v) => vm.temp_push(*v),
+                Err(e) => e.for_each_value(|v| vm.temp_push(v)),
+            }
+            let read_closed = close_stream(vm, globals, read_io);
+            if let Err(e) = &read_closed {
+                e.for_each_value(|v| vm.temp_push(v));
+            }
+            close_stream(vm, globals, write_io)?;
+            read_closed?;
             r
         }
         None => Ok(Value::array2(read_io, write_io)),
@@ -4836,15 +4910,9 @@ fn popen_body(
                 Ok(v) => vm.temp_push(*v),
                 Err(e) => e.for_each_value(|v| vm.temp_push(v)),
             }
-            let mut io_close = io_val;
             // Waited for outside the GVL, as `IO#close` does, or by the
             // fiber scheduler's `#process_wait` where there is one.
-            // A stream the block closed itself is not this call's
-            // error (as on master, where the close was `if let Ok`).
-            let child = io_close
-                .as_io_inner_mut()
-                .close_detaching_child(&globals.store)
-                .unwrap_or(None);
+            let child = close_stream(vm, globals, io_val)?;
             // What that hook raises is this call's error, and takes the
             // place of the block's own value and of what the block
             // raised alike: CRuby closes from an `rb_ensure`.
@@ -6548,36 +6616,37 @@ fn io_syswrite(
         s.into_bytes()
     };
     io.give_back_read_ahead();
-    let fd = io.fileno()?;
-    let written = loop {
-        // Signal handlers are installed without SA_RESTART; run the VM
-        // poll point on EINTR (raise the SignalException or run the trap
-        // handler and retry), like the buffered write path.
-        if crate::codegen::signal_table::PENDING_SIGNALS
-            .load(std::sync::atomic::Ordering::Relaxed)
-            != 0
-            && crate::executor::execute_gc(vm, globals).is_none()
-        {
-            return Err(vm.take_error());
-        }
-        // SAFETY: fd is a valid file descriptor, bytes is a valid buffer.
-        let written =
-            unsafe { libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len()) };
-        if written >= 0 {
-            break written;
-        }
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EINTR) {
-            if crate::executor::execute_gc(vm, globals).is_none() {
-                return Err(vm.take_error());
+    io.fileno()?;
+    let written = blocking_io_region(vm, globals, self_, libc::POLLOUT, |store| {
+        let fd = self_.as_io_inner().fileno()?;
+        loop {
+            // SAFETY: fd is a valid file descriptor, bytes is a valid buffer.
+            let written =
+                unsafe { libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len()) };
+            if written >= 0 {
+                return Ok(written);
             }
-            continue;
+            let err = std::io::Error::last_os_error();
+            match err.kind() {
+                // Signal handlers are installed without SA_RESTART: the
+                // region runs the poll point and comes back.
+                std::io::ErrorKind::Interrupted => {
+                    if crate::codegen::signal_table::PENDING_SIGNALS
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        != 0
+                    {
+                        return Err(MonorubyErr::signal_interrupt());
+                    }
+                }
+                std::io::ErrorKind::WouldBlock => return Err(MonorubyErr::would_block_interrupt()),
+                _ => {
+                    return Err(self_
+                        .as_io_inner()
+                        .errno_for(store, &err, "rb_io_syswrite"));
+                }
+            }
         }
-        return Err(lfp
-            .self_val()
-            .as_io_inner()
-            .errno_for(&globals.store, &err, "rb_io_syswrite"));
-    };
+    })?;
     Ok(Value::integer(written as i64))
 }
 
@@ -8551,22 +8620,99 @@ fn scheduler_io_wait(
     events: i64,
     timeout: Option<Value>,
 ) -> Result<Option<Value>> {
-    if vm.is_fiber_blocking() {
-        return Ok(None);
-    }
-    let Some(scheduler) = crate::builtins::thread_fiber_scheduler(vm) else {
+    let Some(scheduler) = current_scheduler(vm) else {
         return Ok(None);
     };
-    let args = [io, Value::integer(events), timeout.unwrap_or_default()];
+    let waits = match globals.store.get_ivar(io, fiber_waits_id()) {
+        Some(waits) => waits,
+        None => {
+            let waits = Value::array_empty();
+            globals.store.set_ivar(io, fiber_waits_id(), waits)?;
+            waits
+        }
+    };
+    // The entry is made and taken out in Ruby (`builtins/io.rb`), which
+    // is what the fiber's own `ensure` does when it is raised in.
+    let args = [
+        waits,
+        scheduler,
+        io,
+        Value::integer(events),
+        timeout.unwrap_or_default(),
+    ];
     let res = vm.invoke_method_inner(
         globals,
-        IdentId::get_id("io_wait"),
-        scheduler,
+        IdentId::get_id("__fiber_wait"),
+        globals.store[IO_CLASS].get_module().as_val(),
         &args,
         None,
         None,
     )?;
     Ok(Some(res))
+}
+
+/// `IO.__scheduler_wait(io, events, timeout)`: the answer of the fiber
+/// scheduler to a wait, `false` for a timeout of its own. The C API's
+/// `rb_io_wait` under a scheduler.
+#[monoruby_builtin]
+fn io_scheduler_wait(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    io: Value,
+    events: i64,
+    timeout: Value,
+) -> Result<Value> {
+    Ok(scheduler_io_wait(vm, globals, io, events, Some(timeout))?.unwrap_or_default())
+}
+
+/// The fiber scheduler a wait of the current fiber goes to: the thread's,
+/// in a non-blocking fiber.
+fn current_scheduler(vm: &mut Executor) -> Option<Value> {
+    if vm.is_fiber_blocking() {
+        return None;
+    }
+    crate::builtins::thread_fiber_scheduler(vm)
+}
+
+/// The hidden instance variable of an IO holding the waits on it that a
+/// fiber scheduler was asked for and that are not over (CRuby's
+/// `rb_io::blocking_operations`).
+fn fiber_waits_id() -> IdentId {
+    IdentId::get_id("/__fiber_waits")
+}
+
+/// `IO::READABLE | IO::PRIORITY | IO::WRITABLE`.
+const ANY_EVENT: i64 = 7;
+
+/// Let go of the fibers that wait on `io` for one of `events` through a
+/// fiber scheduler, as `io` has been closed: each gets its scheduler's
+/// `#fiber_interrupt` with an IOError, and the closing fiber waits until
+/// they have left (CRuby's `rb_thread_io_close_interrupt` and
+/// `rb_thread_io_close_wait`). The descriptor is still open meanwhile, so
+/// that a scheduler can take its number out of what it watches.
+fn interrupt_fiber_waits(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    io: Value,
+    events: i64,
+) -> Result<()> {
+    let Some(waits) = globals.store.get_ivar(io, fiber_waits_id()) else {
+        return Ok(());
+    };
+    if waits.as_array().is_empty() {
+        return Ok(());
+    }
+    vm.invoke_method_inner(
+        globals,
+        IdentId::get_id("__interrupt_fiber_waits"),
+        globals.store[IO_CLASS].get_module().as_val(),
+        &[waits, Value::integer(events)],
+        None,
+        None,
+    )?;
+    Ok(())
 }
 
 /// The wait itself of `IO#wait` and its relatives (CRuby's

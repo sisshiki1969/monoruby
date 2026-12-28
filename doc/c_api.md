@@ -1123,7 +1123,8 @@ monoruby が `gem install racc` でビルドした `cparse.so` があっても
   を上げる。拡張に見える `fptr->mode` からは落としてあり、`MakeOpenFile`
   で消える。
 - **待ち**: `rb_io_wait` はファイバースケジューラがあればその `io_wait` の答えを
-  そのまま、無ければ `IO#wait`（`IO#timeout` を既定に。`IO#timeout` /
+  そのまま（`IO.__scheduler_wait` 経由で、待ちが `IO#close` から見える。
+  `doc/threads.md`）、無ければ `IO#wait`（`IO#timeout` を既定に。`IO#timeout` /
   `timeout=` は今回足した。インタプリタ自身の read / write は見ない）、
   時間切れは `false`。`rb_io_maybe_wait*`、`rb_wait_for_single_fd`、
   `rb_thread_fd_select`（`rb_fdset_t`）は GVL を外した `poll` / `select`。
@@ -1149,7 +1150,8 @@ monoruby が `gem install racc` でビルドした `cparse.so` があっても
   ストリームを作っていた。`initialize` を自前で持つサブクラス（ソケットの
   クラス）は Class#new と同じ allocate + initialize に回す（`builtins/io.rb`）。
 - **結果**: ruby/spec `library/socket` 1463 例で 1F（IO#close が待っている
-  ファイバーをスケジューラの `fiber_interrupt` で起こす、コア側の 4.0 の機能）、
+  ファイバーをスケジューラの `fiber_interrupt` で起こす、コア側の 4.0 の機能。
+  #3199 で 0F）、
   `library/net-ftp` 461 例で 4E（すべて OpenSSL::SSL の定数。§3.23 で 0E）。
   両スレッドモデルで同じ。
 
