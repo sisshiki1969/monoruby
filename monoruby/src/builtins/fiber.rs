@@ -663,7 +663,7 @@ fn fiber_raise(
     // (or its absence) so delivery in the target never picks up the
     // target's own `$!`.
     if cause_kwarg.is_none() && err.explicit_cause.is_none() {
-        let errinfo = vm.errinfo();
+        let errinfo = vm.current_exception();
         let cause = if errinfo.is_exception().is_some()
             && err.original.map(|o| o.id()) != Some(errinfo.id())
         {

@@ -345,6 +345,36 @@ struct MrApi {
      * none and Fiddle made that call to a function that may raise; NULL when
      * there is none at all. */
     const MrLayer *(*running_layer)(const void *sp);
+    /* define_method_data for a method that stands for the C function func:
+     * two methods of one class and arity over the same func are ==, each
+     * with a name of its own. */
+    void    (*define_method_func)(MrContext *ctx, MrValue klass, const char *name, MrMethodDataFn f,
+                                  void *data, const void *func, int argc, uint32_t flags);
+    /* rb_call_super_kw: call_super, with the last of argv passed as keywords
+     * when kw_splat is set and it is a Hash */
+    MrValue (*call_super_kw)(MrContext *, int argc, const MrValue *argv, MrValue block, int kw_splat);
+    /* rb_errinfo: the exception being handled in C code, $! too where no
+     * rescue clause runs. A boxed non-local exit (error_take) is answered
+     * only when raw is set, else nil. The interpreter keeps it, per fiber,
+     * and clears it when an error reaches Ruby code. */
+    MrValue (*errinfo_get)(MrContext *, int raw);
+    void    (*errinfo_set)(MrContext *, MrValue v);                      /* rb_set_errinfo, unchecked */
+    /* rb_str_modify_expand: str_modify with room for `additional` bytes
+     * after the ones there; nonzero with an error pending */
+    int     (*str_modify_expand)(MrContext *, MrValue v, size_t additional);
+    /* rb_str_locktmp / rb_str_unlocktmp; nonzero with an error pending
+     * (locked already, or not locked) */
+    int     (*str_tmplock)(MrContext *, MrValue v, int on);
+    MrValue (*block_lambda)(MrContext *, MrValue block);                 /* rb_block_lambda */
+    void    (*proc_no_lambda)(MrContext *, MrValue proc);                /* a fresh Method#to_proc: no lambda */
+    /* rb_iter_break_value from a method: sets the pending error that does
+     * what `break val` in the innermost running Ruby block would, or a
+     * LocalJumpError */
+    void    (*iter_break)(MrContext *, MrValue val);
+    /* rb_const_remove, the name unchecked; MR_UNDEF: outer has none */
+    MrValue (*const_remove)(MrContext *, MrValue outer, const char *name);
+    MrValue (*fatal_class)(MrContext *);                                 /* rb_eFatal */
+    MrValue (*class_new)(MrContext *, MrValue superclass);               /* rb_class_new: `inherited` not called */
 };
 
 /* Onigmo's entry points as linked into monoruby, types erased: regex_t *

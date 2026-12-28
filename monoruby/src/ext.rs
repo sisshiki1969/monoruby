@@ -106,6 +106,10 @@ pub(crate) struct ExtState {
     /// The copies of the C API layer in the extensions loaded, one each
     /// ([`MrApi::layer_register`]).
     layers: Vec<*const MrLayer>,
+    /// The C function behind each method defined through
+    /// [`MrApi::define_method_func`]: every one of them enters the same
+    /// `f`, so this is what tells whether two are one function.
+    funcs: fxhash::FxHashMap<FuncId, usize>,
 }
 
 type NativeSizeFn = unsafe extern "C" fn(*mut c_void) -> usize;
@@ -1053,6 +1057,18 @@ pub(crate) static MR_API: MrApi = MrApi {
     foreign_block: mr_foreign_block,
     layer_register: mr_layer_register,
     running_layer: mr_running_layer,
+    define_method_func: mr_define_method_func,
+    call_super_kw: mr_call_super_kw,
+    errinfo_get: mr_errinfo_get,
+    errinfo_set: mr_errinfo_set,
+    str_modify_expand: mr_str_modify_expand,
+    str_tmplock: mr_str_tmplock,
+    block_lambda: mr_block_lambda,
+    proc_no_lambda: mr_proc_no_lambda,
+    iter_break: mr_iter_break,
+    const_remove: mr_const_remove,
+    fatal_class: mr_fatal_class,
+    class_new: mr_class_new,
 };
 
 // ---- regexp (ruby/re.h) ----------------------------------------------
@@ -1710,36 +1726,47 @@ unsafe extern "C" fn mr_error_take(ctx: *mut MrContext) -> MrValue {
         return MR_UNDEF;
     }
     let mut err = vm.take_error();
-    match err.kind {
-        // A non-local exit (`return` / `break` out of a block, `throw`,
-        // ...) leaving through the extension's frames has no class;
-        // box it unchanged so `raise_exception` resumes the jump.
-        MonorubyErrKind::MethodReturn(..)
-        | MonorubyErrKind::BlockBreak(..)
-        | MonorubyErrKind::Throw(..)
-        | MonorubyErrKind::FiberKill
-        | MonorubyErrKind::Retry
-        | MonorubyErrKind::JitReenter
-        | MonorubyErrKind::Redo => Value::new_exception_boxed(err, EXCEPTION_CLASS).id(),
-        _ => {
-            // The backtrace has the frames the exception unwound through,
-            // up to the Ruby code the extension called. CRuby's is the
-            // whole stack at the raise: add the extension's own method
-            // and its callers, as `handle_error` does for a `rescue`. The
-            // trace is final once the object has one (a re-raise keeps
-            // it), so this is the only chance.
-            // (`push_builtin_trace` leaves the interpreter's internal
-            // interrupt markers alone; their trace is never shown.)
-            let fid = vm.cfp().lfp().func_id();
-            crate::builtins::kernel::push_builtin_trace(vm, globals, &mut err, fid);
-            vm.set_error(err);
-            vm.complete_backtrace_for_rescue(&globals.store);
-            // The raised object itself (`raise e`), or one carrying what
-            // its kind needs (`NameError#name`, `KeyError#key`,
-            // `LoadError#path`, ...), with its `cause`.
-            vm.take_ex_obj(globals).id()
-        }
+    // A non-local exit (`return` / `break` out of a block, `throw`, ...)
+    // leaving through the extension's frames has no class; box it unchanged
+    // so `raise_exception` resumes the jump.
+    if err.kind.is_nonlocal_exit() {
+        return Value::new_exception_boxed(err, EXCEPTION_CLASS).id();
     }
+    // The backtrace has the frames the exception unwound through,
+    // up to the Ruby code the extension called. CRuby's is the
+    // whole stack at the raise: add the extension's own method
+    // and its callers, as `handle_error` does for a `rescue`. The
+    // trace is final once the object has one (a re-raise keeps
+    // it), so this is the only chance.
+    // (`push_builtin_trace` leaves the interpreter's internal
+    // interrupt markers alone; their trace is never shown.)
+    let fid = vm.cfp().lfp().func_id();
+    crate::builtins::kernel::push_builtin_trace(vm, globals, &mut err, fid);
+    vm.set_error(err);
+    vm.complete_backtrace_for_rescue(&globals.store);
+    // The raised object itself (`raise e`), or one carrying what
+    // its kind needs (`NameError#name`, `KeyError#key`,
+    // `LoadError#path`, ...), with its `cause`.
+    vm.take_ex_obj(globals).id()
+}
+
+/// See [`MrApi::errinfo_get`].
+unsafe extern "C" fn mr_errinfo_get(ctx: *mut MrContext, raw: c_int) -> MrValue {
+    // SAFETY: the table's contract.
+    let (vm, _) = unsafe { parts(ctx) };
+    let v = if raw != 0 {
+        vm.c_errinfo()
+    } else {
+        vm.c_exception()
+    };
+    v.id()
+}
+
+/// See [`MrApi::errinfo_set`].
+unsafe extern "C" fn mr_errinfo_set(ctx: *mut MrContext, v: MrValue) {
+    // SAFETY: the table's contract.
+    let (vm, _) = unsafe { parts(ctx) };
+    vm.set_c_errinfo(val(v).unwrap_or_default());
 }
 
 unsafe extern "C" fn mr_raise_exception(ctx: *mut MrContext, exc: MrValue) {
@@ -1827,7 +1854,25 @@ unsafe extern "C" fn mr_define_class(
         globals.store.define_class(name, superclass, outer)
     };
     record_ext_constant(globals, outer, name_id);
-    module.as_val().id()
+    let obj = module.as_val();
+    let parent = globals.store[outer].get_module().as_val();
+    if let Err(e) = vm
+        .invoke_const_added(globals, parent, name_id, None)
+        .and_then(|_| {
+            vm.invoke_method_inner(
+                globals,
+                IdentId::INHERITED,
+                superclass.as_val(),
+                &[obj],
+                None,
+                None,
+            )
+        })
+    {
+        set_err(vm, e);
+        return MR_UNDEF;
+    }
+    obj.id()
 }
 
 unsafe extern "C" fn mr_define_module(
@@ -1851,6 +1896,11 @@ unsafe extern "C" fn mr_define_module(
     }
     let module = globals.store.define_module_with_identid(name_id, outer);
     record_ext_constant(globals, outer, name_id);
+    let parent = globals.store[outer].get_module().as_val();
+    if let Err(e) = vm.invoke_const_added(globals, parent, name_id, None) {
+        set_err(vm, e);
+        return MR_UNDEF;
+    }
     module.as_val().id()
 }
 
@@ -1903,6 +1953,50 @@ unsafe extern "C" fn mr_define_method_data(
     define_ext_method(globals, class_id, name, ExtFn::Data(f, data), argc, flags);
 }
 
+/// See [`MrApi::define_method_func`].
+unsafe extern "C" fn mr_define_method_func(
+    ctx: *mut MrContext,
+    klass: MrValue,
+    name: *const c_char,
+    f: MrMethodDataFn,
+    data: *mut c_void,
+    func: *const c_void,
+    argc: c_int,
+    flags: u32,
+) {
+    // SAFETY: the table's contract.
+    let (vm, globals) = unsafe { parts(ctx) };
+    let name = unsafe { cstr(name) };
+    let Some(class_id) = val(klass)
+        .and_then(|v| v.is_class_or_module())
+        .map(|m| m.id())
+    else {
+        set_err(
+            vm,
+            MonorubyErr::typeerr("define_method: class/module expected"),
+        );
+        return;
+    };
+    let fid = define_ext_method(globals, class_id, name, ExtFn::Data(f, data), argc, flags);
+    globals.ext.funcs.insert(fid, func as usize);
+}
+
+/// The address that says which native function the method *fid* is, for
+/// `Method#==`: a builtin's own, or for an extension's method, all of which
+/// enter `ext_method_trampoline`, the function the extension defined it
+/// with. `None` for a method written in Ruby.
+pub(crate) fn method_function(globals: &Globals, fid: FuncId) -> Option<u64> {
+    let addr = globals.store[fid].native_address()?;
+    let Some(m) = globals.ext.methods.get(&fid) else {
+        return Some(addr);
+    };
+    Some(match (globals.ext.funcs.get(&fid), m.f) {
+        (Some(func), _) => *func as u64,
+        (None, ExtFn::Plain(f)) => f as usize as u64,
+        (None, ExtFn::Data(_, data)) => data as usize as u64,
+    })
+}
+
 fn define_ext_method(
     globals: &mut Globals,
     class_id: ClassId,
@@ -1910,7 +2004,7 @@ fn define_ext_method(
     f: ExtFn,
     argc: c_int,
     flags: u32,
-) {
+) -> FuncId {
     // The trampoline hands a fixed arity over in a stack array.
     assert!(
         argc == MR_ARGC_VARIADIC || (0..=15).contains(&argc),
@@ -1937,6 +2031,7 @@ fn define_ext_method(
         (true, _) => globals.define_builtin(class_id, def.class_method()),
     };
     globals.ext.methods.insert(fid, ExtMethod { f, argc });
+    fid
 }
 
 unsafe extern "C" fn mr_const_get(
@@ -1972,6 +2067,52 @@ unsafe extern "C" fn mr_const_set(
     let name = IdentId::get_id(name);
     globals.set_constant(outer, name, v);
     record_ext_constant(globals, outer, name);
+    let parent = globals.store[outer].get_module().as_val();
+    if let Err(e) = vm.invoke_const_added(globals, parent, name, None) {
+        set_err(vm, e);
+    }
+}
+
+/// See [`MrApi::const_remove`].
+unsafe extern "C" fn mr_const_remove(
+    ctx: *mut MrContext,
+    outer: MrValue,
+    name: *const c_char,
+) -> MrValue {
+    // SAFETY: the table's contract.
+    let (vm, globals) = unsafe { parts(ctx) };
+    // SAFETY: as above.
+    let name = unsafe { cstr(name) };
+    let Some(outer) = outer_of(vm, globals, outer) else {
+        return MR_UNDEF;
+    };
+    globals
+        .remove_constant(outer, IdentId::get_id(name))
+        .map_or(MR_UNDEF, |v| v.id())
+}
+
+/// See [`MrApi::class_new`].
+unsafe extern "C" fn mr_class_new(ctx: *mut MrContext, superclass: MrValue) -> MrValue {
+    // SAFETY: the table's contract.
+    let (vm, globals) = unsafe { parts(ctx) };
+    match val(superclass).and_then(|v| v.is_class()) {
+        Some(superclass) => globals
+            .store
+            .define_unnamed_class(Some(superclass))
+            .as_val()
+            .id(),
+        None => {
+            set_err(vm, MonorubyErr::typeerr("superclass must be a Class"));
+            MR_UNDEF
+        }
+    }
+}
+
+/// See [`MrApi::fatal_class`].
+unsafe extern "C" fn mr_fatal_class(ctx: *mut MrContext) -> MrValue {
+    // SAFETY: the table's contract.
+    let (_, globals) = unsafe { parts(ctx) };
+    globals.store[FATAL_CLASS].get_module().as_val().id()
 }
 
 // ---- values ----------------------------------------------------------
@@ -3114,15 +3255,7 @@ unsafe extern "C" fn mr_call_builtin(
     };
     // SAFETY: as above — `argv` points at `argc` values.
     let mut args = unsafe { args(argv, argc) };
-    let kw = match args.last() {
-        Some(h) if kw_splat != 0 && h.try_hash_ty().is_some() => Some(Hashmap::new(*h)),
-        _ => None,
-    };
-    if kw.is_some() {
-        args.pop();
-    }
-    // `**{}` passes nothing at all.
-    let kw = kw.filter(|h| !h.is_empty());
+    let kw = pop_keywords(&mut args, kw_splat);
     match vm.invoke_func_named(globals, fid, id, recv, &args, block_handler(block), kw) {
         Ok(v) => v.id(),
         Err(e) => {
@@ -3368,6 +3501,17 @@ unsafe extern "C" fn mr_obj_alloc(ctx: *mut MrContext, klass: MrValue) -> MrValu
     }
 }
 
+/// Take the keywords of a call off `args`: the last one, when `kw_splat`
+/// says it is them and it is a Hash. `**{}` passes nothing at all.
+fn pop_keywords(args: &mut Vec<Value>, kw_splat: c_int) -> Option<Hashmap> {
+    if kw_splat == 0 {
+        return None;
+    }
+    let kw = Hashmap::new(*args.last().filter(|h| h.try_hash_ty().is_some())?);
+    args.pop();
+    (!kw.is_empty()).then_some(kw)
+}
+
 /// `rb_funcallv_kw`: `funcall_sym`, with the last of `argv` passed as
 /// keywords when `kw_splat` is set and it is a Hash. A callee written in
 /// Ruby binds them as keywords; one in an extension sees them as its
@@ -3393,17 +3537,12 @@ unsafe extern "C" fn mr_funcall_kw(
     };
     // SAFETY: as above.
     let mut args = unsafe { args(argv, argc) };
-    let kw = match args.last() {
-        Some(h) if kw_splat != 0 && h.try_hash_ty().is_some() => Some(Hashmap::new(*h)),
-        _ => None,
-    };
-    if kw.is_none() {
+    let given = args.len();
+    let kw = pop_keywords(&mut args, kw_splat);
+    if args.len() == given {
         // SAFETY: as above.
         return unsafe { funcall_id(ctx, recv.id(), IdentId::from(sym), argc, argv, block) };
     }
-    args.pop();
-    // `**{}` passes nothing at all.
-    let kw = kw.filter(|h| !h.is_empty());
     match vm.invoke_method_inner(globals, IdentId::from(sym), recv, &args, block_handler(block), kw) {
         Ok(v) => v.id(),
         Err(e) => {
@@ -3433,6 +3572,33 @@ unsafe extern "C" fn mr_yield_block(
             MR_UNDEF
         }
     }
+}
+
+/// See [`MrApi::block_lambda`].
+unsafe extern "C" fn mr_block_lambda(ctx: *mut MrContext, block: MrValue) -> MrValue {
+    if let Some((func_id, _)) = block_handler(block).and_then(|bh| bh.try_proxy()) {
+        // SAFETY: the table's contract.
+        let (_, globals) = unsafe { parts(ctx) };
+        // As `Kernel#lambda`.
+        globals.store[func_id].set_method_style();
+    }
+    // SAFETY: the same arguments.
+    unsafe { mr_block_to_proc(ctx, block) }
+}
+
+/// See [`MrApi::proc_no_lambda`].
+unsafe extern "C" fn mr_proc_no_lambda(_: *mut MrContext, proc: MrValue) {
+    if let Some(mut p) = val(proc).filter(|v| v.is_proc().is_some()) {
+        p.as_proc_inner_mut().set_c_function();
+    }
+}
+
+/// See [`MrApi::iter_break`].
+unsafe extern "C" fn mr_iter_break(ctx: *mut MrContext, v: MrValue) {
+    // SAFETY: the table's contract.
+    let (vm, globals) = unsafe { parts(ctx) };
+    let err = crate::codegen::runtime::iter_break(vm, globals, val(v).unwrap_or_default());
+    set_err(vm, err);
 }
 
 unsafe extern "C" fn mr_block_to_proc(ctx: *mut MrContext, block: MrValue) -> MrValue {
@@ -3668,6 +3834,56 @@ unsafe extern "C" fn mr_str_modify(ctx: *mut MrContext, v: MrValue) -> c_int {
         return -1;
     }
     s.as_rstring_inner_mut().c_modify();
+    0
+}
+
+/// See [`MrApi::str_modify_expand`].
+unsafe extern "C" fn mr_str_modify_expand(
+    ctx: *mut MrContext,
+    v: MrValue,
+    additional: usize,
+) -> c_int {
+    // SAFETY: the table's contract.
+    let (vm, globals) = unsafe { parts(ctx) };
+    let Some(mut s) = string_arg(vm, globals, v) else {
+        return -1;
+    };
+    if s.is_str_tmplocked() {
+        set_err(vm, MonorubyErr::str_tmplocked());
+        return -1;
+    }
+    s.as_rstring_inner_mut().c_modify_expand(additional);
+    0
+}
+
+/// See [`MrApi::str_tmplock`].
+unsafe extern "C" fn mr_str_tmplock(ctx: *mut MrContext, v: MrValue, on: c_int) -> c_int {
+    // SAFETY: the table's contract.
+    let (vm, globals) = unsafe { parts(ctx) };
+    let Some(mut s) = string_arg(vm, globals, v) else {
+        return -1;
+    };
+    let on = on != 0;
+    if s.is_str_tmplocked() == on {
+        set_err(
+            vm,
+            MonorubyErr::runtimeerr(if on {
+                "temporal locking already locked string"
+            } else {
+                "temporal unlocking already unlocked string"
+            }),
+        );
+        return -1;
+    }
+    if on {
+        // The lock shares the chilled bit; the extension is about to
+        // write, which ends that state (with its warning) anyway.
+        if let Err(e) = s.ensure_string_mutable(vm, globals) {
+            set_err(vm, e);
+            return -1;
+        }
+    }
+    s.set_str_tmplocked(on);
     0
 }
 
@@ -4150,6 +4366,18 @@ unsafe extern "C" fn mr_call_super(
     block: MrValue,
 ) -> MrValue {
     // SAFETY: the table's contract.
+    unsafe { mr_call_super_kw(ctx, argc, argv, block, 0) }
+}
+
+/// See [`MrApi::call_super_kw`].
+unsafe extern "C" fn mr_call_super_kw(
+    ctx: *mut MrContext,
+    argc: c_int,
+    argv: *const MrValue,
+    block: MrValue,
+    kw_splat: c_int,
+) -> MrValue {
+    // SAFETY: the table's contract.
     let (vm, globals) = unsafe { parts(ctx) };
     // SAFETY: the context's `frame` is the calling method's, set by the
     // trampoline; null only inside `Init_`.
@@ -4166,17 +4394,32 @@ unsafe extern "C" fn mr_call_super(
         set_err(vm, MonorubyErr::runtimeerr("super called outside of method"));
         return MR_UNDEF;
     };
+    // SAFETY: as above.
+    let mut args = unsafe { args(argv, argc) };
+    let kw = pop_keywords(&mut args, kw_splat);
+    let bh = block_handler(block);
     // A C function sees no refinement.
     let super_fid = globals
         .store
         .check_super(recv.class(), fid, name, RefinementSetId::EMPTY);
-    let Some(super_fid) = super_fid else {
-        set_err(vm, MonorubyErr::super_method_not_found(&globals.store, name, recv));
-        return MR_UNDEF;
+    let res = match super_fid {
+        Some(super_fid) => vm.invoke_func_inner(globals, super_fid, recv, &args, bh, kw),
+        None => {
+            let err = MonorubyErr::super_method_not_found(&globals.store, name, recv);
+            vm.invoke_method_missing_styled(
+                globals,
+                recv,
+                name,
+                &args,
+                bh,
+                kw,
+                err,
+                crate::executor::MethodMissingStyle::Super,
+                RefinementSetId::EMPTY,
+            )
+        }
     };
-    // SAFETY: as above.
-    let args = unsafe { args(argv, argc) };
-    match vm.invoke_func_inner(globals, super_fid, recv, &args, block_handler(block), None) {
+    match res {
         Ok(v) => v.id(),
         Err(e) => {
             set_err(vm, e);

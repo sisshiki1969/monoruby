@@ -1130,6 +1130,7 @@ long rb_monoruby_rstring_len(VALUE str);
 #define RB_MONORUBY_CELL_KIND_OFFSET 16
 #define RB_MONORUBY_STR_INLINE_CAP 32
 #define RB_MONORUBY_STR_SHARED_TAG ((uintptr_t)INTPTR_MAX)
+#define RB_MONORUBY_STR_TERM_OFFSET 60
 
 static inline const uintptr_t *
 rb_monoruby_str_words(VALUE str)
@@ -1150,7 +1151,9 @@ rb_monoruby_rstring_len_fast(VALUE str)
 }
 
 /* NUL-terminated as the interpreter's `c_str_ptr_read` leaves it: the
- * byte past the end is written when the buffer has room for it. A
+ * byte past the end is written when the buffer has room for it, once per
+ * length (`RStringInner::c_term`): what the extension writes there
+ * afterwards is for rb_str_set_len to take in (#3201). A
  * shared view is handed out in place when it ends where its root's bytes
  * end: the root keeps a NUL in the spare byte after them (string.rs
  * `terminate_root`), and its buffer never moves (#2398). */
@@ -1166,14 +1169,21 @@ rb_monoruby_rstring_ptr_fast(VALUE str)
                 return (char *)w[1];
             return rb_monoruby_rstring_ptr(str);
         }
+        uint32_t *term = (uint32_t *)((char *)str + RB_MONORUBY_STR_TERM_OFFSET);
         if (cap < RB_MONORUBY_STR_INLINE_CAP) {
             char *p = (char *)(w + 1);
-            p[cap] = 0;
+            if (*term != cap + 1) {
+                p[cap] = 0;
+                *term = (uint32_t)(cap + 1);
+            }
             return p;
         }
         if (cap > RB_MONORUBY_STR_INLINE_CAP && w[2] < cap) {
             char *p = (char *)w[1];
-            p[w[2]] = 0;
+            if (*term != w[2] + 1) {
+                p[w[2]] = 0;
+                *term = w[2] < UINT32_MAX ? (uint32_t)(w[2] + 1) : 0;
+            }
             return p;
         }
     }

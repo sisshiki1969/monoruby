@@ -4750,7 +4750,7 @@ pub(super) extern "C" fn check_nonlocal_exit(
         }
         NonlocalExitKind::BlockBreak => {
             if block_break_is_local(globals, vm.cfp().lfp()).is_none()
-                && block_break_outer(vm, globals).is_none()
+                && block_break_outer(vm, globals, vm.cfp().lfp()).is_none()
             {
                 vm.set_error(MonorubyErr::break_from_proc_closure(val));
                 return None;
@@ -4877,17 +4877,39 @@ fn lfp_reachable_within_barrier(vm: &Executor, target: Lfp) -> bool {
 }
 
 pub(super) extern "C" fn err_block_break(vm: &mut Executor, globals: &mut Globals, val: Value) {
-    let lfp = vm.cfp().lfp();
+    let err = break_out_of(vm, globals, vm.cfp().lfp(), val)
+        .unwrap_or_else(|| MonorubyErr::break_from_proc_closure(val));
+    vm.set_error(err);
+}
+
+/// The error that does what `break val` in the block frame `lfp`, which is
+/// on this stack, does. `None` when there is nothing for it to leave.
+fn break_out_of(vm: &Executor, globals: &Globals, lfp: Lfp, val: Value) -> Option<MonorubyErr> {
     if let Some(lfp) = block_break_is_local(globals, lfp) {
-        vm.set_error(MonorubyErr::method_return(val, lfp));
-        return;
+        return Some(MonorubyErr::method_return(val, lfp));
     }
-    let block_fid = lfp.func_id();
-    if let Some(outer) = block_break_outer(vm, globals) {
-        vm.set_error(MonorubyErr::block_break(val, block_fid, outer));
-    } else {
-        vm.set_error(MonorubyErr::break_from_proc_closure(val));
+    let outer = block_break_outer(vm, globals, lfp)?;
+    Some(MonorubyErr::block_break(val, lfp.func_id(), outer))
+}
+
+/// `rb_iter_break_value` in a C method: `break val` in the innermost Ruby
+/// block that is running, whatever methods it has called since.
+pub(crate) fn iter_break(vm: &Executor, globals: &Globals, val: Value) -> MonorubyErr {
+    let barrier = vm.break_barrier();
+    let mut cfp = Some(vm.cfp());
+    while let Some(f) = cfp
+        && Some(f) != barrier
+    {
+        let lfp = f.lfp();
+        if lfp.outer().is_some() && globals.store[lfp.func_id()].is_iseq().is_some() {
+            if let Some(err) = break_out_of(vm, globals, lfp, val) {
+                return err;
+            }
+            break;
+        }
+        cfp = f.prev();
     }
+    MonorubyErr::unexpected_break(val)
 }
 
 /// In a lambda (including a block promoted by Kernel#lambda) and in a
@@ -4908,8 +4930,7 @@ fn block_break_is_local(globals: &Globals, lfp: Lfp) -> Option<Lfp> {
 /// on this stack (a proc whose creation scope has returned, or one on
 /// another thread/fiber stack), or when it is but has left the call that
 /// received this block (`pr = proc { break }; pr.call`).
-fn block_break_outer(vm: &Executor, globals: &Globals) -> Option<Lfp> {
-    let lfp = vm.cfp().lfp();
+fn block_break_outer(vm: &Executor, globals: &Globals, lfp: Lfp) -> Option<Lfp> {
     let outer = lfp.outer()?;
     let callee = callee_of_within_barrier(vm, outer)?;
     if let Some(callee) = callee

@@ -2485,9 +2485,7 @@ impl Codegen {
             }
         }
         monoasm! { &mut self.jit,
-            movb [rax + (crate::rvalue::STRING_TY_OFFSET)], (ty.tag() as u64);
-            movb [rax + (crate::rvalue::STRING_TY_PAYLOAD_OFFSET)], (ty.payload() as u64);
-            movb [rax + (crate::rvalue::STRING_CR_OFFSET)], (cr as u64);
+            movq [rax + (crate::rvalue::STRING_TY_OFFSET)], (crate::rvalue::string_tail_word(ty, cr) as i32);
             jmp  cont;
         slow:
         }

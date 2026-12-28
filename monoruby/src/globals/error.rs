@@ -2662,6 +2662,14 @@ impl MonorubyErr {
         err.payload = Some((val, "break"));
         err
     }
+
+    /// `rb_iter_break` with no block to leave: LocalJumpError "unexpected
+    /// break".
+    pub(crate) fn unexpected_break(val: Value) -> MonorubyErr {
+        let mut err = MonorubyErr::new(MonorubyErrKind::LocalJump, "unexpected break");
+        err.payload = Some((val, "break"));
+        err
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2738,6 +2746,21 @@ pub enum MonorubyErrKind {
 }
 
 impl MonorubyErrKind {
+    /// Whether this is no exception but a non-local exit (`return` /
+    /// `break` out of a block, `throw`, ...) on its way.
+    pub(crate) fn is_nonlocal_exit(&self) -> bool {
+        matches!(
+            self,
+            MonorubyErrKind::MethodReturn(..)
+                | MonorubyErrKind::BlockBreak(..)
+                | MonorubyErrKind::Throw(..)
+                | MonorubyErrKind::FiberKill
+                | MonorubyErrKind::Retry
+                | MonorubyErrKind::JitReenter
+                | MonorubyErrKind::Redo
+        )
+    }
+
     /// Returns true if this error must not be caught by any Ruby-level
     /// `rescue` clause. See `MonorubyErrKind::Fatal`.
     pub fn is_fatal(&self) -> bool {

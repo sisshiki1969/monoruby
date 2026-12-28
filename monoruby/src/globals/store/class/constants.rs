@@ -286,6 +286,18 @@ fn singleton_attached_class(classes: &ClassInfoTable, mut class_id: ClassId) -> 
     }
 }
 
+/// Whether `Module#constants` lists *name*: the C API can set a constant
+/// of a name that is none in Ruby (`rb_const_set`), which only the C API
+/// sees.
+fn is_listed(name: IdentId) -> bool {
+    name.with_ident_name(|n, enc| {
+        crate::builtins::is_const_name_bytes(
+            n.as_bytes(),
+            enc.unwrap_or(crate::value::Encoding::UTF8),
+        )
+    })
+}
+
 impl ClassInfoTable {
     ///
     /// Register `name` as a not-yet-built `TOPLEVEL_BINDING`
@@ -575,7 +587,7 @@ impl ClassInfoTable {
             .constants
             .iter()
             .filter_map(|(name, state)| {
-                if state.is_private() {
+                if state.is_private() || !is_listed(*name) {
                     None
                 } else {
                     Some(*name)
@@ -597,7 +609,7 @@ impl ClassInfoTable {
         let mut seen = HashSet::default();
         loop {
             for (name, state) in self[class.id()].constants.iter() {
-                if state.is_private() {
+                if state.is_private() || !is_listed(*name) {
                     continue;
                 }
                 if seen.insert(*name) {

@@ -945,6 +945,14 @@ pub fn init_builtin_gvars(globals: &mut Globals) {
         _globals: &mut Globals,
         _name: IdentId,
     ) -> Option<Value> {
+        Some(vm.current_exception())
+    }
+
+    fn get_errinfo_internal(
+        vm: &mut Executor,
+        _globals: &mut Globals,
+        _name: IdentId,
+    ) -> Option<Value> {
         Some(vm.errinfo())
     }
 
@@ -1003,7 +1011,7 @@ pub fn init_builtin_gvars(globals: &mut Globals) {
     globals.define_hooked_variable(IdentId::get_id("$!"), get_errinfo, None);
     globals.define_hooked_variable(
         IdentId::get_id(crate::globals::ERRINFO_INTERNAL_GVAR),
-        get_errinfo,
+        get_errinfo_internal,
         Some(set_errinfo_internal),
     );
 
@@ -1242,7 +1250,7 @@ pub fn init_builtin_gvars(globals: &mut Globals) {
         globals: &mut Globals,
         _name: IdentId,
     ) -> Option<Value> {
-        let err = vm.errinfo();
+        let err = vm.current_exception();
         if err.is_nil() {
             return Some(Value::nil());
         }
@@ -1262,7 +1270,7 @@ pub fn init_builtin_gvars(globals: &mut Globals) {
         _name: IdentId,
         val: Value,
     ) -> Result<()> {
-        let err = vm.errinfo();
+        let err = vm.current_exception();
         if err.is_nil() {
             return Err(MonorubyErr::argumenterr("$! not set"));
         }

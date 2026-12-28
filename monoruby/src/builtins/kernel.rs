@@ -1148,17 +1148,18 @@ fn lambda(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -
     if let Some(bh) = lfp.block() {
         // A non-literal block (`lambda(&pr)`): CRuby refuses to promote
         // an ordinary proc, and passes an existing lambda through.
-        if let Some(p) = bh.try_proc() {
-            if globals.store[p.func_id()].meta().is_block_style() {
-                return Err(MonorubyErr::argumenterr(
-                    "the lambda method requires a literal block",
-                ));
-            }
-            return Ok(p.into());
+        // The value of `&obj` may be left as it is in the handler
+        // (`&:sym`, `&method(:m)`), and is made a Proc here.
+        let literal = bh.try_proxy();
+        if let Some((func_id, _)) = literal {
+            globals.store[func_id].set_method_style();
         }
-        let func_id = bh.func_id();
-        globals.store[func_id].set_method_style();
         let p = vm.generate_proc(globals, bh, pc)?;
+        if literal.is_none() && !super::proc::proc_is_lambda(globals, &p) {
+            return Err(MonorubyErr::argumenterr(
+                "the lambda method requires a literal block",
+            ));
+        }
         Ok(p.into())
     } else {
         Err(MonorubyErr::create_proc_no_block())
@@ -1323,7 +1324,7 @@ fn raise(
                 "only cause is given with no arguments",
             ));
         }
-        let ex = vm.errinfo();
+        let ex = vm.current_exception();
         if let Some(inner) = ex.is_exception() {
             let mut err = MonorubyErr::new_from_exception(inner);
             fix_system_exit_status(globals, &mut err, ex);

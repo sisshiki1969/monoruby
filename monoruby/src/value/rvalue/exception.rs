@@ -45,6 +45,11 @@ impl ExceptionInner {
         self.kind.clone()
     }
 
+    /// Whether this only boxes a non-local exit (`ext::mr_error_take`).
+    pub(crate) fn is_nonlocal_exit(&self) -> bool {
+        self.kind.is_nonlocal_exit()
+    }
+
     pub fn message(&self) -> &str {
         &self.message
     }

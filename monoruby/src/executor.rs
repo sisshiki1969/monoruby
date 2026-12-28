@@ -580,6 +580,15 @@ pub struct Executor {
     /// bytecodegen save-restore protocol writes it through the internal
     /// `/errinfo` hook (see `globals/gvar.rs`).
     errinfo: Value,
+    /// What `rb_errinfo` answers a C extension: the exception a
+    /// `rb_protect` caught, or the one a function of `rb_rescue` /
+    /// `rb_ensure` is run for. CRuby has the two in one place
+    /// (`ec->errinfo`, under what the `rescue` clauses keep in their
+    /// frames); here it is `$!` where no `rescue` clause is running
+    /// ([`Self::current_exception`]). A non-local exit the extension
+    /// caught is kept here too, boxed (`ext::mr_error_take`), and neither
+    /// `rb_errinfo` nor `$!` shows it.
+    c_errinfo: Value,
     /// Non-local control-flow errors (`MethodReturn` / `Throw`) that were
     /// temporarily moved out of `exception` so an `ensure` body can run
     /// with an empty error slot, keyed by the LFP of the frame whose
@@ -727,6 +736,7 @@ impl std::default::Default for Executor {
             catch_tags: vec![],
             exception: None,
             errinfo: Value::nil(),
+            c_errinfo: Value::nil(),
             deferred_unwind: vec![],
             deferred_top_lfp: None,
             held_errors: vec![],
@@ -771,6 +781,7 @@ impl alloc::GC<RValue> for Executor {
         // `$!` — the exception being handled survives as long as this
         // execution context (fiber) does.
         self.errinfo.mark(alloc);
+        self.c_errinfo.mark(alloc);
         if let Some(v) = self.fiber_locals {
             v.mark(alloc);
         }

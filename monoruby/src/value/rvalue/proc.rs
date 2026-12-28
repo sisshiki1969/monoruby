@@ -51,6 +51,9 @@ pub struct ProcInner {
     /// `Ractor.shareable?` answers true for it, frozen or not (`dup` of a
     /// shareable Proc is one).
     shareable: bool,
+    /// A C function given as a block (`rb_proc_new`, `rb_block_call`)
+    /// rather than a method of that body made into a Proc: not a lambda.
+    c_function: bool,
     self_value: Value,
     pc: BytecodePtr,
 }
@@ -78,9 +81,19 @@ impl ProcInner {
             func_id,
             isolated: false,
             shareable: false,
+            c_function: false,
             self_value,
             pc,
         }
+    }
+
+    /// See `c_function`.
+    pub(crate) fn set_c_function(&mut self) {
+        self.c_function = true;
+    }
+
+    pub(crate) fn is_c_function(&self) -> bool {
+        self.c_function
     }
 
     /// The Proc for another ractor made of this one: with *outer_lfp*,
@@ -89,6 +102,7 @@ impl ProcInner {
         ProcInner {
             isolated: outer_lfp.is_some(),
             shareable: true,
+            c_function: self.c_function,
             outer_lfp: outer_lfp.or(self.outer_lfp),
             func_id: self.func_id,
             self_value,

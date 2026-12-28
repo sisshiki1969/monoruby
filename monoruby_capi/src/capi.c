@@ -186,8 +186,9 @@ struct capi_thread {
     /* The `struct rb_io`s handed out by GetOpenFile / MakeOpenFile and
      * not yet written back (capi.c, "rb_io_t"). */
     struct capi_io *ios;
-    /* `rb_errinfo`, pinned (errinfo_set). */
-    VALUE errinfo;
+    /* The block `rb_iterate` leaves for the first method its function
+     * calls (`funcall_inline`); MR_UNDEF: none. */
+    MrValue pass_block;
     /* The marker of the GC mark callback that is running. */
     MrMarker *marker;
     /* The frame this extension's `Init_` runs on, while it runs: a C API
@@ -211,7 +212,7 @@ struct capi_thread {
     struct capi_ambient *ambient, *ambient_spare;
 };
 
-static const struct capi_thread capi_thread_none = { .errinfo = Qnil };
+static const struct capi_thread capi_thread_none;
 static __thread struct capi_thread *capi_tp = (struct capi_thread *)&capi_thread_none;
 
 static struct capi_thread *capi_thread_new(void) __attribute__((__noinline__, __cold__));
@@ -228,7 +229,6 @@ capi_own(void)
 
 #define capi_cur (capi_tp->cur)
 #define capi_ios (capi_tp->ios)
-#define capi_errinfo (capi_tp->errinfo)
 #define capi_marker (capi_tp->marker)
 #define init_frame (capi_tp->init_frame)
 
@@ -705,7 +705,7 @@ static const struct {
     {&rb_cBinding, "Binding"},
     {&rb_eException, "Exception"}, {&rb_eStandardError, "StandardError"},
     {&rb_eSystemExit, "SystemExit"}, {&rb_eInterrupt, "Interrupt"},
-    {&rb_eSignal, "SignalException"}, {&rb_eFatal, "Exception"},
+    {&rb_eSignal, "SignalException"}, {&rb_eFatal, NULL},
     {&rb_eArgError, "ArgumentError"}, {&rb_eEOFError, "EOFError"},
     {&rb_eIndexError, "IndexError"}, {&rb_eStopIteration, "StopIteration"},
     {&rb_eKeyError, "KeyError"}, {&rb_eRangeError, "RangeError"},
@@ -759,14 +759,15 @@ static void
 init_globals(void)
 {
     for (size_t i = 0; i < sizeof(capi_globals) / sizeof(capi_globals[0]); i++)
-        *capi_globals[i].slot = lookup_path(capi_globals[i].path);
+        if (capi_globals[i].path)
+            *capi_globals[i].slot = lookup_path(capi_globals[i].path);
+    rb_eFatal = R(api->fatal_class(ctx()));
 }
 
 /* ---------------------------------------------------------------------
  * Entry from Ruby
  * --------------------------------------------------------------------- */
 
-static void func_names_reset(void);
 static void data_size_register(MrContext *c);
 
 struct capi_method {
@@ -851,10 +852,9 @@ __attribute__((visibility("default"))) int
 monoruby_capi_init(MrContext *c, void (*init)(void))
 {
     if (c->api->abi_version != MR_ABI_VERSION ||
-        c->api->size < offsetof(MrApi, gvar_hook) + sizeof(void *))
+        c->api->size < offsetof(MrApi, class_new) + sizeof(void *))
         return -2;
     api = c->api;
-    func_names_reset();
     if (HAVE_API(layer_register))
         api->layer_register(c, &capi_layer);
     struct capi_frame fr;
@@ -1426,20 +1426,20 @@ rb_warning(const char *fmt, ...)
     va_end(ap);
 }
 
-/* `rb_errinfo` outlives the call that set it (an extension may ask for
- * it in a later call), so its value is pinned rather than left on the
- * temp stack of that call. */
+/* `rb_errinfo` lives in the interpreter: it outlives the call that set it
+ * (an extension may ask for it in a later call), and `$!` shows it. With
+ * `raw`, a non-local exit that was caught (`break` or `throw` passing
+ * through) is answered as well, for `rb_jump_tag` to resume. */
+static VALUE
+errinfo_get(int raw)
+{
+    return R(api->errinfo_get(ctx(), raw));
+}
+
 static void
 errinfo_set(VALUE v)
 {
-    VALUE old = capi_errinfo;
-    if (old == v)
-        return;
-    if (!RB_SPECIAL_CONST_P(v))
-        api->gc_pin(ctx(), M(v));
-    capi_own()->errinfo = v;
-    if (!RB_SPECIAL_CONST_P(old))
-        api->gc_unpin(ctx(), M(old));
+    api->errinfo_set(ctx(), M(v));
 }
 
 static inline void
@@ -1453,10 +1453,16 @@ protect_end(struct capi_frame *outer, const struct capi_hidden *hidden)
     }
 }
 
-VALUE
-rb_protect(VALUE (*func)(VALUE), VALUE arg, int *state)
+/* `rb_protect`; the `rb_errinfo` from before the call goes to `before`,
+ * for a caller that puts it back after a failure. */
+static VALUE
+protect_from(VALUE (*func)(VALUE), VALUE arg, int *state, VALUE *before)
 {
     struct capi_frame *outer = frame();
+    if (before) {
+        MrValue err = api->errinfo_get(outer->ctx, 1);
+        *before = __builtin_expect(err == MR_NIL, 1) ? Qnil : root(R(err));
+    }
     struct capi_frame fr;
     struct capi_hidden hidden;
     volatile VALUE result = Qnil;
@@ -1473,18 +1479,35 @@ rb_protect(VALUE (*func)(VALUE), VALUE arg, int *state)
     }
     protect_end(outer, &hidden);
     MrValue err = api->error_take(outer->ctx);
-    errinfo_set(err == MR_UNDEF ? Qnil : root(R(err)));
+    errinfo_set(err == MR_UNDEF ? Qnil : R(err));
     if (state)
         *state = TAG_RAISE;
     return Qnil;
+}
+
+VALUE
+rb_protect(VALUE (*func)(VALUE), VALUE arg, int *state)
+{
+    return protect_from(func, arg, state, NULL);
+}
+
+/* `rb_protect` for the layer's own calls, whose failure the caller need not
+ * hear of: `rb_errinfo` stays what it was. */
+static VALUE
+protect_quietly(VALUE (*func)(VALUE), VALUE arg, int *state)
+{
+    VALUE outer;
+    VALUE result = protect_from(func, arg, state, &outer);
+    if (*state)
+        errinfo_set(outer);
+    return result;
 }
 
 void
 rb_jump_tag(int state)
 {
     (void)state;
-    VALUE exc = root(capi_errinfo);
-    errinfo_set(Qnil);
+    VALUE exc = root(errinfo_get(1));
     if (NIL_P(exc))
         rb_raise(rb_eRuntimeError, "rb_jump_tag: no pending exception");
     rb_exc_raise(exc);
@@ -1493,7 +1516,7 @@ rb_jump_tag(int state)
 VALUE
 rb_errinfo(void)
 {
-    return capi_errinfo;
+    return root(errinfo_get(0));
 }
 
 void
@@ -1509,13 +1532,15 @@ rb_ensure(VALUE (*b_proc)(VALUE), VALUE data1, VALUE (*e_proc)(VALUE), VALUE dat
 {
     int state;
     VALUE result = rb_protect(b_proc, data1, &state);
-    VALUE pending = root(capi_errinfo);
-    e_proc(data2);
-    if (state) {
-        errinfo_set(pending);
-        rb_jump_tag(state);
+    if (!state) {
+        e_proc(data2);
+        return result;
     }
-    return result;
+    /* The exception is `rb_errinfo`, and so `$!`, for the ensure function. */
+    VALUE pending = root(errinfo_get(1));
+    e_proc(data2);
+    errinfo_set(pending);
+    rb_jump_tag(state);
 }
 
 static VALUE
@@ -1523,26 +1548,29 @@ vrescue(VALUE (*b_proc)(VALUE), VALUE data1, VALUE (*r_proc)(VALUE, VALUE), VALU
         const VALUE *classes, int nclasses)
 {
     int state;
-    VALUE result = rb_protect(b_proc, data1, &state);
+    VALUE outer;
+    VALUE result = protect_from(b_proc, data1, &state, &outer);
     if (!state)
         return result;
-    VALUE exc = root(capi_errinfo);
+    VALUE exc = root(errinfo_get(0));
+    if (NIL_P(exc))
+        rb_jump_tag(state); /* a `break` or a `throw` is not rescued */
     for (int i = 0; i < nclasses; i++) {
         int t = RB_SPECIAL_CONST_P(classes[i]) ? -1 : TYPE(classes[i]);
         if (t != T_CLASS && t != T_MODULE) {
-            errinfo_set(Qnil);
+            errinfo_set(outer);
             rb_raise(rb_eTypeError, "class or module required");
         }
         if (api->is_kind_of(ctx(), M(exc), M(classes[i]))) {
             /* `$!` is the exception while the rescue function runs, as in
              * CRuby (zlib's read fallback asks rb_errinfo which it was),
-             * and is cleared once it returns. */
+             * and the one before again once it returns. */
             if (!r_proc) {
-                errinfo_set(Qnil);
+                errinfo_set(outer);
                 return Qnil;
             }
             VALUE r = r_proc(data2, exc);
-            errinfo_set(Qnil);
+            errinfo_set(outer);
             return r;
         }
     }
@@ -1770,8 +1798,10 @@ static int public_callable(VALUE recv, ID mid);
 static VALUE public_send_block_kw(VALUE recv, ID mid, int argc, const VALUE *argv, MrValue block,
                                   int kw_splat);
 
-static VALUE
-funcall_block(VALUE recv, ID mid, int argc, const VALUE *argv, MrValue block)
+/* `takes_pass`: a call that names no block has the one `rb_iterate` left
+ * for it, if any. */
+static inline __attribute__((__always_inline__)) VALUE
+funcall_inline(VALUE recv, ID mid, int argc, const VALUE *argv, MrValue block, int takes_pass)
 {
     struct capi_frame *saved = frame();
     MrValue small[CAPI_SMALL_ARGS];
@@ -1779,6 +1809,8 @@ funcall_block(VALUE recv, ID mid, int argc, const VALUE *argv, MrValue block)
         io_out_all();
     const MrValue *args = mr_args(argc, argv, small);
     struct capi_thread *t = frame_leave(saved);
+    if (takes_pass && __builtin_expect((block = t->pass_block) != MR_UNDEF, 0))
+        t->pass_block = MR_UNDEF;
     MrValue r = api->funcall_sym(saved->ctx, M(recv), (MrSym)mid, argc,
                                  args, block);
     frame_return(t, saved);
@@ -1787,19 +1819,33 @@ funcall_block(VALUE recv, ID mid, int argc, const VALUE *argv, MrValue block)
     return check(r);
 }
 
+static VALUE
+funcall_block(VALUE recv, ID mid, int argc, const VALUE *argv, MrValue block)
+{
+    return funcall_inline(recv, mid, argc, argv, block, 0);
+}
+
+/* `argv`, whose last one is passed as keywords when `kw_splat` is set:
+ * CRuby converts it with #to_hash (TypeError when it does not respond or
+ * answers something else). */
+static const VALUE *
+kw_args(int argc, const VALUE *argv, int kw_splat)
+{
+    if (argc <= 0 || !kw_splat || RB_TYPE_P(argv[argc - 1], T_HASH))
+        return argv;
+    VALUE *a = (VALUE *)frame_buf(sizeof(VALUE) * (size_t)argc);
+    memcpy(a, argv, sizeof(VALUE) * (size_t)argc);
+    a[argc - 1] = rb_convert_type(argv[argc - 1], T_HASH, "Hash", "to_hash");
+    return a;
+}
+
 /* funcall_block, with the last argument passed as keywords when
  * `kw_splat` is set (and it is a Hash). */
 static VALUE
 funcall_block_kw(VALUE recv, ID mid, int argc, const VALUE *argv, MrValue block, int kw_splat)
 {
-    if (kw_splat && argc > 0 && !RB_TYPE_P(argv[argc - 1], T_HASH)) {
-        /* CRuby converts the keywords with #to_hash (TypeError when it
-           does not respond or answers something else). */
-        VALUE *a = (VALUE *)frame_buf(sizeof(VALUE) * (size_t)argc);
-        memcpy(a, argv, sizeof(VALUE) * (size_t)argc);
-        a[argc - 1] = rb_convert_type(argv[argc - 1], T_HASH, "Hash", "to_hash");
-        argv = a;
-    }
+    if (__builtin_expect(kw_splat, 0))
+        argv = kw_args(argc, argv, kw_splat);
     if (!kw_splat || argc == 0 || api->size < offsetof(MrApi, funcall_kw) + sizeof(api->funcall_kw))
         return funcall_block(recv, mid, argc, argv, block);
     struct capi_frame *saved = frame();
@@ -1831,12 +1877,8 @@ builtin_block_kw(VALUE owner, ID mid, VALUE recv, int argc, const VALUE *argv, M
 {
     if (!HAVE_API(call_builtin))
         return funcall_block_kw(recv, mid, argc, argv, block, kw_splat);
-    if (kw_splat && argc > 0 && !RB_TYPE_P(argv[argc - 1], T_HASH)) {
-        VALUE *a = (VALUE *)frame_buf(sizeof(VALUE) * (size_t)argc);
-        memcpy(a, argv, sizeof(VALUE) * (size_t)argc);
-        a[argc - 1] = rb_convert_type(argv[argc - 1], T_HASH, "Hash", "to_hash");
-        argv = a;
-    }
+    if (__builtin_expect(kw_splat, 0))
+        argv = kw_args(argc, argv, kw_splat);
     struct capi_frame *saved = frame();
     MrValue small[CAPI_SMALL_ARGS];
     if (capi_ios)
@@ -1901,7 +1943,12 @@ builtin_callc(ID mid, VALUE recv, int n, ...)
 VALUE
 rb_funcallv_kw(VALUE recv, ID mid, int argc, const VALUE *argv, int kw_splat)
 {
-    return funcall_block_kw(recv, mid, argc, argv, MR_UNDEF, kw_splat);
+    if (!kw_splat)
+        return rb_funcallv(recv, mid, argc, argv);
+    MrValue block = capi_tp->pass_block;
+    if (__builtin_expect(block != MR_UNDEF, 0))
+        capi_tp->pass_block = MR_UNDEF;
+    return funcall_block_kw(recv, mid, argc, argv, block, kw_splat);
 }
 
 VALUE
@@ -1922,7 +1969,7 @@ rb_funcall_with_block_kw(VALUE recv, ID mid, int argc, const VALUE *argv, VALUE 
 VALUE
 rb_funcallv(VALUE recv, ID mid, int argc, const VALUE *argv)
 {
-    return funcall_block(recv, mid, argc, argv, MR_UNDEF);
+    return funcall_inline(recv, mid, argc, argv, MR_UNDEF, 1);
 }
 
 /* The public-only calls (CRuby's rb_funcallv_public, rb_funcall_with_block
@@ -2071,7 +2118,10 @@ rb_block_proc(void)
 VALUE
 rb_block_lambda(void)
 {
-    return rb_block_proc();
+    struct capi_frame *f = frame();
+    if (f->block == MR_UNDEF)
+        rb_raise(rb_eArgError, "tried to create Proc object without a block");
+    return check(api->block_lambda(f->ctx, f->block));
 }
 
 VALUE
@@ -2657,112 +2707,17 @@ is_module(VALUE v)
     return t == T_CLASS || t == T_MODULE;
 }
 
-/* The C functions defined as methods so far, keyed by (function, class,
- * arity): the visibility and name of their first definition
- * (`define_cfunc`). Names live as long as the methods do; the table is
- * per load (`monoruby_capi_init` empties it). */
-static struct {
-    VALUE (*func)(ANYARGS);
-    VALUE klass;
-    int arity;
-    uint32_t flags;
-    ID mid;
-} *func_names;
-static size_t func_names_cap, func_names_len;
-
-static size_t
-func_names_slot(VALUE (*func)(ANYARGS), VALUE klass, int arity)
-{
-    size_t i = (((uintptr_t)func >> 4) ^ ((uintptr_t)klass >> 3) ^ (size_t)arity) & (func_names_cap - 1);
-    while (func_names[i].func &&
-           !(func_names[i].func == func && func_names[i].klass == klass && func_names[i].arity == arity))
-        i = (i + 1) & (func_names_cap - 1);
-    return i;
-}
-
-/* The first definition of `func` on `klass` with this arity, if there
- * was one; `*flags` gets its visibility. Otherwise this definition is
- * recorded (with `mid` 0 until `record_func_name`) and 0 returned. */
-static ID
-defined_func_name(VALUE klass, VALUE (*func)(ANYARGS), int arity, uint32_t *flags)
-{
-    if (!func_names_cap || (func_names_len + 1) * 2 > func_names_cap) {
-        size_t cap = func_names_cap ? func_names_cap * 2 : 256;
-        void *table = calloc(cap, sizeof(*func_names));
-        if (!table)
-            rb_memerror();
-        __typeof__(func_names) old = func_names;
-        size_t old_cap = func_names_cap;
-        func_names = table;
-        func_names_cap = cap;
-        for (size_t i = 0; i < old_cap; i++)
-            if (old[i].func)
-                func_names[func_names_slot(old[i].func, old[i].klass, old[i].arity)] = old[i];
-        free(old);
-    }
-    size_t i = func_names_slot(func, klass, arity);
-    if (func_names[i].func) {
-        if (func_names[i].mid)
-            *flags = func_names[i].flags;
-        return func_names[i].mid;
-    }
-    func_names[i].func = func;
-    func_names[i].klass = klass;
-    func_names[i].arity = arity;
-    func_names[i].flags = *flags;
-    func_names[i].mid = 0;
-    func_names_len++;
-    return 0;
-}
-
-/* The table is per load (`monoruby_capi_init`): a function defined in
- * another extension's Init_ is another function, and a class VALUE from
- * before this load may be stale. */
-static void
-func_names_reset(void)
-{
-    free(func_names);
-    func_names = NULL;
-    func_names_cap = func_names_len = 0;
-}
-
-static void
-record_func_name(VALUE klass, VALUE (*func)(ANYARGS), int arity, uint32_t flags, ID mid)
-{
-    size_t i = func_names_slot(func, klass, arity);
-    if (func_names[i].func && !func_names[i].mid) {
-        func_names[i].flags = flags;
-        func_names[i].mid = mid;
-    }
-}
-
 static void
 define_cfunc(VALUE klass, const char *name, VALUE (*func)(ANYARGS), int argc, uint32_t flags)
 {
     if (argc < -2 || argc > 15)
         rb_raise(rb_eArgError, "arity out of range: %d for -2..15", argc);
-    /* The same function defined again on the same class with the same
-     * arity becomes an alias of the first definition, with the visibility
-     * asked for now: in CRuby both names denote one method
-     * (`Date#mday == Date#day`), and an alias is how monoruby expresses
-     * that. */
-    ID mid = rb_intern(name);
-    uint32_t first_flags = flags;
-    ID first = defined_func_name(klass, func, argc, &first_flags);
-    if (first && first != mid) {
-        VALUE owner = (flags & MR_METHOD_SINGLETON) ? rb_singleton_class(klass) : klass;
-        BCALL(rb_cModule, "alias_method", owner, 2, ID2SYM(mid), ID2SYM(first));
-        if ((flags ^ first_flags) & MR_METHOD_PRIVATE)
-            builtin_call(rb_cModule, rb_intern((flags & MR_METHOD_PRIVATE) ? "private" : "public"),
-                         owner, 1, ID2SYM(mid));
-        return;
-    }
     struct capi_method *m = malloc(sizeof(*m));
     if (!m)
         rb_memerror();
     m->func = func;
     m->arity = argc;
-    m->mid = mid;
+    m->mid = rb_intern(name);
     /* `rb_add_method` makes these private whatever the caller asked. */
     if (!(flags & MR_METHOD_SINGLETON) &&
         (strcmp(name, "initialize") == 0 || strcmp(name, "initialize_copy") == 0 ||
@@ -2773,14 +2728,16 @@ define_cfunc(VALUE klass, const char *name, VALUE (*func)(ANYARGS), int argc, ui
      * VM_METHOD_TYPE_NOTIMPLEMENTED, which respond_to? answers false for. */
     if (func == (VALUE (*)(ANYARGS))rb_f_notimplement)
         flags |= MR_METHOD_NOTIMPLEMENTED;
-    api->define_method_data(ctx(), M(klass), name, capi_dispatch, m,
-                            argc < 0 ? MR_ARGC_VARIADIC : argc, flags);
+    /* Every definition is a method of its own, with its own name; two of
+     * one function are still `==`, which `func` is for. */
+    int arity = argc < 0 ? MR_ARGC_VARIADIC : argc;
+    api->define_method_func(ctx(), M(klass), name, capi_dispatch, m, (const void *)func, arity,
+                            flags);
     if (api->error_pending(ctx())) {
         /* Not defined, so nothing refers to it. */
         free(m);
         capi_unwind();
     }
-    record_func_name(klass, func, argc, flags, mid);
 }
 
 void
@@ -2894,13 +2851,12 @@ rb_define_attr(VALUE klass, const char *name, int read, int write)
     }
 }
 
-void
-rb_define_const(VALUE klass, const char *name, VALUE val)
+/* Redefining a constant goes through `const_set`, which warns "already
+ * initialized constant" as CRuby's rb_const_set does. A name that is none
+ * for a constant in Ruby is set as it is. */
+static void
+const_set_id(VALUE klass, ID id, const char *name, VALUE val)
 {
-    /* Redefining a constant goes through `const_set`, which warns
-     * "already initialized constant" as CRuby's rb_const_set does. A
-     * name Ruby would not accept is set as it is. */
-    ID id = rb_intern(name);
     if (rb_is_const_id(id) && rb_const_defined_at(klass, id)) {
         BCALL(rb_cModule, "const_set", klass, 2, ID2SYM(id), val);
         return;
@@ -2911,39 +2867,92 @@ rb_define_const(VALUE klass, const char *name, VALUE val)
 }
 
 void
+rb_define_const(VALUE klass, const char *name, VALUE val)
+{
+    ID id = rb_intern(name);
+    if (!rb_is_const_id(id))
+        rb_warn("rb_define_const: invalid name '%s' for constant", name);
+    const_set_id(klass, id, name, val);
+}
+
+void
 rb_define_global_const(const char *name, VALUE val)
 {
     rb_define_const(rb_cObject, name, val);
 }
 
+/*
+ * A constant whose name is none in Ruby (`rb_const_set(klass,
+ * rb_intern("_type"), v)`): only C code sees it, `Module#const_get` and
+ * its kin refusing the name. The value, or Qundef: `klass`'s own, and with
+ * `recurse` its ancestors', of which Object counts for `klass == Object`
+ * alone with `exclude`.
+ */
+static VALUE
+hidden_const(VALUE klass, ID id, int exclude, int recurse)
+{
+    const char *name = rb_id2name(id);
+    MrValue v = api->const_get(ctx(), M(klass), name);
+    if (v != MR_UNDEF || !recurse)
+        return v == MR_UNDEF ? Qundef : R(v);
+    VALUE ancestors = rb_mod_ancestors(klass);
+    long n = RARRAY_LEN(ancestors);
+    for (long i = 0; i < n; i++) {
+        VALUE mod = rb_ary_entry(ancestors, i);
+        if (exclude && mod == rb_cObject && klass != rb_cObject)
+            return Qundef;
+        v = api->const_get(ctx(), M(mod), name);
+        if (v != MR_UNDEF)
+            return R(v);
+    }
+    if (!exclude && RB_TYPE_P(klass, T_MODULE))
+        return hidden_const(rb_cObject, id, 0, 1);
+    return Qundef;
+}
+
+static VALUE
+hidden_const_get(VALUE klass, ID id, int exclude, int recurse)
+{
+    VALUE v = hidden_const(klass, id, exclude, recurse);
+    return v == Qundef ? rb_funcall(klass, rb_intern("const_missing"), 1, ID2SYM(id)) : v;
+}
+
 VALUE
 rb_const_get(VALUE klass, ID id)
 {
+    if (!rb_is_const_id(id))
+        return hidden_const_get(klass, id, 0, 1);
     return BCALL(rb_cModule, "const_get", klass, 1, ID2SYM(id));
 }
 
 VALUE
 rb_const_get_at(VALUE klass, ID id)
 {
+    if (!rb_is_const_id(id))
+        return hidden_const_get(klass, id, 1, 0);
     return BCALL(rb_cModule, "const_get", klass, 2, ID2SYM(id), Qfalse);
 }
 
 int
 rb_const_defined(VALUE klass, ID id)
 {
+    if (!rb_is_const_id(id))
+        return hidden_const(klass, id, 0, 1) != Qundef;
     return RTEST(BCALL(rb_cModule, "const_defined?", klass, 1, ID2SYM(id)));
 }
 
 int
 rb_const_defined_at(VALUE klass, ID id)
 {
+    if (!rb_is_const_id(id))
+        return hidden_const(klass, id, 1, 0) != Qundef;
     return RTEST(BCALL(rb_cModule, "const_defined?", klass, 2, ID2SYM(id), Qfalse));
 }
 
 void
 rb_const_set(VALUE klass, ID id, VALUE val)
 {
-    rb_define_const(klass, rb_id2name(id), val);
+    const_set_id(klass, id, rb_id2name(id), val);
 }
 
 /* CRuby's variable.c: each segment must be defined directly in the
@@ -4060,7 +4069,7 @@ num2ptr(VALUE v)
     return (void *)(uintptr_t)NUM2ULL(v);
 }
 
-static VALUE block_proc_new(rb_block_call_func_t func, VALUE arg, VALUE block);
+static VALUE block_proc_new(rb_block_call_func_t func, VALUE arg, VALUE block, int iterates);
 
 /* The size block of an enumerator with a C size function: data is
  * [size_fn, obj, args, enumerator]. */
@@ -4089,7 +4098,7 @@ rb_enumeratorize_with_size_kw(VALUE obj, VALUE meth, int argc, const VALUE *argv
      * enumerator goes into the block's data once it exists. */
     VALUE data = rb_ary_new_from_args(4, ptr2num((const void *)(uintptr_t)size_fn), obj,
                                       rb_ary_new_from_values(argc, argv), Qnil);
-    VALUE blk = block_proc_new(enum_size_call, data, Qnil);
+    VALUE blk = block_proc_new(enum_size_call, data, Qnil, 0);
     VALUE e = BCALLK(rb_cObject, "to_enum", obj, argc + 1, args, M(blk), kw_splat);
     rb_ary_store(data, 3, e);
     return e;
@@ -4662,10 +4671,8 @@ rb_str_buf_new(long capa)
      * C fills it through RSTRING_PTR and then rb_str_set_len, which
      * keeps what was written (the ABI's `str_resize` contract). */
     VALUE s = rb_str_new("", 0);
-    if (capa > 0) {
-        rb_str_resize(s, capa);
-        rb_str_set_len(s, 0);
-    }
+    if (capa > 0)
+        check_rc(api->str_modify_expand(ctx(), M(s), (size_t)capa));
     return s;
 }
 
@@ -5039,25 +5046,20 @@ rb_str_modify(VALUE str)
      * would land on a byte the extension wrote past the length (recv into
      * an `rb_str_modify_expand`ed buffer, then rb_str_modify +
      * rb_str_set_len). */
-    if (HAVE_API(str_modify)) {
-        if (api->str_modify(ctx(), M(str)) != 0)
-            capi_unwind();
-        return;
-    }
-    size_t len;
-    if (!api->str_cptr(ctx(), M(str), &len))
+    if (api->str_modify(ctx(), M(str)) != 0)
         capi_unwind();
 }
 
 void
 rb_str_modify_expand(VALUE str, long expand)
 {
-    long len = RSTRING_LEN(str);
-    rb_str_modify(str);
-    if (expand > 0) {
-        rb_str_resize(str, len + expand);
-        rb_str_resize(str, len);
-    }
+    if (expand < 0)
+        rb_raise(rb_eArgError, "negative expanding string size");
+    rb_check_frozen(str);
+    if (expand >= LONG_MAX - RSTRING_LEN(str))
+        rb_raise(rb_eArgError, "argument out of range");
+    if (api->str_modify_expand(ctx(), M(str), (size_t)expand) != 0)
+        capi_unwind();
 }
 
 VALUE
@@ -5922,11 +5924,9 @@ rb_encoding *
 rb_enc_find(const char *name)
 {
     int state;
-    VALUE e = rb_protect(enc_find_body, rb_str_new_cstr(name), &state);
-    if (state) {
-        rb_set_errinfo(Qnil);
+    VALUE e = protect_quietly(enc_find_body, rb_str_new_cstr(name), &state);
+    if (state)
         return NULL;
-    }
     return NIL_P(e) ? NULL : rb_to_encoding(e);
 }
 
@@ -6133,11 +6133,9 @@ rb_str_conv_enc(VALUE str, rb_encoding *from, rb_encoding *to)
     }
     struct conv_args a = {str, rb_str_new_cstr(to->name), rb_str_new_cstr(from->name)};
     int state;
-    VALUE r = rb_protect(conv_body, (VALUE)&a, &state);
-    if (state) {
-        rb_set_errinfo(Qnil);
+    VALUE r = protect_quietly(conv_body, (VALUE)&a, &state);
+    if (state)
         return str;
-    }
     return r;
 }
 
@@ -6947,7 +6945,7 @@ rb_class_new(VALUE super)
 {
     Check_Type(super, T_CLASS);
     rb_check_inheritable(super);
-    return BCALLS("new", rb_cClass, 1, super);
+    return check(api->class_new(ctx(), M(super)));
 }
 
 VALUE
@@ -6957,15 +6955,17 @@ rb_module_new(void)
 }
 
 VALUE
-rb_call_super(int argc, const VALUE *argv)
+rb_call_super_kw(int argc, const VALUE *argv, int kw_splat)
 {
+    if (__builtin_expect(kw_splat, 0))
+        argv = kw_args(argc, argv, kw_splat);
     struct capi_frame *saved = frame();
     MrValue small[CAPI_SMALL_ARGS];
     if (capi_ios)
         io_out_all();
     const MrValue *args = mr_args(argc, argv, small);
     struct capi_thread *t = frame_leave(saved);
-    MrValue r = api->call_super(saved->ctx, argc, args, saved->block);
+    MrValue r = api->call_super_kw(saved->ctx, argc, args, saved->block, kw_splat);
     frame_return(t, saved);
     if (t->ios)
         io_in_all();
@@ -6973,10 +6973,9 @@ rb_call_super(int argc, const VALUE *argv)
 }
 
 VALUE
-rb_call_super_kw(int argc, const VALUE *argv, int kw_splat)
+rb_call_super(int argc, const VALUE *argv)
 {
-    (void)kw_splat;
-    return rb_call_super(argc, argv);
+    return rb_call_super_kw(argc, argv, RB_PASS_CALLED_KEYWORDS);
 }
 
 /* ---------------------------------------------------------------------
@@ -6990,6 +6989,24 @@ rb_call_super_kw(int argc, const VALUE *argv, int kw_splat)
  * inside an `rb_block_call` callback yields to the caller's block, as
  * in CRuby), kept as a Proc so the callback may outlive that call.
  */
+struct capi_block {
+    rb_block_call_func_t func;
+    VALUE arg;
+    VALUE block;
+    /* The method that made the block (`last_func`). */
+    const struct capi_method *method;
+    /* For `rb_block_call` / `rb_iterate`, which `rb_iter_break` leaves. */
+    int iterates;
+};
+
+/* The block whose C function runs on the owner frame `f` of a call, where
+ * it has the place of a method's Data record; NULL for a method's frame. */
+static const struct capi_block *
+running_block(const struct capi_frame *f)
+{
+    return f->method || f->self_val != Qundef ? NULL : (const struct capi_block *)f->self_data;
+}
+
 /* The method `f` runs, or for a C block's frame the one it was made in
  * (`block_dispatch`). */
 static const struct capi_method *
@@ -6997,16 +7014,9 @@ last_func(const struct capi_frame *f)
 {
     if (f->method)
         return f->method;
-    return f->self_val == Qundef ? (const struct capi_method *)f->self_data : NULL;
+    const struct capi_block *b = running_block(f);
+    return b ? b->method : NULL;
 }
-
-struct capi_block {
-    rb_block_call_func_t func;
-    VALUE arg;
-    VALUE block;
-    /* The method that made the block (`last_func`). */
-    const struct capi_method *method;
-};
 
 static void
 block_mark(void *p, MrMarker *marker)
@@ -7036,7 +7046,7 @@ block_dispatch(MrContext *c, MrValue self, int argc, const MrValue *argv, MrValu
     struct capi_frame *volatile fp = &fr;
     volatile MrValue result = MR_UNDEF;
     frame_init(&fr, c, NIL_P(b->block) ? MR_UNDEF : M(b->block), NULL, NULL);
-    fr.self_data = (struct capi_data *)b->method;
+    fr.self_data = (struct capi_data *)b;
     capi_own()->cur = &fr;
     if (_setjmp(fr.jb) == 0) {
         VALUE blockarg = Qnil;
@@ -7053,7 +7063,7 @@ block_dispatch(MrContext *c, MrValue self, int argc, const MrValue *argv, MrValu
 }
 
 static VALUE
-block_proc_new(rb_block_call_func_t func, VALUE arg, VALUE block)
+block_proc_new(rb_block_call_func_t func, VALUE arg, VALUE block, int iterates)
 {
     if (!block_class) {
         block_class = rb_class_new(rb_cObject);
@@ -7071,9 +7081,12 @@ block_proc_new(rb_block_call_func_t func, VALUE arg, VALUE block)
     b->arg = arg;
     b->block = block;
     b->method = last_func(frame()->owner);
+    b->iterates = iterates;
     VALUE obj = check(api->native_new(ctx(), M(block_class), b, &block_ops));
     VALUE m = BCALL(rb_cObject, "method", obj, 1, ID2SYM(rb_intern("call")));
-    return BCALL(rb_cMethod, "to_proc", m, 0);
+    VALUE proc = BCALL(rb_cMethod, "to_proc", m, 0);
+    api->proc_no_lambda(ctx(), M(proc));
+    return proc;
 }
 
 /* The current block as a Proc, or nil. */
@@ -7084,9 +7097,12 @@ current_block_proc(void)
 }
 
 /*
- * `rb_iter_break` leaves the iteration through a hidden exception that
- * `rb_block_call` / `rb_iterate` catch; it is not a StandardError, so a
- * `rescue` in the iterating method's Ruby code does not see it.
+ * `rb_iter_break` in a method that Ruby code called does what `break`
+ * would in the innermost Ruby block running (`iter_break` of the
+ * interpreter). In the C function of an `rb_block_call` / `rb_iterate` it
+ * leaves that iteration, through a hidden exception they catch; it is not
+ * a StandardError, so a `rescue` in the iterating method's Ruby code does
+ * not see it.
  */
 static VALUE
 break_exception(void)
@@ -7101,6 +7117,14 @@ break_exception(void)
 void
 rb_iter_break_value(VALUE val)
 {
+    const struct capi_frame *f = frame()->owner;
+    const struct capi_block *b = running_block(f);
+    if (!b) {
+        api->iter_break(ctx(), M(val));
+        capi_unwind();
+    }
+    if (!b->iterates)
+        rb_raise(rb_eLocalJumpError, "unexpected break");
     capi_own()->break_value = val;
     api->gc_pin(ctx(), M(val));
     rb_exc_raise(rb_exc_new_cstr(break_exception(), "break"));
@@ -7135,7 +7159,7 @@ rb_block_call(VALUE obj, ID mid, int argc, const VALUE *argv, rb_block_call_func
 {
     if (!bl_proc)
         return rb_funcall_passing_block(obj, mid, argc, argv);
-    VALUE proc = block_proc_new(bl_proc, data2, current_block_proc());
+    VALUE proc = block_proc_new(bl_proc, data2, current_block_proc(), 1);
     struct capi_frame *saved = frame();
     MrValue small[CAPI_SMALL_ARGS];
     if (capi_ios)
@@ -7190,7 +7214,6 @@ rb_throw(const char *tag, VALUE val)
 struct iterate_args {
     VALUE (*it_proc)(VALUE);
     VALUE data1;
-    MrValue saved_block;
 };
 
 static VALUE
@@ -7203,19 +7226,14 @@ iterate_body(VALUE a)
 VALUE
 rb_iterate(VALUE (*it_proc)(VALUE), VALUE data1, rb_block_call_func_t bl_proc, VALUE data2)
 {
-    VALUE proc = block_proc_new(bl_proc, data2, current_block_proc());
-    struct capi_frame *f = frame();
-    struct iterate_args ia = { it_proc, data1, f->block };
-    /* The block of the current frame, which `rb_each` /
-     * `rb_funcall_passing_block` in `it_proc` pass on. */
-    f->block = M(proc);
+    volatile VALUE proc = block_proc_new(bl_proc, data2, current_block_proc(), 1);
+    struct iterate_args ia = { it_proc, data1 };
+    capi_own()->pass_block = M(proc);
     int state;
     VALUE r = rb_protect(iterate_body, (VALUE)&ia, &state);
-    f->block = ia.saved_block;
+    capi_own()->pass_block = MR_UNDEF;
     if (state) {
-        MrValue exc = M(rb_errinfo());
-        rb_set_errinfo(Qnil);
-        api->raise_exception(ctx(), exc);
+        api->raise_exception(ctx(), M(errinfo_get(1)));
         return iterate_call(MR_UNDEF);
     }
     return r;
@@ -7224,13 +7242,13 @@ rb_iterate(VALUE (*it_proc)(VALUE), VALUE data1, rb_block_call_func_t bl_proc, V
 VALUE
 rb_each(VALUE obj)
 {
-    return rb_funcall_passing_block(obj, rb_intern("each"), 0, NULL);
+    return rb_funcallv(obj, rb_intern("each"), 0, NULL);
 }
 
 VALUE
 rb_proc_new(rb_block_call_func_t func, VALUE callback_arg)
 {
-    return block_proc_new(func, callback_arg, Qnil);
+    return block_proc_new(func, callback_arg, Qnil, 0);
 }
 
 void
@@ -9602,16 +9620,16 @@ rb_str_capacity(VALUE str)
 VALUE
 rb_str_locktmp(VALUE str)
 {
-    StringValue(str);
     rb_check_frozen(str);
+    check_rc(api->str_tmplock(ctx(), M(str), 1));
     return str;
 }
 
 VALUE
 rb_str_unlocktmp(VALUE str)
 {
-    StringValue(str);
     rb_check_frozen(str);
+    check_rc(api->str_tmplock(ctx(), M(str), 0));
     return str;
 }
 
@@ -9766,9 +9784,8 @@ rb_econv_open_opts(const char *senc, const char *denc, int ecflags, VALUE ecopts
 {
     VALUE a[3] = {rb_str_new_cstr(senc), rb_str_new_cstr(denc), econv_kwargs(ecflags, ecopts)};
     int state;
-    VALUE conv = rb_protect(econv_new_body, (VALUE)a, &state);
+    VALUE conv = protect_quietly(econv_new_body, (VALUE)a, &state);
     if (state) {
-        rb_set_errinfo(Qnil);
         return NULL;
     }
     rb_econv_t *ec = malloc(sizeof(*ec));
@@ -9899,9 +9916,8 @@ rb_str_conv_enc_opts(VALUE str, rb_encoding *from, rb_encoding *to, int ecflags,
     struct conv_opts_args a = {str, rb_str_new_cstr(to->name), rb_str_new_cstr(from->name),
                                econv_kwargs(ecflags, ecopts)};
     int state;
-    VALUE r = rb_protect(conv_opts_body, (VALUE)&a, &state);
+    VALUE r = protect_quietly(conv_opts_body, (VALUE)&a, &state);
     if (state) {
-        rb_set_errinfo(Qnil);
         return str;
     }
     return r;
@@ -11165,6 +11181,14 @@ rb_mod_remove_const(VALUE space, VALUE name)
 VALUE
 rb_const_remove(VALUE space, ID name)
 {
+    if (!rb_is_const_id(name)) {
+        rb_check_frozen(space);
+        MrValue v = api->const_remove(ctx(), M(space), rb_id2name(name));
+        if (v == MR_UNDEF)
+            rb_name_error(name, "constant %" PRIsVALUE "::%" PRIsVALUE " not defined", rb_class_name(space),
+                          ID2SYM(name));
+        return root(R(v));
+    }
     return rb_mod_remove_const(space, ID2SYM(name));
 }
 
@@ -11196,6 +11220,8 @@ const_owner_from(VALUE space, ID name)
 VALUE
 rb_const_get_from(VALUE space, ID name)
 {
+    if (!rb_is_const_id(name))
+        return hidden_const_get(space, name, 1, 1);
     VALUE owner = const_owner_from(space, name);
     if (owner == Qundef)
         return rb_funcall(space, rb_intern("const_missing"), 1, ID2SYM(name));
@@ -11205,6 +11231,8 @@ rb_const_get_from(VALUE space, ID name)
 int
 rb_const_defined_from(VALUE space, ID name)
 {
+    if (!rb_is_const_id(name))
+        return hidden_const(space, name, 1, 1) != Qundef;
     return const_owner_from(space, name) != Qundef;
 }
 
@@ -11298,6 +11326,18 @@ rb_mod_method_arity(VALUE mod, ID mid)
 VALUE
 rb_cvar_defined(VALUE klass, ID id)
 {
+    if (!rb_is_class_id(id)) {
+        /* CRuby keeps class variables in the class's instance variable
+         * table and looks the name up there, whatever it is. */
+        if (!rb_is_instance_id(id))
+            return Qfalse;
+        VALUE ancestors = rb_mod_ancestors(klass);
+        long n = RARRAY_LEN(ancestors);
+        for (long i = 0; i < n; i++)
+            if (RTEST(rb_ivar_defined(rb_ary_entry(ancestors, i), id)))
+                return Qtrue;
+        return Qfalse;
+    }
     return RTEST(BCALL(rb_cModule, "class_variable_defined?", klass, 1, ID2SYM(id))) ? Qtrue
                                                                                         : Qfalse;
 }
@@ -12802,7 +12842,7 @@ fiber_class(void)
 static VALUE
 fiber_new(rb_block_call_func_t func, VALUE obj, VALUE storage)
 {
-    VALUE blk = block_proc_new(func, obj, Qnil);
+    VALUE blk = block_proc_new(func, obj, Qnil, 0);
     if (storage == Qundef || storage == Qtrue)
         return BCALLK(fiber_class(), "new", fiber_class(), 0, NULL, M(blk), 0);
     VALUE kw = rb_hash_new();
@@ -12893,7 +12933,7 @@ VALUE
 rb_thread_create(VALUE (*fn)(void *), void *arg)
 {
     VALUE data = rb_ary_new_from_args(2, ptr2num((const void *)(uintptr_t)fn), ptr2num(arg));
-    VALUE blk = block_proc_new(thread_start, data, Qnil);
+    VALUE blk = block_proc_new(thread_start, data, Qnil, 0);
     return BCALLK(rb_cThread, "new", rb_cThread, 0, NULL, M(blk), 0);
 }
 
@@ -13676,7 +13716,7 @@ rb_tracepoint_new(VALUE target_thread, rb_event_flag_t events, void (*func)(VALU
         rb_raise(rb_eNotImpError, "rb_tracepoint_new() with a target thread is not supported");
     VALUE arg = rb_ary_new_from_args(2, LONG2NUM((long)(intptr_t)func),
                                      LONG2NUM((long)(intptr_t)data));
-    VALUE hook = block_proc_new(tracepoint_call, arg, Qnil);
+    VALUE hook = block_proc_new(tracepoint_call, arg, Qnil, 0);
     /* `TracePoint.__new(flags, proc)`: `TracePoint.new` past the event
      * names (builtins/tracepoint.rb). */
     return BCALLS("__new", tracepoint_class(), 2, UINT2NUM(events), hook);
