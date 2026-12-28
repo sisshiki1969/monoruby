@@ -787,6 +787,21 @@ fn mark_and_test_old(alloc: &mut alloc::Allocator<RValue>, v: Value, all_old: &m
 
 impl ClassInfo {
     /// The functions of the methods defined in the class itself.
+    pub(super) fn own_methods(&self) -> Vec<(IdentId, FuncId)> {
+        self.methods
+            .iter()
+            .filter_map(|(name, entry)| Some((*name, entry.func_id?)))
+            .collect()
+    }
+
+    /// Give the method *name* the function *func_id*, a copy of the one it
+    /// has.
+    pub(super) fn set_method_func(&mut self, name: IdentId, func_id: FuncId) {
+        if let Some(entry) = self.methods.get_mut(&name) {
+            entry.func_id = Some(func_id);
+        }
+    }
+
     pub(crate) fn own_func_ids(&self) -> impl Iterator<Item = FuncId> + '_ {
         self.methods.values().filter_map(|entry| entry.func_id)
     }

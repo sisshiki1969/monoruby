@@ -270,6 +270,9 @@ pub struct Store {
     /// Which `def`s are compiled on their method's first call
     /// ([`LazyBody`], [`LazyScope`]).
     pub(crate) lazy_scope: LazyScope,
+    /// The source a method of a copied class was last compiled from
+    /// ([`LazyBody::Copy`]): the others of the class are likely in it.
+    pub(crate) copy_source: bytecodegen::CopySources,
     /// Interned refinement sets, the union of refined method names, and
     /// the "any refinement exists" gate. See `globals/store/refinement.rs`
     /// and `doc/refinements.md` §6.
@@ -622,6 +625,7 @@ impl Store {
             megamorphic_sites: RefCell::new(HashMap::default()),
             compile_warnings: vec![],
             lazy_scope: LazyScope::from_env(),
+            copy_source: Default::default(),
             refinements: RefinementTable::new(),
             main_script_fid: None,
             empty_toplevel_fid: None,
@@ -1604,17 +1608,130 @@ impl Store {
         sourceinfo: SourceInfoRef,
         lazy: LazyBody,
     ) -> Result<FuncId> {
-        let (func_id, compile_info) =
-            self.new_iseq_method(name, compile_info, loc, sourceinfo, false)?;
+        let (func_id, _) = self.new_iseq_method(name, compile_info, loc, sourceinfo, false)?;
+        self.set_lazy_body(func_id, std::rc::Rc::new(lazy));
+        Ok(func_id)
+    }
+
+    /// Make the new method *func_id* a header, whose body is *lazy*.
+    fn set_lazy_body(&mut self, func_id: FuncId, lazy: std::rc::Rc<LazyBody>) {
+        let iseq = self[func_id].as_iseq();
         // What a caller binds before the method is entered: `self` and
         // the parameter slots. The frame reservation callers make around
         // the argument binder (`FuncData::ofs`) is derived from it; the
         // compile sets the real register count.
-        let header_regs = 1 + compile_info.params.total_args();
+        let header_regs = 1 + self[iseq].args.total_args();
         self[func_id].set_header_reg_num(u16::try_from(header_regs).unwrap());
-        let iseq = self[func_id].as_iseq();
-        self[iseq].lazy = Some(std::rc::Rc::new(lazy));
-        Ok(func_id)
+        self[iseq].lazy = Some(lazy);
+    }
+
+    ///
+    /// Give the class *to*, a fresh copy of *from*, bodies of its own for the
+    /// methods written in *from*: a constant, a class variable or a `def` in
+    /// them is looked up from *to* (CRuby's `rb_vm_rewrite_cref`, which
+    /// gives the method entry another cref; here the scope belongs to the
+    /// iseq). They are compiled on their first call ([`LazyBody::Copy`]).
+    ///
+    /// Answers the new functions, which have no entry yet
+    /// (`Globals::gen_wrapper`).
+    ///
+    pub(crate) fn copy_method_bodies(&mut self, from: ClassId, to: ClassId) -> Vec<FuncId> {
+        let mut copies: HashMap<FuncId, Option<FuncId>> = HashMap::default();
+        let mut verbatim: Option<(SourceInfoRef, bool)> = None;
+        for (name, func_id) in self.classes[to].own_methods() {
+            let copy = match copies.get(&func_id) {
+                Some(copy) => *copy,
+                None => {
+                    let copy = self.copy_method_body(func_id, from, to, &mut verbatim);
+                    copies.insert(func_id, copy);
+                    copy
+                }
+            };
+            if let Some(copy) = copy {
+                self.classes[to].set_method_func(name, copy);
+            }
+        }
+        copies.into_values().flatten().collect()
+    }
+
+    /// The method *func_id* of the class *from* for *to*. `None` when its
+    /// body does not see *from*, so that the two can share it. *verbatim*:
+    /// what `SourceInfo::is_verbatim`, which reads the whole source, said of
+    /// the last one.
+    fn copy_method_body(
+        &mut self,
+        func_id: FuncId,
+        from: ClassId,
+        to: ClassId,
+        verbatim: &mut Option<(SourceInfoRef, bool)>,
+    ) -> Option<FuncId> {
+        let func = &self[func_id];
+        let iseq = func.is_iseq()?;
+        // Those of the core are C functions in CRuby, and are told by their
+        // `FuncId`.
+        if func.meta().is_internal_builtin() {
+            return None;
+        }
+        let info = &self[iseq];
+        if !info.lexical_context.contains(&from) || info.hint != ISeqHint::Normal {
+            return None;
+        }
+        let found_again = match verbatim {
+            Some((source, res)) if std::rc::Rc::ptr_eq(source, &info.sourceinfo) => *res,
+            _ => {
+                let res = info.sourceinfo.is_verbatim();
+                *verbatim = Some((info.sourceinfo.clone(), res));
+                res
+            }
+        };
+        if !found_again {
+            return None;
+        }
+        let name = func.name();
+        let mut lexical_context = info.lexical_context.clone();
+        for class in &mut lexical_context {
+            if *class == from {
+                *class = to;
+            }
+        }
+        let cref = info.cref_of(from).or(info.cref()).map(|mut cref| {
+            if cref.definee == from {
+                cref.definee = to;
+            }
+            cref
+        });
+        let in_singleton_lexical = info.in_singleton_lexical;
+        let refinements = info.refinements;
+        let (args, loc, sourceinfo) = (info.args.clone(), info.loc, info.sourceinfo.clone());
+        let lazy = info.lazy.clone().unwrap_or_else(|| {
+            std::rc::Rc::new(LazyBody::Copy {
+                covered: info.covers != 0,
+            })
+        });
+
+        let copy = self.functions.next_func_id();
+        let info = ISeqInfo::new_method(
+            copy,
+            self.next_iseq_id(),
+            name,
+            args.clone(),
+            loc,
+            sourceinfo,
+        );
+        let iseq = self.new_iseq(info);
+        let mut func = FuncInfo::new_method_iseq(name, copy, iseq, args, false);
+        func.copy_method_flags(&self[func_id]);
+        func.set_owner_class(to);
+        self.functions.info.push(func);
+        let info = &mut self[iseq];
+        info.in_singleton_lexical = in_singleton_lexical;
+        info.refinements = refinements;
+        info.set_lexical_context(lexical_context);
+        if let Some(cref) = cref {
+            info.set_cref(to, cref);
+        }
+        self.set_lazy_body(copy, lazy);
+        Some(copy)
     }
 
     /// Whether *func_id* is a method whose body is not compiled yet — see

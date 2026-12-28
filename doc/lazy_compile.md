@@ -212,3 +212,18 @@ locals — of a method it has not entered must call `compile_lazy` first
   raises before the method is entered, reflection before and after, the
   unused-block warning, a first call in trace mode, §5, and lazy against
   `MONORUBY_LAZY_COMPILE=off`.
+
+## 8. The methods of a copied class
+
+`Class#dup` and `#clone` give the copy bodies of its own for the methods
+that see the original in their nesting (`doc/cref.md`, "Methods"). They are
+headers too, whatever file the class is from: `Store::copy_method_body` makes
+one from the original's parameters, place and lexical flags, and copying a
+class compiles nothing.
+
+No parse tree is kept for them. `LazyBody::Copy` says to parse the source
+again and find the `def` by its place (`CopySources`, which
+`Refinement#import_methods` uses as well). `Store::copy_source` keeps the
+last source parsed for this, since the first calls of the other methods of
+the class are likely to follow. While `Coverage` counts the original, the
+bodies are compiled at once, so that methods never called are listed.

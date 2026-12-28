@@ -913,6 +913,18 @@ impl Executor {
         statically: ClassId,
         current_func: FuncId,
     ) -> ClassId {
+        let self_val = self.cfp().lfp().self_val();
+        Self::innermost_cref_for(globals, statically, current_func, self_val)
+    }
+
+    /// [`Self::runtime_innermost_cref`] of a frame of *current_func* whose
+    /// receiver is *self_val*.
+    pub(crate) fn innermost_cref_for(
+        globals: &Globals,
+        statically: ClassId,
+        current_func: FuncId,
+        self_val: Value,
+    ) -> ClassId {
         // Staleness is only possible when the def is lexically nested
         // (at any depth) inside a `class << obj` body — every other
         // classdef form re-opens the same class on re-execution, so
@@ -925,7 +937,6 @@ impl Executor {
         {
             return statically;
         }
-        let self_val = self.cfp().lfp().self_val();
         if Self::static_cref_plausible(globals, self_val, statically) {
             return statically;
         }

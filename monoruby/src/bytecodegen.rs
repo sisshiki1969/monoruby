@@ -154,11 +154,27 @@ pub(crate) fn compile_lazy_with(
     // one that fails half-way is undone from this copy: the next call
     // compiles again, and raises again.
     let header = globals.store[iseq].clone();
-    let res = crate::parser::lower_deferred_def(&lazy.deferred).and_then(|(block, warnings)| {
-        globals.store.compile_warnings.extend(warnings);
-        let info = Store::handle_args(block, vec![], lazy.src_enc)?;
-        compile_iseq(&mut globals.store, func_id, info, None)
-    });
+    let res = match &*lazy {
+        LazyBody::Def { deferred, src_enc } => crate::parser::lower_deferred_def(deferred)
+            .and_then(|(block, warnings)| {
+                globals.store.compile_warnings.extend(warnings);
+                let info = Store::handle_args(block, vec![], *src_enc)?;
+                compile_iseq(&mut globals.store, func_id, info, None)
+            }),
+        LazyBody::Copy { covered } => {
+            let mut sources = std::mem::take(&mut globals.store.copy_source);
+            sources.keep_only(&header.sourceinfo);
+            let info = sources.lower_def(&header.sourceinfo, header.loc);
+            globals.store.copy_source = sources;
+            info.and_then(|info| match info {
+                Some(info) => compile_copy(&mut globals.store, func_id, info, *covered),
+                None => Err(MonorubyErr::runtimeerr(format!(
+                    "the definition of `{}' is not found again",
+                    header.name()
+                ))),
+            })
+        }
+    };
     if let Err(err) = res {
         drop_buried();
         globals.store[iseq] = header;
@@ -181,7 +197,8 @@ pub(crate) fn compile_lazy_with(
 }
 
 ///
-/// The sources [`copy_method`] has parsed again, and the `def`s in each.
+/// The sources that were parsed again for copies of their methods
+/// ([`copy_method`], [`LazyBody::Copy`]), and the `def`s in each.
 ///
 #[derive(Default)]
 pub(crate) struct CopySources(Vec<(SourceInfoRef, HashMap<Loc, crate::ast::DeferredDef>)>);
@@ -208,6 +225,52 @@ impl CopySources {
         };
         self.0[i].1.get(&loc)
     }
+
+    /// Forget the sources other than *source*.
+    fn keep_only(&mut self, source: &SourceInfoRef) {
+        self.0.retain(|(s, _)| std::rc::Rc::ptr_eq(s, source));
+    }
+
+    /// The `def` at *loc* of *source*, to be compiled once more. `None` when
+    /// it is not found again: a source that is not UTF-8 is not kept byte
+    /// for byte (`SourceInfo::is_verbatim`).
+    fn lower_def(&mut self, source: &SourceInfoRef, loc: Loc) -> Result<Option<CompileInfo>> {
+        let Some(def) = self.find_def(source, loc) else {
+            return Ok(None);
+        };
+        let src_enc = source
+            .source_encoding
+            .as_deref()
+            .and_then(|name| crate::value::Encoding::try_from_str(name).ok())
+            .unwrap_or(crate::value::Encoding::UTF8);
+        // The warnings of the body were given when its source was loaded.
+        let (block, _) = crate::parser::lower_deferred_def(def)?;
+        Store::handle_args(block, vec![], src_enc).map(Some)
+    }
+}
+
+///
+/// Compile *info* into *func_id*, a copy of a method. *covered*: the method
+/// has `Coverage`'s counters, and the copy counts on the same.
+///
+fn compile_copy(
+    store: &mut Store,
+    func_id: FuncId,
+    info: CompileInfo,
+    covered: bool,
+) -> Result<()> {
+    if covered {
+        let source = store[store[func_id].as_iseq()].sourceinfo.clone();
+        store.coverage.rejoin_unit(
+            &source.file_name(),
+            &source.code,
+            source.line_offset + 1,
+            source.absolute_path.is_none(),
+        );
+    }
+    let res = compile_iseq(store, func_id, info, None);
+    store.coverage.end_unit();
+    res
 }
 
 ///
@@ -231,17 +294,9 @@ pub(crate) fn copy_method(
     let lexical_context = info.lexical_context.clone();
     let cref = info.cref();
     let covered = info.covers != 0;
-    let Some(def) = sources.find_def(&source, loc) else {
+    let Some(block) = sources.lower_def(&source, loc)? else {
         return Ok(None);
     };
-    let src_enc = source
-        .source_encoding
-        .as_deref()
-        .and_then(|name| crate::value::Encoding::try_from_str(name).ok())
-        .unwrap_or(crate::value::Encoding::UTF8);
-    // The warnings of the body were given when its source was loaded.
-    let (block, _) = crate::parser::lower_deferred_def(def)?;
-    let block = Store::handle_args(block, vec![], src_enc)?;
     let first_new = globals.store.func_len();
     let (copy, block) = globals
         .store
@@ -253,16 +308,7 @@ pub(crate) fn copy_method(
     if let Some(cref) = cref {
         info.set_cref(cref.definee, cref);
     }
-    if covered {
-        globals.store.coverage.rejoin_unit(
-            &source.file_name(),
-            &source.code,
-            source.line_offset + 1,
-            source.absolute_path.is_none(),
-        );
-    }
-    let res = compile_iseq(&mut globals.store, copy, block, None);
-    globals.store.coverage.end_unit();
+    let res = compile_copy(&mut globals.store, copy, block, covered);
     if res.is_err() {
         drop_buried();
     }
@@ -1386,7 +1432,7 @@ impl<'a> BytecodeGen<'a> {
                 compile_info,
                 loc,
                 sourceinfo,
-                LazyBody { deferred, src_enc },
+                LazyBody::Def { deferred, src_enc },
             )?;
             // Read by the body's compile, whenever that is.
             self.propagate_singleton_lexical(fid);

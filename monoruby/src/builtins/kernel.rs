@@ -6920,7 +6920,7 @@ fn copy_class_or_module(globals: &mut Globals, module: Module) -> Result<Value> 
     if module.is_singleton().is_some() {
         return Err(MonorubyErr::typeerr("can't copy singleton class"));
     }
-    let copy = globals.store.duplicate_module(module.id()).as_val();
+    let copy = globals.duplicate_module(module.id())?.as_val();
     globals.finalizers.copy(module.as_val(), copy);
     Ok(copy)
 }

@@ -193,6 +193,13 @@ impl SourceInfo {
         self
     }
 
+    /// Whether `code` is the source byte for byte, so that a place in it is
+    /// the same when it is parsed again. What is not UTF-8 in a source is
+    /// replaced there.
+    pub(crate) fn is_verbatim(&self) -> bool {
+        !self.code.contains(char::REPLACEMENT_CHARACTER)
+    }
+
     /// The source as the program gave it, without what the parse added.
     pub fn original_code(&self) -> &str {
         let code = &self.code[self.added_head..];
