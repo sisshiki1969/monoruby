@@ -683,8 +683,7 @@ Root::mark → Globals::mark     (globals.rs)
 - マッチ処理の一時退避 `sp_match_regex` / `sp_match_haystack`。
 - `deferred_unwind`(ensure で中断した `MethodReturn`/`Throw` が握る Value と Lfp)。
 - `$!`(`errinfo`)、`$~` / `$_` のコンテナ(`root_svar`)、fiber-local、現在の `Fiber`
-  オブジェクト、Enumerator の外部イテレーションのブロックが閉じ込めた外側フレーム
-  (`adapter_blocks`)など、その実行コンテキストだけが持つ値。
+  オブジェクトなど、その実行コンテキストだけが持つ値。
 
 `Globals::mark` はクラステーブル・定数・グローバル変数・呼び出しサイト等の
 恒久ルートをマークする。

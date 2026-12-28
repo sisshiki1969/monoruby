@@ -163,12 +163,9 @@ pub(super) struct WellKnown {
     /// (`record_enum_direct_sources`); all `None` until the core library
     /// has loaded.
     enum_direct_sources: [Option<FuncId>; 3],
-    /// The builtin `Enumerator::Yielder#<<` and `#yield`, and
-    /// `Enumerator#each` and `Generator#each`, recorded with
-    /// `enum_direct_sources`.
-    yielder_methods: [Option<FuncId>; 2],
-    enumerator_each: Option<FuncId>,
-    generator_each: Option<FuncId>,
+    /// Per-store slot for the exact Yielder class. Subclasses and singleton
+    /// classes have their own mappings from names to slots.
+    yielder_proc: Option<IvarId>,
     /// The builtin `Range#each`, recorded with `enum_direct_sources`:
     /// Range's own shortcuts past `each` stand only while a Range
     /// still resolves `each` to it (`range_each_is_builtin`).
@@ -230,9 +227,7 @@ impl WellKnown {
             data_initialize_copy: None,
             builtin_to_s: None,
             enum_direct_sources: [None; 3],
-            yielder_methods: [None; 2],
-            enumerator_each: None,
-            generator_each: None,
+            yielder_proc: None,
             range_each_fid: None,
             range_each_memo: std::cell::Cell::new((u32::MAX, true)),
             symbol_string_methods: None,
@@ -1047,6 +1042,14 @@ impl Store {
         })
     }
 
+    pub(crate) fn init_yielder_slot(&mut self, name: IdentId) {
+        self.well_known.yielder_proc = Some(self.get_ivar_id(YIELDER_CLASS, name));
+    }
+
+    pub(crate) fn yielder_slot(&self) -> Option<IvarId> {
+        self.well_known.yielder_proc
+    }
+
     /// Record the builtin iterators `Enumerator#with_index` / `#with_object`
     /// call directly rather than through their native adapter
     /// (`Enumerator#__direct_source`): `Array#each`, `Array#map` and
@@ -1063,13 +1066,6 @@ impl Store {
             self.search_method_by_class_id(class_id, IdentId::get_id(name))
                 .and_then(|e| e.func_id())
         });
-        self.well_known.yielder_methods = self.current_yielder_methods();
-        self.well_known.enumerator_each = self
-            .search_method_by_class_id(ENUMERATOR_CLASS, IdentId::EACH)
-            .and_then(|e| e.func_id());
-        self.well_known.generator_each = self
-            .search_method_by_class_id(GENERATOR_CLASS, IdentId::EACH)
-            .and_then(|e| e.func_id());
         self.well_known.range_each_fid = self
             .search_method_by_class_id(RANGE_CLASS, IdentId::EACH)
             .and_then(|e| e.func_id());
@@ -1116,29 +1112,6 @@ impl Store {
             Some(builtin) => found == Some(builtin),
             None => true,
         }
-    }
-
-    fn current_yielder_methods(&self) -> [Option<FuncId>; 2] {
-        [IdentId::_SHL, IdentId::get_id("yield")].map(|name| {
-            self.check_method_for_class(YIELDER_CLASS, name)
-                .and_then(|e| e.func_id())
-        })
-    }
-
-    /// Whether `Enumerator::Yielder#<<` and `#yield` are the builtin ones.
-    pub(crate) fn yielder_methods_are_builtin(&self) -> bool {
-        let builtin = self.well_known.yielder_methods;
-        builtin[0].is_some() && builtin == self.current_yielder_methods()
-    }
-
-    /// Whether *fid* is the builtin `Enumerator#each`.
-    pub(crate) fn is_enumerator_each(&self, fid: FuncId) -> bool {
-        self.well_known.enumerator_each == Some(fid)
-    }
-
-    /// Whether *fid* is the builtin `Generator#each`.
-    pub(crate) fn is_generator_each(&self, fid: FuncId) -> bool {
-        self.well_known.generator_each == Some(fid)
     }
 
     /// The builtin `Array#each` (the first of
