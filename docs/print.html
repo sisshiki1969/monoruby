@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-b24be98d.js";
+            window.path_to_searchindex_js = "searchindex-72504fd2.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -10284,7 +10284,7 @@ after checking another) stays in the body: declare that argument as <code>Value<
 <p>A method of <code>builtins/*.rb</code> is often written in Ruby for the sake of one
 shape, the one that yields, and passes the others to a private native:</p>
 <pre><code class="language-ruby">def sum(init = (no_init = true; 0))
-  return (no_init ? __sum : __sum(init)) unless block_given?
+  return (no_init ? __sum : __sum(init)) unless __block_given?
   ...
 </code></pre>
 <p>Declare that native as the method’s native half with <code>.serves</code>:</p>
@@ -10312,9 +10312,42 @@ exactly what it was given: <code>__sum(init)</code> where <code>init</code> is a
 site passed, not a default the method filled in (hence the two arms
 above). On the way to that call the path may only move values, load
 immediates, branch on what the call site fixes (an optional parameter
-passed or not, <code>block_given?</code>), and nothing may follow the call but the
+passed or not, <code>__block_given?</code>), and nothing may follow the call but the
 return of its value. A native serves one method; an alias of the method
 (<code>index</code> for <code>find_index</code>) is the same method.</p>
+<h3 id="what-a-builtin-written-in-ruby-may-call-on-its-receiver"><a class="header" href="#what-a-builtin-written-in-ruby-may-call-on-its-receiver">what a builtin written in Ruby may call on its receiver</a></h3>
+<p>CRuby’s C methods read the object (<code>RHASH_SIZE</code>, <code>RANGE_BEG</code>,
+<code>OBJ_FROZEN</code>) and call C functions (<code>rb_block_given_p</code>, <code>rb_Rational</code>),
+so a subclass’s <code>size</code>, or a program’s own <code>block_given?</code> or <code>Rational()</code>,
+is no part of them. A method of <code>builtins/*.rb</code> that calls <code>size</code> on
+<code>self</code> does dispatch to it (#3186, #3195). So a body there goes by names
+no program defines:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>in builtins/*.rb</th><th>the builtin</th><th>in CRuby</th></tr>
+</thead>
+<tbody>
+<tr><td><code>__block_given?</code>, <code>__frozen?</code>, <code>__instance_of?</code></td><td><code>Kernel</code>’s</td><td><code>rb_block_given_p</code>, <code>OBJ_FROZEN</code>, <code>rb_obj_class(x) ==</code></td></tr>
+<tr><td><code>__Rational</code>, <code>__Complex</code>, <code>__Float</code></td><td><code>Kernel</code>’s</td><td><code>rb_Rational</code>, <code>rb_Complex</code>, <code>rb_Float</code></td></tr>
+<tr><td><code>__size</code> (Array, Hash, Set, Struct, Range)</td><td><code>size</code></td><td><code>RARRAY_LEN</code>, <code>RHASH_SIZE</code>, ..</td></tr>
+<tr><td><code>__aref</code> / <code>__aset</code>, <code>__key?</code>, <code>__delete</code>, <code>__each</code>, <code>__to_a</code> (Hash)</td><td><code>[]</code> / <code>[]=</code>, ..</td><td><code>rb_hash_aref</code>, <code>rb_hash_foreach</code>, ..</td></tr>
+<tr><td><code>__begin</code>, <code>__end</code>, <code>__exclude_end?</code> (Range)</td><td><code>begin</code>, ..</td><td><code>RANGE_BEG</code>, ..</td></tr>
+<tr><td><code>__sized_enum(name, nil)</code></td><td><code>to_enum(name)</code></td><td><code>rb_enumeratorize</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>Each is the public builtin itself under a second, private name:
+<code>Globals::add_internal_names</code> adds the same <code>FuncId</code>, so the inline code
+the JIT has for <code>size</code> serves <code>__size</code> too. What the compiler asks about
+such a call it asks of the <code>FuncId</code>, never of the name.</p>
+<p>Where CRuby <em>does</em> call a method of the receiver, the public name is the
+right one: <code>each</code> under every method of Enumerable, <code>size</code> for the
+Enumerators that Enumerable’s methods make (<code>enum_size</code>), <code>succ</code>, <code>&lt;=&gt;</code>.
+A method Hash or Range has here and only Enumerable has in CRuby asks
+<code>__each_basic?</code> / <code>__builtin_each_q</code> first and leaves the rest to <code>super</code>;
+the JIT folds the answer. <code>monoruby/tests/receiver_overrides.rs</code> compares
+with CRuby which overridden methods each builtin calls.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="cref--class-reference--constant-reference"><a class="header" href="#cref--class-reference--constant-reference">CREF — Class Reference / Constant Reference</a></h1>
 <p>CREF is the runtime data structure that records the <em>lexical</em> environment
