@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-2881ac58.js";
+            window.path_to_searchindex_js = "searchindex-37f9e262.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -17647,7 +17647,7 @@ bigdecimal）は CRuby のものを層の上でビルドして使う。</li>
 <tr><td>zstd</td><td>あり</td><td><code>libzstd.so.1</code>（1.5.5）にリンク。同じ入力 5 種 × level 1 / 3 / 9 / 19 の 20 ケースのうち <strong>1 ケースだけ圧縮バイトが同梱版（1.5.7）と食い違う</strong>（60 KB の C ヘッダ、level 3）。復元はもちろん両方できるが、<code>gem_tests/tests/gems/zstd.rs</code> は gem と byte 一致を見るので、既定が <code>bundled</code> であることに意味があるのはこの 1 件が示している。<code>Zstd.zstd_version</code> は <code>10505</code> を返す。</td></tr>
 <tr><td>sqlite3</td><td>あり</td><td><code>libsqlite3.so.0</code>（3.45.1）にリンク。CRUD、<code>create_function</code> のコールバック、エラーメッセージ（トークン位置の <code>^</code> 付き）、FTS5 まで同梱版（3.48.0）と同じ。<code>SQLite3.libversion</code> は当然リンクした版を返す。<code>build.rs</code> の <code>-D</code> は効かないので、変数の上限は 999、拡張の有無はディストリの選択、<code>load_extension</code> が有効な場合もある。3.38 以上が要る（FFI が <code>sqlite3_error_offset</code> を呼ぶ）。</td></tr>
 <tr><td>psych</td><td>なし</td><td><code>psych.so</code>（C API 層の C 拡張）が libyaml 0.2.5 の C ソースを取り込んでビルドする。システムの libyaml にリンクする選択はまだ無い。</td></tr>
-<tr><td>nokogiri</td><td>なし</td><td>危険が実測で確認できたので出していない。下記。</td></tr>
+<tr><td>nokogiri</td><td>なし</td><td>危険が実測で確認できたので出していない。下記。libxml2 が gzip のファイルを読むのに使う zlib だけは、<code>zlib</code> の選択（<code>bundled-zlib</code> / <code>system-zlib</code>）に従う。</td></tr>
 </tbody>
 </table>
 </div>
@@ -17984,8 +17984,9 @@ HTML / XML を両方でパースして <code>to_xml</code> / <code>xpath</code> 
 <h2 id="6-実装状況-1"><a class="header" href="#6-実装状況-1">6. 実装状況</a></h2>
 <p><code>libxml2-src/</code>（libxml2 2.13.9 + nokogiri 1.19.8 の patches、<code>cc</code> でビルド、
 <code>config.h</code> は手書き、<code>xmlversion.h</code> は build.rs が生成。<code>http://</code> を
-読む HTTP クライアント <code>nanohttp.c</code> は gem の libxml2 と同じく含む。zlib は
-含まないので、libxml2 が自分で開く gzip のファイルは展開しない、#3234）、
+読む HTTP クライアント <code>nanohttp.c</code> と、gzip のファイルを展開する zlib は gem の
+libxml2 と同じく含む。zlib は libz-sys の 1.3.2 で、gem の 1.3.1 とは壊れた
+gzip を読んだときのエラーの位置と文言が違う）、
 <code>ext/nokogiri/</code>（Rust 側、monoruby 拡張 <code>nokogiri_native</code>。<code>monoruby_ext</code> の
 <code>Ctx</code> 越しに書かれている、<code>doc/native_extension_loading.md</code>）、
 <code>monoruby/gem/nokogiri/</code>（gem 1.19.8 の Ruby 半分をそのまま +
