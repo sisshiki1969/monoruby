@@ -2119,8 +2119,8 @@ unsafe extern "C" fn mr_frame_callee(ctx: *mut MrContext) -> MrValue {
     // SAFETY: the context's `frame` is the calling method's, set by the
     // trampoline.
     debug_assert_eq!(cfp.lfp().as_ptr() as usize, unsafe { (*ctx).frame } as usize);
-    crate::builtins::kernel::frame_method_names(&globals.store, cfp)
-        .map_or(MR_UNDEF, |(_, callee)| Value::symbol(callee).id())
+    crate::builtins::kernel::native_callee_name(&globals.store, cfp)
+        .map_or(MR_UNDEF, |callee| Value::symbol(callee).id())
 }
 
 /// See [`MrApi::fatal_class`].

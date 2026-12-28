@@ -773,7 +773,8 @@ weak なスタブを生成し `capi/libmonoruby_capi_stubs.a` に入れる。
   `rb_marshal_dump` / `rb_marshal_load`、`rb_copy_generic_ivar`、
   `rb_enumeratorize` / `_with_size` / `_with_size_kw`（`to_enum`; size 関数は
   受けるだけ）、`rb_frame_this_func` / `rb_frame_callee`（`capi_frame` が
-  実行中の `capi_method` を持つ）、`RETURN_ENUMERATOR` 系マクロ、
+  実行中の `capi_method` を持つ。C 関数のブロックの中では、`capi_block` が
+  覚えている「ブロックを作ったメソッド」とその呼ばれた名前。#3213）、`RETURN_ENUMERATOR` 系マクロ、
   `rb_backref_get` / `rb_backref_set`（§4 の ABI 追加 `backref_get` /
   `backref_set`）、`LONG_LONG`、`PRI_SIZE_PREFIX` / `PRIdSIZE` 系、
   `DECIMAL_SIZE_OF_BITS` / `DECIMAL_SIZE_OF`、`rb_strlen_lit`、
@@ -1340,7 +1341,7 @@ CRuby 4.0.9 のヘッダと ruby/spec `optional/capi` を突き合わせ、層�
   ファイバーローカル（`Thread.current[:__recursive_key__]`）の Hash に、
   呼び出したメソッドの ID ごとの identity Hash を置く。メソッドは
   `capi_cur` を上って最初の C メソッドのフレームから取る（C 関数の
-  ブロックのフレームでは `rb_frame_this_func` が 0 になるため）。
+  ブロックなら、ブロックを作ったメソッド）。
   `_outer` は `rb_catch_obj` / `rb_throw_obj` で最外の呼び出しまで戻る。
 - **警告**: `rb_warning_category_t`、`rb_category_warn` / `rb_category_warning`
   （`Warning[cat]` を見て `Warning.warn(msg, category:)`。`NONE` は出さない）、

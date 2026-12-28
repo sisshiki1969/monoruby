@@ -53,6 +53,17 @@ t("callee") do
   end
   r
 end
+D.method_(Names, "b1", 5)
+D.method_(Names, "p1", 6)
+D.method_(Names, "n1", 7)
+class Names; alias b2 b1; alias p2 p1; alias n2 n1; end
+t("in a block") do
+  o = Names.new
+  r = nil
+  100.times { r = [o.b1, o.b2, o.p1.call(o), o.p2.call(o), o.n1, o.n2, o.send(:b2)] }
+  r
+end
+t("in a block, after the method") { pr = Names.new.p2; [pr.call(1), [1].map(&pr), Thread.new { pr.call(1) }.value] }
 t("name") { %i[f1 f2 f3].map { |n| m = Names.instance_method(n); [m.name, m.original_name] } }
 D.method_(Names, "one", 3)
 D.method_(Names, "uno", 3)

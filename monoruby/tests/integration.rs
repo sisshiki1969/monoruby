@@ -67,6 +67,7 @@ mod case_mapping;
 mod cesu8;
 mod check_funcall_builtins;
 mod class_chain;
+mod class_copy;
 mod class_dispatch;
 mod class_new_inline;
 mod cold_branch;
