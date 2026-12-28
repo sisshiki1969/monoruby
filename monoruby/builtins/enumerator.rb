@@ -356,6 +356,10 @@ class Enumerator
       # Without a splat the JIT compiles the call in line.
       args.empty? ? body.__call(y) : body.__call(y, *args)
     end
+    # Keywords reach the body as keywords (`RB_PASS_CALLED_KEYWORDS`): they
+    # stand flagged at the end of `args`, and its splat takes them out. A
+    # `**kw` parameter would cost every call that has none.
+    ruby2_keywords :each
   end
 
   class Yielder

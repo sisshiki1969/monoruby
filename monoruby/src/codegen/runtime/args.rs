@@ -51,8 +51,10 @@ pub(crate) fn set_frame_arguments(
     // with no splat and no `**hash` at the site. Nothing has to be
     // converted, spread or asked, so the values go straight to their
     // slots. Left to the general path: a lone value to a block that may
-    // spread it, a `**nil` or `ruby2_keywords` callee, and a keyword the
-    // callee has no parameter for (which is reported there).
+    // spread it, a `**nil` callee, and a keyword the callee has no
+    // parameter for (which is reported there). A `ruby2_keywords` callee
+    // has no keyword parameter, so what comes here for one is positional
+    // arguments alone, where the mark means nothing.
     {
         let cs = &globals.store[callid];
         let callee = &globals.store[callee_fid];
@@ -60,7 +62,6 @@ pub(crate) fn set_frame_arguments(
         if (cs.positional_only() || (keywords.is_some() && !callee.no_keyword()))
             && !cs.forwarding
             && !callee.forbid_keyword()
-            && !callee.ruby2_keywords()
             && !(callee.single_arg_expand() && cs.pos_num == 1)
         {
             let src = caller_lfp.register_ptr(cs.args) as *const Value;
