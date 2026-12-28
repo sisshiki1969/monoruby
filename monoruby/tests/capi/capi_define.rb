@@ -37,6 +37,22 @@ D.method_(Names, "f1", 2)
 D.method_(Names, "f2", 2)
 class Names; alias f3 f1; end
 t("this_func") { [Names.new.f1, Names.new.f2] }
+class Names
+  alias f4 f3
+  alias_method :f5, :f2
+  def in_ruby = f3
+end
+class SubNames < Names; def f3 = super; end
+t("callee") do
+  o = Names.new
+  r = nil
+  # Past the thresholds of the JIT compiler.
+  100.times do
+    r = [o.f3, o.f4, o.f5, o.in_ruby, o.send(:f3), o.public_send(:f4), o.method(:f3).call, [o].map(&:f3),
+         o.method(:f4).unbind.bind_call(o), SubNames.new.f3]
+  end
+  r
+end
 t("name") { %i[f1 f2 f3].map { |n| m = Names.instance_method(n); [m.name, m.original_name] } }
 D.method_(Names, "one", 3)
 D.method_(Names, "uno", 3)

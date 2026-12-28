@@ -2095,6 +2095,7 @@ Ruby 側は vendored の `cgi/escape.rb` で、CRuby と同じく
 | `block_lambda` / `proc_no_lambda` | `rb_block_lambda`、`rb_proc_new` の Proc の `lambda?` |
 | `iter_break` | C のメソッドの中の `rb_iter_break_value` |
 | `const_remove` / `fatal_class` / `class_new` | `rb_const_remove`、`rb_eFatal`、`rb_class_new` |
+| `frame_callee` | `rb_frame_callee`: 呼ばれた名前（`alias` なら別名の方。#3207） |
 
 あわせて `ary_push` / `hash_set` が frozen なレシーバを拒むようにした
 （以前は素通りしていた）。
@@ -2186,8 +2187,6 @@ Encoding オブジェクトは層がインデックスごとにキャッシュ�
   どちらでもないところ（`rb_proc_new` の Proc の中、`proc { }.call` で走る
   ブロックが呼んだメソッドの中）では LocalJumpError
   （`unexpected break`）。CRuby は後者では `call` から戻る。
-- `rb_frame_callee` は、エイリアスで呼ばれたメソッドの中でも元の名前を
-  返す（#3207）。
 - alloc 関数は遅延して呼ばれる（§3.7）。ペイロードが読まれるか、その
   インスタンスで C のメソッドが走るまでは alloc 関数はまだ走っておらず、
   alloc 関数が置く ivar も無い（§3.18）。写すのは `#instance_variables` に

@@ -375,6 +375,7 @@ struct MrApi {
     MrValue (*const_remove)(MrContext *, MrValue outer, const char *name);
     MrValue (*fatal_class)(MrContext *);                                 /* rb_eFatal */
     MrValue (*class_new)(MrContext *, MrValue superclass);               /* rb_class_new: `inherited` not called */
+    MrValue (*frame_callee)(MrContext *);                                /* the name the running method was called by, a Symbol; MR_UNDEF: none */
 };
 
 /* Onigmo's entry points as linked into monoruby, types erased: regex_t *

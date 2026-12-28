@@ -310,3 +310,44 @@ fn dir_in_eval() {
         "#,
     );
 }
+
+/// `IO.copy_stream` takes an offset of a source with a descriptor only, and
+/// a negative length or offset for none (#3197).
+#[test]
+fn copy_stream_offset_of_a_source_without_one() {
+    run_test_with_prelude(
+        r#"
+        require "stringio"
+        require "tempfile"
+        m = ->(&b) { b.call rescue [$!.class, $!.message] }
+        Tempfile.create("cs") do |f|
+          f.write("abcdef")
+          f.flush
+          res = [CsDst.new, File::NULL].product([nil, 0, 1, -1], [nil, -1, 0, 1]).map do |d, len, ofs|
+            r, w = IO.pipe
+            w << "abc"
+            w.close
+            f.rewind
+            [m.() { IO.copy_stream(StringIO.new("abc"), d, len, ofs) },
+             m.() { IO.copy_stream(CsSrc.new("abc"), d, len, ofs) },
+             m.() { IO.copy_stream(r, d, len, ofs) },
+             m.() { IO.copy_stream(f.path, d, len, ofs) },
+             m.() { IO.copy_stream(f, d, len, ofs) }, f.pos].tap { r.close }
+          end
+          # The destination is opened before the offset is refused.
+          path = f.path + ".dst"
+          File.write(path, "old")
+          res << m.() { IO.copy_stream(StringIO.new("abc"), path, nil, 1) } << File.read(path)
+          File.delete(path)
+          res
+        end
+        "#,
+        r#"
+        class CsDst; def write(s) = s.size; end
+        class CsSrc
+          def initialize(s) = @s = s
+          def read(n, buf) = @s && (buf.replace(@s); @s = nil; buf)
+        end
+        "#,
+    );
+}

@@ -2154,13 +2154,17 @@ fn is_inside_internal_source(globals: &Globals, cfp: crate::executor::Cfp) -> bo
 /// Whether the frame `cfp` is a `__`-named native helper called from
 /// builtins/*.rb: a step of a method CRuby writes in C, or a `Primitive`
 /// of one of its own `<internal:...>` methods, so no frame of its own in
-/// CRuby's backtraces (see `push_builtin_trace`).
+/// CRuby's backtraces (see `push_builtin_trace`). A public method called
+/// by a `__` name it has for them (`Array#__size`) is one too.
 pub(crate) fn is_hidden_builtin_helper(globals: &Globals, cfp: crate::executor::Cfp) -> bool {
     let info = &globals.store[cfp.lfp().func_id()];
+    let hidden = |name: IdentId| name.name_starts_with(b"__");
     info.is_iseq().is_none()
-        && info.name().is_some_and(|n| n.name_starts_with(b"__"))
         && native_call_site(globals, cfp)
             .is_some_and(|(_, source)| crate::globals::is_builtins_path(&source.path))
+        && (info.name().is_some_and(hidden)
+            || native_called_entry(&globals.store, cfp, cfp.lfp().self_val())
+                .is_some_and(|(_, entry)| hidden(entry.original_name())))
 }
 
 /// Whether a native frame is the raise machinery itself. CRuby's
@@ -5482,19 +5486,29 @@ pub(super) fn invoked_name(
     self_val: Value,
     def_name: IdentId,
 ) -> IdentId {
-    let store = &globals.store;
-    let Some(dispatched) = dispatched_name(store, vm.cfp()) else {
-        return def_name;
-    };
-    // Identity by `FuncId`, not by `original_name`: a builtin's aliases
-    // are separate entries that each record their *own* name there
-    // (`[1, 2].method(:select).original_name` is `:select`), so only the
-    // shared body says the dispatch really reached this frame.
-    let running = vm.cfp().lfp().func_id();
-    resolves_to_frame(store, dispatched, self_val, running, |entry| {
+    native_called_entry(&globals.store, vm.cfp(), self_val)
+        .map_or(def_name, |(_, entry)| entry.original_name())
+}
+
+/// [`called_entry`] for a native frame: how the builtin (or the C function
+/// of an extension) running in `cfp` was dispatched, and the entry it went
+/// through.
+///
+/// Identity by `FuncId`, not by `original_name`: a builtin's aliases
+/// are separate entries that each record their *own* name there
+/// (`[1, 2].method(:select).original_name` is `:select`), so only the
+/// shared body says the dispatch really reached this frame.
+fn native_called_entry(
+    store: &Store,
+    cfp: Cfp,
+    self_val: Value,
+) -> Option<(Dispatched, MethodTableEntry)> {
+    let dispatched = dispatched_name(store, cfp)?;
+    let running = cfp.lfp().func_id();
+    let entry = resolves_to_frame(store, dispatched, self_val, running, |entry| {
         entry.func_id() == Some(running)
-    })
-    .map_or(def_name, |entry| entry.original_name())
+    })?;
+    Some((dispatched, entry))
 }
 
 ///
@@ -5676,17 +5690,23 @@ fn calling_method_name(
 
 ///
 /// `(method_id, callee_id)` of the method running in the frame `cfp`, a
-/// native or a Ruby one (`TracePoint#method_id` / `#callee_id`). `None`
-/// outside a method.
+/// native or a Ruby one (`TracePoint#method_id` / `#callee_id`, the C
+/// API's `rb_frame_callee`). `None` outside a method.
 ///
 pub(crate) fn frame_method_names(store: &Store, cfp: Cfp) -> Option<(IdentId, IdentId)> {
-    if cfp.lfp().meta().is_native() {
-        let name = store[cfp.lfp().func_id()].name()?;
-        return Some((name, name));
-    }
-    let (outer, name) = cfp.lfp().enclosing_method(store)?;
-    let called =
-        method_frame(cfp, outer).and_then(|f| called_entry(store, f, outer.self_val(), name));
+    let lfp = cfp.lfp();
+    let (name, called) = if lfp.meta().is_native() {
+        (
+            store[lfp.func_id()].name()?,
+            native_called_entry(store, cfp, lfp.self_val()),
+        )
+    } else {
+        let (outer, name) = lfp.enclosing_method(store)?;
+        (
+            name,
+            method_frame(cfp, outer).and_then(|f| called_entry(store, f, outer.self_val(), name)),
+        )
+    };
     Some(called.map_or((name, name), |(dispatched, entry)| {
         (entry.original_name(), dispatched.name)
     }))
