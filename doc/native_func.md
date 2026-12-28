@@ -76,7 +76,7 @@ shape, the one that yields, and passes the others to a private native:
 
 ```ruby
 def sum(init = (no_init = true; 0))
-  return (no_init ? __sum : __sum(init)) unless block_given?
+  return (no_init ? __sum : __sum(init)) unless __block_given?
   ...
 ```
 
@@ -106,6 +106,37 @@ exactly what it was given: `__sum(init)` where `init` is a parameter the
 site passed, not a default the method filled in (hence the two arms
 above). On the way to that call the path may only move values, load
 immediates, branch on what the call site fixes (an optional parameter
-passed or not, `block_given?`), and nothing may follow the call but the
+passed or not, `__block_given?`), and nothing may follow the call but the
 return of its value. A native serves one method; an alias of the method
 (`index` for `find_index`) is the same method.
+
+### what a builtin written in Ruby may call on its receiver
+
+CRuby's C methods read the object (`RHASH_SIZE`, `RANGE_BEG`,
+`OBJ_FROZEN`) and call C functions (`rb_block_given_p`, `rb_Rational`),
+so a subclass's `size`, or a program's own `block_given?` or `Rational()`,
+is no part of them. A method of `builtins/*.rb` that calls `size` on
+`self` does dispatch to it (#3186, #3195). So a body there goes by names
+no program defines:
+
+| in builtins/*.rb | the builtin | in CRuby |
+| --- | --- | --- |
+| `__block_given?`, `__frozen?`, `__instance_of?` | `Kernel`'s | `rb_block_given_p`, `OBJ_FROZEN`, `rb_obj_class(x) ==` |
+| `__Rational`, `__Complex`, `__Float` | `Kernel`'s | `rb_Rational`, `rb_Complex`, `rb_Float` |
+| `__size` (Array, Hash, Set, Struct, Range) | `size` | `RARRAY_LEN`, `RHASH_SIZE`, .. |
+| `__aref` / `__aset`, `__key?`, `__delete`, `__each`, `__to_a` (Hash) | `[]` / `[]=`, .. | `rb_hash_aref`, `rb_hash_foreach`, .. |
+| `__begin`, `__end`, `__exclude_end?` (Range) | `begin`, .. | `RANGE_BEG`, .. |
+| `__sized_enum(name, nil)` | `to_enum(name)` | `rb_enumeratorize` |
+
+Each is the public builtin itself under a second, private name:
+`Globals::add_internal_names` adds the same `FuncId`, so the inline code
+the JIT has for `size` serves `__size` too. What the compiler asks about
+such a call it asks of the `FuncId`, never of the name.
+
+Where CRuby *does* call a method of the receiver, the public name is the
+right one: `each` under every method of Enumerable, `size` for the
+Enumerators that Enumerable's methods make (`enum_size`), `succ`, `<=>`.
+A method Hash or Range has here and only Enumerable has in CRuby asks
+`__each_basic?` / `__builtin_each_q` first and leaves the rest to `super`;
+the JIT folds the answer. `monoruby/tests/receiver_overrides.rs` compares
+with CRuby which overridden methods each builtin calls.

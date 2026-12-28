@@ -1187,6 +1187,17 @@ The workspace `Cargo.toml` sets `-Cforce-frame-pointers=yes` in `[profile.dev]` 
    `to_str` that must run after something else) stays in the body: declare
    the argument as `Value` and convert it there. See `doc/native_func.md`.
 
+### Calling the receiver from a method written in Ruby
+
+A method of `builtins/*.rb` that is C in CRuby must not dispatch to what a
+subclass or a program defines as `size`, `frozen?`, `block_given?`,
+`Rational()`, …: it goes by the private names `__size`, `__frozen?`,
+`__block_given?`, `__Rational` (the same `FuncId` under a second name,
+`Globals::add_internal_names`). Code that tells one builtin from another
+(JIT inlining, frame inspection) compares the `FuncId` a call resolves to,
+never the method's name. See `doc/native_func.md` and
+`tests/receiver_overrides.rs`.
+
 ### State of a built-in class written in Ruby
 
 A class that is C in CRuby and Ruby here (`Thread::Mutex`, `Thread::Queue`,

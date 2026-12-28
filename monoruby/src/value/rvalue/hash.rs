@@ -2628,6 +2628,20 @@ impl<'a> HashRefMut<'a> {
         }
     }
 
+    /// Delete the pairs whose value is nil of an inline Hash that nothing
+    /// is walking. False, and nothing done, for any other.
+    pub(crate) fn delete_nil_values_inline(&mut self) -> bool {
+        if !self.is_inline() || self.as_ref().iter_active() {
+            return false;
+        }
+        for i in (0..self.inline_len()).rev() {
+            if self.as_ref().inline_pairs()[i].1.is_nil() {
+                self.inline_remove_at(i);
+            }
+        }
+        true
+    }
+
     /// Remove the inline pair at `i`, closing the gap (insertion order
     /// is preserved, like the boxed map's `shift_remove`).
     fn inline_remove_at(&mut self, i: usize) -> Value {
@@ -3434,6 +3448,11 @@ impl Hashmap {
         self.0
             .as_hashmap_inner_mut()
             .clear_during_iteration(vm, globals)
+    }
+
+    /// See [`HashRefMut::delete_nil_values_inline`].
+    pub(crate) fn delete_nil_values_inline(&mut self) -> bool {
+        self.0.as_hashmap_inner_mut().delete_nil_values_inline()
     }
 
     /// See [`HashRefMut::delete_at`].

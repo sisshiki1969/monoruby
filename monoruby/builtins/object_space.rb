@@ -78,7 +78,7 @@ module ObjectSpace
     unless klass.size <= 1
       raise ArgumentError, "wrong number of arguments (given #{klass.size}, expected 0..1)"
     end
-    return to_enum(:each_object, *klass) unless block_given?
+    return to_enum(:each_object, *klass) unless __block_given?
     # A filter that is given is what every object is tested against with
     # `rb_obj_is_kind_of`, nil included.
     unless klass.empty? || ::Module === klass[0]

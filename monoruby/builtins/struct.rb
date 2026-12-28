@@ -11,14 +11,14 @@ class Struct
   # Returns self when a block is given, an Enumerator (sized to size)
   # otherwise.
   def each
-    return __sized_enum(:each, :size) unless block_given?
-    size.times { |i| yield __slot_get(i) }
+    return __sized_enum(:each, :__size) unless __block_given?
+    __size.times { |i| yield __slot_get(i) }
     self
   end
 
   # Yield [name, value] for each member.
   def each_pair(&blk)
-    return __sized_enum(:each_pair, :size) unless block_given?
+    return __sized_enum(:each_pair, :__size) unless __block_given?
     # CRuby yields `key, value` as two values only when the block can
     # actually take two (`rb_block_pair_yield_optimizable`: not a lambda,
     # and min arity > 1); otherwise it yields a single `[key, value]`
@@ -36,9 +36,12 @@ class Struct
 
   # Array of values, in member order.
   def to_a
-    Array.new(size) { |i| __slot_get(i) }
+    Array.new(__size) { |i| __slot_get(i) }
   end
   __define_twin :values, :to_a
+  # What `select` walks: the members, whatever a subclass's `to_a` answers.
+  alias __to_a to_a
+  private :__to_a
   __define_twin :deconstruct, :to_a
 
   # Index access: by Integer, Symbol, or String. Negative indices count
@@ -58,8 +61,8 @@ class Struct
       key = __num2long(key)
     end
     i = key
-    i += size if i < 0
-    __invalid_struct_pos(key, i) if i < 0 || i >= size
+    i += __size if i < 0
+    __invalid_struct_pos(key, i) if i < 0 || i >= __size
     __slot_get(i)
   end
 
@@ -69,8 +72,8 @@ class Struct
   # calls the conversion for an Integer).
   def __invalid_struct_pos(key, i)
     __num2long(key)
-    raise IndexError, "offset #{key} too small for struct(size:#{size})" if i < 0
-    raise IndexError, "offset #{key} too large for struct(size:#{size})"
+    raise IndexError, "offset #{key} too small for struct(size:#{__size})" if i < 0
+    raise IndexError, "offset #{key} too large for struct(size:#{__size})"
   end
   private :__invalid_struct_pos
 
@@ -81,15 +84,15 @@ class Struct
         sym = __existing_sym(key)
         i = sym && __members.index(sym)
         raise NameError.__showing("no member '", key, "' in struct", self) unless i
-        raise FrozenError.new("can't modify frozen #{self.class}: #{inspect}", receiver: self) if frozen?
+        raise FrozenError.new("can't modify frozen #{self.class}: #{inspect}", receiver: self) if __frozen?
         return __slot_set(i, value)
       end
       key = __num2long(key)
     end
     i = key
-    i += size if i < 0
-    __invalid_struct_pos(key, i) if i < 0 || i >= size
-    raise FrozenError.new("can't modify frozen #{self.class}: #{inspect}", receiver: self) if frozen?
+    i += __size if i < 0
+    __invalid_struct_pos(key, i) if i < 0 || i >= __size
+    raise FrozenError.new("can't modify frozen #{self.class}: #{inspect}", receiver: self) if __frozen?
     __slot_set(i, value)
   end
 
@@ -100,22 +103,22 @@ class Struct
         first = idx.begin
         last = idx.end
         first = 0 if first.nil?
-        last = size - 1 if last.nil?
-        first += size if first < 0
+        last = __size - 1 if last.nil?
+        first += __size if first < 0
         raise RangeError, "#{idx} out of range" if first < 0
-        last += size if last < 0
+        last += __size if last < 0
         last -= 1 if idx.exclude_end?
         (first..last).each do |i|
-          result << (i < size ? __slot_get(i) : nil)
+          result << (i < __size ? __slot_get(i) : nil)
         end
       else
         i = __num2long(idx)
         adj = i
-        adj += size if adj < 0
+        adj += __size if adj < 0
         if adj < 0
-          raise IndexError, "offset #{i} too small for struct(size:#{size})"
-        elsif adj >= size
-          raise IndexError, "offset #{i} too large for struct(size:#{size})"
+          raise IndexError, "offset #{i} too small for struct(size:#{__size})"
+        elsif adj >= __size
+          raise IndexError, "offset #{i} too large for struct(size:#{__size})"
         end
         result << __slot_get(adj)
       end
@@ -127,8 +130,8 @@ class Struct
     val =
       if key.is_a?(Integer)
         idx = __num2long(key)
-        idx += size if idx < 0
-        if idx < 0 || idx >= size
+        idx += __size if idx < 0
+        if idx < 0 || idx >= __size
           nil
         else
           __slot_get(idx)
@@ -141,8 +144,8 @@ class Struct
         # `rb_struct_lookup`: an index is read with NUM2LONG, and one
         # out of range is nil.
         idx = __num2long(key)
-        idx += size if idx < 0
-        idx < 0 || idx >= size ? nil : __slot_get(idx)
+        idx += __size if idx < 0
+        idx < 0 || idx >= __size ? nil : __slot_get(idx)
       end
     return val if rest.empty? || val.nil?
     # `rb_obj_dig`: the next level is asked by `rb_check_funcall`.
@@ -157,8 +160,8 @@ class Struct
   # Filter / select: Enumerable's version returns Array; Struct's spec
   # also expects an Array (not a Struct).
   def select(&block)
-    return __sized_enum(__frame_this_func, :size) unless block
-    to_a.select(&block)
+    return __sized_enum(__frame_this_func, :__size) unless block
+    __to_a.select(&block)
   end
   __define_twin :filter, :select
 end

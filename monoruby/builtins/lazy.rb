@@ -192,7 +192,7 @@ class Enumerator
       chain = @__lazy_chain
       unless chain
         flat = @__lazy_flat
-        return super unless flat && block_given?
+        return super unless flat && __block_given?
         chained = @__lazy_flat_chained
         # What this block answers is what `mapped` answers its source;
         # `FLAT_EMPTY` stands for the source's own element.
@@ -223,7 +223,7 @@ class Enumerator
         end
         return nil
       end
-      return super unless block_given?
+      return super unless __block_given?
       return nil if @__lazy_empty
       n = chain.size
       st = ::Array.new(n)

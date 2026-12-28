@@ -40,7 +40,7 @@ class Data
     # `rb_struct_modify` comes first in CRuby's `rb_data_initialize_m`:
     # an instance is frozen once initialized, so running `initialize`
     # on it again is a FrozenError before the arguments are checked.
-    if frozen?
+    if __frozen?
       raise FrozenError.new("can't modify frozen #{self.class}: #{inspect}", receiver: self)
     end
     # The keywords are exactly the members as Symbols: stored by Rust.

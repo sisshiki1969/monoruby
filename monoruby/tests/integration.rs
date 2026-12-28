@@ -323,6 +323,7 @@ mod range_struct_copy;
 mod rational;
 mod rbconfig;
 mod receiver_eval_order;
+mod receiver_overrides;
 mod recompile_budget;
 mod redefine;
 mod redo_side_exit;

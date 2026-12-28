@@ -193,7 +193,7 @@ module Kernel
       # (`<internal:...>`) frame get skipped, as CRuby does since
       # Bug #20968: a warning attributed to an internal frame is
       # useless, so the walk continues outward to the first user frame.
-      locs = caller_locations(1)
+      locs = __caller_locations(1)
       if locs
         i = uplevel
         i += 1 while (l = locs[i]) && l.path&.start_with?("<internal:")
@@ -292,7 +292,7 @@ module Kernel
   # StopIteration (and any subclass) ends the loop with its `#result`;
   # everything else propagates.
   def loop
-    return __sized_enum(:loop, Float::INFINITY) unless block_given?
+    return __sized_enum(:loop, Float::INFINITY) unless __block_given?
     begin
       while true
         yield
@@ -318,6 +318,12 @@ module Kernel
     end
     __float(arg, exception: exception)
   end
+
+  # What the numeric methods here convert with (`rb_Float`): a program's
+  # own `Float()` is not theirs (#3195). `__Rational` and `__Complex` are
+  # in src/builtins/kernel.rs.
+  alias __Float Float
+  private :__Float
 
   # `Kernel#print` is a native builtin (see builtins/kernel.rs): it
   # delegates to `$stdout.print` but additionally writes `$_` when
@@ -497,6 +503,9 @@ module Kernel
     Thread::Backtrace.__slice(locs, length.nil? ? [start] : [start, length])
   end
   module_function :caller_locations
+  # `Kernel#warn` finds the frame of its `uplevel:` with this one.
+  alias __caller_locations caller_locations
+  private :__caller_locations
 
   # What `rb_debug_inspector_backtrace_locations` answers: a Location for
   # each frame of `Kernel.__debug_frames`.

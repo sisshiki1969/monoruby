@@ -71,7 +71,7 @@ class Numeric
   end
 
   def i
-    Complex(0, self)
+    __Complex(0, self)
   end
 
   def numerator
@@ -85,7 +85,7 @@ class Numeric
   # `rb_numeric_quo`: the division is Rational's, which coerces an
   # argument that is not a number.
   def quo(other)
-    Rational(self) / other
+    __Rational(self) / other
   end
 
   def fdiv(other)
@@ -144,7 +144,7 @@ class Numeric
         raise TypeError, "can't convert #{__builtin_class_name(other)} into Float"
       end
       begin
-        [Float(other), Float(self)]
+        [__Float(other), __Float(self)]
       rescue TypeError
         raise TypeError, "can't convert #{other.class} into Float"
       end
@@ -165,11 +165,11 @@ class Numeric
   end
 
   def to_c
-    Complex(self, 0)
+    __Complex(self, 0)
   end
 
   def to_r
-    Rational(self)
+    __Rational(self)
   end
 
   def ceil(ndigits = 0)
@@ -220,7 +220,7 @@ class Numeric
     # (`FRAMELESS_MAX_BYTECODES`) for the JIT to run it inline, with the
     # caller's block, when the block is small too (`frameless_call.rs`,
     # "Iterators").
-    if no_to && no_by && block_given? && self.is_a?(Integer) && limit.is_a?(Integer)
+    if no_to && no_by && __block_given? && self.is_a?(Integer) && limit.is_a?(Integer)
       st = no_step ? 1 : step
       if st.is_a?(Integer) && st > 0
         i = self
@@ -234,7 +234,7 @@ class Numeric
     # The order of two keywords is read off the call site, which only
     # this frame can see (`__keyword_order`).
     order = no_by || no_to ? nil : __keyword_order(:by, :to)
-    __step_generic(block_given?, limit, step, no_limit, no_step, by, no_by, to, no_to, order) { |x| yield x }
+    __step_generic(__block_given?, limit, step, no_limit, no_step, by, no_by, to, no_to, order) { |x| yield x }
   end
 
   private
@@ -331,7 +331,7 @@ class Numeric
       if limit.nil?
         # Unbounded: counted loop to avoid accumulated FP drift.
         i = 0
-        loop do
+        while true
           yield beg + i * unit
           i += 1
         end
@@ -347,7 +347,7 @@ class Numeric
           # forever, computing each value from the index to avoid
           # cumulative rounding error.
           i = 0
-          loop do
+          while true
             yield beg + i * unit
             i += 1
           end

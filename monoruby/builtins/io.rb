@@ -41,7 +41,7 @@ class IO
   # inherits it, so `File.new` allocates an instance of the class it is
   # called on and dispatches `initialize` (File#initialize opens the path).
   def self.new(...)
-    if block_given?
+    if __block_given?
       warn("#{self}::new() does not take block; use #{self}::open() instead", uplevel: 1)
     end
     o = __builtin_allocate__
@@ -77,7 +77,7 @@ class IO
   end
 
   def each_byte
-    return __sized_enum(:each_byte, nil) unless block_given?
+    return __sized_enum(:each_byte, nil) unless __block_given?
     raise IOError, "closed stream" if closed?
     while (b = getbyte)
       yield b
@@ -86,7 +86,7 @@ class IO
   end
 
   def each_char
-    return __sized_enum(:each_char, nil) unless block_given?
+    return __sized_enum(:each_char, nil) unless __block_given?
     raise IOError, "closed stream" if closed?
     while (c = getc)
       yield c
@@ -95,7 +95,7 @@ class IO
   end
 
   def each_codepoint
-    return __sized_enum(:each_codepoint, nil) unless block_given?
+    return __sized_enum(:each_codepoint, nil) unless __block_given?
     raise IOError, "closed stream" if closed?
     each_char { |c| yield c.ord }
     self
@@ -145,7 +145,7 @@ class IO
   # CRuby builds the Enumerator before it looks at the stream, so
   # `closed_io.each_char` is an Enumerator and only iterating it raises.
   def each_line(*args, **kw)
-    unless block_given?
+    unless __block_given?
       # The Enumerator records the call as it was written, keywords
       # included (`each_line("x", chomp: true)`, #2708).
       return __sized_enum(__frame_this_func, nil, *args) if kw.empty?
@@ -170,7 +170,7 @@ class IO
   def self.open(...)
     io = __builtin_allocate__
     io.__builtin_initialize__(...)
-    return io unless block_given?
+    return io unless __block_given?
     begin
       yield io
     ensure

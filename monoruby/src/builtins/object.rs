@@ -37,12 +37,15 @@ pub(super) fn init_kernel(globals: &mut Globals, kernel_class: ClassId) {
         crate::executor::Visibility::Public,
     );
     globals.define_builtin_func(kernel_class, "freeze", freeze, 0);
-    globals.define_builtin(
+    let frozen_fid = globals.define_builtin(
         kernel_class,
         builtin("frozen?", frozen, 0)
             .inline(inline_gen2!(object_frozen))
             .any_receiver(),
     );
+    // `OBJ_FROZEN`, as the methods of builtins/*.rb ask it of `self`:
+    // `frozen?` itself, whatever the receiver's class defines by that name.
+    globals.add_internal_names(kernel_class, &[("__frozen?", frozen_fid)]);
 }
 
 pub(super) fn init(globals: &mut Globals) {

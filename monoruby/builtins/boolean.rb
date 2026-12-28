@@ -58,18 +58,18 @@ class NilClass
   end
 
   def to_c
-    Complex(0, 0)
+    __Complex(0, 0)
   end
 
   def to_r
-    Rational(0)
+    __Rational(0)
   end
 
   def rationalize(*args)
     if args.length > 1
       raise ArgumentError, "wrong number of arguments (given #{args.length}, expected 0..1)"
     end
-    Rational(0)
+    __Rational(0)
   end
 end
 

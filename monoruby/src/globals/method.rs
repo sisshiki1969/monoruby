@@ -272,6 +272,28 @@ impl<'a> BuiltinDef<'a> {
 
 impl Globals {
     ///
+    /// Give builtins of *class_id* the private names (`__size` for `size`)
+    /// that the methods of builtins/*.rb call them by.
+    ///
+    /// CRuby's own methods read the object (`RHASH_SIZE`, `RANGE_BEG`) or
+    /// call a C function, and are not touched by what a program or a
+    /// subclass defines as `size` or `begin`; a method written in Ruby
+    /// that called `size` would be (#3186). The name leads to the same
+    /// `FuncId`, hence to the same inline code: what tells the builtins
+    /// apart is that and never the name.
+    ///
+    pub(crate) fn add_internal_names(&mut self, class_id: ClassId, names: &[(&str, FuncId)]) {
+        for (name, func_id) in names {
+            self.add_method(
+                class_id,
+                IdentId::get_id(name),
+                *func_id,
+                Visibility::Private,
+            );
+        }
+    }
+
+    ///
     /// Register the builtin *def* on *class_id* and return its `FuncId`.
     ///
     pub(crate) fn define_builtin(&mut self, class_id: ClassId, def: BuiltinDef) -> FuncId {
