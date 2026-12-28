@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-252e689f.js";
+            window.path_to_searchindex_js = "../searchindex-168dba23.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -440,6 +440,19 @@ raise すると、ブロックが raise していてもフックの例外が残�
 <code>IO.popen(cmd) { |io| io.read }</code> と同じ経路(<code>builtins::spawn</code>)で子を作る(#2221)ので、
 バッククォートは stdout のパイプを読み切ってからフックに渡す(stderr は子がそのまま継承)。
 待ちを自分で行う場合は GVL を手放すので、子が走っている間も他スレッドは動く。</li>
+<li>IO の待ちも同じプロトコルに乗る(#3199)。non-blocking fiber でスケジューラがあれば、
+<code>blocking_io_region</code>(§7)は他スレッドがいなくても fd を <code>NonblockGuard</code> で non-blocking に
+し、would-block を <code>io_wait(io, events, nil)</code> で待つ。<code>IO#wait*</code> と C API の <code>rb_io_wait</code>
+(ソケットの <code>accept</code> / <code>recv</code> など)も <code>scheduler_io_wait</code> を通る。待っている間は
+IO の隠しインスタンス変数 <code>@__fiber_waits</code> に 1 件載る(<code>IO.__fiber_wait</code>、CRuby の
+<code>rb_io::blocking_operations</code>)。<code>IO#close</code> / <code>close_read</code> / <code>close_write</code> と <code>IO.pipe</code> /
+<code>IO.popen</code> のブロックの終わりは、ストリームを閉じた状態にしてから、載っている fiber ごとに
+スケジューラの <code>fiber_interrupt(fiber, IOError)</code> を呼び、全員が抜けるまで待って、それから
+fd を閉じる(<code>close_stream</code>。スケジューラが番号を監視対象から外す前に、同じ番号が使われない
+ようにするため)。<code>fiber_interrupt</code> が無ければ待っている側のスレッドに IOError を raise する。
+CRuby との違いは 2 つ: <code>IO#read</code> などで待つ fiber に CRuby は <code>fiber_interrupt</code> を 2 回
+(read とその待ちで 1 回ずつ)呼ぶが、ここでは 1 回。スケジューラが走るスレッドを閉じる側が
+ブロックする場合(blocking fiber からの <code>close</code>)、CRuby は永久に待つが、ここでは待たない。</li>
 <li><strong>Monitor</strong>(<code>builtins/monitor.rb</code>)は CRuby の <code>ext/monitor/monitor.c</code> を Ruby で書いたもので、
 Mutex + 所有 <strong>Fiber</strong>(<code>@__owner</code>)+ 進入回数(<code>@__count</code>)。<code>@__count</code> を読み書きするのは所有者
 だけ、<code>@__owner</code> が変わるのは mutex を握っている間だけなので、この 2 つに別のロックは要らない。
@@ -558,6 +571,9 @@ GVL を手放して実行する(§12.7)。</li>
 <li>生存スレッドがいないのにマーカーが浮上した場合(<code>read_nonblock</code> /
 <code>write_nonblock</code> が恒久的に nonblocking 化した fd)は、シグナル割り込み可能な
 素の <code>poll(2)</code> で待つ(CRuby も nonblocking fd 上のバッファド IO はブロックする)。</li>
+<li><code>IO#flush</code> / <code>#syswrite</code> と、<code>#close</code> が残りを書き出すところ(<code>flush_for_close</code>)も同じ
+経路を通る。割り込まれた <code>close</code> はストリームを開いたまま残し、書き込みに失敗した
+<code>close</code> は閉じてから raise する。</li>
 <li>標準ストリーム(fd 0–2)はガード対象外: open file description を親シェルと
 共有しており、異常終了でフラグが漏れると外側の IO を壊すため
 (古典的な「nonblocking stdout」問題)。入口 park のみでカバーする。</li>

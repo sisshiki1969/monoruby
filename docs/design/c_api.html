@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-252e689f.js";
+            window.path_to_searchindex_js = "../searchindex-168dba23.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -1253,7 +1253,8 @@ Ruby 呼び出し（owner フレーム）の間だけ渡す。中身は ABI <cod
 を上げる。拡張に見える <code>fptr-&gt;mode</code> からは落としてあり、<code>MakeOpenFile</code>
 で消える。</li>
 <li><strong>待ち</strong>: <code>rb_io_wait</code> はファイバースケジューラがあればその <code>io_wait</code> の答えを
-そのまま、無ければ <code>IO#wait</code>（<code>IO#timeout</code> を既定に。<code>IO#timeout</code> /
+そのまま（<code>IO.__scheduler_wait</code> 経由で、待ちが <code>IO#close</code> から見える。
+<code>doc/threads.md</code>）、無ければ <code>IO#wait</code>（<code>IO#timeout</code> を既定に。<code>IO#timeout</code> /
 <code>timeout=</code> は今回足した。インタプリタ自身の read / write は見ない）、
 時間切れは <code>false</code>。<code>rb_io_maybe_wait*</code>、<code>rb_wait_for_single_fd</code>、
 <code>rb_thread_fd_select</code>（<code>rb_fdset_t</code>）は GVL を外した <code>poll</code> / <code>select</code>。
@@ -1279,7 +1280,8 @@ Ruby 呼び出し（owner フレーム）の間だけ渡す。中身は ABI <cod
 ストリームを作っていた。<code>initialize</code> を自前で持つサブクラス（ソケットの
 クラス）は Class#new と同じ allocate + initialize に回す（<code>builtins/io.rb</code>）。</li>
 <li><strong>結果</strong>: ruby/spec <code>library/socket</code> 1463 例で 1F（IO#close が待っている
-ファイバーをスケジューラの <code>fiber_interrupt</code> で起こす、コア側の 4.0 の機能）、
+ファイバーをスケジューラの <code>fiber_interrupt</code> で起こす、コア側の 4.0 の機能。
+#3199 で 0F）、
 <code>library/net-ftp</code> 461 例で 4E（すべて OpenSSL::SSL の定数。§3.23 で 0E）。
 両スレッドモデルで同じ。</li>
 </ul>
