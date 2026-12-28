@@ -2146,13 +2146,13 @@ impl Codegen {
                 monoasm_arm64!(&mut self.jit, adds x(r), x(r), #(2u32););
                 self.jit.bcond_label(monoasm::Cond::Vs, &deopt);
             }
-            // Kernel#block_given?: walk to the frame `yield` would read its
+            // Kernel#block_given? / defined?(yield): walk to the frame `yield` would read its
             // block from, then report whether its block slot is set &
             // non-nil. That is the *end* of the outer chain — mirroring
             // `Lfp::yield_home`: unlike `Lfp::outermost` there is NO stop at
             // a `proc_method` (define_method body) boundary; yield keeps
             // block semantics there and ignores the call-site block (CRuby).
-            LInst::BlockGiven { dst } => {
+            LInst::BlockGiven { dst, given, none } => {
                 let (d, rdi) = (dst.a64().0, GP::Rdi.a64().0);
                 let exit = self.jit.label();
                 let walk = self.jit.label();
@@ -2165,14 +2165,14 @@ impl Codegen {
                     mov x(rdi), x9;
                     b walk;
                 found:
-                    mov x(d), #(FALSE_VALUE);
+                    mov x(d), (none.id());
                     sub x9, x(rdi), #(LFP_BLOCK as u32);
                     ldr x(rdi), [x9];
                     cbz x(rdi), exit;
                     cmp x(rdi), #(NIL_VALUE);
                 );
                 self.jit.bcond_label(monoasm::Cond::Eq, &exit);
-                monoasm_arm64!(&mut self.jit, mov x(d), #(TRUE_VALUE););
+                monoasm_arm64!(&mut self.jit, mov x(d), (given.id()););
                 self.jit.bind_label(exit);
             }
             // [lfp - slot] <- src (legalized like `Load`).

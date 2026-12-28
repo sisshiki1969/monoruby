@@ -32,8 +32,7 @@ impl<'a> BytecodeGen<'a> {
             NodeKind::NthRef(None) => self.emit_nil(dst),
             _ => {
                 let res = defined_str(&node);
-                // CRuby returns a frozen String from `defined?`.
-                self.emit_frozen_string(dst, res);
+                self.emit_fstring(dst, defined_answer(res), Loc::default());
                 // The definedness probes below may raise-and-swallow
                 // (a raising receiver evaluates under an exception
                 // entry that routes to `nil_label`), and the VM's
@@ -564,6 +563,15 @@ fn is_unchecked(node: &Node) -> bool {
 fn has_literal_block(args: &ArgList) -> bool {
     let block = args.block.as_deref().map(|n| &n.kind);
     matches!(block, Some(NodeKind::Lambda(b)) if !b.is_lambda)
+}
+
+///
+/// The String `defined?` answers with for *s*: frozen, US-ASCII and one
+/// object per answer, as CRuby's `rb_iseq_defined_string`. The caller keeps
+/// it alive (`Store::push_literal`).
+///
+pub(crate) fn defined_answer(s: &str) -> Value {
+    fstring::fstr(s.as_bytes(), crate::value::Encoding::UsAscii)
 }
 
 fn defined_str(node: &Node) -> &'static str {

@@ -1663,9 +1663,18 @@ impl<'a> JitContext<'a> {
             }
 
             TraceIr::DefinedYield { dst } => {
-                state.def_S(dst);
-                let using_fpr = state.get_using_fpr(ir);
-                ir.push(AsmInst::DefinedYield { dst, using_fpr });
+                // `Kernel#block_given?` with another pair of answers, and
+                // nothing a program can redefine.
+                let given = self.store.defined_answer(DefinedAnswer::Yield);
+                match self.resolve_block_given() {
+                    Some(true) => state.def_C(dst, given),
+                    Some(false) => state.def_C(dst, Value::nil()),
+                    None => {
+                        ir.block_given(GP::Rax, given, Value::nil());
+                        state.def_rax2acc(ir, dst);
+                    }
+                }
+                self.restore_unfrozen(Some(dst));
             }
             TraceIr::DefinedConst { dst, siteid } => {
                 state.write_back(ir, dst, Keep::Nothing);

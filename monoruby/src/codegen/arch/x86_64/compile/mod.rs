@@ -177,7 +177,6 @@ impl Codegen {
             | AsmInst::CheckCVar { .. }
             | AsmInst::StoreCVar { .. }
             | AsmInst::AliasMethod { .. }
-            | AsmInst::DefinedYield { .. }
             | AsmInst::DefinedConst { .. }
             | AsmInst::DefinedMethod { .. }
             | AsmInst::DefinedSuper { .. }
@@ -539,9 +538,9 @@ impl Codegen {
                     jo   deopt;
                 );
             }
-            // Kernel#block_given?: walk to the outermost method frame, then
+            // Kernel#block_given? / defined?(yield): walk to the outermost method frame, then
             // report whether its block slot is set & non-nil.
-            LInst::BlockGiven { dst } => {
+            LInst::BlockGiven { dst, given, none } => {
                 let d = dst as u64;
                 let exit = self.jit.label();
                 let walk = self.jit.label();
@@ -561,13 +560,13 @@ impl Codegen {
                     movq rdi, rax;
                     jmp walk;
                 found:
-                    movq R(d), (FALSE_VALUE);
+                    movq R(d), (none.id());
                     movq rdi, [rdi - (LFP_BLOCK)];
                     testq rdi, rdi;
                     jz exit;
                     cmpq rdi, (NIL_VALUE);
                     jeq exit;
-                    movq R(d), (TRUE_VALUE);
+                    movq R(d), (given.id());
                 exit:
                 );
             }

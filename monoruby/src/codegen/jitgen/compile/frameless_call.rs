@@ -133,8 +133,7 @@
 //! (`JitContext::specialized_ids_at_pos`). A store is a side effect like
 //! an ivar store, so an exit after it materializes rather than redoes the
 //! `yield`. What still keeps a block framed is anything else that reaches
-//! its outer frame: a `yield` or `block_given?` of its own, `break`, a
-//! non-local `return`.
+//! its outer frame: a `yield` of its own, `break`, a non-local `return`.
 //!
 //! A `yield` need not be a simple call for this. `yield x` into
 //! `{ |a, b| .. }`, and `yield(*xs)` and `yield(x, *xs)`, decide at run
@@ -574,6 +573,10 @@ fn body_ok(store: &Store, iseq_id: ISeqId, block: bool, given: bool) -> bool {
             | TraceIr::LoopStart { .. }
             | TraceIr::LoopEnd
             | TraceIr::Cover(..)
+            // A frameless method knows whether it was given a block; a block
+            // whose method does not finds out through its outer word
+            // (`AsmIr::reads_outer_word`). The same goes for `block_given?`.
+            | TraceIr::DefinedYield { .. }
             | TraceIr::InlineCache => true,
             // A short multiple assignment copies an `Array` in place and
             // deopts on anything else (`AsmInst::ExpandArrayGuarded`).

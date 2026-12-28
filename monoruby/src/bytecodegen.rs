@@ -33,6 +33,7 @@ fn drop_buried() {
 mod binary;
 mod coverage;
 mod defined;
+pub(crate) use defined::defined_answer;
 mod encode;
 mod expression;
 pub mod inst;

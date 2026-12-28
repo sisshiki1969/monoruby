@@ -1365,9 +1365,6 @@ impl Codegen {
                 self.emit_alias_method(new, old, using_fpr, pc);
             }
             // defined? runtime-call family.
-            AsmInst::DefinedYield { dst, using_fpr } => {
-                self.emit_defined_yield(dst, using_fpr);
-            }
             AsmInst::DefinedSuper { dst, using_fpr } => {
                 self.emit_defined_super(dst, using_fpr);
             }
@@ -1992,8 +1989,10 @@ impl Codegen {
                 let deopt = self.deopt_label(labels, deopt, DeoptCause::Value(reg));
                 self.encode_linst(LInst::IntegerSucc { reg, deopt });
             }
-            // `Kernel#block_given?` (replaces `emit_block_given`).
-            AsmInst::BlockGiven { dst } => self.encode_linst(LInst::BlockGiven { dst }),
+            // `Kernel#block_given?`, `defined?(yield)`.
+            AsmInst::BlockGiven { dst, given, none } => {
+                self.encode_linst(LInst::BlockGiven { dst, given, none })
+            }
             // ---- Class/module definition + misc runtime-call ops --------------
             // `class`/`module` (re)definition + body, and `class << obj`. aarch64
             // bails on a live fpr pool reg / out-of-range frame offset.
@@ -2589,15 +2588,8 @@ impl Codegen {
     // ---- defined? ----
     //
     // Two shapes: the result comes back and is stored to `dst`
-    // (yield / super / gvar / cvar), or `dst` is an out-pointer the runtime
+    // (super / gvar / cvar), or `dst` is an out-pointer the runtime
     // writes through (const / method / ivar).
-
-    /// [dst] <- "yield" if a block is callable, else nil.
-    fn emit_defined_yield(&mut self, dst: SlotId, using_fpr: UsingFpr) {
-        let args = vec![LArg::Executor, LArg::Globals];
-        self.call_runtime(runtime::defined_yield as *const () as u64, args, using_fpr);
-        self.store_runtime_result(dst);
-    }
 
     /// [dst] <- "super" if `super` is callable, else nil.
     fn emit_defined_super(&mut self, dst: SlotId, using_fpr: UsingFpr) {

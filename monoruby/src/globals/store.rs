@@ -25,6 +25,7 @@ use method_cache::GlobalMethodCache;
 pub use refinement::RefinementSetId;
 pub(crate) use refinement::RefinementTable;
 pub use sites::*;
+pub(crate) use well_known::DefinedAnswer;
 
 /// The builtin methods of Array and Hash that walk their elements and
 /// ask each the same question: `==`, `<=>`, `inspect`.
