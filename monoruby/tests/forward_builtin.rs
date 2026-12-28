@@ -212,18 +212,39 @@ fn redefining_the_method_reaches_a_forwarded_site() {
 }
 
 #[test]
-fn redefining_block_given_reaches_a_forwarded_site() {
-    // The walk folds `block_given?` on the way to the forwarded call, so
-    // the unit depends on what that name resolves to: once `Array` answers
-    // it differently, the Ruby body takes its block arm (and finds no
-    // block to yield to).
-    let v = run_test_no_result_check(
+fn block_given_of_the_program_is_not_the_builtins() {
+    // CRuby's `sum` asks `rb_block_given_p()` (#3186).
+    run_test(
         r#"
         def total(a) = a.sum
         res = []
         200.times { res << total([1, 2, 3]) }
         class Array
           def block_given? = true
+        end
+        30.times { res << total([1, 2, 3]) }
+        class Array
+          remove_method :block_given?
+        end
+        res.uniq
+        "#,
+    );
+}
+
+#[test]
+fn redefining_block_given_reaches_a_forwarded_site() {
+    // The walk folds the `block_given?` the Ruby body asks (by the name
+    // `__block_given?`) on the way to the forwarded call, so the unit
+    // depends on what that name resolves to: once `Array` answers it
+    // differently, the body takes its block arm (and finds no block to
+    // yield to).
+    let v = run_test_no_result_check(
+        r#"
+        def total(a) = a.sum
+        res = []
+        200.times { res << total([1, 2, 3]) }
+        class Array
+          def __block_given? = true
         end
         30.times do
           res << begin

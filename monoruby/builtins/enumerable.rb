@@ -20,7 +20,7 @@ module Enumerable
   # an explicit multi-arity block (`zip`, `each_with_object`) still
   # use `self.each` directly.
   private def __gather_each
-    return self.to_enum(:__gather_each) unless block_given?
+    return __sized_enum(:__gather_each, nil) unless __block_given?
     # An Array whose `each` is the builtin one yields one element at a
     # time, which the gathering below would hand on unchanged: iterate it
     # the way `Array#each` does instead, so that no `__ys` Array is made
@@ -120,10 +120,10 @@ module Enumerable
     when 0
       # CRuby's `rb_check_arity(argc, block ? 0 : 1, 2)`: with no block
       # the operation is required.
-      raise ArgumentError, "wrong number of arguments (given 0, expected 1..2)" unless block_given?
+      raise ArgumentError, "wrong number of arguments (given 0, expected 1..2)" unless __block_given?
     when 1
       a = args[0]
-      if block_given?
+      if __block_given?
         has_init = true
         init = a
       else
@@ -131,12 +131,12 @@ module Enumerable
       end
     when 2
       # `rb_warning`: only under `$VERBOSE`.
-      __warn_caller "warning: given block not used" if block_given? && $VERBOSE
+      __warn_caller "warning: given block not used" if __block_given? && $VERBOSE
       has_init = true
       init = args[0]
       sym = __inject_name(args[1])
     else
-      raise ArgumentError, "wrong number of arguments (given #{args.size}, expected #{block_given? ? 0 : 1}..2)"
+      raise ArgumentError, "wrong number of arguments (given #{args.size}, expected #{__block_given? ? 0 : 1}..2)"
     end
 
     acc = init
@@ -250,7 +250,7 @@ module Enumerable
   def each_slice(n)
     n = __num2long(n)
     raise ArgumentError, "invalid slice size" if n <= 0
-    return __sized_enum_by_args(:each_slice, :__each_slice_size, n) unless block_given?
+    return __sized_enum_by_args(:each_slice, :__each_slice_size, n) unless __block_given?
     # CRuby's `limit_by_enum_size`: a slice is no longer than the
     # receiver's `size` says the whole is (an allocation bound there,
     # visible when `size` and `each` disagree). Only a Fixnum counts,
@@ -271,7 +271,7 @@ module Enumerable
   end
 
   def each_with_index(*args)
-    return __sized_enum(:each_with_index, :__enum_size, *args) unless block_given?
+    return __sized_enum(:each_with_index, :__enum_size, *args) unless __block_given?
     i = 0
     each(*args) do |*xs|
       xs = xs.__values_pack
@@ -283,7 +283,7 @@ module Enumerable
   end
 
   def each_with_object(obj)
-    return __sized_enum(:each_with_object, :__enum_size, obj) unless block_given?
+    return __sized_enum(:each_with_object, :__enum_size, obj) unless __block_given?
     __gather_each do |x|
       yield x, obj
     end
@@ -295,7 +295,7 @@ module Enumerable
     # CRuby names the Enumerator with `rb_frame_this_func()`, the original
     # name of the method entry the call reached (a user's alias of `map`
     # records `map`). Same for every aliased method below.
-    return __sized_enum(__frame_this_func, :__enum_size) unless block_given?
+    return __sized_enum(__frame_this_func, :__enum_size) unless __block_given?
     res = []
     # The user block is called with the *original* values `each`
     # yields (arity-adaptive), not the packed element: for
@@ -342,7 +342,7 @@ module Enumerable
       raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)"
     end
     ifnone = args[0]
-    return self.to_enum(__frame_this_func, *args) unless block_given?
+    return __sized_enum(__frame_this_func, nil, *args) unless __block_given?
     asked = lam = false
     each do |*x|
       n = x.__values_size
@@ -361,7 +361,7 @@ module Enumerable
 
   def find_index(*args)
     if args.empty?
-      return self.to_enum(:find_index) unless block_given?
+      return __sized_enum(:find_index, nil) unless __block_given?
       i = 0
       each do |*xs|
         n = xs.__values_size
@@ -375,7 +375,7 @@ module Enumerable
       nil
     else
       raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1)" if args.size > 1
-      __warn_caller "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if __block_given?
       # When given a value, block is ignored (matches CRuby) — search by
       # `rb_equal`, which finds an element that *is* the target whatever
       # its `==` answers.
@@ -391,7 +391,7 @@ module Enumerable
   end
 
   def filter
-    return __sized_enum(__frame_this_func, :__enum_size) unless block_given?
+    return __sized_enum(__frame_this_func, :__enum_size) unless __block_given?
     res = []
     asked = lam = false
     each do |*x|
@@ -408,7 +408,7 @@ module Enumerable
   __define_twin :find_all, :filter
 
   def filter_map
-    return __sized_enum(:filter_map, :__enum_size) unless block_given?
+    return __sized_enum(:filter_map, :__enum_size) unless __block_given?
     res = []
     # The block is called with the values `each` yields, as `map`'s is.
     each do |*vs|
@@ -424,7 +424,7 @@ module Enumerable
   end
 
   def take_while
-    return self.to_enum(:take_while) unless block_given?
+    return __sized_enum(:take_while, nil) unless __block_given?
     res = []
     each do |*xs|
       n = xs.__values_size
@@ -440,7 +440,7 @@ module Enumerable
   end
 
   def drop_while
-    return self.to_enum(:drop_while) unless block_given?
+    return __sized_enum(:drop_while, nil) unless __block_given?
     res = []
     dropping = true
     asked = lam = false
@@ -492,12 +492,12 @@ module Enumerable
       if pattern.size != 1
         raise ArgumentError, "wrong number of arguments (given #{pattern.size}, expected 0..1)"
       end
-      __warn_caller "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if __block_given?
       pat = pattern[0]
       __gather_each do |x|
         return true if pat === x
       end
-    elsif block_given?
+    elsif __block_given?
       each do |*xs|
         n = xs.__values_size
         x = xs.__values_first
@@ -518,12 +518,12 @@ module Enumerable
       if pattern.size != 1
         raise ArgumentError, "wrong number of arguments (given #{pattern.size}, expected 0..1)"
       end
-      __warn_caller "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if __block_given?
       pat = pattern[0]
       __gather_each do |x|
         return false if pat === x
       end
-    elsif block_given?
+    elsif __block_given?
       each do |*xs|
         n = xs.__values_size
         x = xs.__values_first
@@ -545,7 +545,7 @@ module Enumerable
       if pattern.size != 1
         raise ArgumentError, "wrong number of arguments (given #{pattern.size}, expected 0..1)"
       end
-      __warn_caller "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if __block_given?
       pat = pattern[0]
       __gather_each do |x|
         if pat === x
@@ -554,7 +554,7 @@ module Enumerable
         end
         nil
       end
-    elsif block_given?
+    elsif __block_given?
       each do |*xs|
         argc = xs.__values_size
         x = xs.__values_first
@@ -581,7 +581,7 @@ module Enumerable
   end
 
   def min_by(n = nil)
-    return (n.nil? ? __sized_enum(:min_by, :__enum_size) : __sized_enum(:min_by, :__enum_size, n)) unless block_given?
+    return (n.nil? ? __sized_enum(:min_by, :__enum_size) : __sized_enum(:min_by, :__enum_size, n)) unless __block_given?
     if n.nil?
       elem = nil
       res = nil
@@ -615,7 +615,7 @@ module Enumerable
   end
 
   def flat_map
-    return __sized_enum(__frame_this_func, :__enum_size) unless block_given?
+    return __sized_enum(__frame_this_func, :__enum_size) unless __block_given?
     res = []
     # The block is called with the values `each` yields, as `map`'s is.
     each do |*vs|
@@ -784,7 +784,7 @@ module Enumerable
         i += 1
       end
     end
-    result = block_given? ? nil : []
+    result = __block_given? ? nil : []
     asked = lam = false
     idx = 0
     __gather_each do |x|
@@ -857,7 +857,7 @@ module Enumerable
   end
 
   def group_by
-    return __sized_enum(:group_by, :__enum_size) unless block_given?
+    return __sized_enum(:group_by, :__enum_size) unless __block_given?
     h = {}
     asked = lam = false
     each do |*x|
@@ -871,11 +871,11 @@ module Enumerable
   end
 
   def sort(&block)
-    self.to_a.sort(&block)
+    __enum_to_a.sort(&block)
   end
 
   def sort_by
-    return __sized_enum(:sort_by, :__enum_size) unless block_given?
+    return __sized_enum(:sort_by, :__enum_size) unless __block_given?
     # Use the *packed* element (`__gather_each`) — `sort_by` treats a
     # multi-value `yield` as a single Array element. (Public `map`
     # forwards the raw values arity-adaptively, which is the wrong
@@ -895,7 +895,7 @@ module Enumerable
   end
 
   def max_by(n = nil)
-    return (n.nil? ? __sized_enum(:max_by, :__enum_size) : __sized_enum(:max_by, :__enum_size, n)) unless block_given?
+    return (n.nil? ? __sized_enum(:max_by, :__enum_size) : __sized_enum(:max_by, :__enum_size, n)) unless __block_given?
     if n.nil?
       elem = nil
       res = nil
@@ -930,12 +930,12 @@ module Enumerable
 
   def count(*args)
     if !args.empty?
-      __warn_caller "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if __block_given?
       target = args[0]
       n = 0
       __gather_each { |x| n += 1 if x == target; nil }
       n
-    elsif block_given?
+    elsif __block_given?
       n = 0
       each do |*xs|
         argc = xs.__values_size
@@ -973,7 +973,7 @@ module Enumerable
     float = ::Float === v
     f = float ? v : 0.0
     c = 0.0
-    given = block_given?
+    given = __block_given?
     __gather_each do |x|
       x = yield(x) if given
       unless float
@@ -1091,6 +1091,8 @@ module Enumerable
     res
   end
   __define_twin :entries, :to_a
+  alias __enum_to_a to_a
+  private :__enum_to_a
 
   def to_set(klass = nil, *args, &block)
     # Ruby 4.0 deprecates only the *set-class* form; a bare `to_set` is
@@ -1117,7 +1119,7 @@ module Enumerable
   end
 
   def reject
-    return __sized_enum(:reject, :__enum_size) unless block_given?
+    return __sized_enum(:reject, :__enum_size) unless __block_given?
     res = []
     asked = lam = false
     each do |*x|
@@ -1134,10 +1136,10 @@ module Enumerable
       if pattern.size != 1
         raise ArgumentError, "wrong number of arguments (given #{pattern.size}, expected 0..1)"
       end
-      __warn_caller "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if __block_given?
       pat = pattern[0]
       __gather_each { |x| return false unless pat === x }
-    elsif block_given?
+    elsif __block_given?
       each do |*xs|
         n = xs.__values_size
         x = xs.__values_first
@@ -1154,7 +1156,7 @@ module Enumerable
   def each_cons(n)
     n = __num2long(n)
     raise ArgumentError, "invalid size" if n <= 0
-    return __sized_enum_by_args(:each_cons, :__each_cons_size, n) unless block_given?
+    return __sized_enum_by_args(:each_cons, :__each_cons_size, n) unless __block_given?
     # CRuby's `enum_size_over_p`: nothing to yield when the receiver's
     # `size` (a Fixnum, read as unsigned) is below the window.
     sz = __enum_size
@@ -1281,7 +1283,7 @@ module Enumerable
     if n.nil?
       m = nil
       first = true
-      if block_given?
+      if __block_given?
         __gather_each do |x|
           if first
             m = x
@@ -1310,7 +1312,7 @@ module Enumerable
     else
       n = __nmin_n(n)
       return [] if n == 0
-      if block_given?
+      if __block_given?
         __nmin_run(n, false, false) { |a, b| yield(a, b) }
       else
         __nmin_run(n, false, false)
@@ -1322,7 +1324,7 @@ module Enumerable
     if n.nil?
       m = nil
       first = true
-      if block_given?
+      if __block_given?
         __gather_each do |x|
           if first
             m = x
@@ -1351,7 +1353,7 @@ module Enumerable
     else
       n = __nmin_n(n)
       return [] if n == 0
-      if block_given?
+      if __block_given?
         __nmin_run(n, false, true) { |a, b| yield(a, b) }
       else
         __nmin_run(n, false, true)
@@ -1369,7 +1371,7 @@ module Enumerable
     seen = false
     j = nil
     pending = false
-    if block_given?
+    if __block_given?
       __gather_each do |i|
         unless pending
           j = i
@@ -1458,7 +1460,7 @@ module Enumerable
   def uniq
     h = {}
     res = []
-    if block_given?
+    if __block_given?
       # The block is called with the values `each` yields, as `map`'s is
       # (`uniq_iter`: `rb_yield_values2`); the element is the packed one.
       each do |*xs|
@@ -1507,7 +1509,7 @@ module Enumerable
 
   # Returns `[truthy_array, falsey_array]`.
   def partition
-    return __sized_enum(:partition, :__enum_size) unless block_given?
+    return __sized_enum(:partition, :__enum_size) unless __block_given?
     yes_arr = []
     no_arr = []
     asked = lam = false
@@ -1527,7 +1529,7 @@ module Enumerable
   # Returns `[obj_with_smallest_score, obj_with_largest_score]` after
   # mapping each element through the block.
   def minmax_by
-    return __sized_enum(:minmax_by, :__enum_size) unless block_given?
+    return __sized_enum(:minmax_by, :__enum_size) unless __block_given?
     # CRuby's `minmax_by_i`: pairwise, like `minmax` above, over the
     # block's values.
     min_elem = max_elem = nil
@@ -1597,7 +1599,7 @@ module Enumerable
   # yields as Arrays (matches CRuby's `each_entry`). Mostly useful on
   # enumerables whose `each` yields more than one value at a time.
   def each_entry(*args)
-    return __sized_enum(:each_entry, :__enum_size, *args) unless block_given?
+    return __sized_enum(:each_entry, :__enum_size, *args) unless __block_given?
     asked = lam = false
     self.each(*args) do |*x|
       n = x.__values_size
@@ -1613,8 +1615,9 @@ module Enumerable
   # an efficient native `reverse_each` (Array, String, …) override
   # this on their own class.
   def reverse_each(*args)
-    return __sized_enum(:reverse_each, :__enum_size, *args) unless block_given?
-    self.to_a.reverse_each { |x| yield(x) }
+    return __sized_enum(:reverse_each, :__enum_size, *args) unless __block_given?
+    # `enum_to_a` is a C function there: a class's own `to_a` is not asked.
+    __enum_to_a.reverse_each { |x| yield(x) }
     self
   end
 
@@ -1625,7 +1628,7 @@ module Enumerable
     # CRuby hands out the Enumerator before it converts the count:
     # `cycle("x")` without a block raises only once it is iterated or
     # sized (`enum_cycle_size`, which asks the receiver's size first).
-    unless block_given?
+    unless __block_given?
       return __sized_enum_by_args(:cycle, :__cycle_size) if n.nil?
       return __sized_enum_by_args(:cycle, :__cycle_size, n)
     end
@@ -1829,7 +1832,7 @@ class Enumerator
     # members come along with the ivars (#1624).
     private def initialize_copy(other)
       return self if other.equal?(self)
-      if frozen?
+      if __frozen?
         raise FrozenError, "can't modify frozen #{self.class}"
       end
       unless other.instance_of?(self.class)

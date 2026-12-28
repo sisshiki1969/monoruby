@@ -29,7 +29,8 @@ pub(super) fn init(globals: &mut Globals) {
         SET_CLASS,
         builtin_sig("include?", TEQ_SIG).aliases(&["member?", "==="]),
     );
-    globals.define_builtin(SET_CLASS, builtin("size", size, 0).aliases(&["length"]));
+    let size_fid = globals.define_builtin(SET_CLASS, builtin("size", size, 0).aliases(&["length"]));
+    globals.add_internal_names(SET_CLASS, &[("__size", size_fid)]);
     globals.define_builtin_func(SET_CLASS, "empty?", empty_, 0);
     globals.define_builtin_func(SET_CLASS, "clear", clear, 0);
     globals.define_builtin(SET_CLASS, builtin_sig("delete", DELETE_SIG));
@@ -1307,7 +1308,7 @@ fn sized_enumerator(
         vec![],
         None,
         pc,
-        EnumSize::Method(IdentId::get_id("size")),
+        EnumSize::Method(IdentId::get_id("__size")),
     )
 }
 

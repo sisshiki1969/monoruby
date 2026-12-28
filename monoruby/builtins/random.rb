@@ -74,8 +74,8 @@ class Random
       elsif !(f = __formatter_check_float(vmax)).nil?
         max = f
         if max.infinite?
-          min = Float(b) / 2.0
-          max = Float(e) / 2.0
+          min = __Float(b) / 2.0
+          max = __Float(e) / 2.0
           mid = max + min
           max -= min
           if max > 0.0

@@ -97,7 +97,7 @@ class Enumerator
       # `block_given?`, not a `&block` parameter: reading the parameter
       # would make the Proc. Without a block the sequence is its own
       # enumerator.
-      return self unless block_given?
+      return self unless __block_given?
       if (fl = __float_step)
         beg, unit, last, n = fl
         if unit.infinite?

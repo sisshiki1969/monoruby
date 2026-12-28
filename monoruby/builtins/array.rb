@@ -44,7 +44,7 @@ class Array
     if no_size
       __init_fill(0, nil)
       # CRuby: rb_warning — emitted only when $VERBOSE is true (-w/-W).
-      __warn_caller "warning: given block not used" if block_given? && $VERBOSE
+      __warn_caller "warning: given block not used" if __block_given? && $VERBOSE
       return self
     end
     if size.is_a?(Integer)
@@ -62,7 +62,7 @@ class Array
       raise RangeError, "bignum too big to convert into 'long'" if n < -9223372036854775808
       raise ArgumentError, "negative array size"
     end
-    if block_given?
+    if __block_given?
       # CRuby: rb_warn — shown at the default warning level, silent
       # only under -W0 ($VERBOSE == nil).
       unless no_val || $VERBOSE.nil?
@@ -154,20 +154,20 @@ class Array
   # in range, and the block is given the argument as it was passed, not
   # the Integer it converted to.
   def fetch(index, default = (no_default = true; nil))
-    if block_given? && !no_default
+    if __block_given? && !no_default
       __warn_caller "warning: block supersedes default value argument"
     end
     i = __num2long(index)
     n = __size
     j = i < 0 ? i + n : i
     return __aref(j) if j >= 0 && j < n
-    return yield(index) if block_given?
+    return yield(index) if __block_given?
     return default unless no_default
     raise IndexError, "index #{i} outside of array bounds: #{-n}...#{n}"
   end
 
   def each
-    return __sized_enum(:each, :__size) unless block_given?
+    return __sized_enum(:each, :__size) unless __block_given?
     i = 0
     while i < __size
       yield __aref(i)
@@ -182,7 +182,7 @@ class Array
   private :__builtin_each
 
   def reverse_each
-    return __sized_enum(:reverse_each, :__size) unless block_given?
+    return __sized_enum(:reverse_each, :__size) unless __block_given?
     # `rb_ary_reverse_each`: the length is read again after every
     # element, so a block that shrinks the receiver moves the walk down
     # to what is left.
@@ -203,7 +203,7 @@ class Array
   # same test.)
   def each_with_index
     return super unless __each_basic?
-    return __sized_enum(:each_with_index, :size) unless block_given?
+    return __sized_enum(:each_with_index, :size) unless __block_given?
     i = 0
     while i < __size
       yield __aref(i), i
@@ -220,7 +220,7 @@ class Array
   # so the first of several equals wins. Everything else (no block, a
   # count, a subclass with its own `each`: #2219) is Enumerable's method.
   def max_by(n = nil)
-    return super unless block_given? && n.nil? && __each_basic?
+    return super unless __block_given? && n.nil? && __each_basic?
     return nil if __size == 0
     elem = __aref(0)
     key = yield(elem)
@@ -240,7 +240,7 @@ class Array
   end
 
   def min_by(n = nil)
-    return super unless block_given? && n.nil? && __each_basic?
+    return super unless __block_given? && n.nil? && __each_basic?
     return nil if __size == 0
     elem = __aref(0)
     key = yield(elem)
@@ -266,7 +266,7 @@ class Array
   # change. Without a block, or for a subclass with its own `each`
   # (#2219), it is Enumerable's method.
   def sort_by
-    return super unless block_given? && __each_basic?
+    return super unless __block_given? && __each_basic?
     keys = []
     vals = []
     i = 0
@@ -280,8 +280,8 @@ class Array
   end
 
   def sort_by!
-    return __sized_enum(__frame_this_func, :__size) unless block_given?
-    __modify_check if frozen?
+    return __sized_enum(__frame_this_func, :__size) unless __block_given?
+    __modify_check if __frozen?
     # CRuby's is `replace(sort_by { .. })`, which a subclass's `each` is
     # part of.
     return __sort_by_keys!(nil, sort_by { |x| yield(x) }) unless __each_basic?
@@ -335,8 +335,8 @@ class Array
   private :__max_block, :__min_block
 
   def map!
-    return __sized_enum(__frame_this_func, :__size) unless block_given?
-    raise FrozenError, "can't modify frozen #{self.class}: #{self.inspect}" if frozen?
+    return __sized_enum(__frame_this_func, :__size) unless __block_given?
+    __modify_check if __frozen?
     i = 0
     while i < __size
       __aset(i, yield(__aref(i)))
@@ -351,7 +351,7 @@ class Array
     # entry the call reached, so `[1, 2].collect` reads `…:collect` while a
     # user's `alias my_map map` reads `…:map` (CRuby names it with
     # `rb_frame_this_func()`).
-    return __sized_enum(__frame_this_func, :__size) unless block_given?
+    return __sized_enum(__frame_this_func, :__size) unless __block_given?
     n = __size
     res = Array.new(n)
     i = 0
@@ -382,7 +382,7 @@ class Array
   #end
 
   def bsearch
-    return to_enum(:bsearch) unless block_given?
+    return __sized_enum(:bsearch, nil) unless __block_given?
     low = 0
     high = __size
     mode = nil
@@ -461,7 +461,7 @@ class Array
   def sum(init = (no_init = true; 0))
     # Each arm hands the call on with the arguments it came with, which is
     # the shape the JIT compiles as a call of `__sum` itself.
-    return (no_init ? __sum : __sum(init)) unless block_given?
+    return (no_init ? __sum : __sum(init)) unless __block_given?
     return init if __size == 0
     i = 0
     v = init
@@ -555,7 +555,7 @@ class Array
   # costs a call out to the block and back, and the collected values
   # have to be rooted by hand across it. Here they sit in the frame.
   def select
-    return __sized_enum(__frame_this_func, :__size) unless block_given?
+    return __sized_enum(__frame_this_func, :__size) unless __block_given?
     res = []
     i = 0
     while i < __size
@@ -577,8 +577,8 @@ class Array
   # a `break` or by an exception, which keeps the element whose block
   # raised and everything after it.
   def select!
-    return __sized_enum(__frame_this_func, :__size) unless block_given?
-    __modify_check if frozen?
+    return __sized_enum(__frame_this_func, :__size) unless __block_given?
+    __modify_check if __frozen?
     seen = 0
     kept = 0
     begin
@@ -598,8 +598,8 @@ class Array
   __define_twin :filter!, :select!
 
   def keep_if
-    return __sized_enum(__frame_this_func, :__size) unless block_given?
-    __modify_check if frozen?
+    return __sized_enum(__frame_this_func, :__size) unless __block_given?
+    __modify_check if __frozen?
     seen = 0
     kept = 0
     begin
@@ -618,8 +618,8 @@ class Array
   end
 
   def reject!
-    return __sized_enum(__frame_this_func, :__size) unless block_given?
-    __modify_check if frozen?
+    return __sized_enum(__frame_this_func, :__size) unless __block_given?
+    __modify_check if __frozen?
     seen = 0
     kept = 0
     begin
@@ -638,8 +638,8 @@ class Array
   end
 
   def delete_if
-    return __sized_enum(__frame_this_func, :__size) unless block_given?
-    __modify_check if frozen?
+    return __sized_enum(__frame_this_func, :__size) unless __block_given?
+    __modify_check if __frozen?
     seen = 0
     kept = 0
     begin
@@ -661,7 +661,7 @@ class Array
   # `each` yielded it.
   def find_all
     return super unless __each_basic?
-    return __sized_enum(:find_all, :size) unless block_given?
+    return __sized_enum(:find_all, :size) unless __block_given?
     res = []
     i = 0
     while i < __size
@@ -676,7 +676,7 @@ class Array
   # key, and anything else there is replaced by a new one.
   def group_by
     return super unless __each_basic?
-    return __sized_enum(:group_by, :size) unless block_given?
+    return __sized_enum(:group_by, :size) unless __block_given?
     h = {}
     i = 0
     while i < __size
@@ -703,13 +703,13 @@ class Array
   # a JIT-compiled `while` loop.
   def any?(pattern = (no_pattern = true; nil))
     if !no_pattern
-      __warn_caller "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if __block_given?
       i = 0
       while i < __size
         return true if pattern === __aref(i)
         i += 1
       end
-    elsif block_given?
+    elsif __block_given?
       i = 0
       while i < __size
         return true if yield(__aref(i))
@@ -723,13 +723,13 @@ class Array
 
   def all?(pattern = (no_pattern = true; nil))
     if !no_pattern
-      __warn_caller "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if __block_given?
       i = 0
       while i < __size
         return false unless pattern === __aref(i)
         i += 1
       end
-    elsif block_given?
+    elsif __block_given?
       i = 0
       while i < __size
         return false unless yield(__aref(i))
@@ -745,8 +745,8 @@ class Array
   # Enumerator carries the argument only when one was given (CRuby:
   # `[1].find(nil)` is `#<Enumerator: [1]:find(nil)>`).
   def find(ifnone = (no_ifnone = true; nil))
-    unless block_given?
-      return no_ifnone ? self.to_enum(__frame_this_func) : self.to_enum(__frame_this_func, ifnone)
+    unless __block_given?
+      return no_ifnone ? __sized_enum(__frame_this_func, nil) : __sized_enum(__frame_this_func, nil, ifnone)
     end
     i = 0
     while i < __size
@@ -761,8 +761,8 @@ class Array
   # `rb_ary_rfind`: from the last element down. After each block the
   # index is brought back inside a receiver the block shrank.
   def rfind(ifnone = (no_ifnone = true; nil))
-    unless block_given?
-      return no_ifnone ? self.to_enum(__frame_this_func) : self.to_enum(__frame_this_func, ifnone)
+    unless __block_given?
+      return no_ifnone ? __sized_enum(__frame_this_func, nil) : __sized_enum(__frame_this_func, nil, ifnone)
     end
     i = __size
     while i > 0
@@ -779,10 +779,10 @@ class Array
   # the receiver, as `include?`).
   def find_index(item = (no_item = true; nil))
     unless no_item
-      __warn_caller "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if __block_given?
       return __index_eq(item)
     end
-    return self.to_enum(__frame_this_func) unless block_given?
+    return __sized_enum(__frame_this_func, nil) unless __block_given?
     i = 0
     while i < __size
       return i if yield(__aref(i))
@@ -796,10 +796,10 @@ class Array
   # receiver, as `include?`).
   def count(item = (no_item = true; nil))
     unless no_item
-      __warn_caller "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if __block_given?
       return __count_eq(item)
     end
-    return __size unless block_given?
+    return __size unless __block_given?
     n = 0
     i = 0
     while i < __size
@@ -816,10 +816,10 @@ class Array
   # (CRuby's `rb_warning`).
   def inject(init = (no_init = true; nil), op = (no_op = true; nil))
     unless no_op
-      __warn_caller "warning: given block not used" if block_given? && $VERBOSE
+      __warn_caller "warning: given block not used" if __block_given? && $VERBOSE
       return __inject(init, op)
     end
-    unless block_given?
+    unless __block_given?
       return no_init ? __inject : __inject(init)
     end
     return (no_init ? super() : super(init)) unless __each_basic?
@@ -850,14 +850,14 @@ class Array
       raise ArgumentError, "wrong number of arguments (given #{pattern.size}, expected 0..1)"
     end
     if !pattern.empty?
-      __warn_caller "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if __block_given?
       pat = pattern[0]
       i = 0
       while i < __size
         return false if pat === __aref(i)
         i += 1
       end
-    elsif block_given?
+    elsif __block_given?
       i = 0
       while i < __size
         return false if yield(__aref(i))
@@ -880,7 +880,7 @@ class Array
     return false if __size == 0
     found = false
     if !pattern.empty?
-      __warn_caller "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if __block_given?
       pat = pattern[0]
       i = 0
       while i < __size
@@ -890,7 +890,7 @@ class Array
         end
         i += 1
       end
-    elsif block_given?
+    elsif __block_given?
       i = 0
       while i < __size
         if yield(__aref(i))
@@ -913,7 +913,7 @@ class Array
   end
 
   def take_while
-    return self.to_enum(:take_while) unless block_given?
+    return __sized_enum(:take_while, nil) unless __block_given?
     i = 0
     while i < __size
       break unless yield(__aref(i))
@@ -924,7 +924,7 @@ class Array
   end
 
   def reject
-    return __sized_enum(:reject, :__size) unless block_given?
+    return __sized_enum(:reject, :__size) unless __block_given?
     res = []
     i = 0
     while i < __size
@@ -937,7 +937,7 @@ class Array
 
   def partition
     return super unless __each_basic?
-    return __sized_enum(:partition, :size) unless block_given?
+    return __sized_enum(:partition, :size) unless __block_given?
     first = []
     second = []
     i = 0
@@ -955,7 +955,7 @@ class Array
 
   def flat_map
     return super unless __each_basic?
-    return __sized_enum(__frame_this_func, :size) unless block_given?
+    return __sized_enum(__frame_this_func, :size) unless __block_given?
     res = []
     i = 0
     while i < __size
@@ -991,7 +991,7 @@ class Array
 
   def filter_map
     return super unless __each_basic?
-    return __sized_enum(:filter_map, :size) unless block_given?
+    return __sized_enum(:filter_map, :size) unless __block_given?
     res = []
     each do |x|
       y = yield(x)
@@ -1015,7 +1015,7 @@ class Array
   end
 
   def cycle(n = (no_n = true; nil))
-    unless block_given?
+    unless __block_given?
       # Size hint:
       #   * empty array            -> 0
       #   * cycle()/cycle(nil)     -> Float::INFINITY
@@ -1068,7 +1068,7 @@ class Array
   end
 
   def combination(n)
-    unless block_given?
+    unless __block_given?
       # Lazily compute the binomial coefficient C(self.size, k) the
       # same way CRuby's enumerator does: 0 for k < 0 or k > size, 1
       # for k == 0, otherwise the multiplicative form so we never
@@ -1087,7 +1087,7 @@ class Array
     elsif n > 0 && n <= len
       # iterative combination generation
       indices = (0...n).to_a
-      loop do
+      while true
         yield indices.map { |i| pool[i] }
         # find rightmost index that can be incremented
         i = n - 1
@@ -1101,7 +1101,7 @@ class Array
   end
 
   def bsearch_index
-    return to_enum(:bsearch_index) unless block_given?
+    return __sized_enum(:bsearch_index, nil) unless __block_given?
     low = 0
     high = __size
     mode = nil
@@ -1164,7 +1164,7 @@ class Array
   # the Enumerator's size function converts whatever was given
   # (`rb_ary_permutation_size`): `permutation(nil).size` is a TypeError.
   def permutation(n = (no_n = true; nil))
-    unless block_given?
+    unless __block_given?
       # When called with no argument the Enumerator must use the
       # receiver's size *at iteration time*, not freeze it now — CRuby
       # reflects later mutations (`a.permutation; a << x; enum.to_a`).
@@ -1186,7 +1186,7 @@ class Array
       indices = (0...n).to_a
       yield indices.map { |i| pool[i] }
       cycles = (__size.downto(__size - n + 1)).to_a
-      loop do
+      while true
         found = false
         (n - 1).downto(0) do |i|
           cycles[i] -= 1
@@ -1211,7 +1211,7 @@ class Array
       indices = (0...__size).to_a
       cycles = (__size.downto(__size - n + 1)).to_a
       yield indices[0, n].map { |i| pool[i] }
-      loop do
+      while true
         found = false
         (n - 1).downto(0) do |i|
           cycles[i] -= 1
@@ -1247,7 +1247,7 @@ class Array
   end
 
   def drop_while
-    return to_enum(:drop_while) unless block_given?
+    return __sized_enum(:drop_while, nil) unless __block_given?
     i = 0
     while i < __size
       break unless yield(__aref(i))
@@ -1258,7 +1258,7 @@ class Array
 
   def fetch_values(*indexes)
     result = []
-    if block_given?
+    if __block_given?
       indexes.each do |i|
         idx = i.to_int
         if idx < -__size || idx >= __size
@@ -1277,7 +1277,7 @@ class Array
 
   def rindex(val = (no_val = true; nil))
     unless no_val
-      __warn_caller "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if __block_given?
       i = __size - 1
       while i >= 0
         if i >= __size
@@ -1291,7 +1291,7 @@ class Array
       end
       return nil
     end
-    if block_given?
+    if __block_given?
       i = __size - 1
       while i >= 0
         if i >= __size
@@ -1303,7 +1303,7 @@ class Array
       end
       return nil
     end
-    return self.to_enum(:rindex)
+    return __sized_enum(:rindex, nil)
   end
 
   def assoc(key)
@@ -1335,7 +1335,7 @@ class Array
   end
 
   def each_index
-    return __sized_enum(:each_index, :__size) unless block_given?
+    return __sized_enum(:each_index, :__size) unless __block_given?
     i = 0
     while i < __size
       yield i
@@ -1358,7 +1358,7 @@ class Array
   end
 
   def repeated_permutation(n)
-    unless block_given?
+    unless __block_given?
       # size**n; 0 when n < 0 (no permutations); 1 when n == 0
       # (the empty permutation), even for an empty receiver.
       return __sized_enum_by_args(:repeated_permutation, :__repeated_permutation_size, n)
@@ -1372,7 +1372,7 @@ class Array
       # nothing
     elsif n > 0
       indices = [0] * n
-      loop do
+      while true
         yield indices.map { |i| copy[i] }
         # Increment from the rightmost
         i = n - 1
@@ -1410,7 +1410,7 @@ class Array
   end
 
   def repeated_combination(n)
-    unless block_given?
+    unless __block_given?
       # C(size + k - 1, k); 0 for k < 0; 1 for k == 0; the full
       # multiplicative form to avoid factorials of large arrays.
       return __sized_enum_by_args(:repeated_combination, :__repeated_combination_size, n)
@@ -1425,7 +1425,7 @@ class Array
       pool.each { |x| yield [x] }
     elsif len > 0 && n > 0
       indices = [0] * n
-      loop do
+      while true
         yield indices.map { |i| pool[i] }
         # Increment
         i = n - 1

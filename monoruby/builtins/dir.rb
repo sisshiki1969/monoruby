@@ -59,12 +59,12 @@ class Dir
   end
 
   def fileno
-    __dir_check if @__closed != false || frozen?
+    __dir_check if @__closed != false || __frozen?
     @__fd
   end
 
   def read
-    __dir_check if @__closed != false || frozen?
+    __dir_check if @__closed != false || __frozen?
     return nil if @__pos >= @__entries.length
     entry = @__entries[@__pos]
     @__pos += 1
@@ -73,7 +73,7 @@ class Dir
 
   def each(&block)
     return to_enum(:each) unless block
-    __dir_check if @__closed != false || frozen?
+    __dir_check if @__closed != false || __frozen?
     # #each always yields every entry (so repeated calls give the same result),
     # then leaves the read cursor at end-of-stream so a following #read returns
     # nil (core/dir/each_spec.rb).
@@ -86,32 +86,32 @@ class Dir
   # already decided when the Dir was opened (`Dir.new(path, encoding:)`),
   # so `d.children(encoding: ...)` is an ArgumentError there.
   def children
-    __dir_check if @__closed != false || frozen?
+    __dir_check if @__closed != false || __frozen?
     @__entries.reject { |e| e == "." || e == ".." }
   end
 
   def each_child(&block)
     return to_enum(:each_child) unless block
-    __dir_check if @__closed != false || frozen?
+    __dir_check if @__closed != false || __frozen?
     children.each { |e| block.call(e) }
     self
   end
 
   def rewind
-    __dir_check if @__closed != false || frozen?
+    __dir_check if @__closed != false || __frozen?
     @__pos = 0
     self
   end
 
   def pos
-    __dir_check if @__closed != false || frozen?
+    __dir_check if @__closed != false || __frozen?
     @__pos
   end
 
   __define_twin :tell, :pos
 
   def pos=(newpos)
-    __dir_check if @__closed != false || frozen?
+    __dir_check if @__closed != false || __frozen?
     @__pos = newpos
   end
 
@@ -135,7 +135,7 @@ class Dir
   end
 
   def chdir(&block)
-    __dir_check if @__closed != false || frozen?
+    __dir_check if @__closed != false || __frozen?
     __chdir(&block)
   end
 
@@ -157,7 +157,7 @@ class Dir
   end
 
   private def __dir_check_frozen
-    if frozen?
+    if __frozen?
       raise FrozenError.new("can't modify frozen #{self.class}: #{inspect}", receiver: self)
     end
   end

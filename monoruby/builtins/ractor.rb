@@ -323,7 +323,7 @@ class Ractor
       r.__send__(:__store_lock).synchronize do
         v = locals.fetch(key, Ractor)
         if v.equal?(Ractor)
-          raise LocalJumpError, "no block given" unless block_given?
+          raise LocalJumpError, "no block given" unless __block_given?
           v = locals[key] = yield(nil)
         end
         v

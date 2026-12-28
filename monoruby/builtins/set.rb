@@ -5,7 +5,7 @@ class Set
     # Once per object: a second call raises "cannot reinitialize set"
     # (`set_i_initialize`, #2722).
     __initialize_once
-    if enum.nil?
+    if nil.equal?(enum)
       # empty set
     elsif Array === enum
       # `set_initialize` walks an Array's storage, whatever its class's
@@ -50,7 +50,7 @@ class Set
   # emptied the set (`clear`), `__live_at` answers false for what is
   # left of the range.
   def each
-    return __sized_enum(:each, :size) unless block_given?
+    return __sized_enum(:each, :__size) unless __block_given?
     guard = __iter_begin
     begin
       i = 0

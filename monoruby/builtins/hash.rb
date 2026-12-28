@@ -25,7 +25,7 @@ class Hash
   # pair (CRuby's `rb_yield(rb_assoc_new(k, v))`).
   def each
     # `__frame_this_func` so `#each_pair` records itself rather than `#each`.
-    return __sized_enum(__frame_this_func, :size) unless block_given?
+    return __sized_enum(__frame_this_func, :__size) unless __block_given?
     guard = __iter_begin
     begin
       # Walk the live entry vector by position. A delete during the loop
@@ -61,6 +61,10 @@ class Hash
   end
 
   __define_twin :each_pair, :each
+  # The walk of the methods that CRuby writes over `rb_hash_foreach`,
+  # which a subclass's own `each` is no part of.
+  alias __each each
+  private :__each
 
   # Hash#each_key / Hash#each_value
   # each_key {|key| block } -> self / each_value {|value| block } -> self
@@ -71,7 +75,7 @@ class Hash
   # so a deleted not-yet-visited entry is skipped (CRuby) — and the
   # iteration reference makes adding a key raise.
   def each_key
-    return __sized_enum(:each_key, :size) unless block_given?
+    return __sized_enum(:each_key, :__size) unless __block_given?
     guard = __iter_begin
     begin
       i = __entry_count > 8 ? __walk_head : 0
@@ -90,7 +94,7 @@ class Hash
   end
 
   def each_value
-    return __sized_enum(:each_value, :size) unless block_given?
+    return __sized_enum(:each_value, :__size) unless __block_given?
     guard = __iter_begin
     begin
       i = __entry_count > 8 ? __walk_head : 0
@@ -112,23 +116,11 @@ class Hash
   # to_h -> self
   # to_h {|key, value| block } -> Hash
   def to_h
-    unless block_given?
-      return self if self.instance_of?(Hash)
-      h = {}
-      # Set identity comparison BEFORE filling: `Hash[self]` would insert
-      # under normal `eql?` comparison first, collapsing keys that are equal
-      # but not identical, and turning it on afterwards cannot separate them
-      # again. (`{"k" => 1}` and a distinct `"k" => 2` became one entry.)
-      h.compare_by_identity if compare_by_identity?
-      each { |k, v| h[k] = v }
-      if (dp = default_proc)
-        h.default_proc = dp
-      else
-        h.default = default
-      end
-      return h
+    unless __block_given?
+      return self if __instance_of?(::Hash)
+      return __plain_hash
     end
-    h = __new_hash_with_capacity(size)
+    h = __new_hash_with_capacity(__size)
     # Iterate the entries here rather than through `each`. Going through
     # `each` costs two block entries per pair — `each`'s own block and then
     # this method's `yield` — where one is enough. It also lets the pair be
@@ -191,18 +183,18 @@ class Hash
   # delete during the block tombstones in place and adding a key raises.
   def transform_keys(hash = (no_arg = true; nil))
     hash = __to_hash_type(hash) unless no_arg
-    return __sized_enum(:transform_keys, :size) unless block_given? || hash
-    h = __new_hash_with_capacity(size)
+    return __sized_enum(:transform_keys, :__size) unless __block_given? || hash
+    h = __new_hash_with_capacity(__size)
     guard = __iter_begin
     begin
       i = __entry_count > 8 ? __walk_head : 0
-      if hash && block_given?
+      if hash && __block_given?
         bound = __entry_count
         while i < bound
           while i < bound
             if __live_at(i)
               k = __key_at(i)
-              new_k = hash.key?(k) ? hash[k] : yield(k)
+              new_k = hash.__key?(k) ? hash.__aref(k) : yield(k)
               h[new_k] = __value_at(i)
             end
             i += 1
@@ -264,11 +256,11 @@ class Hash
   #   block's changes are kept and a new key raises under iteration.
   def transform_keys!(hash = (no_arg = true; nil))
     hash = __to_hash_type(hash) unless no_arg
-    return __sized_enum(:transform_keys!, :size) unless block_given? || hash
-    raise FrozenError.new("can't modify frozen Hash: #{inspect}", receiver: self) if frozen?
-    return self if empty?
-    ident = compare_by_identity?
-    size0 = size
+    return __sized_enum(:transform_keys!, :__size) unless __block_given? || hash
+    __modify_check if __frozen?
+    size0 = __size
+    return self if size0 == 0
+    ident = __compare_by_identity?
     bound = __entry_count
     # Old key, value, new key: three slots per pair. No Ruby code runs
     # while the snapshot is taken.
@@ -288,12 +280,12 @@ class Hash
     j = 0
     finished = false
     begin
-      if hash && block_given?
+      if hash && __block_given?
       while j < n
         k = log[j]
-        nk = hash.key?(k) ? hash[k] : yield(k)
+        nk = hash.__key?(k) ? hash.__aref(k) : yield(k)
         log[j + 2] = nk
-        break if !nk.equal?(k) && key?(nk) && (ident || !nk.eql?(k))
+        break if !nk.equal?(k) && __key?(nk) && (ident || !nk.eql?(k))
         h[nk] = log[j + 1]
         j += 3
       end
@@ -302,7 +294,7 @@ class Hash
         k = log[j]
         nk = hash.__get_or_key(k)
         log[j + 2] = nk
-        break if !nk.equal?(k) && key?(nk) && (ident || !nk.eql?(k))
+        break if !nk.equal?(k) && __key?(nk) && (ident || !nk.eql?(k))
         h[nk] = log[j + 1]
         j += 3
       end
@@ -311,7 +303,7 @@ class Hash
         k = log[j]
         nk = yield(k)
         log[j + 2] = nk
-        break if !nk.equal?(k) && key?(nk) && (ident || !nk.eql?(k))
+        break if !nk.equal?(k) && __key?(nk) && (ident || !nk.eql?(k))
         h[nk] = log[j + 1]
         j += 3
       end
@@ -323,7 +315,7 @@ class Hash
     end
     if j < n
       # A new key that is another original key, at pair j.
-      if block_given?
+      if __block_given?
         __transform_keys_in_place(log, j + 3, n, hash, ident) { |k| yield(k) }
       else
         __transform_keys_in_place(log, j + 3, n, hash, ident)
@@ -331,7 +323,7 @@ class Hash
       return self
     end
     # Did the block change the receiver's keys?
-    same = size == size0 && __entry_count == bound
+    same = __size == size0 && __entry_count == bound
     if same
       i = __entry_count > 8 ? __walk_head : 0
       j = 0
@@ -361,15 +353,15 @@ class Hash
       k = log[j]
       nk = if j < mapped
         log[j + 2]
-      elsif hash&.key?(k)
-        hash[k]
-      elsif block_given?
+      elsif hash&.__key?(k)
+        hash.__aref(k)
+      elsif __block_given?
         yield(k)
       else
         k
       end
-      delete(k) unless seen.key?(k)
-      self[nk] = log[j + 1]
+      __delete(k) unless seen.key?(k)
+      __aset(nk, log[j + 1])
       seen[nk] = true
       j += 3
     end
@@ -383,7 +375,7 @@ class Hash
   # copy the block can't reach), so no iteration guard is needed and
   # every position is live.
   def transform_values
-    return __sized_enum(:transform_values, :size) unless block_given?
+    return __sized_enum(:transform_values, :__size) unless __block_given?
     h = __dup_table
     i = 0
     n = h.__entry_count
@@ -399,8 +391,8 @@ class Hash
   # a delete tombstones in place) and skips dead positions; a store to a
   # position the block just deleted is a no-op.
   def transform_values!
-    return __sized_enum(:transform_values!, :size) unless block_given?
-    raise FrozenError.new("can't modify frozen Hash: #{inspect}", receiver: self) if frozen?
+    return __sized_enum(:transform_values!, :__size) unless __block_given?
+    __modify_check if __frozen?
     guard = __iter_begin
     begin
       i = __entry_count > 8 ? __walk_head : 0
@@ -418,23 +410,6 @@ class Hash
     self
   end
 
-  def slice(*keys)
-    h = {}
-    h.compare_by_identity if compare_by_identity?
-    # CRuby's Hash#slice uses the internal element reference, not a
-    # subclass-overridden #[], so bind the base Hash#[].
-    aref = ::Hash.instance_method(:[])
-    keys.each { |k| h[k] = aref.bind(self).call(k) if key?(k) }
-    h
-  end
-
-  def except(*keys)
-    h = dup
-    h.default = nil
-    keys.each { |k| h.delete(k) }
-    h
-  end
-
   # Kept in Ruby on purpose. A Rust `dig` used to be registered here and
   # was shadowed by this one; reviving it measured *slower* (0.133s vs
   # 0.118s for three levels x 300k, CRuby 0.037s), because this body is
@@ -442,7 +417,7 @@ class Hash
   # allocates a rest Array per level. Without the JIT the Rust one does
   # win (0.158s vs 0.245s), which is what made the swap look attractive.
   def dig(key, *rest)
-    val = self[key]
+    val = __aref(key)
     return val if rest.empty? || val.nil?
     # `rb_obj_dig`: the next level is asked by `rb_check_funcall`.
     return val.dig(*rest) if val.is_a?(::Array) || val.is_a?(::Hash)
@@ -454,7 +429,8 @@ class Hash
   end
 
   def each_with_object(obj)
-    return __sized_enum(:each_with_object, :size, obj) unless block_given?
+    return __sized_enum(:each_with_object, :size, obj) unless __block_given?
+    return super unless __each_basic?
     each { |k, v| yield [k, v], obj }
     obj
   end
@@ -462,24 +438,28 @@ class Hash
   def any?(*pattern)
     if !pattern.empty?
       raise ArgumentError, "wrong number of arguments (given #{pattern.size}, expected 0..1)" if pattern.size != 1
-      __warn_caller "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if __block_given?
       pat = pattern[0]
-      each { |k, v| return true if pat === [k, v] }
-    elsif block_given?
-      each { |k, v| return true if yield([k, v]) }
+      __each { |k, v| return true if pat === [k, v] }
+    elsif __block_given?
+      __each { |k, v| return true if yield([k, v]) }
     else
-      return !empty?
+      return __size != 0
     end
     false
   end
 
+  # `all?`, `count` and `each_with_object` are Enumerable's in CRuby, so
+  # they walk a subclass's own `each` where there is one: Enumerable's
+  # code then.
   def all?(*pattern)
+    return super unless __each_basic?
     if !pattern.empty?
       raise ArgumentError, "wrong number of arguments (given #{pattern.size}, expected 0..1)" if pattern.size != 1
-      __warn_caller "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if __block_given?
       pat = pattern[0]
       each { |k, v| return false unless pat === [k, v] }
-    elsif block_given?
+    elsif __block_given?
       each { |k, v| return false unless yield([k, v]) }
     else
       each { |k, v| return false unless [k, v] }
@@ -488,12 +468,13 @@ class Hash
   end
 
   def count(*args)
-    if block_given?
+    return super unless __each_basic?
+    if __block_given?
       n = 0
       each { |k, v| n += 1 if yield([k, v]) }
       n
     elsif args.empty?
-      size
+      __size
     else
       n = 0
       target = args[0]
@@ -509,9 +490,9 @@ class Hash
   # what writing `map` in Ruby is for. The one thing the block object was
   # needed for, its shape, `__block_splits_pair?` answers off the frame.
   def map
-    return __sized_enum(__frame_this_func, :size) unless block_given?
+    return __sized_enum(__frame_this_func, :size) unless __block_given?
     result = []
-    if method(:each).owner == ::Hash
+    if __each_basic?
       # Own `each` — not overridden by a subclass or a singleton method —
       # so every element is exactly one [k, v] pair, and the block shape can
       # be decided once out here, leaving a plain block in the loop. That
@@ -569,7 +550,7 @@ class Hash
   # `->(k, v) { }` takes key and value here, and refuses the pair
   # everywhere else.
   def find(ifnone = (no_ifnone = true; nil))
-    kind = block_given? ? __pair_block : 0
+    kind = __block_given? ? __pair_block : 0
     if kind == 1
       each { |k, v| return [k, v] if yield(k, v) }
     elsif kind == 2
@@ -584,7 +565,7 @@ class Hash
   __define_twin :detect, :find
 
   def flat_map
-    kind = block_given? ? __pair_block : 0
+    kind = __block_given? ? __pair_block : 0
     return super if kind == 0
     res = []
     if kind == 1
@@ -612,7 +593,7 @@ class Hash
   def min_by(*n)
     # With a count this is Enumerable's (`min_by(2) { }`); the loop below
     # is the single-entry form only.
-    return super unless n.empty? && block_given? && __pair_block == 1
+    return super unless n.empty? && __block_given? && __pair_block == 1
     min_entry = nil
     min_val = nil
     each do |k, v|
@@ -636,39 +617,14 @@ class Hash
     self
   end
 
-  def compact
-    h = {}
-    h.compare_by_identity if compare_by_identity?
-    each { |k, v| h[k] = v unless v.nil? }
-    if (dp = default_proc)
-      h.default_proc = dp
-    else
-      h.default = default
-    end
-    h
-  end
-
-  def compact!
-    raise FrozenError.new("can't modify frozen Hash: #{inspect}", receiver: self) if frozen?
-    drop = []
-    each { |k, v| drop << k if v.nil? }
-    return nil if drop.empty?
-    drop.each { |k| delete(k) }
-    self
-  end
-
   def flatten(level = 1)
     level = __to_int(level)
-    to_a.flatten(level)
-  end
-
-  def fetch_values(*keys, &block)
-    keys.map { |k| fetch(k, &block) }
+    __to_a.flatten(level)
   end
 
   def to_proc
     hash = self
-    ->(k) { hash[k] }
+    ->(k) { hash.__aref(k) }
   end
 
 end
