@@ -92,7 +92,7 @@ fn method_eq(
     }
     let eq = match (a.method_missing_name(), b.method_missing_name()) {
         (Some(an), Some(bn)) => an == bn,
-        (None, None) => same_definition(&globals.store, a.func_id(), b.func_id()),
+        (None, None) => same_definition(globals, a.func_id(), b.func_id()),
         _ => false,
     };
     Ok(Value::bool(eq))
@@ -102,12 +102,24 @@ fn method_eq(
 /// methods over one function with one arity — `Integer#==` and
 /// `Integer#===` are separate method entries (each labels its own
 /// backtrace frame), and still equal as Method objects.
-fn same_definition(store: &Store, a: FuncId, b: FuncId) -> bool {
+fn same_definition(globals: &Globals, a: FuncId, b: FuncId) -> bool {
     a == b
-        || match (store[a].native_address(), store[b].native_address()) {
-            (Some(x), Some(y)) => x == y && store[a].arity() == store[b].arity(),
+        || match (
+            crate::ext::method_function(globals, a),
+            crate::ext::method_function(globals, b),
+        ) {
+            (Some(x), Some(y)) => x == y && globals.store[a].arity() == globals.store[b].arity(),
             _ => false,
         }
+}
+
+/// What `#hash` digests of the body *fid*: the same for any two bodies
+/// [`same_definition`] holds for.
+fn definition_hash(globals: &Globals, fid: FuncId) -> u64 {
+    match crate::ext::method_function(globals, fid) {
+        Some(addr) => addr,
+        None => fid.get() as u64,
+    }
 }
 
 ///
@@ -136,7 +148,7 @@ fn umethod_eq(
     }
     let eq = match (a.method_missing_name(), b.method_missing_name()) {
         (Some(an), Some(bn)) => an == bn,
-        (None, None) => same_definition(&globals.store, a.func_id(), b.func_id()),
+        (None, None) => same_definition(globals, a.func_id(), b.func_id()),
         _ => false,
     };
     Ok(Value::bool(eq))
@@ -1079,10 +1091,10 @@ fn uoriginal_name(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Method/i/hash.html]
 #[monoruby_builtin]
-fn method_hash(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn method_hash(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let self_val = lfp.self_val();
     let method = self_val.as_method();
-    let fid: i64 = method.func_id().get() as i64;
+    let fid = definition_hash(globals, method.func_id()) as i64;
     let recv: i64 = method.receiver().id() as i64;
     let h = fid
         .wrapping_mul(0x100000001b3i64)
@@ -1096,8 +1108,8 @@ fn method_hash(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 /// Of the body alone: `==` also asks where that was defined, which is
 /// looked up in method tables that may change while the object is a key.
 #[monoruby_builtin]
-fn umethod_hash(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let fid = lfp.self_val().as_umethod().func_id().get() as u64;
+fn umethod_hash(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let fid = definition_hash(globals, lfp.self_val().as_umethod().func_id());
     Ok(Value::from_hash_digest(fid.wrapping_mul(0x100000001b3)))
 }
 

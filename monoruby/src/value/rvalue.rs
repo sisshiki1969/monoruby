@@ -68,7 +68,7 @@ pub use string::{
 pub(crate) use string::{
     STRING_SHARED_TAG, StrSnapshot, StringBuf, buf_append, check_string_not_modified,
     copy_shares_buffer, share_string_buffer, share_whole, string_copy_inner, string_snapshot,
-    string_substring, take_str_snapshot,
+    string_substring, string_tail_word, take_str_snapshot,
 };
 pub use struct_inner::{STRUCT_INLINE_SLOTS, StructInner};
 pub use thread::*;

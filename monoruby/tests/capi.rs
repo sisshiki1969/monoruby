@@ -42,7 +42,7 @@ fn out_dir(flavor: &str) -> PathBuf {
 /// script: the stage 1 surface and the stage 2 one (TypedData, alloc
 /// functions, blocks from C, `rb_call_super`, Struct), and the stages
 /// after them.
-const FIXTURES: [&str; 19] = [
+const FIXTURES: [&str; 23] = [
     "capi_hello",
     "capi_data",
     "capi_st",
@@ -62,6 +62,10 @@ const FIXTURES: [&str; 19] = [
     "capi_builtin",
     "capi_ractor",
     "capi_atomic",
+    "capi_errinfo",
+    "capi_define",
+    "capi_strbuf",
+    "capi_iter",
 ];
 
 /// The C++ extension source, built by the C++ compiler on both sides.

@@ -101,7 +101,8 @@ monoruby の `Value`（`value.rs`）とは層（`capi.c`）が境界で相互変
   `capi_dispatch` は `MR_UNDEF` を返し、保留中のエラーがそのまま Ruby の
   例外になる。
 - `rb_protect` はエラーを `error_take` で例外オブジェクトとして取り出し
-  `rb_errinfo` に置く。`rb_jump_tag` / `rb_ensure` / `rb_rescue2` はこの上。
+  `rb_errinfo` に置く（置き場所はインタプリタ、§3.37）。`rb_jump_tag` /
+  `rb_ensure` / `rb_rescue2` はこの上。
   `error_take` は `rescue` 節と同じキャッチ地点で、`Executor::take_ex_obj`
   で取り出す: `raise x` なら `x` そのもの（ivar もそのまま）、インタプリタ
   が上げた例外なら `NameError#name` / `KeyError#key` / `LoadError#path`
@@ -135,8 +136,8 @@ temp stack はメソッド呼び出し（と `Init_`）が戻ったときにイ�
 `RARRAY_CONST_PTR` は前回のコピーと同じ位置に同じ値がある要素は積み直さ
 ない（その呼び出しの temp stack に既にある）ので、変わらない Array の
 ポインタをループで取り直しても temp stack は伸びない。
-`rb_errinfo` は呼び出しをまたいで残るので temp stack ではなく pin する
-（`errinfo_set`）。
+`rb_errinfo` は呼び出しをまたいで残るので、temp stack ではなく
+インタプリタが持つ（ABI の `errinfo_set`、§3.37）。
 
 呼び出しを越えて C のグローバル変数に持つ値は CRuby と同じく
 `rb_gc_register_address` / `rb_global_variable`（アドレスを毎回読む新しい
@@ -264,11 +265,13 @@ callback が NULL なら自分のブロックをそのまま渡す。
 
 ### 3.9 `rb_call_super` と Struct
 
-`rb_call_super` は新しい ABI 項目 `call_super`: コンテキストのフレーム
+`rb_call_super` は新しい ABI 項目 `call_super`（いまは `call_super_kw`、
+§3.37）: コンテキストのフレーム
 （この C メソッド自身の lfp）の `FuncId` と名前、`self` のクラスから
 `Store::check_super` で次の定義を引き、`invoke_func_inner` で呼ぶ。
 ブロックは呼び出し元のものを渡す（CRuby の `rb_call_super` と同じ）。
-メソッドの外（`Init_`）では RuntimeError。
+上に定義がなければ `method_missing` へ。メソッドの外（`Init_`）では
+RuntimeError。
 
 `rb_struct_define` / `rb_struct_define_under` は `Struct.new` に、
 `rb_struct_new` / `aref` / `aset` / `getmember` / `members` / `size` は
@@ -787,8 +790,11 @@ weak なスタブを生成し `capi/libmonoruby_capi_stubs.a` に入れる。
   それだけで一致する。
 - **同じ C 関数を 2 つの名前で定義したら 1 つのメソッド**: CRuby の
   `Method#==` は cfunc の同一性で見るので `Date#mday == Date#day`。層の
-  `define_cfunc` は (関数, クラス, arity, 可視性) を覚えていて、2 度目は
-  `alias_method`（特異メソッドなら特異クラスの）にする。
+  `define_cfunc` は名前ごとに別のメソッドを作り、C 関数のアドレスを
+  メソッドに覚えさせる（ABI `define_method_func`）。`Method#==` と `#hash`
+  はそのアドレスと arity で決まる。以前は 2 度目を `alias_method` にして
+  いたので、あとから 1 つ目を定義し直した・消したときに 2 つ目の super や
+  名前が 1 つ目のものになっていた（#3200）。
 - **`$~`**: C メソッドが `rb_funcall(re, "match", str)` した結果は呼び出し元
   Ruby フレームの `$~` に入る（CRuby と同じ、ネイティブ呼び出しは自分の
   フレームを持たない）。date のパーサは `rb_backref_get` で退避して
@@ -1964,6 +1970,39 @@ pin を 4.1 に動かすときに一緒に変える。
 テスト: `tests/capi/capi_atomic.c`（CRuby 4.0.9 と比較。4.0.9 に無い
 マクロは `#ifdef` の内側）。
 
+### 3.37 ruby/spec `optional/capi` に残っていた差（段階 28、#3200〜#3203）
+
+`optional/capi` の失敗を 69 件から 11 件に減らした（残りは §6 に挙げた制約）。
+
+- **メソッド定義（#3200）**: 同じ C 関数を複数の名前・クラスに定義しても、
+  それぞれが独立したメソッドになる（§3.17）。`rb_call_super` は自分の名前と
+  所有クラスから次を探すので、その取り違えも無くなった。
+- **`rb_str_*` の長さ（#3201）**: `RSTRING_PTR` が NUL を書くのは、その長さで
+  まだ書いていないときだけ。`RStringInner::c_term` に「長さ + 1」を覚え、
+  Rust 側がバッファを書き換えると 0 に戻る。以前は毎回書いていたので、
+  `rb_str_set_len` の前に末尾より先へ書いたバイトが、2 度目の `RSTRING_PTR`
+  で 1 つ壊れた。NUL の幅は UTF-16 で 2、UTF-32 で 4。
+  `rb_str_modify_expand` / `rb_str_buf_new` は長さを変えずに容量だけを広げる
+  （ABI `str_modify_expand`）。
+- **`rb_errinfo`（#3202）**: 層の変数ではなくインタプリタ
+  （`Executor::c_errinfo`、ファイバーごと）が持ち、Ruby の `$!` からも見える。
+  例外が Ruby のフレームに届くと消える（CRuby の `vm_exec` と同じ）。
+  `rb_rescue2` / `rb_ensure` は終わると前の値に戻す。その値は `rb_protect`
+  の入口で 1 回読むので、例外の起きない `rb_rescue` は 1 回 178 → 197 Ir。
+- **ブロック（#3203）**: `rb_proc_new` の Proc は `lambda?` が false
+  （`ProcInner::c_function`）。`rb_block_lambda` は Proc で渡されたブロックを
+  そのまま返す。C のメソッドの中の `rb_iter_break` は、いま動いている Ruby の
+  ブロックの `break` と同じ（`runtime::iter_break`）。`rb_iterate` のブロックは
+  最初の `rb_funcallv` が受け取る（`capi_thread.pass_block`）。
+- **定数・クラス（#3203）**: 定数名でない名前の `rb_const_set` /
+  `rb_const_get` / `rb_const_defined` は、Ruby からは見えない定数として働く
+  （`rb_define_const` は警告も出す）。`rb_const_remove`、`rb_eFatal`、
+  `inherited` を呼ばない `rb_class_new`、`rb_define_class` /
+  `rb_define_module` / `rb_const_set` での `const_added`、
+  `rb_str_locktmp` のロック。
+
+テスト: `tests/capi/capi_{define,strbuf,errinfo,iter}.c`。
+
 ## 4. ABI への追加（`MrApi`、末尾に追記、版は据え置き）
 
 | 項目 | 用途 |
@@ -2016,6 +2055,14 @@ pin を 4.1 に動かすときに一緒に変える。
 | `obj_alloc` | `rb_obj_alloc`: `allocate` を呼ばずにクラスのアロケータを直接（840 Ir → 340 Ir） |
 | `foreign_ctx` | 層のフレームの外で走っている拡張の関数のための文脈: このスレッドが GVL を持ったまま C への呼び出し（Fiddle の外部呼び出しか、別の拡張のメソッド）の中にいれば `MrContext` と呼び出しの通し番号を渡して 2、インタプリタのスレッドだがその状態でなければ 1、インタプリタのスレッドでなければ 0（`ruby_native_thread_p`、§3.33） |
 | `foreign_return` | `foreign_ctx` が教える C への呼び出しが戻るときに `f(data)` を走らせる（§3.33）。`foreign_ctx` が 2 を返さないところでは -1 |
+| `define_method_func` | `rb_define_method` 系: C 関数のアドレスを覚えたメソッドを作る（§3.37） |
+| `call_super_kw` | `rb_call_super_kw` / `rb_call_super`: 末尾の Hash をキーワードとして渡せる。定義が無ければ `method_missing` |
+| `errinfo_get` / `errinfo_set` | `rb_errinfo` / `rb_set_errinfo`: インタプリタが持つ値（§3.37） |
+| `str_modify_expand` | `rb_str_modify_expand`、`rb_str_buf_new`: 長さを変えずに容量を足す |
+| `str_tmplock` | `rb_str_locktmp` / `rb_str_unlocktmp` |
+| `block_lambda` / `proc_no_lambda` | `rb_block_lambda`、`rb_proc_new` の Proc の `lambda?` |
+| `iter_break` | C のメソッドの中の `rb_iter_break_value` |
+| `const_remove` / `fatal_class` / `class_new` | `rb_const_remove`、`rb_eFatal`、`rb_class_new` |
 
 あわせて `ary_push` / `hash_set` が frozen なレシーバを拒むようにした
 （以前は素通りしていた）。
@@ -2082,6 +2129,7 @@ Encoding オブジェクトは層がインデックスごとにキャッシュ�
 | 25 | あとから付いた alloc 関数を既存のサブクラスへ、Fiddle から呼ばれた拡張の関数の文脈（ABI `foreign_ctx`）、`long` を超える `to_int` の符号なし変換 | 済（§3.33、`tests/capi/capi_gaps.c`、ffi gem の C 拡張が手直しなしでスペック 5,014 / 5,033 例通過、#2594 #2595 #2596） |
 | 26 | `ruby/ractor.h`: Ractor ローカル記憶域、共有可能オブジェクト、`HAVE_RB_EXT_RACTOR_SAFE` | 済（§3.35、`tests/capi/capi_ractor.c`、#3087） |
 | 27 | `ruby/atomic.h`、`rb_len_t` など Ruby 4.1 の拡張が使う追加分 | 済（§3.36、`tests/capi/capi_atomic.c`、#3146） |
+| 28 | メソッドを名前ごとに、`RSTRING_PTR` の NUL、`rb_errinfo` と `$!`、ブロック・定数・クラスの細かな差 | 済（§3.37、`tests/capi/capi_{define,strbuf,errinfo,iter}.c`、ruby/spec `optional/capi` の失敗 69 → 11、#3200〜#3203） |
 
 ## 6. 既知の制約
 
@@ -2100,11 +2148,13 @@ Encoding オブジェクトは層がインデックスごとにキャッシュ�
   ポインタで呼び、そこから例外が出ると abort する（Rust のフレームを
   飛び越えられない）。`rb_nogvl` の区間と、§3.33 の `frame_leave` を通らずに
   間接的に Ruby を走らせる API 関数の間は `capi_cur` が残る。
-- `rb_iter_break` は隠し例外で実装しているので、`rb_block_call` /
-  `rb_iterate` の外（`rb_funcall` で呼んだメソッドに渡した
-  `rb_proc_new` の Proc の中など）で使うとその例外が外へ出る。
-- `rb_proc_new` の Proc は `Method#to_proc` 由来なので `lambda?` が true
-  （CRuby は false）。arity は同じ -1。
+- `rb_iter_break` は、`rb_block_call` / `rb_iterate` のブロックでは隠し例外、
+  C のメソッドの中では動いている Ruby のブロックの `break` として働く。
+  どちらでもないところ（`rb_proc_new` の Proc の中、`proc { }.call` で走る
+  ブロックが呼んだメソッドの中）では LocalJumpError
+  （`unexpected break`）。CRuby は後者では `call` から戻る。
+- `rb_frame_callee` は、エイリアスで呼ばれたメソッドの中でも元の名前を
+  返す（#3207）。
 - alloc 関数は遅延して呼ばれる（§3.7）。ペイロードが読まれるか、その
   インスタンスで C のメソッドが走るまでは alloc 関数はまだ走っておらず、
   alloc 関数が置く ivar も無い（§3.18）。写すのは `#instance_variables` に
@@ -2153,12 +2203,8 @@ Encoding オブジェクトは層がインデックスごとにキャッシュ�
   encoding が落ちる）。
 - `rb_struct_define_without_accessor` は親が Struct のときだけ使え、
   alloc 関数は無視する。`rb_set_foreach` は呼んだ時点の要素の写しを回す。
-- `rb_class_new` は `Class.new` なので親の `inherited` が呼ばれる（CRuby の
-  `rb_class_new` は呼ばない）。`rb_method_basic_definition_p` はソース位置
-  の有無で決める近似。`rb_io_mode` は `FMODE_CREATE` / `FMODE_TRUNC` を
-  返さない（core が開いたときのフラグを持たない）。`rb_io_set_write_io`
+- `rb_method_basic_definition_p` はソース位置の有無で決める近似。
+  `rb_io_mode` は `FMODE_CREATE` / `FMODE_TRUNC` を返さない（core が開いた
+  ときのフラグを持たない）。`rb_io_set_write_io`
   と `rb_io_stdio_file` は無い。`rb_exc_fatal` は `fatal` にはせず、
   渡した例外をそのまま上げる。
-- `rb_call_super` はエイリアスで二つの名前に定義した同じ C 関数の
-  super を区別しない。`rb_errinfo` は Ruby の `$!` と別物（`rb_protect`
-  の中で `$!` を設定しない）。

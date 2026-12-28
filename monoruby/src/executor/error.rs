@@ -24,7 +24,7 @@ impl Executor {
     /// exception's implicit cause is `$!` at the raise, read only when
     /// the object is made, so it is noted first.
     pub(crate) fn leave_rescue_clauses(&mut self, outermost: Value) {
-        let handled = self.errinfo;
+        let handled = self.current_exception();
         if let Some(err) = &mut self.exception
             && err.handled_at_raise.is_none()
         {
@@ -124,9 +124,56 @@ impl Executor {
         res
     }
 
-    /// The exception currently being handled (`$!`), fiber-local.
+    /// The exception the running `rescue` clauses are handling,
+    /// fiber-local: what a clause saves and puts back. `$!` is
+    /// [`Self::current_exception`].
     pub(crate) fn errinfo(&self) -> Value {
         self.errinfo
+    }
+
+    /// The exception currently being handled (`$!`), fiber-local: a
+    /// `rescue` clause's, or else what a C extension is handling.
+    pub(crate) fn current_exception(&self) -> Value {
+        if self.errinfo.is_nil() {
+            self.c_exception()
+        } else {
+            self.errinfo
+        }
+    }
+
+    /// `rb_errinfo`.
+    pub(crate) fn c_exception(&self) -> Value {
+        match self.c_errinfo.is_exception() {
+            Some(ex) if !ex.is_nonlocal_exit() => self.c_errinfo,
+            _ => Value::nil(),
+        }
+    }
+
+    /// What the C extension's innermost `rb_protect` caught, a boxed
+    /// non-local exit included.
+    pub(crate) fn c_errinfo(&self) -> Value {
+        self.c_errinfo
+    }
+
+    pub(crate) fn set_c_errinfo(&mut self, val: Value) {
+        self.c_errinfo = val;
+    }
+
+    /// An error is unwinding a Ruby frame, whose handlers a C extension's
+    /// exception is no longer current in (CRuby's `vm_exec` clears
+    /// `ec->errinfo` as it enters one). It may be the implicit cause of
+    /// the error, read only when the object is made, so it is noted first.
+    pub(crate) fn leave_c_errinfo(&mut self) {
+        if self.c_errinfo.is_nil() {
+            return;
+        }
+        let handled = self.current_exception();
+        if let Some(err) = &mut self.exception
+            && err.handled_at_raise.is_none()
+        {
+            err.handled_at_raise = Some(handled);
+        }
+        self.c_errinfo = Value::nil();
     }
 
     pub(crate) fn set_errinfo(&mut self, val: Value) {
@@ -664,7 +711,7 @@ impl Executor {
             return v;
         }
         if globals.store.get_ivar(v, cause_id).is_none() {
-            let active = handled_at_raise.unwrap_or(self.errinfo);
+            let active = handled_at_raise.unwrap_or(self.current_exception());
             // No implicit chaining onto an exception that already sits
             // in `$!`'s own cause chain — re-raising `e1` while
             // rescuing an `e2` whose cause is `e1` must not create a

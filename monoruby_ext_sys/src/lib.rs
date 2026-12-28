@@ -945,6 +945,65 @@ pub struct MrApi {
     /// is none and Fiddle made that call to a function that may raise; null
     /// when there is none at all.
     pub running_layer: unsafe extern "C" fn(sp: *const c_void) -> *const MrLayer,
+    /// [`MrApi::define_method_data`] for a method that stands for the C
+    /// function `func` (`rb_define_method`): two methods of one class and
+    /// arity over the same `func` are `==`, each with a name of its own.
+    pub define_method_func: unsafe extern "C" fn(
+        ctx: *mut MrContext,
+        klass: MrValue,
+        name: *const c_char,
+        f: MrMethodDataFn,
+        data: *mut c_void,
+        func: *const c_void,
+        argc: c_int,
+        flags: u32,
+    ),
+    /// `rb_call_super_kw`: [`MrApi::call_super`], with the last of `argv`
+    /// passed as keywords when `kw_splat` is set and it is a Hash. Both
+    /// call `method_missing` where there is no superclass method.
+    pub call_super_kw: unsafe extern "C" fn(
+        ctx: *mut MrContext,
+        argc: c_int,
+        argv: *const MrValue,
+        block: MrValue,
+        kw_splat: c_int,
+    ) -> MrValue,
+    /// `rb_errinfo`: the exception being handled in C code, which is `$!`
+    /// too where no `rescue` clause runs. A boxed non-local exit
+    /// ([`MrApi::error_take`]) is answered only when `raw` is set, and is
+    /// nil without it. Kept per fiber, and alive, by the interpreter,
+    /// which clears it when an error reaches Ruby code.
+    pub errinfo_get: unsafe extern "C" fn(ctx: *mut MrContext, raw: c_int) -> MrValue,
+    /// `rb_set_errinfo`, without its type check.
+    pub errinfo_set: unsafe extern "C" fn(ctx: *mut MrContext, v: MrValue),
+    /// `rb_str_modify_expand`: [`MrApi::str_modify`] with room for
+    /// `additional` bytes after the ones there. Nonzero with an error
+    /// pending.
+    pub str_modify_expand:
+        unsafe extern "C" fn(ctx: *mut MrContext, v: MrValue, additional: usize) -> c_int,
+    /// `rb_str_locktmp` / `rb_str_unlocktmp`: no write to the String goes
+    /// through while it is locked. Nonzero with an error pending (locked
+    /// already, or not locked).
+    pub str_tmplock: unsafe extern "C" fn(ctx: *mut MrContext, v: MrValue, on: c_int) -> c_int,
+    /// `rb_block_lambda`: a block literal as a lambda; a Proc given as the
+    /// block is answered as it is.
+    pub block_lambda: unsafe extern "C" fn(ctx: *mut MrContext, block: MrValue) -> MrValue,
+    /// Make `proc`, a fresh `Method#to_proc` of a C function, what
+    /// `rb_proc_new` answers: no lambda.
+    pub proc_no_lambda: unsafe extern "C" fn(ctx: *mut MrContext, proc: MrValue),
+    /// `rb_iter_break_value`, called from a method: sets the pending error
+    /// that does what `break val` in the innermost running Ruby block
+    /// would, or a LocalJumpError.
+    pub iter_break: unsafe extern "C" fn(ctx: *mut MrContext, val: MrValue),
+    /// `rb_const_remove`: the constant's value, `MR_UNDEF` when `outer`
+    /// itself has none of that name. The name is not checked.
+    pub const_remove:
+        unsafe extern "C" fn(ctx: *mut MrContext, outer: MrValue, name: *const c_char) -> MrValue,
+    /// `rb_eFatal`, the class no constant names.
+    pub fatal_class: unsafe extern "C" fn(ctx: *mut MrContext) -> MrValue,
+    /// `rb_class_new`: an unnamed subclass, for which `inherited` is not
+    /// called.
+    pub class_new: unsafe extern "C" fn(ctx: *mut MrContext, superclass: MrValue) -> MrValue,
 }
 
 /// A copy of the C API layer, as the interpreter and the other copies see it

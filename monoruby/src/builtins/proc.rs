@@ -85,7 +85,8 @@ pub(super) fn proc_is_lambda(globals: &Globals, proc: &Proc) -> bool {
     if matches!(
         proc.func_id(),
         WITH_INDEX_ADAPTER_FUNCID | WITH_OBJECT_ADAPTER_FUNCID
-    ) {
+    ) || proc.is_c_function()
+    {
         return false;
     }
     !globals[proc.func_id()].is_block_style()
@@ -594,7 +595,7 @@ fn source_location(
 fn to_s(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let self_ = lfp.self_val();
     let proc = Proc::new(self_);
-    let is_lambda = !globals[proc.func_id()].is_block_style();
+    let is_lambda = proc_is_lambda(globals, &proc);
     Ok(block_to_s(
         globals,
         self_,

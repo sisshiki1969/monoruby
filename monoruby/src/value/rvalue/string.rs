@@ -3212,6 +3212,14 @@ pub struct RStringInner {
     content: StringContent,
     ty: Encoding,
     cr: Cell<CodeRange>,
+    /// What the C API layer knows of the NUL after the bytes: the length
+    /// it was written for, plus one, or 0 for none. While it matches the
+    /// length, `RSTRING_PTR` does not write the NUL again, since the
+    /// extension may have written past the end since, for
+    /// `rb_str_set_len` to take in (#3201). [`Self::owned_mut`], which
+    /// the interpreter's own writes go through, clears it; the JIT's
+    /// inline append only makes the string longer, which does as well.
+    c_term: u32,
 }
 
 impl RStringInner {
@@ -3257,6 +3265,7 @@ impl Clone for RStringInner {
             content,
             ty: self.ty,
             cr: self.cr.clone(),
+            c_term: 0,
         }
     }
 }
@@ -3299,6 +3308,7 @@ pub const STRING_TY_OFFSET: usize =
 // encoding tag, straight from the cell (`monoruby_capi/include/ruby/ruby.h`,
 // `RB_MONORUBY_STR_*`; `capi.c`, `RB_MONORUBY_STR_ENC_OFFSET`).
 const _: () = {
+    assert!(super::RVALUE_OFFSET_KIND + std::mem::offset_of!(RStringInner, c_term) == 60);
     assert!(super::RVALUE_OFFSET_KIND == 16);
     assert!(std::mem::offset_of!(RStringInner, content) == 0);
     assert!(STRING_INLINE_CAP == 32);
@@ -3326,6 +3336,20 @@ const _: () = {
     assert!(Encoding::Iso2022Jp.tag() == 10);
     assert!(Encoding::Other(0).tag() == 11);
     assert!(Encoding::NamedByte(0).tag() == 12);
+};
+
+/// The word at [`STRING_TY_OFFSET`] of a fresh String, for the JIT's
+/// inline string literal: encoding tag, payload, code range, and
+/// `c_term` (0).
+pub(crate) fn string_tail_word(ty: Encoding, cr: u8) -> u64 {
+    u64::from(ty.tag()) | u64::from(ty.payload()) << 8 | u64::from(cr) << 16
+}
+
+const _: () = {
+    assert!(STRING_TY_PAYLOAD_OFFSET == STRING_TY_OFFSET + 1);
+    assert!(STRING_CR_OFFSET == STRING_TY_OFFSET + 2);
+    assert!(std::mem::size_of::<RStringInner>() == 48);
+    assert!(cfg!(target_endian = "little"));
 };
 
 /// Byte offset of the encoding's payload — the variant index of an
@@ -4208,6 +4232,7 @@ impl RStringInner {
             content: StringContent::from_owned(content),
             ty,
             cr: Cell::new(cr),
+            c_term: 0,
         }
     }
 
@@ -4227,6 +4252,7 @@ impl RStringInner {
             },
             ty,
             cr: Cell::new(cr),
+            c_term: 0,
         }
     }
 
@@ -4254,6 +4280,14 @@ impl RStringInner {
     /// (copy-on-write); an owned string is returned as-is.
     #[inline]
     fn owned_mut(&mut self) -> &mut SmallVec<[u8; STRING_INLINE_CAP]> {
+        self.c_term = 0;
+        self.owned_buffer()
+    }
+
+    /// [`Self::owned_mut`] for the C API layer, which keeps track of the
+    /// NUL after the bytes itself (`c_term`).
+    #[inline]
+    fn owned_buffer(&mut self) -> &mut SmallVec<[u8; STRING_INLINE_CAP]> {
         if self.content.is_shared() {
             self.uniquify();
         }
@@ -4274,6 +4308,7 @@ impl RStringInner {
         if self.content.is_shared() {
             self.uniquify_with_room(additional);
         }
+        self.c_term = 0;
         // SAFETY: owned is the live variant (just uniquified if needed).
         unsafe { &mut self.content.owned }
     }
@@ -4333,13 +4368,14 @@ impl RStringInner {
         if self.content.is_shared() && self.content.as_slice().len() > EMBED_CAPA {
             return self.content.as_slice().len();
         }
-        let buf = self.owned_mut();
+        let buf = self.owned_buffer();
         let need = buf.len().max(EMBED_CAPA) + 1;
         if buf.capacity() < need {
             buf.reserve(need - buf.len());
+            self.c_term = 0;
         }
         self.c_str_ptr_read();
-        self.owned_mut().capacity() - 1
+        self.owned_buffer().capacity() - 1
     }
 
     /// `rb_str_modify`: the bytes become this string's own and the code
@@ -4347,7 +4383,57 @@ impl RStringInner {
     /// put past the length (to `rb_str_set_len` over next) survive.
     pub(crate) fn c_modify(&mut self) {
         self.cr.set(CodeRange::Unknown);
-        self.owned_mut();
+        self.owned_buffer();
+    }
+
+    /// `rb_str_modify_expand`: [`Self::c_modify`] with room for
+    /// `additional` bytes (and the terminator) after the ones there.
+    pub(crate) fn c_modify_expand(&mut self, additional: usize) {
+        let len = self.len();
+        let room = len
+            .checked_add(additional)
+            .and_then(|n| n.checked_add(self.terminator_len()))
+            .expect("string length overflow");
+        self.c_modify();
+        if self.owned_buffer().capacity() < room {
+            self.set_buffer_len(len + additional);
+            // SAFETY: `len` bytes were there before the growth.
+            unsafe { self.owned_buffer().set_len(len) };
+            self.c_term = 0;
+        }
+        self.c_str_ptr_read();
+    }
+
+    /// How many NUL bytes end a C string of this encoding: CRuby's
+    /// `TERM_LEN`.
+    #[inline(always)]
+    fn terminator_len(&self) -> usize {
+        match self.ty {
+            Encoding::Utf16Le | Encoding::Utf16Be => 2,
+            Encoding::Utf32Le | Encoding::Utf32Be => 4,
+            _ => 1,
+        }
+    }
+
+    /// Write the NUL after the bytes of the owned buffer.
+    #[inline]
+    fn write_terminator(&mut self) {
+        let n = self.terminator_len();
+        let buf = self.owned_buffer();
+        buf.reserve(n);
+        let len = buf.len();
+        // SAFETY: `reserve(n)` made room for `n` bytes past `len`; writing
+        // spare capacity does not change the contents.
+        unsafe {
+            let end = buf.as_mut_ptr().add(len);
+            // Not one `write_bytes`, which would call `memset` for a byte.
+            *end = 0;
+            if n > 1 {
+                std::ptr::write_bytes(end.add(1), 0, n - 1);
+            }
+        }
+        // A length that does not fit is written each time.
+        self.c_term = u32::try_from(len + 1).unwrap_or(0);
     }
 
     /// [`Self::c_str_ptr`] for a reader (`RSTRING_PTR`): the same
@@ -4366,15 +4452,13 @@ impl RStringInner {
             // Plain assignment: the old value is shared, so RStringInner's
             // Drop has nothing to release for it.
             self.content = StringContent::from_owned(owned);
+            self.c_term = 0;
         }
-        let buf = self.owned_mut();
-        buf.reserve(1);
-        let len = buf.len();
-        let ptr = buf.as_mut_ptr();
-        // SAFETY: `reserve(1)` made room for one byte past `len`; writing
-        // spare capacity does not change the contents.
-        unsafe { *ptr.add(len) = 0 };
-        (ptr, len)
+        let len = self.len();
+        if self.c_term as usize != len + 1 {
+            self.write_terminator();
+        }
+        (self.owned_buffer().as_mut_ptr(), len)
     }
 
     /// `RSTRING_PTR` as `ext.rs`'s `str_rptr` hands it out: the bytes of
@@ -4433,9 +4517,18 @@ impl RStringInner {
     /// request. Doubling keeps repeated growth (StringIO's writes)
     /// amortized. An empty buffer is replaced by a `calloc`ed one rather
     /// than grown and filled.
+    ///
+    /// The terminator goes after the new length at once, as CRuby's does:
+    /// a later `rb_str_set_len` past it takes it in.
     pub(crate) fn resize_keep_capacity(&mut self, len: usize) {
         self.cr.set(CodeRange::Unknown);
-        let buf = self.owned_mut();
+        self.set_buffer_len(len);
+        self.write_terminator();
+    }
+
+    #[inline(always)]
+    fn set_buffer_len(&mut self, len: usize) {
+        let buf = self.owned_buffer();
         if len <= buf.capacity() {
             // SAFETY: `len` is within the allocation. The bytes between
             // the old and the new length were written by the extension
@@ -4505,6 +4598,7 @@ impl RStringInner {
             // Plain assignment: the old value is shared, so RStringInner's
             // Drop has nothing to release for it.
             self.content = StringContent::from_owned(owned);
+            self.c_term = 0;
         }
     }
 
@@ -4531,6 +4625,7 @@ impl RStringInner {
         }
         // Plain assignment, as in `uniquify`.
         self.content = StringContent::from_owned(SmallVec::from_vec(buf));
+        self.c_term = 0;
     }
 
     /// [`Self::detach`] for a caller about to append (the JIT's inline

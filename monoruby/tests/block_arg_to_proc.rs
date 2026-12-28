@@ -178,3 +178,29 @@ fn to_proc_redefines_while_a_compiled_loop_runs() {
         "##,
     );
 }
+
+/// `lambda(&blk)` with a block that is no literal: a Proc that is a lambda
+/// already comes back as it is, `&:sym` and `&method(:m)` included, and any
+/// other is refused.
+#[test]
+fn lambda_with_a_block_argument() {
+    run_test_with_prelude(
+        r##"
+        [
+          t { lambda(&:to_s).call(5) }, t { lambda(&:to_s).lambda? },
+          t { lambda(&method(:m)).call(3) }, t { lambda(&method(:m)).lambda? },
+          t { lambda(&C1.new) }, t { lambda(&C2.new).call }, t { lambda(&C3.new) },
+          t { lambda(&nil) }, t { lambda(&5) },
+          t { l = ->(x) { x }; lambda(&l).equal?(l) }, t { pr = proc {}; lambda(&pr) },
+          t { lambda(&{ a: 1 }).call(:a) }, t { lambda { |a| a }.call },
+        ]
+        "##,
+        r##"
+        def m(x) = x + 1
+        class C1; def to_proc = proc { 1 }; end
+        class C2; def to_proc = -> { 2 }; end
+        class C3; def to_proc = 1; end
+        def t = (yield.inspect rescue "#{$!.class} #{$!.message}")
+        "##,
+    );
+}

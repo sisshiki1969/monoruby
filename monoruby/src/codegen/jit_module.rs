@@ -168,6 +168,7 @@ fn handle_error_inner(
                     return ErrorReturn::goto(dest);
                 }
             }
+            vm.leave_c_errinfo();
             let pc_ptr = pc;
             let pc = pc - bc_base;
             let mut lfp = vm.cfp().lfp();
