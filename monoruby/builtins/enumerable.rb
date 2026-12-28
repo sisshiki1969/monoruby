@@ -1093,13 +1093,18 @@ module Enumerable
   __define_twin :entries, :to_a
   alias __enum_to_a to_a
   private :__enum_to_a
+  # Keywords go on to `each` as keywords (`RB_PASS_CALLED_KEYWORDS`:
+  # `io.to_a(chomp: true)`): the mark leaves them flagged at the end of
+  # `args`, and a call without keywords pays nothing for it.
+  ruby2_keywords :to_a, :entries, :__enum_to_a
 
-  def to_set(klass = nil, *args, &block)
-    # Ruby 4.0 deprecates only the *set-class* form; a bare `to_set` is
-    # still the ordinary way to build a Set. `warn(uplevel:)` supplies
-    # the "file:line: warning: " prefix itself.
-    warn "Enumerable#to_set is deprecated. Use Set[] or Set.new directly instead.", uplevel: 1 if klass
-    (klass || Set).new(self, *args, &block)
+  # Ruby 4.0 deprecates the arguments; a bare `to_set` is still the
+  # ordinary way to build a Set. `warn(uplevel:)` supplies the
+  # "file:line: warning: " prefix itself.
+  def to_set(klass = (none = true; ::Set), *args, &block)
+    return ::Set.new(self, &block) if none
+    warn "passing arguments to Enumerable#to_set is deprecated", uplevel: 1
+    klass.new(self, *args, &block)
   end
 
   def to_h(*args, &blk)
@@ -1615,11 +1620,16 @@ module Enumerable
   # an efficient native `reverse_each` (Array, String, …) override
   # this on their own class.
   def reverse_each(*args)
-    return __sized_enum(:reverse_each, :__enum_size, *args) unless __block_given?
+    unless __block_given?
+      return __sized_enum(:reverse_each, :__enum_size) if args.empty?
+      return __sized_enum_with(:reverse_each, :__enum_size, args)
+    end
     # `enum_to_a` is a C function there: a class's own `to_a` is not asked.
-    __enum_to_a.reverse_each { |x| yield(x) }
+    __enum_to_a(*args).reverse_each { |x| yield(x) }
     self
   end
+  # As `to_a`, whose arguments these are.
+  ruby2_keywords :reverse_each
 
   # Cycle through the enumerable `n` times, calling the block each
   # round. `nil` (the default) cycles forever. Non-positive `n`
@@ -1850,12 +1860,15 @@ class Enumerator
       each(&block)
     end
 
-    def each(&block)
-      return __sized_enum(:each, :size) unless block
+    # The arguments go to the `each` of every member (`enum_chain_each`).
+    def each(*args, &block)
+      unless block
+        return __sized_enum(:each, args.empty? ? :size : nil, *args)
+      end
       @__pos = -1
       @__enums.each_with_index do |e, i|
         @__pos = i
-        e.each { |*x| block.call(*x) }
+        e.each(*args) { |*x| block.call(*x) }
       end
       self
     end

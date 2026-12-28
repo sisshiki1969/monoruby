@@ -84,6 +84,15 @@ class Enumerator
       self
     end
 
+    # `each(*args)` without a block answered this copy of a Lazy with
+    # nothing pending. The arguments are in what it iterates, so a chain
+    # on top has to walk the copy, not the source the head knows.
+    private def __lazy_more_args(args)
+      @__lazy_args = @__lazy_args ? @__lazy_args + args : args
+      @__lazy_base = nil
+      self
+    end
+
     private def __lazy_fused(source, meth, args, base, chain, empty, size)
       @__lazy_source = source
       @__lazy_method = meth
@@ -192,7 +201,10 @@ class Enumerator
       chain = @__lazy_chain
       unless chain
         flat = @__lazy_flat
-        return super unless flat && __block_given?
+        unless flat && __block_given?
+          return super if flat || __block_given? || args.empty?
+          return super.__send__(:__lazy_more_args, args)
+        end
         chained = @__lazy_flat_chained
         # What this block answers is what `mapped` answers its source;
         # `FLAT_EMPTY` stands for the source's own element.
@@ -523,8 +535,8 @@ class Enumerator
     # does not iterate anything.
     def eager
       src = self
-      Enumerator.new(-> { src.size }) do |y|
-        src.each { |*vals| y.yield(*vals) }
+      Enumerator.new(-> { src.size }) do |y, *args|
+        src.each(*args) { |*vals| y.yield(*vals) }
       end
     end
 
@@ -588,6 +600,9 @@ class Enumerator
       lz
     end
     __define_twin :enum_for, :to_enum
+    # Keywords are recorded as such (`rb_keyword_given_p`):
+    # `__enum_init_method__` tells them from a Hash by their flag.
+    ruby2_keywords :to_enum, :enum_for
 
     # What the iterators of Enumerable / Enumerator call without a block
     # (`Kernel#__sized_enum`): on a Lazy they answer a Lazy, as
@@ -600,6 +615,10 @@ class Enumerator
       else
         to_enum(meth, *args) { size }
       end
+    end
+
+    private def __sized_enum_with(meth, size, args)
+      to_enum(meth, *args) { __send__(size) }
     end
 
     private def __sized_enum_by_args(meth, size, *args)
@@ -616,12 +635,18 @@ class Enumerator
       src = @__lazy_source
       return __sprintf_repr("#<#{self.class}: uninitialized>") if src.nil? && @__lazy_method.nil?
       s = "#<#{self.class}: #{src.inspect}"
-      if @__lazy_method
-        s = s + ":#{@__lazy_method}"
-        args = @__lazy_args
-        if args && !args.empty?
-          s = s + "(#{args.map { |a| a.inspect }.join(', ')})"
+      s = s + ":#{@__lazy_method}" if @__lazy_method
+      args = @__lazy_args
+      if args && !args.empty?
+        # A last Hash with Symbol keys alone reads as keywords, whose
+        # values go through `to_s` (`inspect_enum_args`).
+        *pos, last = args
+        if ::Hash === last && !last.empty? && last.each_key.all? { |k| ::Symbol === k }
+          kwds = last.map { |k, v| "#{k}: #{v}" }
+        else
+          pos = args
         end
+        s = s + "(#{[*pos.map { |a| a.inspect }, *kwds].join(', ')})"
       end
       __sprintf_repr(s + ">")
     end

@@ -169,18 +169,9 @@ module Kernel
     # $VERBOSE == nil silences all warnings.
     return nil if $VERBOSE.nil?
 
-    # Category gating: outside verbose mode a known but disabled
-    # category suppresses the message; an unknown category is passed
-    # through.
-    if category && $VERBOSE != true
-      enabled =
-        begin
-          Warning[category]
-        rescue ArgumentError
-          true
-        end
-      return nil unless enabled
-    end
+    # A disabled category silences the message, in verbose mode too:
+    # `Warning.warn` is not called.
+    return nil if category && !Warning[category]
 
     str = +""
     unless uplevel.nil?

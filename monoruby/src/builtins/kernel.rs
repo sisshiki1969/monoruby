@@ -250,6 +250,10 @@ pub(super) fn init(globals: &mut Globals) -> Module {
         kernel_class,
         builtin_sig("__warn_caller", WARN_CALLER_SIG).private(),
     );
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("__warn_deprecated_caller", WARN_DEPRECATED_CALLER_SIG).private(),
+    );
     // The implicit conversions of CRuby's C API, for builtins written
     // in Ruby: `rb_to_int`, `StringValue`, `NUM2LONG` and `rb_String`,
     // each through `rb_check_funcall` (so a redefined `respond_to?` is
@@ -505,6 +509,10 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     globals.define_builtin(
         kernel_class,
         builtin_sig("__sized_enum_by_args", SIZED_ENUM_BY_ARGS_SIG).private(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("__sized_enum_with", SIZED_ENUM_WITH_SIG).private(),
     );
     globals.define_builtin(kernel_class, builtin_sig("extend", EXTEND_SIG));
     globals.define_builtin(
@@ -6776,6 +6784,34 @@ fn sized_enum_by_args(
     builtin_enumerator(vm, lfp, pc, method, EnumSize::MethodWithArgs(name), args)
 }
 
+///
+/// ### Kernel#__sized_enum_with (internal)
+///
+/// - __sized_enum_with(method, size_method, args) -> Enumerator
+///
+/// [`sized_enum`] with the arguments in the Array a `ruby2_keywords`
+/// method gathered them in, so that keywords are recorded as keywords
+/// (`rb_enumeratorize_with_size_kw`).
+#[monoruby_builtin]
+fn sized_enum_with(
+    vm: &mut Executor,
+    _: &mut Globals,
+    lfp: Lfp,
+    pc: BytecodePtr,
+    method: Value,
+    size: Value,
+    args: Value,
+) -> Result<Value> {
+    let Some(name) = size.try_symbol() else {
+        return Err(MonorubyErr::typeerr(
+            "__sized_enum_with: the size method must be a Symbol",
+        ));
+    };
+    let args = args.as_array();
+    let (args, kw) = super::enumerator::split_keywords(&args);
+    builtin_enumerator_kw(vm, lfp, pc, method, EnumSize::Method(name), args, kw)
+}
+
 fn builtin_enumerator(
     vm: &mut Executor,
     lfp: Lfp,
@@ -6783,6 +6819,18 @@ fn builtin_enumerator(
     method: Value,
     size: EnumSize,
     args: &[Value],
+) -> Result<Value> {
+    builtin_enumerator_kw(vm, lfp, pc, method, size, args, None)
+}
+
+fn builtin_enumerator_kw(
+    vm: &mut Executor,
+    lfp: Lfp,
+    pc: BytecodePtr,
+    method: Value,
+    size: EnumSize,
+    args: &[Value],
+    kw_args: Option<Hashmap>,
 ) -> Result<Value> {
     let Some(method) = method.try_symbol() else {
         return Err(MonorubyErr::typeerr(
@@ -6794,7 +6842,7 @@ fn builtin_enumerator(
         method,
         lfp.self_val(),
         args.to_vec(),
-        None,
+        kw_args,
         pc,
         size,
     )
@@ -7278,6 +7326,23 @@ fn warn_caller(
 ) -> Result<Value> {
     let msg = arg0.expect_string(&globals.store)?;
     vm.ruby_warn_caller(globals, &msg)?;
+    Ok(Value::nil())
+}
+
+/// ### Kernel#__warn_deprecated_caller (private)
+///
+/// [`warn_caller`] for a deprecation (`rb_warn_deprecated`): in the
+/// `:deprecated` category, so silent unless that is enabled.
+#[monoruby_builtin]
+fn warn_deprecated_caller(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let msg = arg0.expect_string(&globals.store)?;
+    vm.warn_deprecated_caller(globals, &msg)?;
     Ok(Value::nil())
 }
 

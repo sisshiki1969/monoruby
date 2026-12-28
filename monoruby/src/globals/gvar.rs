@@ -696,8 +696,7 @@ fn warn_deprecated_separator(vm: &mut Executor, globals: &mut Globals, name: &st
 
 /// Emit a deprecation warning through `Kernel#__warn_deprecated` so
 /// CRuby's gating applies: silent unless `Warning[:deprecated]` is
-/// enabled or `$VERBOSE` is true, and a user-overridden Warning.warn
-/// takes effect. The helper lives in startup.rb, so warnings during
+/// enabled, and a user-overridden Warning.warn takes effect. The helper lives in startup.rb, so warnings during
 /// bootstrap (before it exists) stay silent, and a failing warning
 /// never turns the triggering operation into an error.
 fn warn_deprecated(vm: &mut Executor, globals: &mut Globals, msg: &str) {

@@ -1163,20 +1163,11 @@ class Range
     [__begin, __end, __exclude_end?].hash
   end
 
-  def to_set(*args, &block)
+  def to_set(*args)
     if __end.nil?
       raise RangeError, "cannot convert endless range to a set"
     end
-    if args.empty? && block.nil?
-      ::Set.new(self)
-    else
-      # Ruby 4.0 deprecates passing arguments to Enumerable#to_set; emit
-      # the same warning so callers see the migration notice. The first
-      # positional argument is still treated as the set class.
-      Kernel.warn("warning: passing arguments to Enumerable#to_set is deprecated")
-      klass = args.shift || ::Set
-      klass.new(self, *args, &block)
-    end
+    super
   end
 
   # CRuby's `range_size`: an Integer begin with any Numeric end is

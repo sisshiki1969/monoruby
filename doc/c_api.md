@@ -609,7 +609,10 @@ strptime の `ruby_time.c` は `HAVE_RB_TIMESPEC_NOW` に関わらず自分で�
 として Hash を受け取っているとき 1。`send` / `public_send` / `Method#call`
 のように引数をそのまま渡す組み込み越しの呼び出しは、その組み込みを呼んだ
 call site まで遡って見るので同じ答え（CRuby でもキーワードフラグは引数と
-一緒に運ばれる）。`super(a: 1)` も call site を持つので同じ。C からの
+一緒に運ばれる）。`super(a: 1)` も call site を持つので同じ。
+`ruby2_keywords` のメソッドが splat で渡すキーワード（`Enumerable#to_a(chomp:
+true)` から `each(*args)`）は call site に現れないので、引数を束縛する側が
+`ExtState::note_kw_entry` で知らせる。C からの
 `rb_funcall` や `Init_` の中は 0。`f({a: 1})` と `f(a: 1)` はこれで区別
 できる（§6 の制約は消えた）。残る曖昧さは `f(h, **empty)` だけ: call site
 に `**` があり末尾に Hash が来ているので 1 になる（CRuby は空の `**` を

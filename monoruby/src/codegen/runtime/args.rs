@@ -1358,6 +1358,8 @@ fn set_callee_frame_arguments(
                     smallvec::SmallVec::from_slice(head);
                 buf.push(r2k_unflagged_copy(*last));
                 fill_positional_args1(callee_lfp, &globals[callee_fid], &buf)?;
+                // To a C function they are keywords all the same.
+                globals.ext.note_kw_entry(callee_fid);
             }
         } else {
             fill_positional_args1(callee_lfp, &globals[callee_fid], slice)?;
@@ -1392,6 +1394,7 @@ fn set_callee_frame_arguments(
         // flight" (`ex` is only built when the call site passes its
         // own keywords, which `r2k_promote` already excludes).
         let mut dropped = false;
+        let mut unflagged = false;
         if r2k_promote
             && !splat_pos.is_empty()
             && let Some(&last) = buf.last()
@@ -1405,6 +1408,7 @@ fn set_callee_frame_arguments(
                 dropped = true;
             } else if !callee_r2k {
                 *buf.last_mut().unwrap() = r2k_unflagged_copy(last);
+                unflagged = true;
             }
         }
 
@@ -1412,6 +1416,10 @@ fn set_callee_frame_arguments(
             fill_without_empty_r2k(vm, globals, callee_fid, callee_lfp, &buf)?;
         } else {
             fill_positional_args1(callee_lfp, &globals[callee_fid], &buf)?;
+        }
+        if unflagged {
+            // To a C function they are keywords all the same.
+            globals.ext.note_kw_entry(callee_fid);
         }
     }
 
