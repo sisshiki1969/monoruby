@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-6a4bea78.js";
+            window.path_to_searchindex_js = "searchindex-2881ac58.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -10585,6 +10585,16 @@ usual case, there is nothing to choose.</p>
 <p><code>Module#dup</code> and the singleton class of a <code>clone</code> get the methods with the
 definee rewritten to the copy, where it was the original
 (<code>Store::copy_method_crefs</code>; CRuby’s <code>rewrite_cref</code>).</p>
+<p>The constants and class variables of a method are looked up from
+<code>ISeqInfo::lexical_context</code>, which belongs to the iseq and not to the method
+entry. So a method of a copied class or module whose nesting has the original
+gets an iseq of its own, with the copy in its place
+(<code>Store::copy_method_bodies</code>). It is compiled on its first call, from the
+source parsed again (<code>doc/lazy_compile.md</code> §8). As in CRuby, <code>def self.foo</code>
+and the blocks of <code>define_method</code> keep the scope of the original. Methods
+written in <code>class &lt;&lt; self</code> stay shared: their innermost scope is told from the
+receiver (<code>Executor::runtime_innermost_cref</code>), which also covers the singleton
+class of a cloned object.</p>
 <h3 id="toggles"><a class="header" href="#toggles">Toggles</a></h3>
 <p><code>set_default_visibility</code> implements a bare <code>public</code> / <code>private</code> /
 <code>protected</code> / <code>module_function</code>: it sets both the visibility and the
@@ -10660,6 +10670,9 @@ from there, except directly in a class body, where it is the frame’s
 <hr>
 <h2 id="known-gaps"><a class="header" href="#known-gaps">Known gaps</a></h2>
 <ul>
+<li>A source that is not UTF-8 is not kept byte for byte
+(<code>SourceInfo::is_verbatim</code>), so its <code>def</code>s cannot be found again. A copied
+class shares those bodies, and they keep the scope of the original.</li>
 <li>A body has one <code>ISeqInfo::late_toggle</code>, the last. When one block ran for
 several classes (<code>Class.new</code> in a loop) and a method of each called
 <code>private</code> after its body was over, only the Procs of the last class see it.</li>
