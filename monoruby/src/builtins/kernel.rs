@@ -6826,7 +6826,7 @@ fn dup_object(vm: &mut Executor, globals: &mut Globals, self_val: Value) -> Resu
         globals.finalizers.copy(self_val, dup_module.as_val());
         return Ok(dup_module.as_val());
     }
-    refuse_copy_without_allocator(globals, self_val)?;
+    refuse_uncopyable(globals, self_val)?;
     let mut copy = self_val.dup();
     // `dup` yields an instance of the receiver's *real* class: the
     // singleton class and its contents (methods, constants) are not
@@ -6880,10 +6880,11 @@ fn dup_object(vm: &mut Executor, globals: &mut Globals, self_val: Value) -> Resu
 }
 
 /// Empty the shallow copy of a String, an Array, a Hash, a Set, a Range,
-/// a Struct or a Data that is about to be handed to copy hooks of the
-/// program's. CRuby allocates the copy (`rb_obj_alloc`: `""` in BINARY,
-/// `[]`, `{}` with no default, an empty Set, `nil..nil`, a Struct or a
-/// Data whose members are all `nil`) and leaves its contents to
+/// a Struct, a Data, a Time or a Regexp that is about to be handed to
+/// copy hooks of the program's. CRuby allocates the copy (`rb_obj_alloc`:
+/// `""` in BINARY, `[]`, `{}` with no default, an empty Set, `nil..nil`,
+/// a Struct or a Data whose members are all `nil`, an uninitialized Time
+/// or Regexp) and leaves its contents to
 /// `initialize_copy`, which is `replace` in the first four classes and
 /// takes the members over in the others: a hook that does not reach it
 /// by `super` has an empty copy, and one that does sees it empty until
@@ -6898,6 +6899,8 @@ fn blank_before_copy_hooks(copy: &mut Value) {
         Some(ObjTy::STRING) => *copy.as_rstring_inner_mut() = RStringInner::bytes(&[]),
         Some(ObjTy::RANGE) => *copy.as_range_mut() = RangeInner::new_uninit(),
         Some(ObjTy::STRUCT) => copy.clear_struct_slots(),
+        Some(ObjTy::TIME) => *copy.as_time_mut() = TimeInner::uninitialized(),
+        Some(ObjTy::REGEXP) => *copy.as_regexp_inner_mut() = RegexpInner::uninitialized(),
         _ => {}
     }
 }
@@ -6919,8 +6922,18 @@ fn is_bare_string(val: Value) -> bool {
 /// `Enumerator::ArithmeticSequence` and a `Thread` (#1624, #1643).
 /// monoruby's `Thread` keeps an allocator for the inert shells
 /// `Process.detach` builds, so it is named here rather than looked up.
-fn refuse_copy_without_allocator(globals: &Globals, val: Value) -> Result<()> {
+///
+/// An uninitialized Time or Regexp cannot be copied either: that is its
+/// `initialize_copy` refusing it, so only where the hooks are the default
+/// ones, which the copy is made without.
+fn refuse_uncopyable(globals: &Globals, val: Value) -> Result<()> {
     let refused = match val.ty() {
+        Some(ObjTy::TIME) if !val.as_time().is_initialized() => {
+            return refuse_uninitialized(globals, val, val.get_real_class_name(&globals.store));
+        }
+        Some(ObjTy::REGEXP) if !val.as_regexp_inner().initialized() => {
+            return refuse_uninitialized(globals, val, "Regexp".to_string());
+        }
         Some(ObjTy::OBJECT | ObjTy::ARITHMETIC_SEQUENCE) => {
             let class_id = val.real_class(&globals.store).id();
             globals.store[class_id].alloc_func().is_none()
@@ -6935,6 +6948,19 @@ fn refuse_copy_without_allocator(globals: &Globals, val: Value) -> Result<()> {
             MonorubyErr::typeerr(format!("allocator undefined for {name}"))
                 .quoting_classes(&globals.store, &[class_id]),
         );
+    }
+    Ok(())
+}
+
+/// [`refuse_uncopyable`] for a Time or a Regexp that is uninitialized.
+#[cold]
+fn refuse_uninitialized(globals: &Globals, val: Value, what: String) -> Result<()> {
+    let class_id = val.class();
+    if globals
+        .store
+        .uses_default_copy_hooks(class_id, Globals::class_version())
+    {
+        return Err(MonorubyErr::typeerr(format!("uninitialized {what}")));
     }
     Ok(())
 }
@@ -6999,7 +7025,7 @@ fn clone_object(
         _ => self_val.is_frozen(),
     };
 
-    refuse_copy_without_allocator(globals, self_val)?;
+    refuse_uncopyable(globals, self_val)?;
     let mut copy = self_val.clone_value();
     globals.finalizers.copy(self_val, copy);
     if self_val.is_class_or_module().is_some() {
@@ -7821,7 +7847,7 @@ fn to_s(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 }
 
 /// CRuby's `rb_any_to_s`: `"#<ClassName:0x…>"`.
-fn any_to_s(globals: &Globals, v: Value) -> Value {
+pub(super) fn any_to_s(globals: &Globals, v: Value) -> Value {
     Value::string_from_inner(globals.store.any_to_s(v, ">"))
 }
 

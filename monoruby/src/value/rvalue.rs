@@ -827,7 +827,7 @@ impl RValue {
                 ObjTy::RANGE => self.as_range().debug(store),
                 ObjTy::PROC => self.proc_tos(),
                 ObjTy::HASH => self.as_hashmap().debug(store),
-                ObjTy::REGEXP => self.as_regex().tos(),
+                ObjTy::REGEXP if self.as_regex().initialized() => self.as_regex().tos(),
                 ObjTy::IO => format!(
                     "#<{}:{}>",
                     store.get_class_name(self.class()),
@@ -910,7 +910,7 @@ impl RValue {
                         format!("#<{class_name}: {msg}>")
                     }
                 }
-                ObjTy::REGEXP => self.as_regex().inspect(),
+                ObjTy::REGEXP if self.as_regex().initialized() => self.as_regex().inspect(),
                 ObjTy::MATCHDATA => self.as_match_data().inspect(),
                 ObjTy::HASH => self.hash_inspect(store, set),
                 ObjTy::ENUMERATOR => self.enumerator_inspect(store),

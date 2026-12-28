@@ -89,6 +89,11 @@ pub(crate) fn init(globals: &mut Globals) {
         builtin_sig("initialize", REGEXP_INITIALIZE_SIG).private(),
     );
     let _ = init_id;
+    let init_copy_fid = globals.define_builtin(
+        REGEXP_CLASS,
+        builtin_sig("initialize_copy", REGEXP_INITIALIZE_COPY_SIG).private(),
+    );
+    globals.store.add_replacing_initialize_copy(init_copy_fid);
     globals.store[REGEXP_CLASS].set_alloc_func(regexp_alloc_func);
 }
 
@@ -104,6 +109,7 @@ pub(crate) fn init(globals: &mut Globals) {
 fn names(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let self_ = lfp.self_val();
     let re = self_.as_regexp_inner();
+    re.check()?;
     // A name is spelled in the pattern's encoding (in a UTF-16 regexp
     // it is the UTF-16 bytes), and CRuby hands it back as it is.
     Ok(Value::array_from_iter(
@@ -115,14 +121,11 @@ fn names(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<
 
 // Class methods
 
-/// Allocator for `Regexp` and its subclasses. An empty pattern with no
-/// options cannot fail to compile, so unwrap is safe. The result is
-/// flagged "uninitialized" so that `#match`/`#=~`/`#match?` raise
-/// `TypeError` on the bare `Regexp.allocate` form (matches CRuby).
+/// Allocator for `Regexp` and its subclasses. The result is
+/// uninitialized: `initialize` or `initialize_copy` gives it its pattern,
+/// and until then what reads one raises (`RegexpInner::check`).
 pub(crate) extern "C" fn regexp_alloc_func(class_id: ClassId, _: &mut Globals) -> Value {
-    let mut regexp = RegexpInner::with_option("", 0).expect("empty regexp compile cannot fail");
-    regexp.mark_uninitialized();
-    Value::regexp_with_class(regexp, class_id)
+    Value::regexp_with_class(RegexpInner::uninitialized(), class_id)
 }
 
 /// Private `Regexp#initialize`. On a freshly-`allocate`d (uninitialized)
@@ -166,6 +169,43 @@ fn regexp_initialize(
     store_regexp_timeout(globals, self_, nanos)?;
     vm.temp_clear(temp);
     Ok(Value::nil())
+}
+
+///
+/// ### Regexp#initialize_copy
+///
+/// - initialize_copy(orig) -> self
+///
+/// What fills a copy: `dup` / `clone` hand the copy hooks an
+/// uninitialized Regexp (`kernel::blank_before_copy_hooks`). As
+/// `initialize`, it fills a Regexp once.
+#[monoruby_builtin]
+fn regexp_initialize_copy(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    orig: Value,
+) -> Result<Value> {
+    let mut self_ = lfp.self_val();
+    if self_.id() == orig.id() {
+        return Ok(self_);
+    }
+    self_.ensure_not_frozen(&globals.store)?;
+    let from = match orig.is_regex() {
+        Some(re) if self_.real_class(globals).id() == orig.real_class(globals).id() => re,
+        _ => {
+            return Err(MonorubyErr::typeerr(
+                "initialize_copy should take same class object",
+            ));
+        }
+    };
+    from.check()?;
+    if self_.as_regexp_inner().initialized() {
+        return Err(MonorubyErr::typeerr("already initialized regexp"));
+    }
+    *self_.as_regexp_inner_mut() = RegexpInner::clone(&from);
+    Ok(self_)
 }
 
 ///
@@ -388,6 +428,7 @@ fn build_regexp_inner(
     // options first, and the broken-source check below renders the
     // offending pattern with them (`/\x81/i`).
     let (default_option, default_kcode) = if let Some(re) = arg0.is_regex() {
+        re.check()?;
         let kc = if re.fixed_encoding() {
             kcode_from_encoding(re.declared_encoding())
         } else {
@@ -1087,6 +1128,7 @@ fn format_union_member(
         return Ok(RegexpInner::escape_in(s.as_bytes(), s.encoding()));
     }
     if let Some(re) = arg.is_regex() {
+        re.check()?;
         return Ok(re.tos_bytes());
     }
     if let Some(sym) = arg.try_symbol() {
@@ -1099,6 +1141,7 @@ fn format_union_member(
         crate::coerce::check_funcall(vm, globals, arg, IdentId::get_id("to_regexp"))?
     {
         if let Some(re) = result.is_regex() {
+            re.check()?;
             return Ok(re.tos_bytes());
         }
     }
@@ -1195,16 +1238,15 @@ fn regexp_eq(
 ) -> Result<Value> {
     let self_ = lfp.self_val();
     let lhs = self_.as_regexp_inner();
-    if !lhs.initialized() {
-        return Err(MonorubyErr::typeerr("uninitialized Regexp"));
-    }
     let rhs = match arg0.is_regex() {
         Some(r) => r,
         None => return Ok(Value::bool(false)),
     };
-    if !rhs.initialized() {
-        return Err(MonorubyErr::typeerr("uninitialized Regexp"));
+    if self_.id() == arg0.id() {
+        return Ok(Value::bool(true));
     }
+    lhs.check()?;
+    rhs.check()?;
     Ok(Value::bool(reg_equal(lhs, &rhs)))
 }
 
@@ -1234,8 +1276,10 @@ pub(crate) fn reg_hash(re: &RegexpInner, h: &mut impl std::hash::Hasher) {
 fn regexp_hash(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     use std::hash::Hasher;
     let self_ = lfp.self_val();
+    let re = self_.as_regexp_inner();
+    re.check()?;
     let mut h = crate::value::seeded_hasher();
-    reg_hash(self_.as_regexp_inner(), &mut h);
+    reg_hash(re, &mut h);
     Ok(Value::from_hash_digest(h.finish()))
 }
 
@@ -1321,7 +1365,8 @@ fn teq(
     Ok(res)
 }
 
-/// CRuby's `rb_reg_prepare_enc`: verify that `regex` can be matched
+/// CRuby's `rb_reg_prepare_enc`: verify that `regex` is initialized and
+/// can be matched
 /// against a subject of encoding `str_enc` (with `str_ascii_only`
 /// telling whether its content is entirely 7-bit), raising
 /// `Encoding::CompatibilityError` when it cannot. No-op for
@@ -1352,6 +1397,7 @@ pub(crate) fn check_match_encoding(
             subject.encoding().name()
         )));
     }
+    regex.check()?;
     let str_enc = subject.encoding();
     let reg_enc = regex.declared_encoding();
     if !str_enc.is_ascii_compatible() {
@@ -1457,9 +1503,6 @@ fn regexp_match(
     }
     let self_ = lfp.self_val();
     let regex = self_.is_regex().unwrap();
-    if !regex.initialized() {
-        return Err(MonorubyErr::typeerr("uninitialized Regexp"));
-    }
     // Borrow the subject's bytes directly (and stash the Value for the
     // zero-copy MatchData snapshot, which also propagates the subject's
     // encoding to $&/$`/$'/$1..$N) when it is a UTF-8-valid String;
@@ -1581,6 +1624,7 @@ fn conv_index(i: i64, len: usize) -> Option<usize> {
 #[monoruby_builtin]
 fn to_s(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let re = lfp.self_val().is_regex().unwrap();
+    re.check()?;
     // `(?-mix:…)` is the pattern's own bytes, unescaped, and carries the
     // pattern's encoding, so it is never built as a UTF-8 `String`, which
     // would replace anything that is not UTF-8 (#1516).
@@ -1597,7 +1641,12 @@ fn to_s(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<V
 /// [https://docs.ruby-lang.org/ja/latest/method/Regexp/i/inspect.html]
 #[monoruby_builtin]
 fn inspect(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let re = lfp.self_val().is_regex().unwrap();
+    let self_ = lfp.self_val();
+    let re = self_.is_regex().unwrap();
+    if !re.initialized() {
+        // `rb_any_to_s`
+        return Ok(super::kernel::any_to_s(globals, self_));
+    }
     // `rb_reg_desc` escapes what the result encoding cannot show, as any
     // `#inspect` does, but associates the *pattern's* encoding rather than
     // the result's, so `/ab/.inspect` is US-ASCII and `/\xff/n.inspect` is
@@ -1624,6 +1673,7 @@ fn inspect(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 fn source(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let self_ = lfp.self_val();
     let re = self_.is_regex().unwrap();
+    re.check()?;
     // CRuby's `Regexp#source.encoding`: a regexp whose encoding is pinned
     // (the `u`/`e`/`s` modifiers, a non-ASCII `\u{}` escape, or non-ASCII
     // source bytes) carries that encoding; an unpinned, 7-bit-only source
@@ -1647,9 +1697,7 @@ fn source(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result
 fn options(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let self_ = lfp.self_val();
     let regexp = self_.is_regex().unwrap();
-    if !regexp.initialized() {
-        return Err(MonorubyErr::typeerr("uninitialized Regexp"));
-    }
+    regexp.check()?;
     Ok(Value::integer(regexp.option() as i64))
 }
 
@@ -1774,9 +1822,6 @@ pub(crate) fn reg_match_p(
     pos: Option<Value>,
 ) -> Result<bool> {
     let regex = self_.is_regex().unwrap();
-    if !regex.initialized() {
-        return Err(MonorubyErr::typeerr("uninitialized Regexp"));
-    }
     let arg0 = reg_operand(vm, globals, subject)?;
     if arg0.is_nil() {
         return Ok(false);
@@ -1903,9 +1948,6 @@ fn rmatch(
 ) -> Result<Value> {
     let self_ = lfp.self_val();
     let regex = self_.as_regexp();
-    if !regex.initialized() {
-        return Err(MonorubyErr::typeerr("uninitialized Regexp"));
-    }
     let arg0 = reg_operand(vm, globals, arg0_)?;
     // CRuby's `Regexp#match(nil)` clears `$~` and returns nil.
     if arg0.is_nil() {
@@ -2102,6 +2144,7 @@ fn regexp_linear_time_p(
         if arg1.is_some() {
             warn_flags_ignored(vm, globals);
         }
+        re.check()?;
         return Ok(Value::bool(re.is_linear_time()));
     }
     // Otherwise, compile the source to validate the pattern. The
@@ -2207,9 +2250,7 @@ fn regexp_inst_timeout(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    if !lfp.self_val().as_regexp_inner().initialized() {
-        return Err(MonorubyErr::typeerr("uninitialized Regexp"));
-    }
+    lfp.self_val().as_regexp_inner().check()?;
     Ok(timeout_value(
         lfp.self_val().as_regexp_inner().timeout_nanos(),
     ))
@@ -2292,6 +2333,7 @@ fn regexp_tilde(
 fn casefold_p(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let self_ = lfp.self_val();
     let regex = self_.is_regex().unwrap();
+    regex.check()?;
     let on = regex.option() & naraku_regex::ONIG_OPTION_IGNORECASE != 0;
     Ok(Value::bool(on))
 }
@@ -2347,6 +2389,7 @@ fn named_captures(
 ) -> Result<Value> {
     let self_ = lfp.self_val();
     let regex = self_.as_regexp_inner();
+    regex.check()?;
     let mut map = RubyMap::default();
     for name in regex.unique_capture_names() {
         let members = regex.get_group_members(name);

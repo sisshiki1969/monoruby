@@ -459,13 +459,28 @@ impl RegexpInner {
         self.flags.get() & Self::UNINITIALIZED == 0
     }
 
-    /// Mark the receiver as the "uninitialized" placeholder used
-    /// by `Regexp.allocate`. The matching engine still works (so
-    /// `#==`/`#hash` don't blow up), but methods that read the
-    /// source — `#match`, `#=~`, `#match?` — surface a
-    /// `TypeError` to callers.
-    pub fn mark_uninitialized(&mut self) {
-        self.flags.set(self.flags.get() | Self::UNINITIALIZED);
+    /// What `Regexp.allocate` holds: no pattern. The empty one stands in
+    /// for it, so whatever reads a pattern asks [`check`](Self::check)
+    /// first.
+    pub(crate) fn uninitialized() -> Self {
+        let re = Self::with_option("", 0).expect("empty regexp compile cannot fail");
+        re.flags.set(re.flags.get() | Self::UNINITIALIZED);
+        re
+    }
+
+    /// CRuby's `rb_reg_check`: a TypeError for an uninitialized regexp.
+    #[inline]
+    pub(crate) fn check(&self) -> Result<()> {
+        #[cold]
+        #[inline(never)]
+        fn uninitialized() -> MonorubyErr {
+            MonorubyErr::typeerr("uninitialized Regexp")
+        }
+        if self.initialized() {
+            Ok(())
+        } else {
+            Err(uninitialized())
+        }
     }
 
     pub fn option(&self) -> u32 {
