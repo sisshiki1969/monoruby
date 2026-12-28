@@ -228,8 +228,9 @@ libxml2 のポインタを包むオブジェクトはネイティブオブジェ
 
 `libxml2-src/`（libxml2 2.13.9 + nokogiri 1.19.8 の patches、`cc` でビルド、
 `config.h` は手書き、`xmlversion.h` は build.rs が生成。`http://` を
-読む HTTP クライアント `nanohttp.c` は gem の libxml2 と同じく含む。zlib は
-含まないので、libxml2 が自分で開く gzip のファイルは展開しない、#3234）、
+読む HTTP クライアント `nanohttp.c` と、gzip のファイルを展開する zlib は gem の
+libxml2 と同じく含む。zlib は libz-sys の 1.3.2 で、gem の 1.3.1 とは壊れた
+gzip を読んだときのエラーの位置と文言が違う）、
 `ext/nokogiri/`（Rust 側、monoruby 拡張 `nokogiri_native`。`monoruby_ext` の
 `Ctx` 越しに書かれている、`doc/native_extension_loading.md`）、
 `monoruby/gem/nokogiri/`（gem 1.19.8 の Ruby 半分をそのまま +

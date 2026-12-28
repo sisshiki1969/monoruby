@@ -28,7 +28,8 @@
 # psych takes no such option (psych.so, a C extension of the C API layer,
 # compiles libyaml 0.2.5 in) and neither does nokogiri (its libxml2
 # carries nokogiri's patches, and the FFI mirrors that version's struct
-# layouts). See doc/native_extension_loading.md.
+# layouts), though the zlib that libxml2 reads compressed files with goes by
+# "zlib". See doc/native_extension_loading.md.
 set -e
 cd "$(dirname "$0")/.."
 

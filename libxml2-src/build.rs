@@ -5,8 +5,9 @@
 //! are the checked-in unix versions in `config/`, and `libxml/xmlversion.h`
 //! / `libxslt/xsltconfig.h` / `libexslt/exsltconfig.h` are generated here
 //! from the upstream templates with the feature set nokogiri builds
-//! (`--with-c14n --with-debug --with-threads` and the HTTP client, no legacy
-//! / zlib / lzma / ftp / python; libxslt without crypto and plugins).
+//! (`--with-c14n --with-debug --with-threads` with the HTTP client and zlib, no
+//! legacy / lzma / ftp / python; libxslt without crypto and plugins). zlib is
+//! libz-sys's (`bundled-zlib` or the platform's, see `Cargo.toml`).
 
 use std::env;
 use std::fs;
@@ -86,7 +87,7 @@ const FEATURES: &[(&str, u8)] = &[
     ("SCHEMAS", 1),
     ("SCHEMATRON", 1),
     ("MODULES", 0),
-    ("ZLIB", 0),
+    ("ZLIB", 1),
     ("LZMA", 0),
 ];
 
@@ -121,6 +122,11 @@ fn main() {
         .flag_if_supported("-Wno-unused-parameter")
         .flag_if_supported("-fvisibility=hidden")
         .define("_GNU_SOURCE", None);
+    // `zlib.h` of the zlib libz-sys built or found (none when the compiler
+    // finds the platform's by itself).
+    if let Some(dirs) = env::var_os("DEP_Z_INCLUDE") {
+        build.includes(dirs.to_string_lossy().split(','));
+    }
     for src in SOURCES {
         build.file(vendor.join(format!("{src}.c")));
     }
