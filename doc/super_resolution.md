@@ -399,7 +399,16 @@ super の解決結果はコールサイトのインラインキャッシュに
   その本体と内側のブロックのコードを捨てる。
 
 `defined?(super)` (`defined_super`) も同じ `super_target` を使い、実行時
-セマンティクスと一致させている。
+セマンティクスと一致させている(refinement なしで引くところだけが違う)。
+祖先をたどるのは最初の 1 回で、本体が `super_is_static` なら答えは
+`ISeqInfo::certain_entry` に残る(#3219)。
+
+JIT は、上の ambiguous-super ガードと同じ条件
+(`JitContext::super_is_ambiguous`)に当たらなければ、答えを定数に畳む
+(`fold_defined_super`)。クラスバージョンのガードの下に置き、`super` サイトと
+同じ形の `InlineCacheEntry` を記録する。違いは「`super` がない」も記録する
+(`func_id: None`)ことで、`check_super` は出現数が 2 以上のときも `None` を
+返すから、再確認(`Store::resolution_holds`)では出現数も見る。
 
 ### 5.1 refinement(#3111)
 

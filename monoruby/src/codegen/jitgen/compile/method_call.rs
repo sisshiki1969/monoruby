@@ -164,6 +164,40 @@ fn yield_frame_fill(callee: &FuncInfo, args: SlotId, fill: YieldFill) -> Option<
 }
 
 impl<'a> JitContext<'a> {
+    ///
+    /// Whether what `super` in the body being compiled calls, on a `self`
+    /// of *recv_class*, depends on the frame that runs it, as far as it is
+    /// known here: the run-time counterpart is `runtime::super_target`.
+    ///
+    pub(super) fn super_is_ambiguous(&self, recv_class: Option<ClassId>) -> bool {
+        // The body being compiled *is* the method when it was
+        // installed by `define_method` — `mother()` climbs past it to
+        // the lexically enclosing method, which is registered nowhere
+        // in the receiver's ancestry, so a compile-time resolution
+        // from there always fails. That is exactly the frame-dependent
+        // case: the super name follows the *called* name
+        // (`runtime::method_position`), which only the frame knows.
+        let self_fid = self.iseq().func_id();
+        let mother_fid = self.store[self.iseq().mother().0].func_id();
+        //
+        // A Proc made a method may still be called as the block it is,
+        // when `super` *is* the enclosing method's. The one compiled
+        // body serves both, so it answers for neither.
+        self.store.in_proc_method_body(self.iseq_id())
+            || self.store[mother_fid].is_block_style()
+            // A block whose `self` is an object without the method
+            // (`runtime::check_super_site`).
+            || (self_fid != mother_fid
+                && recv_class
+                    .is_some_and(|rc| !self.store.inherits_method_body(rc.into(), mother_fid)))
+            || match (recv_class, self.store[mother_fid].name()) {
+                (Some(rc), Some(name)) => {
+                    self.store.super_occurrences(rc, mother_fid, name) > 1
+                }
+                _ => false,
+            }
+    }
+
     pub(super) fn method_call(
         &mut self,
         state: &mut AbstractState,
@@ -188,36 +222,8 @@ impl<'a> JitContext<'a> {
         // cache for such sites (see `runtime::find_method`). Plain-deopt to
         // the VM, which re-resolves per call; recompiling would never
         // stabilize.
-        if callsite.name.is_none() {
-            // The body being compiled *is* the method when it was
-            // installed by `define_method` — `mother()` climbs past it to
-            // the lexically enclosing method, which is registered nowhere
-            // in the receiver's ancestry, so a compile-time resolution
-            // from there always fails. That is exactly the frame-dependent
-            // case: the super name follows the *called* name
-            // (`runtime::method_position`), which only the frame knows.
-            let self_fid = self.iseq().func_id();
-            let mother_fid = self.store[self.iseq().mother().0].func_id();
-            //
-            // A Proc made a method may still be called as the block it is,
-            // when `super` *is* the enclosing method's. The one compiled
-            // body serves both, so it answers for neither.
-            let ambiguous = self.store.in_proc_method_body(self.iseq_id())
-                || self.store[mother_fid].is_block_style()
-                // A block whose `self` is an object without the method
-                // (`runtime::check_super_site`).
-                || (self_fid != mother_fid
-                    && recv_class
-                        .is_some_and(|rc| !self.store.inherits_method_body(rc.into(), mother_fid)))
-                || match (recv_class, self.store[mother_fid].name()) {
-                    (Some(rc), Some(name)) => {
-                        self.store.super_occurrences(rc, mother_fid, name) > 1
-                    }
-                    _ => false,
-                };
-            if ambiguous {
-                return Ok(CompileResult::Deopt);
-            }
+        if callsite.name.is_none() && self.super_is_ambiguous(recv_class) {
+            return Ok(CompileResult::Deopt);
         }
         // A site that has seen several classes and calls the one builtin on
         // all of them, by a name that hardly any class redefines (`nil?`,

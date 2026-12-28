@@ -1146,7 +1146,7 @@ fn super_is_static(store: &Store, self_class: ClassId, body: FuncId) -> bool {
     let info = &store[body];
     !info.is_block_style()
         && !info.is_proc_method_body()
-        && entry_is_certain(store, self_class, body)
+        && entry_is_certain_cached(store, self_class, body)
 }
 
 /// Whether *self_class* has only one method entry that can have run *body*.
@@ -1161,18 +1161,54 @@ fn entry_is_certain(store: &Store, self_class: ClassId, body: FuncId) -> bool {
 /// [`entry_is_certain`], remembering the last answer.
 #[inline]
 fn entry_is_certain_cached(store: &Store, self_class: ClassId, body: FuncId) -> bool {
-    let Some(iseq) = store[body].is_iseq() else {
-        return entry_is_certain(store, self_class, body);
-    };
+    match store[body].is_iseq() {
+        Some(iseq) => certain_entry(store, self_class, body, iseq).is_certain,
+        None => entry_is_certain(store, self_class, body),
+    }
+}
+
+/// What is remembered of the method entries of *self_class* that have the
+/// method *body*, whose code is *iseq*: [`entry_is_certain`] at least.
+#[inline]
+fn certain_entry(store: &Store, self_class: ClassId, body: FuncId, iseq: ISeqId) -> CertainEntry {
     let version = Globals::class_version();
     let cell = &store[iseq].certain_entry;
-    let (v, class, res) = cell.get();
-    if v == version && class == Some(self_class) {
-        return res;
+    let known = cell.get();
+    if known.version == version && known.self_class == Some(self_class) {
+        return known;
     }
-    let res = entry_is_certain(store, self_class, body);
-    cell.set((version, Some(self_class), res));
+    let res = CertainEntry {
+        version,
+        self_class: Some(self_class),
+        is_certain: entry_is_certain(store, self_class, body),
+        unrefined_super: None,
+    };
+    cell.set(res);
     res
+}
+
+/// The method that `super` in the method *body*, called *name*, calls on a
+/// receiver of *self_class* where no refinement is active, for a body whose
+/// `super` is static ([`super_is_static`]). Remembers the last answer.
+fn unrefined_static_super(
+    store: &Store,
+    self_class: ClassId,
+    body: FuncId,
+    name: IdentId,
+) -> Option<FuncId> {
+    let find = || store.check_super_from_any(self_class, body, name, RefinementSetId::EMPTY);
+    let Some(iseq) = store[body].is_iseq() else {
+        return find();
+    };
+    let known = certain_entry(store, self_class, body, iseq);
+    known.unrefined_super.unwrap_or_else(|| {
+        let func_id = find();
+        store[iseq].certain_entry.set(CertainEntry {
+            unrefined_super: Some(func_id),
+            ..known
+        });
+        func_id
+    })
 }
 
 /// Resolve `super` from the current frame.
@@ -1225,6 +1261,9 @@ fn super_target(
     let name = position.as_ref().map_or(name, |p| p.name);
     let func_id = match position.and_then(|p| p.place) {
         Some(place) => store.super_method_from(place, name, refinements),
+        None if is_static && refinements.is_empty() => {
+            unrefined_static_super(store, self_class, func_id, name)
+        }
         None => store.check_super_from_any(self_class, func_id, name, refinements),
     };
     Some(SuperTarget {
@@ -4690,6 +4729,9 @@ fn is_method_defined(
 ///
 /// return "super" if callable, `nil` if not. As in CRuby, a method that
 /// only a refinement defines does not count.
+///
+/// The JIT folds the answer where it is the same for every frame of the
+/// code (`JitContext::fold_defined_super`).
 ///
 pub(super) extern "C" fn defined_super(vm: &mut Executor, globals: &mut Globals) -> Value {
     if super_target(vm, globals, RefinementSetId::EMPTY).is_some_and(|t| t.func_id.is_some()) {

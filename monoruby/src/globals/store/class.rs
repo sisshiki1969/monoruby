@@ -3594,6 +3594,14 @@ impl Store {
     ///
     fn insert_method(&mut self, class_id: ClassId, name: IdentId, entry: MethodTableEntry) {
         self.method_table_changed(name);
+        // A body that is a method under another name as well is in one more
+        // position of an ancestor chain now (`Self::super_occurrences`), and
+        // the units that resolved its `super` go by its own name.
+        if let Some(own) = entry.func_id().and_then(|body| self[body].name())
+            && own != name
+        {
+            self.jit_method_changed(own);
+        }
         self.remember_original_builtin(class_id, name, entry.func_id());
         if entry.original_name != name
             && entry
@@ -3964,6 +3972,35 @@ impl Store {
         }
     }
 
+    /// Is what the compiler assumed of a call site, *entry*, still so? See
+    /// [`Self::check_method_for_name`] for *lfp*.
+    fn resolution_holds(&self, lfp: Option<Lfp>, entry: &InlineCacheEntry) -> bool {
+        let recv_class = entry.recv_class.id();
+        let (func_id, visibility) = self.check_method_for_name(
+            lfp,
+            recv_class,
+            entry.name,
+            entry.super_of,
+            entry.refinements,
+            entry.caller,
+        );
+        // A re-scoped method is the same method: `private :name`
+        // after the compile leaves `func_id` what it was, and the
+        // call the unit holds is no longer one the program may make.
+        if func_id != entry.func_id || entry.visibility.is_some_and(|v| visibility != Some(v)) {
+            return false;
+        }
+        // That there is no `super` (`defined?(super)`) is also what
+        // `check_super` says of a body that is in the chain several times by
+        // now, where it depends on the frame.
+        match (entry.func_id, entry.super_of) {
+            (None, Some(body)) => self[body]
+                .name()
+                .is_some_and(|name| self.super_occurrences(recv_class, body, name) <= 1),
+            _ => true,
+        }
+    }
+
     fn check_method_for_name(
         &self,
         lfp: Option<Lfp>,
@@ -4075,18 +4112,7 @@ impl Store {
             return None;
         };
         for entry in cache_map {
-            let (func_id, visibility) = self.check_method_for_name(
-                lfp,
-                entry.recv_class.id(),
-                entry.name,
-                entry.super_of,
-                entry.refinements,
-                entry.caller,
-            );
-            // A re-scoped method is the same method: `private :name`
-            // after the compile leaves `func_id` what it was, and the
-            // call the unit holds is no longer one the program may make.
-            if func_id != entry.func_id || entry.visibility.is_some_and(|v| visibility != Some(v)) {
+            if !self.resolution_holds(lfp, entry) {
                 #[cfg(feature = "jit-log")]
                 crate::codegen::jit_stats::bump(
                     &crate::codegen::jit_stats::SALVAGE_FAIL_RESOLUTION_CHANGED,
@@ -4258,18 +4284,7 @@ impl Store {
             .unwrap()
             .inline_cache_map;
         for entry in cache_map {
-            let (func_id, visibility) = self.check_method_for_name(
-                lfp,
-                entry.recv_class.id(),
-                entry.name,
-                entry.super_of,
-                entry.refinements,
-                entry.caller,
-            );
-            // A re-scoped method is the same method: `private :name`
-            // after the compile leaves `func_id` what it was, and the
-            // call the unit holds is no longer one the program may make.
-            if func_id != entry.func_id || entry.visibility.is_some_and(|v| visibility != Some(v)) {
+            if !self.resolution_holds(lfp, entry) {
                 #[cfg(feature = "jit-log")]
                 crate::codegen::jit_stats::bump(
                     &crate::codegen::jit_stats::SALVAGE_FAIL_RESOLUTION_CHANGED,
