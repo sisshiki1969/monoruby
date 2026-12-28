@@ -123,6 +123,25 @@ fn grep_regexp_matches_any_encoding() {
 }
 
 #[test]
+fn grep_does_not_call_the_receivers_conversion_helper_for_strings() {
+    run_test_once(
+        r#"
+        class Entries
+          include Enumerable
+          def each
+            yield "x"
+            yield :y
+          end
+          def __check_str(value)
+            raise "unexpected conversion"
+          end
+        end
+        [Entries.new.grep(/x/), Entries.new.grep_v(/x/)]
+        "#,
+    );
+}
+
+#[test]
 fn grep_checks_then_matches_the_original_element() {
     // The first conversion removes the only reference in the receiver.
     // The match uses the result of the second conversion.
