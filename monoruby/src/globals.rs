@@ -1466,6 +1466,7 @@ impl Globals {
         globals.random_init(None);
         gvar::init_builtin_gvars(&mut globals);
         crate::builtins::init_builtins(&mut globals);
+        globals.store.init_defined_answers();
         // `Encoding.default_external` follows the locale, as CRuby's
         // does. Derived here, at startup, so the one `newlocale` call
         // behind `Encoding.locale_charmap` happens before any thread or

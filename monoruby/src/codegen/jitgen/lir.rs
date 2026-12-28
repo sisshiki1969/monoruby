@@ -858,11 +858,13 @@ pub(in crate::codegen) enum LInst {
         reg: GP,
         deopt: DestLabel,
     },
-    /// `Kernel#block_given?`: `dst <- (block slot set and non-nil)` as a Ruby
-    /// bool `Value`; reads `[LFP - LFP_BLOCK]` and destroys `GP::Rdi`. A macro-op
+    /// `Kernel#block_given?` and `defined?(yield)`: `dst <- given` if the block
+    /// slot is set and non-nil, `none` if not; reads `[LFP - LFP_BLOCK]` and destroys `GP::Rdi`. A macro-op
     /// with a self-contained local exit label. Replaces `emit_block_given`.
     BlockGiven {
         dst: GP,
+        given: Value,
+        none: Value,
     },
     /// Float comparison producing a Ruby boolean in the accumulator. NaN
     /// compares false for every operator except `!=`; the encoder picks

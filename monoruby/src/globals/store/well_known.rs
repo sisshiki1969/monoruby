@@ -32,6 +32,19 @@ const BLOCK_FORMS: &[(ClassId, &str, &str)] = &[
     (ARRAY_CLASS, "min", "__min_block"),
 ];
 
+/// The answers of `defined?` that are given at run time: the others are
+/// literals of the bytecode.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DefinedAnswer {
+    Yield,
+    Super,
+    GlobalVariable,
+    ClassVariable,
+}
+
+/// The texts of [`DefinedAnswer`], in its order.
+const DEFINED_ANSWERS: [&str; 4] = ["yield", "super", "global-variable", "class variable"];
+
 /// The word `Store::to_s_builtin_at` holds for `classes` at `version`.
 const fn to_s_memo(version: u32, classes: u8) -> u64 {
     (version as u64) << 8 | classes as u64
@@ -66,6 +79,8 @@ pub(super) struct WellKnown {
     /// time for a call site it is following into a builtin
     /// (`JitContext::forward_target`).
     block_given_fid: Option<FuncId>,
+    /// The Strings of [`DefinedAnswer`], recorded at bootstrap.
+    defined_answers: [Value; DEFINED_ANSWERS.len()],
     /// Natives that are the native half of a method `builtins/*.rb`
     /// defines, with that method's name — see [`Store::native_serves`].
     native_serves: HashMap<FuncId, IdentId>,
@@ -204,6 +219,7 @@ impl WellKnown {
             respond_to_fid: None,
             method_missing_fid: None,
             block_given_fid: None,
+            defined_answers: [Value::nil(); DEFINED_ANSWERS.len()],
             native_serves: HashMap::default(),
             no_conversion_memo: std::array::from_fn(|_| std::cell::Cell::new((0, 0, 0))),
             hash_hash_fid: None,
@@ -585,6 +601,20 @@ impl Store {
 
     pub(crate) fn set_block_given_fid(&mut self, fid: FuncId) {
         self.well_known.block_given_fid = Some(fid);
+    }
+
+    /// Make the Strings of [`DefinedAnswer`]. They live as long as the
+    /// interpreter, so JIT code may hold them.
+    pub(crate) fn init_defined_answers(&mut self) {
+        for (i, s) in DEFINED_ANSWERS.into_iter().enumerate() {
+            let v = crate::bytecodegen::defined_answer(s);
+            self.push_literal(v);
+            self.well_known.defined_answers[i] = v;
+        }
+    }
+
+    pub(crate) fn defined_answer(&self, answer: DefinedAnswer) -> Value {
+        self.well_known.defined_answers[answer as usize]
     }
 
     /// Whether `fid` is the builtin `Kernel#block_given?`.

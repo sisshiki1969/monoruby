@@ -810,7 +810,7 @@ fn kernel_block_given(
         }
     } else {
         // Pure-LIR Kernel#block_given? (no arch-specific closure).
-        ir.block_given(GP::Rax);
+        ir.block_given(GP::Rax, Value::bool(true), Value::bool(false));
         state.def_rax2acc(ir, dst);
     }
 

@@ -1305,7 +1305,6 @@ impl AsmIr {
                     | AsmInst::BlockArg { .. }
                     | AsmInst::BlockParamTest { .. }
                     | AsmInst::BlockParamRecv { .. }
-                    | AsmInst::DefinedYield { .. }
                     // Not the outer locals (`LoadDynVar` and friends): they
                     // read the outer word alone, which a block's window
                     // always gets (`fill_yield_window`), and a method has
@@ -2504,10 +2503,12 @@ impl AsmIr {
         self.inst.push(AsmInst::IntegerSucc { reg, deopt });
     }
 
-    /// Emit `Kernel#block_given?`: `dst <- (a block was passed)`. Typed
-    /// alternative to `inline`; destroys `GP::Rdi`.
-    pub(crate) fn block_given(&mut self, dst: GP) {
-        self.inst.push(AsmInst::BlockGiven { dst });
+    /// Emit `Kernel#block_given?` / `defined?(yield)`: `dst <- (a block was
+    /// passed) ? given : none`. Typed alternative to `inline`; destroys
+    /// `GP::Rdi`. The two values are baked into the code: they must be
+    /// immediates or live forever.
+    pub(crate) fn block_given(&mut self, dst: GP, given: Value, none: Value) {
+        self.inst.push(AsmInst::BlockGiven { dst, given, none });
     }
 
     pub(crate) fn bc_index(&mut self, index: BcIndex) {
@@ -3986,11 +3987,13 @@ pub(super) enum AsmInst {
         reg: GP,
         deopt: AsmDeopt,
     },
-    /// `Kernel#block_given?`: `dst <- (block slot is set and non-nil)` as a Ruby
-    /// bool `Value`. Reads `[LFP - LFP_BLOCK]`; destroys `GP::Rdi`. Typed
-    /// replacement for the `emit_block_given` closure. Lowers to `LInst::BlockGiven`.
+    /// `Kernel#block_given?` and `defined?(yield)`: `dst <- given` if the block
+    /// slot is set and non-nil, `none` if not. Reads `[LFP - LFP_BLOCK]`;
+    /// destroys `GP::Rdi`. Lowers to `LInst::BlockGiven`.
     BlockGiven {
         dst: GP,
+        given: Value,
+        none: Value,
     },
     #[allow(non_camel_case_types)]
     CFunc_F_F {
@@ -5003,15 +5006,6 @@ pub(super) enum AsmInst {
     AliasGvar {
         new: IdentId,
         old: IdentId,
-        using_fpr: UsingFpr,
-    },
-    ///
-    /// Check if `yield` is callable.
-    ///
-    /// Set `dst` to "yield" if callable, `nil` if not.
-    ///
-    DefinedYield {
-        dst: SlotId,
         using_fpr: UsingFpr,
     },
     DefinedConst {

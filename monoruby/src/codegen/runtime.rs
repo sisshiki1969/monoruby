@@ -4516,20 +4516,13 @@ pub(super) extern "C" fn defined_const(
 ///
 /// Set `dst`` to `nil` if not exists.
 ///
-/// `defined?` returns a frozen String — build one for the runtime checks.
-fn defined_frozen_str(s: &str) -> Value {
-    let mut v = Value::string_from_str(s);
-    v.set_frozen();
-    v
-}
-
 pub(super) extern "C" fn defined_gvar(
     vm: &mut Executor,
     globals: &mut Globals,
     name: IdentId,
 ) -> Value {
     if GvarTable::defined_runtime(vm, globals, name) {
-        defined_frozen_str("global-variable")
+        globals.store.defined_answer(DefinedAnswer::GlobalVariable)
     } else {
         Value::nil()
     }
@@ -4541,7 +4534,7 @@ pub(super) extern "C" fn defined_cvar(
     name: IdentId,
 ) -> Value {
     if vm.find_class_variable(globals, name).is_ok() {
-        defined_frozen_str("class variable")
+        globals.store.defined_answer(DefinedAnswer::ClassVariable)
     } else {
         Value::nil()
     }
@@ -4700,20 +4693,21 @@ fn is_method_defined(
 ///
 pub(super) extern "C" fn defined_super(vm: &mut Executor, globals: &mut Globals) -> Value {
     if super_target(vm, globals, RefinementSetId::EMPTY).is_some_and(|t| t.func_id.is_some()) {
-        defined_frozen_str("super")
+        globals.store.defined_answer(DefinedAnswer::Super)
     } else {
         Value::nil()
     }
 }
 
 ///
-/// Check if `super` is callable.
+/// Check if `yield` is callable.
 ///
-/// return "super" if callable, `nil` if not.
+/// return "yield" if callable, `nil` if not. The JIT compiles the test in
+/// line (`TraceIr::DefinedYield`).
 ///
-pub(super) extern "C" fn defined_yield(vm: &mut Executor, _globals: &mut Globals) -> Value {
+pub(super) extern "C" fn defined_yield(vm: &mut Executor, globals: &mut Globals) -> Value {
     if vm.cfp().block_given() {
-        defined_frozen_str("yield")
+        globals.store.defined_answer(DefinedAnswer::Yield)
     } else {
         Value::nil()
     }
