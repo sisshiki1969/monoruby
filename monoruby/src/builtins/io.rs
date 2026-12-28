@@ -2926,6 +2926,15 @@ pub(crate) fn blocking_io_region<T>(
             Err(err) if err.is_would_block_interrupt() => {
                 let fd = io.as_io_inner().wait_fd_for(events)?;
                 if scheduler_wait_fd(vm, globals, io, events)? {
+                    // The side of a duplex pipe that was waited for can
+                    // have been closed: a closed stream to the operation,
+                    // not one that was never open for it.
+                    let inner = io.as_io_inner();
+                    if events & libc::POLLOUT != 0 && !inner.is_writable()
+                        || events & libc::POLLIN != 0 && !inner.is_readable()
+                    {
+                        return Err(MonorubyErr::ioerr("closed stream"));
+                    }
                     continue;
                 }
                 crate::scheduler::wait_fd(vm, globals, fd, events, None)?;

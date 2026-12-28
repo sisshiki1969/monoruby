@@ -1481,14 +1481,14 @@ impl IoInner {
     /// The side dropped is handed back: its descriptor stays open until
     /// the caller drops it (see [`Self::close_detaching`]).
     pub(crate) fn popen_close_write(&mut self) -> Option<IoWriter<std::process::ChildStdin>> {
-        let IoKind::Popen(popen) = &mut self.kind else {
-            return None;
-        };
-        let popen = Rc::get_mut(popen).unwrap();
-        popen.finalize_writer();
-        let writer = popen.writer.take();
-        if popen.reader.is_none() {
-            self.close_kind();
+        let mut writer = None;
+        if let IoKind::Popen(popen) = &mut self.kind {
+            let popen = Rc::get_mut(popen).unwrap();
+            popen.finalize_writer();
+            writer = popen.writer.take();
+            if popen.reader.is_none() {
+                self.close_kind();
+            }
         }
         writer
     }
@@ -1496,13 +1496,13 @@ impl IoInner {
     /// `IO#close_read` on a popen stream; mirror of
     /// [`Self::popen_close_write`].
     pub(crate) fn popen_close_read(&mut self) -> Option<IoReader<std::process::ChildStdout>> {
-        let IoKind::Popen(popen) = &mut self.kind else {
-            return None;
-        };
-        let popen = Rc::get_mut(popen).unwrap();
-        let reader = popen.reader.take();
-        if popen.writer.is_none() {
-            self.close_kind();
+        let mut reader = None;
+        if let IoKind::Popen(popen) = &mut self.kind {
+            let popen = Rc::get_mut(popen).unwrap();
+            reader = popen.reader.take();
+            if popen.writer.is_none() {
+                self.close_kind();
+            }
         }
         reader
     }

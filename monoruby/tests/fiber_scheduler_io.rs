@@ -91,12 +91,15 @@ const SCHEDULER: &str = r##"
           rescue IOError
             nil
           end
+          # An interrupt goes ahead of what `select` found: a popen stream
+          # with its write side closed is looked at by its read side, which
+          # macOS calls writable.
+          ready = @lock.synchronize { found = @ready; @ready = []; found }
+          ready.each { |f, e| next unless f.alive?; e ? f.raise(e) : f.resume }
           r&.each { |io| io == @urgent[0] ? io.read_nonblock(100) : @readable.delete(io)&.resume(1) }
           w&.each { |io| @writable.delete(io)&.resume(4) }
           t = now
           @waiting.select { |_, at| at <= t }.each_key { |f| @waiting.delete(f); f.resume(false) }
-          ready = @lock.synchronize { r = @ready; @ready = []; r }
-          ready.each { |f, e| next unless f.alive?; e ? f.raise(e) : f.resume }
         end
       end
       def io_wait(io, events, timeout)
@@ -465,5 +468,86 @@ fn a_failed_flush_still_closes() {
     assert_eq!(
         out,
         "Errno::EPIPE\ntrue\nnil\nErrno::EPIPE\n\"Broken pipe\"\nErrno::EPIPE\n"
+    );
+}
+
+/// A scheduler that answers the interrupted wait instead of raising: the
+/// operation finds the stream, or its side of it, closed.
+#[test]
+fn a_wait_answered_after_close() {
+    compare(
+        r##"
+        class Early < Loop
+          def io_wait(io, events, timeout) = (super; events)
+          def fiber_interrupt(fiber, _) = wake(fiber, nil)
+        end
+        read = sched(Early.new) do |log|
+          r, w = $pipe = IO.pipe
+          Fiber.schedule { log << attempt { r.read(1) } }
+          Fiber.schedule { log << r.close }
+        end
+        write = sched(Early.new) do |log|
+          io = IO.popen("sleep 0.2", "r+")
+          Fiber.schedule { log << attempt { io.write("x" * 300_000) } }
+          Fiber.schedule { log << io.close_write << io.closed?; io.close }
+        end
+        [read, write]
+        "##,
+    );
+}
+
+/// A signal's handler makes the room that the main thread's `syswrite`
+/// waits for, and two threads close the same stream.
+#[test]
+fn what_ends_the_wait_for_room() {
+    let out = monoruby(
+        r##"
+        fill = lambda do
+          r, w = IO.pipe
+          w.sync = false
+          n = 0
+          begin
+            loop { n += w.write_nonblock("x" * 4096) }
+          rescue IO::WaitWritable
+          end
+          [r, w, n]
+        end
+        require "io/nonblock"
+        r, w, full = fill.()
+        w.nonblock = false
+        trap(:USR1) { r.readpartial(full) }
+        pid = fork { sleep 0.1; Process.kill(:USR1, Process.ppid) }
+        p w.syswrite("y" * 10)
+        Process.wait(pid)
+
+        r, w, full = fill.()
+        w << "z"
+        closers = 2.times.map { Thread.new { w.close } }
+        sleep 0.02
+        p r.read.size - full, closers.map(&:value), w.closed?
+        "##,
+    );
+    assert_eq!(out, "10\n1\n[nil, nil]\ntrue\n");
+}
+
+/// What a scheduler's hook raises in the closes at the end of a block form
+/// is what the call raises, and both ends are closed.
+#[test]
+fn a_hook_that_raises_in_a_close() {
+    let out = monoruby(&format!(
+        r##"{SCHEDULER}
+        class Broken < Loop
+          def fiber_interrupt(...) = (super; raise "broken")
+        end
+        ends = nil
+        p(sched(Broken.new) do |log|
+          Fiber.schedule {{ log << attempt {{ IO.pipe {{ |*e| ends = e; Fiber.schedule {{ log << attempt {{ e[0].read }} }}; :x }} }} }}
+        end)
+        p ends.map(&:closed?)
+        "##
+    ));
+    assert_eq!(
+        out,
+        "[[RuntimeError, \"broken\"], [IOError, \"stream closed in another thread\"]]\n[true, true]\n"
     );
 }
