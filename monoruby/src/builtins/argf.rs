@@ -851,16 +851,6 @@ fn read(
     finish_read(vm, globals, strval, outbuf)
 }
 
-/// Whether `e` is an `EOFError` (raised by the delegated stream read).
-fn is_eof_error(globals: &Globals, e: &MonorubyErr) -> bool {
-    let eof_cid = globals
-        .store
-        .get_constant_noautoload(OBJECT_CLASS, IdentId::get_id("EOFError"))
-        .and_then(|v| v.is_class_or_module())
-        .map(|m| m.id());
-    matches!(&e.kind, MonorubyErrKind::Other(c) if Some(*c) == eof_cid)
-}
-
 /// Apply the `outbuf` protocol shared by `read`/`readpartial`/
 /// `read_nonblock`: the buffer is always cleared, filled on success,
 /// and returned in place of the fresh string.
@@ -943,7 +933,7 @@ fn partial_read(
         // raised) live only in it while the stream is closed and the buffer
         // converted, both of which can run Ruby, and it is raised again
         // after that: root them.
-        Err(e) if is_eof_error(globals, &e) => vm.with_temp_scope(|vm| {
+        Err(e) if e.is_eof_error(&globals.store) => vm.with_temp_scope(|vm| {
             e.for_each_value(|v| vm.temp_push(v));
             partial_eof(vm, globals, argf, outbuf)?.ok_or(e)
         }),

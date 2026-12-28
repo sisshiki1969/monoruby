@@ -88,6 +88,9 @@ pub(super) struct WellKnown {
     /// `Hash#each`'s `FuncId` (builtins/hash.rb), as `array_each_fid`:
     /// [`Store::hash_each_is_basic`].
     hash_each_fid: Option<FuncId>,
+    /// `Comparable#==` (builtins/comparable.rb), as `array_each_fid`:
+    /// [`Store::is_comparable_eq`].
+    comparable_eq_fid: Option<FuncId>,
     /// `FuncId` of the native twin of `Class#new` a call site resolves to
     /// instead when its scope may refine `initialize` — see
     /// [`Store::site_target`].
@@ -116,6 +119,10 @@ pub(super) struct WellKnown {
     /// the runtime name lookup — see `CallSiteInfo::send_direct` and
     /// `JitContext::compile_method_call`.
     object_send_fids: Vec<FuncId>,
+    /// The builtin `Kernel#public_send`.
+    public_send_fid: Option<FuncId>,
+    /// The builtin `Method#call` (`#[]` and `#===` are the same function).
+    method_object_call_fid: Option<FuncId>,
     /// The native builtins that have a block form, each with the name of
     /// the form; see [`Store::block_form_of`].
     block_forms: HashMap<FuncId, IdentId>,
@@ -202,6 +209,7 @@ impl WellKnown {
             hash_hash_fid: None,
             class_new_fid: None,
             array_each_fid: None,
+            comparable_eq_fid: None,
             hash_each_fid: None,
             class_new_refined_fid: None,
             struct_initialize_fid: None,
@@ -210,6 +218,8 @@ impl WellKnown {
             errno_numbers: vec![],
             errno_ivar: None,
             object_send_fids: vec![],
+            public_send_fid: None,
+            method_object_call_fid: None,
             block_forms: HashMap::default(),
             block_form_names: BLOCK_FORMS
                 .iter()
@@ -282,6 +292,20 @@ impl Store {
         self.well_known.hash_each_fid = self
             .search_method_by_class_id(HASH_CLASS, IdentId::EACH)
             .and_then(|e| e.func_id());
+    }
+
+    /// Record `Comparable#==`'s `FuncId`, once comparable.rb has run.
+    pub(crate) fn record_comparable_eq_fid(&mut self) {
+        self.well_known.comparable_eq_fid = self
+            .get_constant_noautoload(OBJECT_CLASS, IdentId::get_id("Comparable"))
+            .and_then(|v| v.is_class_or_module())
+            .and_then(|m| self.search_method_by_class_id(m.id(), IdentId::_EQ))
+            .and_then(|e| e.func_id());
+    }
+
+    /// Whether `fid` is the builtin `Comparable#==`.
+    pub(crate) fn is_comparable_eq(&self, fid: FuncId) -> bool {
+        self.well_known.comparable_eq_fid == Some(fid)
     }
 
     /// Whether `each` on a Hash of class `class_id` (a subclass or a
@@ -451,6 +475,26 @@ impl Store {
     /// Whether `fid` is a builtin `send` / `__send__`.
     pub(crate) fn is_object_send(&self, fid: FuncId) -> bool {
         self.well_known.object_send_fids.contains(&fid)
+    }
+
+    /// Record the builtin `Kernel#public_send`.
+    pub(crate) fn set_public_send_fid(&mut self, fid: FuncId) {
+        self.well_known.public_send_fid = Some(fid);
+    }
+
+    /// Whether `fid` is the builtin `public_send`.
+    pub(crate) fn is_public_send(&self, fid: FuncId) -> bool {
+        self.well_known.public_send_fid == Some(fid)
+    }
+
+    /// Record the builtin `Method#call`.
+    pub(crate) fn set_method_object_call_fid(&mut self, fid: FuncId) {
+        self.well_known.method_object_call_fid = Some(fid);
+    }
+
+    /// Whether `fid` is the builtin `Method#call`.
+    pub(crate) fn is_method_object_call(&self, fid: FuncId) -> bool {
+        self.well_known.method_object_call_fid == Some(fid)
     }
 
     ///

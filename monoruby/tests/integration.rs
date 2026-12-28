@@ -94,6 +94,7 @@ mod count_num2long;
 mod count_num2long_more;
 mod date;
 mod deadlock;
+mod decided_by_method_not_name;
 mod def_scope;
 mod deferred_def;
 mod deferred_unwind;

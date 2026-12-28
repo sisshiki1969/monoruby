@@ -562,7 +562,10 @@ pub(super) fn init(globals: &mut Globals) -> Module {
             .inline(inline_gen2!(crate::builtins::object_send)),
     );
     globals.store.record_object_send_fid(send_fid);
-    globals.define_builtin(kernel_class, builtin_sig("public_send", PUBLIC_SEND_SIG));
+    globals.define_builtin(kernel_class, builtin_sig("<=>", OBJ_CMP_SIG));
+    let public_send_fid =
+        globals.define_builtin(kernel_class, builtin_sig("public_send", PUBLIC_SEND_SIG));
+    globals.store.set_public_send_fid(public_send_fid);
     globals.define_builtin(kernel_class, builtin_sig("method", METHOD_SIG));
     globals.define_builtin(
         kernel_class,
@@ -4325,6 +4328,44 @@ fn is_made_up_eval_name(path: &std::path::Path) -> bool {
 }
 
 ///
+/// ### Object#<=>
+///
+/// - self <=> other -> 0 | nil
+///
+/// `Comparable#==` asks `<=>`, so in a Comparable class whose `<=>` is this
+/// one, `==` comes back here with the same pair. It is answered nil then:
+/// what CRuby's `cmp_equal` does with its own guard around the `<=>`, and
+/// whatever stands between the two (an `==` that calls `super`, #3185).
+/// Where `==` is `Comparable#==` itself that answer is known without the
+/// round, which would call a `<=>` that got here by `super` a second time.
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/Object/i/=3c=3d=3e.html]
+#[monoruby_builtin]
+fn obj_cmp(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    other: Value,
+) -> Result<Value> {
+    let self_val = lfp.self_val();
+    if self_val.id() == other.id() {
+        return Ok(Value::integer(0));
+    }
+    if let Some(eq) = globals
+        .store
+        .funcall_eq(self_val.class(), Globals::class_version())
+        && globals.store.is_comparable_eq(eq)
+    {
+        return Ok(Value::nil());
+    }
+    crate::value::exec_recursive_obj_cmp(self_val.id(), other.id(), || {
+        let equal = vm.eq_values_bool(globals, self_val, other)?;
+        Ok(if equal { Value::integer(0) } else { Value::nil() })
+    })
+}
+
+///
 /// ### Kernel.#require_relative
 ///
 /// - require_relative(relative_feature) -> bool
@@ -5190,10 +5231,10 @@ fn dir_(vm: &mut Executor, globals: &mut Globals, _lfp: Lfp, _: BytecodePtr) -> 
         Some(p) => (p, source.realpath_encoding()),
         None => (&source.path, source.path_encoding()),
     };
-    let s = super::file::pathbuf_bytes(path);
     // `eval` with a binding (and no explicit filename) yields a
-    // synthetic "(eval at ...)" source; there is no directory.
-    if s.starts_with(b"(eval") || s.starts_with(b"(irb") {
+    // synthetic "(eval at ...)" source; there is no directory. Any other
+    // name is taken as a path, "(irb)" too (#3191).
+    if is_made_up_eval_name(path) {
         return Ok(Value::nil());
     }
     // File.dirname semantics: a bare filename has directory ".".
@@ -5310,7 +5351,7 @@ fn dispatched_name(store: &Store, method_cfp: Cfp) -> Option<Dispatched> {
     let caller_fid = caller_lfp.func_id();
     let caller_func = &store[caller_fid];
     if caller_lfp.meta().is_native() {
-        if store.is_object_send(caller_fid) || caller_func.name() == Some(IdentId::PUBLIC_SEND) {
+        if store.is_object_send(caller_fid) || store.is_public_send(caller_fid) {
             return direct(name_of(*caller_lfp.variadic_args().first()?)?);
         }
         let recv = caller_lfp.self_val();
@@ -5341,10 +5382,10 @@ fn dispatched_name(store: &Store, method_cfp: Cfp) -> Option<Dispatched> {
     // the frame; a yield compiled as a call leaves its own (`YieldSimple`
     // / `Yield`).
     let block_symbol = || symbol_of_block(caller.outermost_lfp().block()?.get());
-    let Some((site, opcode)) = call_site_at(store, iseq_id, method_cfp) else {
+    let Some((site_id, opcode)) = call_site_at(store, iseq_id, method_cfp) else {
         return direct(block_symbol()?);
     };
-    let site = &store[site];
+    let site = &store[site_id];
     if matches!(opcode, Some(Opcode::YieldSimple | Opcode::Yield)) {
         return direct(block_symbol()?);
     }
@@ -5361,31 +5402,20 @@ fn dispatched_name(store: &Store, method_cfp: Cfp) -> Option<Dispatched> {
     };
     // A `Method#call` (or `#[]` / `#===`) the JIT compiled in place: the
     // Method is the call's receiver, written back to the caller's frame.
-    if let Some(m) = caller_lfp.register(site.recv)
-        && m.ty() == Some(ObjTy::METHOD)
+    let running = method_cfp.lfp().func_id();
+    if let Some(m) = runtime::called_method_object(store, site_id, caller_lfp)
         && m.as_method().method_missing_name().is_none()
-        && m.as_method().func_id() == method_cfp.lfp().func_id()
+        && let fid = m.as_method().func_id()
+        && (fid == running || store[fid].proc_method_body() == Some(running))
     {
         return direct(m.as_method().lookup_name(store));
     }
-    if matches!(
-        name,
-        IdentId::SEND | IdentId::__SEND__ | IdentId::PUBLIC_SEND
-    ) {
-        // A `send` the JIT compiled in place: the literal is on the
-        // direct call site it compiled instead, and anything else is the
-        // first argument, which the inlined `send` writes back to the
-        // caller's frame before it dispatches.
-        if let Some(target) = site.send_direct {
-            return direct(store[target].name?);
-        }
-        if site.pos_num > 0 && !site.splat_pos().contains(&0) {
-            if let Some(target) = caller_lfp.register(site.args).and_then(name_of) {
-                return direct(target);
-            }
-        }
+    if store.is_object_send(running) {
+        return direct(name);
     }
-    direct(name)
+    // Through a `send` the JIT compiled in place, or as the site says.
+    let self_val = method_cfp.lfp().self_val();
+    direct(runtime::called_name(store, site_id, caller_lfp, self_val).unwrap_or(name))
 }
 
 /// The Symbol a `&:sym` block dispatches by: the block is the bare Symbol,

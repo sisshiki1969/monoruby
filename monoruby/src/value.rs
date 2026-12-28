@@ -327,6 +327,9 @@ thread_local! {
     static HASH_RECURSION_GUARD: std::cell::RefCell<RecursionStack<u64>> = const { std::cell::RefCell::new(RecursionStack(Vec::new())) };
     static INSPECT_RECURSION_GUARD: std::cell::RefCell<RecursionStack<u64>> = const { std::cell::RefCell::new(RecursionStack(Vec::new())) };
     static COMPARE_RECURSION_GUARD: std::cell::RefCell<RecursionStack<(u64, u64)>> = const { std::cell::RefCell::new(RecursionStack(Vec::new())) };
+    /// Apart from `COMPARE_RECURSION_GUARD`: `Kernel#<=>` calls the `==`
+    /// of an Array or a Hash with the same pair, which is no recursion.
+    static OBJ_CMP_RECURSION_GUARD: std::cell::RefCell<RecursionStack<(u64, u64)>> = const { std::cell::RefCell::new(RecursionStack(Vec::new())) };
 }
 
 /// Execute `f` with recursion protection for inspect/to_s.
@@ -463,6 +466,21 @@ where
     }
     let result = f();
     COMPARE_RECURSION_GUARD.with(|guard| guard.borrow_mut().remove(&pair));
+    result
+}
+
+/// Execute `f`, the body of `Kernel#<=>` on the pair, or answer nil when
+/// that is running for the pair already.
+pub(crate) fn exec_recursive_obj_cmp<F>(lhs_id: u64, rhs_id: u64, f: F) -> Result<Value>
+where
+    F: FnOnce() -> Result<Value>,
+{
+    let pair = (lhs_id, rhs_id);
+    if !OBJ_CMP_RECURSION_GUARD.with(|guard| guard.borrow_mut().insert(pair)) {
+        return Ok(Value::nil());
+    }
+    let result = f();
+    OBJ_CMP_RECURSION_GUARD.with(|guard| guard.borrow_mut().remove(&pair));
     result
 }
 
