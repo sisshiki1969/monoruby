@@ -903,6 +903,7 @@ name = "libxml2-src"
 version = "2.13.9"
 dependencies = [
  "cc",
+ "libz-sys",
 ]
 
 [[package]]

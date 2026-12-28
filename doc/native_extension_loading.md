@@ -351,7 +351,7 @@ ABI に載せたのは、移設した拡張が実際に使う面だけである�
 | zstd | あり | `libzstd.so.1`（1.5.5）にリンク。同じ入力 5 種 × level 1 / 3 / 9 / 19 の 20 ケースのうち **1 ケースだけ圧縮バイトが同梱版（1.5.7）と食い違う**（60 KB の C ヘッダ、level 3）。復元はもちろん両方できるが、`gem_tests/tests/gems/zstd.rs` は gem と byte 一致を見るので、既定が `bundled` であることに意味があるのはこの 1 件が示している。`Zstd.zstd_version` は `10505` を返す。 |
 | sqlite3 | あり | `libsqlite3.so.0`（3.45.1）にリンク。CRUD、`create_function` のコールバック、エラーメッセージ（トークン位置の `^` 付き）、FTS5 まで同梱版（3.48.0）と同じ。`SQLite3.libversion` は当然リンクした版を返す。`build.rs` の `-D` は効かないので、変数の上限は 999、拡張の有無はディストリの選択、`load_extension` が有効な場合もある。3.38 以上が要る（FFI が `sqlite3_error_offset` を呼ぶ）。 |
 | psych | なし | `psych.so`（C API 層の C 拡張）が libyaml 0.2.5 の C ソースを取り込んでビルドする。システムの libyaml にリンクする選択はまだ無い。 |
-| nokogiri | なし | 危険が実測で確認できたので出していない。下記。 |
+| nokogiri | なし | 危険が実測で確認できたので出していない。下記。libxml2 が gzip のファイルを読むのに使う zlib だけは、`zlib` の選択（`bundled-zlib` / `system-zlib`）に従う。 |
 
 nokogiri を外した理由は 3 つある。
 

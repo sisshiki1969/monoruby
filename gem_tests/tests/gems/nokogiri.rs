@@ -2043,6 +2043,107 @@ fn nokogiri_http() {
     );
 }
 
+/// gzip-compressed documents that libxml2 opens itself (#3234): from files and
+/// over http, whole and damaged.
+#[test]
+fn nokogiri_gzip() {
+    compare(
+        r##"
+        require "socket"
+        require "tmpdir"
+        require "zlib"
+        %w[http_proxy HTTP_PROXY no_proxy].each { |k| ENV.delete(k) }
+        x = Nokogiri::XML
+        po = x::ParseOptions
+        p Nokogiri::VERSION_INFO["libxml"]["zlib_enabled"], Nokogiri::LIBXML_ZLIB_ENABLED
+        show = ->(&b) do
+          v = begin; b.call; rescue => e; [e.class, e.message]; end
+          puts v.inspect
+        end
+        xinclude = ->(href, attrs = "") do
+          xml = %{<r xmlns:xi="http://www.w3.org/2003/XInclude"><xi:include href="#{href}" #{attrs}/></r>}
+          d = x.parse(xml, "base.xml", nil, po::RECOVER | po::XINCLUDE | po::NOBASEFIX)
+          [d.root.to_xml[0, 300], d.root.to_xml.size, d.errors.map(&:to_s)]
+        end
+        big = "<x>#{(0...30_000).map(&:to_s).join(" ")}</x>"
+        Dir.mktmpdir do |dir|
+          Dir.chdir(dir)
+          gz = Zlib.gzip(big)
+          files = {
+            "a.xml.gz" => Zlib.gzip("<x>hi</x>"), "any-name" => Zlib.gzip("<x>hi</x>"),
+            "big.gz" => gz, "short.gz" => gz[0, gz.size / 2], "bad.gz" => gz[0, 200] + "\0" * 200 + gz[400..],
+            "crc.gz" => gz[0...-8] + "\0" * 8, "two.gz" => Zlib.gzip("<x>on") + Zlib.gzip("e</x>"),
+            "empty.gz" => Zlib.gzip(""), "plain.gz" => "<x>not compressed</x>",
+            "zlib" => Zlib.deflate("<x>hi</x>"), "empty" => "", "one" => "<",
+            "dtd.gz" => Zlib.gzip("<!ELEMENT r (#PCDATA)><!ENTITY e 'from the dtd'>"),
+            "xsd.gz" => Zlib.gzip('<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="xs:integer"/></xs:schema>'),
+          }
+          files.each { |name, body| File.binwrite(name, body) }
+          # How far a damaged file is read and what the error says differ between
+          # zlib 1.3.1 (the gem's) and 1.3.2, so only the outcome is compared.
+          damaged = %w[short.gz bad.gz crc.gz]
+          damaged.product(["", 'parse="text"']).each do |name, attrs|
+            p [name, attrs, (xinclude.(name, attrs)[1] rescue $!.class)]
+          end
+          (files.keys - damaged - %w[dtd.gz xsd.gz]).each do |name|
+            p name
+            show.() { xinclude.(name) }
+            show.() { xinclude.(name, 'parse="text"') }
+          end
+          show.() do
+            d = x.parse('<!DOCTYPE r SYSTEM "dtd.gz"><r>&e;</r>', "base.xml", nil, po::DTDLOAD | po::NOENT)
+            [d.root.to_xml, d.errors.map(&:to_s), d.external_subset.elements.keys]
+          end
+          show.() do
+            s = x::Schema.new('<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:include schemaLocation="xsd.gz"/></xs:schema>')
+            %w[a 1].map { |v| s.validate(x.parse("<r>#{v}</r>")).map(&:to_s) }
+          end
+          xsl = '<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+            <xsl:template match="/"><o><xsl:copy-of select="document(&quot;a.xml.gz&quot;)"/></o></xsl:template></xsl:stylesheet>'
+          show.() { Nokogiri::XSLT(xsl).transform(x.parse("<a/>")).to_xml }
+          log = Class.new(x::SAX::Document) do
+            def out = @out ||= []
+            def start_element(name, attrs = []) = out << name
+            def characters(s) = out << s
+            def error(s) = out << s
+          end
+          [x::SAX::Parser, Nokogiri::HTML4::SAX::Parser].each do |parser|
+            show.() { l = log.new; parser.new(l).parse_file("a.xml.gz"); l.out }
+          end
+          # What Ruby reads is handed on as it is.
+          show.() { File.open("a.xml.gz") { |f| x.parse(f).errors.map(&:to_s) } }
+
+          server = TCPServer.new("127.0.0.1", 0)
+          port = server.addr[1]
+          # A process of its own: the fetch keeps the GVL.
+          pid = fork do
+            $stdout.reopen(File::NULL)
+            loop do
+              s = server.accept
+              path = s.gets.to_s.split[1]
+              gzip = false
+              while (l = s.gets) && l != "\r\n"
+                gzip = true if l == "Accept-Encoding: gzip\r\n"
+              end
+              body = path == "/big" ? big : "<asked>#{gzip}</asked>"
+              body = Zlib.gzip(body) if gzip
+              s.write "HTTP/1.0 200 OK\r\nContent-Type: text/xml\r\n",
+                gzip ? "Content-Encoding: gzip\r\n" : "", "\r\n", body
+              s.close
+            end
+          end
+          server.close
+          begin
+            %w[/ /big].each { |path| show.() { xinclude.("http://127.0.0.1:#{port}#{path}") } }
+          ensure
+            Process.kill(:KILL, pid)
+            Process.wait(pid)
+          end
+        end
+        "##,
+    );
+}
+
 /// The two other natives the extension lacked: `Document#remove_namespaces!`
 /// and `Node#create_external_subset`.
 #[test]
