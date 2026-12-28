@@ -2625,3 +2625,37 @@ fn c_events_skip_send_and_proc_call_and_survive_an_integer_redefinition() {
         "#,
     );
 }
+
+#[test]
+fn c_call_through_an_alias() {
+    // `method_id` is the name of the definition, `callee_id` the one it
+    // was called by; `String#length` is a method of its own (#3211).
+    run_test_with_prelude(
+        r#"
+        log = []
+        tp = TracePoint.new(:c_call, :c_return) do |t|
+          next unless t.path == __FILE__
+          log << [t.event, t.method_id, t.callee_id, t.defined_class]
+        end
+        a, s, sub = [1], "abc", TpAliasSub.new
+        run = -> do
+          a.tp_push(1); a.push(1); a.append(1); a.tp_append(1)
+          s.size; s.length; s.tp_length
+          a.public_send(:tp_push, 1); a.__send__(:tp_push, 1)
+          a.method(:tp_push).call(1); a.method(:tp_push).unbind.bind_call(a, 1)
+          sub.tp_push(1); sub.tp_sub(1)
+        end
+        run.call
+        tp.enable { run.call }
+        log
+        "#,
+        r#"
+        class Array; alias tp_push push; alias tp_append append; end
+        class String; alias tp_length length; end
+        class TpAliasSub < Array
+          def tp_push(x) = super
+          alias tp_sub tp_push
+        end
+        "#,
+    );
+}

@@ -8981,23 +8981,13 @@ fn copy_stream_body(
     const DST_FLAGS: i32 = libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC;
 
     let copy_length: Option<u64> = match arg2 {
-        Some(v) if !v.is_nil() => {
-            let l = v.num2long(vm, globals)?;
-            if l < 0 {
-                return Err(MonorubyErr::argumenterr(format!("negative length {l} given")));
-            }
-            Some(l as u64)
-        }
+        // A negative length is no length, and a negative offset no offset,
+        // as in CRuby.
+        Some(v) if !v.is_nil() => u64::try_from(v.num2long(vm, globals)?).ok(),
         _ => None,
     };
     let src_offset: Option<u64> = match arg3 {
-        Some(v) if !v.is_nil() => {
-            let o = v.num2long(vm, globals)?;
-            if o < 0 {
-                return Err(MonorubyErr::argumenterr(format!("negative offset {o} given")));
-            }
-            Some(o as u64)
-        }
+        Some(v) if !v.is_nil() => u64::try_from(v.num2long(vm, globals)?).ok(),
         _ => None,
     };
 
@@ -9141,6 +9131,14 @@ fn copy_stream_body(
             );
         }
 
+        // Raised once both ends are open: a destination given by path has
+        // been created by now.
+        if src_val.is_none() && src_offset.is_some() {
+            return Err(MonorubyErr::argumenterr(
+                "cannot specify src_offset for non-IO",
+            ));
+        }
+
         // Write one chunk to the destination, looping over partial
         // writes. Object destinations dispatch #write and read back the
         // written byte count.
@@ -9213,7 +9211,11 @@ fn copy_stream_body(
                         if n < 0 {
                             let err = std::io::Error::last_os_error();
                             // A pipe/socket source cannot seek: ESPIPE.
-                            return Err(MonorubyErr::errno_plain(&globals.store, &err));
+                            return Err(MonorubyErr::errno_with_msg(
+                                &globals.store,
+                                &err,
+                                "pread",
+                            ));
                         }
                         if n == 0 {
                             break;

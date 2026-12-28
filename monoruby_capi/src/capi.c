@@ -852,7 +852,7 @@ __attribute__((visibility("default"))) int
 monoruby_capi_init(MrContext *c, void (*init)(void))
 {
     if (c->api->abi_version != MR_ABI_VERSION ||
-        c->api->size < offsetof(MrApi, class_new) + sizeof(void *))
+        c->api->size < offsetof(MrApi, frame_callee) + sizeof(void *))
         return -2;
     api = c->api;
     if (HAVE_API(layer_register))
@@ -4139,7 +4139,10 @@ rb_frame_this_func(void)
 ID
 rb_frame_callee(void)
 {
-    return rb_frame_this_func();
+    if (!frame()->owner->method)
+        return 0;
+    MrValue name = api->frame_callee(ctx());
+    return name == MR_UNDEF ? rb_frame_this_func() : SYM2ID(R(name));
 }
 
 VALUE

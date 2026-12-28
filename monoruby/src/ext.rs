@@ -1069,6 +1069,7 @@ pub(crate) static MR_API: MrApi = MrApi {
     const_remove: mr_const_remove,
     fatal_class: mr_fatal_class,
     class_new: mr_class_new,
+    frame_callee: mr_frame_callee,
 };
 
 // ---- regexp (ruby/re.h) ----------------------------------------------
@@ -2106,6 +2107,26 @@ unsafe extern "C" fn mr_class_new(ctx: *mut MrContext, superclass: MrValue) -> M
             MR_UNDEF
         }
     }
+}
+
+/// See [`MrApi::frame_callee`].
+unsafe extern "C" fn mr_frame_callee(ctx: *mut MrContext) -> MrValue {
+    // SAFETY: the table's contract.
+    let (vm, globals) = unsafe { parts(ctx) };
+    // SAFETY: the context's `frame` is the calling method's, set by the
+    // trampoline; null only inside `Init_`.
+    let frame = unsafe { (*ctx).frame };
+    let mut cfp = Some(vm.cfp());
+    while let Some(f) = cfp {
+        // A C function run as a block has frames of its own above the
+        // method's.
+        if f.lfp().as_ptr() as usize == frame as usize {
+            return crate::builtins::kernel::frame_method_names(&globals.store, f)
+                .map_or(MR_UNDEF, |(_, callee)| Value::symbol(callee).id());
+        }
+        cfp = f.prev();
+    }
+    MR_UNDEF
 }
 
 /// See [`MrApi::fatal_class`].

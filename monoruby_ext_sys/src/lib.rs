@@ -1004,6 +1004,9 @@ pub struct MrApi {
     /// `rb_class_new`: an unnamed subclass, for which `inherited` is not
     /// called.
     pub class_new: unsafe extern "C" fn(ctx: *mut MrContext, superclass: MrValue) -> MrValue,
+    /// `rb_frame_callee`: the name the running method was called by (an
+    /// alias's own), as a Symbol; `MR_UNDEF` outside a method.
+    pub frame_callee: unsafe extern "C" fn(ctx: *mut MrContext) -> MrValue,
 }
 
 /// A copy of the C API layer, as the interpreter and the other copies see it

@@ -649,7 +649,10 @@ Rust で書かれたメソッド（§3）の出入り。呼び出しは JIT の�
 - `# monoruby-untraced` なソース（`tracepoint.rb`）からの呼び出し（§2.3）。
 
 **属性**: `method_id` / `callee_id` / `defined_class` / `self` /
-`parameters` はそのメソッドのもの（ネイティブのフレームから取る）、
+`parameters` はそのメソッドのもの（ネイティブのフレームから取る。
+名前は、呼び出しに使われた名前で引いたメソッドがそのフレームの `FuncId`
+なら、その定義の名前と呼ばれた名前。`alias foo size` の `foo` は
+`:size` / `:foo`、`String#length` は `:length` / `:length`。#3211）、
 `path` / `lineno` は呼び出した Ruby のフレームの位置、`binding` は nil
 （CRuby と同じ）。
 
@@ -782,9 +785,6 @@ job。参照するだけならロードでき、呼ぶと `NotImplementedError`
 
 実装上の制約によるもの:
 
-- 別名で呼んだ Rust 製メソッドの `:c_call` の `callee_id` は元の名前
-  （`alias foo size` の `foo` で呼んでも `:size`）。共通の実装を持つ双子
-  （`String#size` と `#length`）も片方の名前になる。
 - `raise` が例外を作るときに CRuby が呼ぶ `exception` / `initialize` /
   `backtrace` の `:c_call` は上がらない（Rust の中で直接作る）。
 
