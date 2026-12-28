@@ -69,7 +69,7 @@ pub(super) fn init(globals: &mut Globals) {
     // The yielder object is a plain OBJECT-typed RValue; inheriting `Array`
     // meant inherited methods like `Array#inspect` ran `Value::as_array` on a
     // non-array and aborted the process (e.g. `p` on a value that had leaked a
-    // Yielder). Its `<<` / `yield` are defined directly below.
+    // Yielder).
     let object_class = globals[OBJECT_CLASS].get_module();
     globals.define_builtin_class(
         "Yielder",
@@ -78,12 +78,21 @@ pub(super) fn init(globals: &mut Globals) {
         ENUMERATOR_CLASS,
         None::<ObjTy>,
     );
-    globals.store.init_yielder_slot(yielder_proc_slot());
+    globals.store.init_yielder_slot(proc_slot());
     globals.define_builtin(
         YIELDER_CLASS,
         builtin("initialize", yielder_initialize, 0).private(),
     );
-    globals.define_builtin(YIELDER_CLASS, builtin_sig("<<", YIELDER_PUSH_SIG));
+    // `Yielder#<<` and the methods of `Generator` are in
+    // builtins/enumerator.rb, where the JIT compiles the call of the block
+    // and of the body; `__no_block` and `__for` are their native halves.
+    // `yield` stays here: it passes on any number of arguments and
+    // keywords, and a call with a splat goes through `Proc#call` natively.
+    globals.define_builtin(YIELDER_CLASS, builtin("__no_block", yielder_no_block, 0));
+    globals.define_builtin(
+        YIELDER_CLASS,
+        builtin_sig("__for", YIELDER_FOR_SIG).class_method(),
+    );
     globals.define_builtin(YIELDER_CLASS, builtin_sig("yield", YIELDER_YIELD_SIG));
 
     let object_class = globals.object_class();
@@ -92,15 +101,8 @@ pub(super) fn init(globals: &mut Globals) {
         GENERATOR_CLASS,
         object_class,
         ENUMERATOR_CLASS,
-        ObjTy::GENERATOR,
+        None::<ObjTy>,
     );
-    globals.define_builtin(
-        GENERATOR_CLASS,
-        builtin_sig("new", GENERATOR_NEW_SIG)
-            .class_method()
-            .effect(Effect::CAPTURE),
-    );
-    globals.define_builtin(GENERATOR_CLASS, builtin_sig("each", GENERATOR_EACH_SIG));
 }
 
 /// Which of the two Enumerators standing behind an
@@ -420,7 +422,7 @@ fn enumerator_initialize(
     if self_val.ty() != Some(ObjTy::ENUMERATOR) {
         return Err(MonorubyErr::typeerr("not an Enumerator"));
     }
-    let obj = Value::new_generator(proc);
+    let obj = new_generator(globals, proc);
     self_val.as_enumerator_inner_mut().initialize(
         obj,
         IdentId::EACH,
@@ -1005,26 +1007,17 @@ fn feed(
     Ok(Value::nil())
 }
 
-///
-/// ### Enumerator::Yielder#<<
-///
-/// - self << object -> ()
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Enumerator=3a=3aYielder/i/=3c=3c.html]
+/// What `Yielder#<<` (builtins/enumerator.rb) raises when it has no Proc
+/// to call.
 #[monoruby_builtin]
-fn yielder_push(
-    vm: &mut Executor,
+fn yielder_no_block(
+    _vm: &mut Executor,
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    arg0: Value,
 ) -> Result<Value> {
-    // `<<` takes exactly one value, so it always yields exactly one.
-    let self_val = lfp.self_val();
-    yielder_call(vm, globals, self_val, &[arg0], None)?;
-    // CRuby's `yielder_yield_push` returns the yielder so `y << 1 << 2`
-    // chains; the consumer block's value is only surfaced by `#yield`.
-    Ok(self_val)
+    let block = globals.store.get_ivar(lfp.self_val(), proc_slot());
+    Err(no_block_err(block))
 }
 
 ///
@@ -1058,10 +1051,11 @@ fn yielder_yield(
     yielder_call(vm, globals, lfp.self_val(), args, kw)
 }
 
-/// The hidden slot of a Yielder with a block of its own, as a Proc (the
-/// `proc` field of CRuby's `struct yielder`): one made by
-/// `Yielder.new { }`, or by a `Generator#each` it may outlive.
-fn yielder_proc_slot() -> IdentId {
+/// The hidden slot `@__proc` of builtins/enumerator.rb. On a Yielder, the
+/// Proc it calls (the `proc` field of CRuby's `struct yielder`): the block
+/// of `Yielder.new { }`, or of the `Generator#each` it may outlive. On a
+/// Generator, its body.
+fn proc_slot() -> IdentId {
     IdentId::get_id("/__proc")
 }
 
@@ -1089,9 +1083,7 @@ fn yielder_initialize(
 /// Give *yielder* the block it calls: a Proc, or `nil` for the one a
 /// `Generator#each` without a block makes.
 fn set_yielder_block(globals: &mut Globals, mut yielder: Value, block: Value) {
-    let id = globals
-        .store
-        .get_ivar_id(yielder.class(), yielder_proc_slot());
+    let id = globals.store.get_ivar_id(yielder.class(), proc_slot());
     // A field of the C struct in CRuby: written on a frozen Yielder too.
     yielder.rvalue_mut().set_ivar_by_ivarid(id, block);
 }
@@ -1115,7 +1107,7 @@ fn yielder_call(
     {
         rvalue.get_ivar_by_ivarid(slot)
     } else {
-        globals.store.get_ivar(yielder, yielder_proc_slot())
+        globals.store.get_ivar(yielder, proc_slot())
     };
     match block {
         Some(proc) if let Some(proc) = proc.is_proc() => {
@@ -1130,97 +1122,43 @@ fn yielder_call(
             }
             vm.invoke_proc_with_block(globals, &proc, args, None, kw)
         }
-        Some(none) if none.is_nil() => Err(MonorubyErr::need_block()),
-        // `Yielder.allocate`.
-        _ => Err(MonorubyErr::argumenterr("uninitialized yielder")),
+        _ => Err(no_block_err(block)),
     }
 }
 
-///
-///
-/// ### Generator.new
-///
-/// - new() {|y| ... } -> Enumerator::Generator
-/// - new(proc) -> Enumerator::Generator
-///
-/// CRuby's `generator_initialize`: without an argument the block is the
-/// body, with one the argument is, and it has to be a Proc (a block
-/// given next to it is not used).
-#[monoruby_builtin]
-fn generator_new(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    lfp: Lfp,
-    pc: BytecodePtr,
-    #[variadic] args: &[Value],
-) -> Result<Value> {
-    let proc = match args {
-        [] => {
-            let bh = lfp.expect_block()?;
-            vm.generate_proc(globals, bh, pc)?
-        }
-        [body] => {
-            let Some(proc) = body.is_proc() else {
-                return Err(MonorubyErr::typeerr(format!(
-                    "wrong argument type {} (expected Proc)",
-                    body.get_real_class_name(&globals.store)
-                ))
-                .quoting(&globals.store, *body));
-            };
-            if lfp.block().is_some() {
-                vm.ruby_warn_caller(globals, "warning: given block not used")?;
-            }
-            proc
-        }
-        _ => return Err(MonorubyErr::wrong_number_of_arg(1, args.len())),
-    };
-    Ok(Value::new_generator(proc))
+/// The error of a Yielder whose slot holds *block*, which is no Proc.
+fn no_block_err(block: Option<Value>) -> MonorubyErr {
+    match block {
+        // Made by a `Generator#each` without a block.
+        Some(none) if none.is_nil() => MonorubyErr::need_block(),
+        // `Yielder.allocate`.
+        _ => MonorubyErr::argumenterr("uninitialized yielder"),
+    }
 }
 
-///
-/// ### Generator#each
-///
-/// - each {...} -> object
-///
+/// The Yielder a `Generator#each` hands to its body
+/// (builtins/enumerator.rb): *block* is the consumer's Proc, or `nil`.
+/// `Yielder#initialize` is not called, as in CRuby's `yielder_new`.
 #[monoruby_builtin]
-fn generator_each(
-    vm: &mut Executor,
+fn yielder_for(
+    _vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
-    pc: BytecodePtr,
-    #[rest] rest: Array,
+    _lfp: Lfp,
+    _: BytecodePtr,
+    block: Value,
 ) -> Result<Value> {
-    let self_val = Generator::new(lfp.self_val());
-    // Run the generator body *directly* on the caller's stack, handing
-    // it a Yielder bound to this call's block — the same shape as
-    // CRuby's `generator_each` (`rb_proc_call` + `yielder_new`).
-    // Suspending the body is only needed for external iteration
-    // (`#next` / `#peek`), and that fiber is created by the enumerator,
-    // one level up; driving one here as well would nest a second fiber
-    // under every `#each`, cut the generator body off from the caller's
-    // backtrace and `ensure` handling, and cost two extra context
-    // switches per element.
-    //
-    // A binding or an escaped closure can expose the yielder even when
-    // the body has no explicit reads of its parameter. Give it its own
-    // consumer before invoking any part of the body.
-    let body = self_val.body();
-    let block = match lfp.block() {
-        Some(bh) => vm.generate_proc(globals, bh, pc)?.into(),
-        None => Value::nil(),
-    };
     let yielder = Value::yielder_object();
-    vm.temp_push(yielder);
     set_yielder_block(globals, yielder, block);
-    let body = ProcData::from_proc(&body);
-    // `g.each(*args)` calls the body as `body.(yielder, *args)` (CRuby's
-    // `generator_each`). `Enumerator::Lazy`'s head stage relies on this to
-    // pass `#force`'s arguments through to the source's `each`.
-    let mut block_args = vec![yielder];
-    block_args.extend(rest.iter().copied());
-    let res = vm.invoke_block(globals, &body, &block_args);
-    vm.temp_pop();
-    res
+    Ok(yielder)
+}
+
+/// The object behind `Enumerator.new { |y| ... }`: an
+/// `Enumerator::Generator` (builtins/enumerator.rb) with *proc* as its body.
+fn new_generator(globals: &mut Globals, proc: Proc) -> Value {
+    let mut generator = Value::object(GENERATOR_CLASS);
+    let id = globals.store.get_ivar_id(GENERATOR_CLASS, proc_slot());
+    generator.rvalue_mut().set_ivar_by_ivarid(id, proc.into());
+    generator
 }
 
 #[cfg(test)]

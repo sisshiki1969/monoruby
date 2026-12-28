@@ -17,10 +17,13 @@ pub(super) fn init(globals: &mut Globals) {
         builtin_sig("new", NEW_SIG).effect(Effect::CAPTURE),
     );
     globals.store[PROC_CLASS].clear_alloc_func();
+    // `__call` is `call` for builtins/*.rb where CRuby's C calls the Proc
+    // itself (`rb_proc_call`), past a `call` that a subclass or a program
+    // redefined.
     globals.define_builtin(
         PROC_CLASS,
         builtin_sig("call", CALL_SIG)
-            .aliases(&["[]", "yield", "==="])
+            .aliases(&["[]", "yield", "===", "__call"])
             .inline(inline_gen2!(proc_call_inline)),
     );
     globals.define_builtin_func(PROC_CLASS, "binding", binding_, 0);

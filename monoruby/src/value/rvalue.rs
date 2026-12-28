@@ -222,7 +222,6 @@ impl std::fmt::Debug for ObjTy {
                 15 => "METHOD",
                 16 => "FIBER",
                 17 => "ENUMERATOR",
-                18 => "GENERATOR",
                 19 => "COMPLEX",
                 20 => "BINDING",
                 21 => "UMETHOD",
@@ -267,7 +266,6 @@ impl ObjTy {
     pub const METHOD: Self = Self(std::num::NonZeroU8::new(15).unwrap());
     pub const FIBER: Self = Self(std::num::NonZeroU8::new(16).unwrap());
     pub const ENUMERATOR: Self = Self(std::num::NonZeroU8::new(17).unwrap());
-    pub const GENERATOR: Self = Self(std::num::NonZeroU8::new(18).unwrap());
     pub const COMPLEX: Self = Self(std::num::NonZeroU8::new(19).unwrap());
     pub const BINDING: Self = Self(std::num::NonZeroU8::new(20).unwrap());
     pub const UMETHOD: Self = Self(std::num::NonZeroU8::new(21).unwrap());
@@ -323,7 +321,6 @@ pub union ObjKind {
     /// list) is far larger than the RValue cell.
     thread: ManuallyDrop<Box<ThreadInner>>,
     enumerator: ManuallyDrop<Box<EnumeratorInner>>,
-    generator: ManuallyDrop<GeneratorInner>,
     binding: ManuallyDrop<BindingInner>,
     matchdata: ManuallyDrop<MatchDataInner>,
     /// Inline, not boxed: two `IntegerRepr`s (32 bytes), so a Rational whose
@@ -647,12 +644,6 @@ impl ObjKind {
         }
     }
 
-    fn generator(proc: Proc) -> Self {
-        Self {
-            generator: ManuallyDrop::new(GeneratorInner::new(proc)),
-        }
-    }
-
     fn binding(outer_lfp: Lfp, pc: Option<BytecodePtr>) -> Self {
         Self {
             binding: ManuallyDrop::new(BindingInner::from(outer_lfp, pc)),
@@ -777,7 +768,6 @@ impl std::fmt::Debug for RValue {
                             ObjTy::FIBER => format!("{:?}", self.kind.fiber),
                             ObjTy::THREAD => format!("{:?}", self.kind.thread),
                             ObjTy::ENUMERATOR => format!("{:?}", self.kind.enumerator),
-                            ObjTy::GENERATOR => format!("{:?}", self.kind.generator),
                             ObjTy::COMPLEX => format!("{:?}", self.kind.complex),
                             ObjTy::BINDING => format!("{:?}", self.kind.binding),
                             ObjTy::UMETHOD => format!("{:?}", self.kind.umethod),
@@ -847,7 +837,6 @@ impl RValue {
                 ObjTy::METHOD => self.as_method().debug(store),
                 ObjTy::FIBER => self.fiber_debug(store),
                 ObjTy::ENUMERATOR => self.enumerator_inspect(store),
-                ObjTy::GENERATOR => self.object_debug(store),
                 ObjTy::CONVERTER => self.object_debug(store),
                 ObjTy::COMPLEX => self.as_complex().debug(store),
                 ObjTy::RATIONAL => self.as_rational().inspect(),
@@ -888,7 +877,6 @@ impl RValue {
                 // CRuby leaves `Enumerator#to_s` to `Kernel`, as it
                 // does `IO#to_s`: only `#inspect` names the source.
                 ObjTy::ENUMERATOR => self.object_tos(store),
-                ObjTy::GENERATOR => self.object_tos(store),
                 ObjTy::CONVERTER => self.object_tos(store),
                 ObjTy::BINDING => self.object_tos(store),
                 ObjTy::UMETHOD => self.as_umethod().to_s(store),
@@ -1220,7 +1208,6 @@ impl RValue {
                 ObjTy::FIBER => ManuallyDrop::drop(&mut self.kind.fiber),
                 ObjTy::THREAD => ManuallyDrop::drop(&mut self.kind.thread),
                 ObjTy::ENUMERATOR => ManuallyDrop::drop(&mut self.kind.enumerator),
-                ObjTy::GENERATOR => ManuallyDrop::drop(&mut self.kind.generator),
                 ObjTy::BINDING => ManuallyDrop::drop(&mut self.kind.binding),
                 ObjTy::IO => ManuallyDrop::drop(&mut self.kind.io),
                 ObjTy::IO_BUFFER => ManuallyDrop::drop(&mut self.kind.io_buffer),
@@ -1369,7 +1356,6 @@ impl alloc::GCBox for RValue {
                 ObjTy::FIBER => self.as_fiber().mark(alloc),
                 ObjTy::THREAD => self.as_thread().mark(alloc),
                 ObjTy::ENUMERATOR => self.as_enumerator().mark(alloc),
-                ObjTy::GENERATOR => self.as_generator().mark(alloc),
                 ObjTy::BINDING => self.as_binding().mark(alloc),
                 ObjTy::UMETHOD => {}
                 ObjTy::MATCHDATA => self.as_matchdata().mark(alloc),
@@ -2270,9 +2256,6 @@ impl RValue {
                         ObjTy::ENUMERATOR => ObjKind {
                             enumerator: ManuallyDrop::new(Box::new(EnumeratorInner::new_uninit())),
                         },
-                        ObjTy::GENERATOR => ObjKind {
-                            generator: ManuallyDrop::new(self.kind.generator.dup()),
-                        },
                         // A fiber's execution context cannot be copied:
                         // the copy is an uninitialized fiber, as CRuby's
                         // is (#1624).
@@ -2897,14 +2880,6 @@ impl RValue {
         }
     }
 
-    pub(super) fn new_generator(proc: Proc) -> Self {
-        RValue {
-            header: Header::new(GENERATOR_CLASS, ObjTy::GENERATOR),
-            kind: ObjKind::generator(proc),
-            var_table: None,
-        }
-    }
-
     pub(super) fn new_io_buffer(inner: IoBufferInner) -> Self {
         RValue {
             header: Header::new(IO_BUFFER_CLASS, ObjTy::IO_BUFFER),
@@ -3292,14 +3267,6 @@ impl RValue {
 
     pub(super) unsafe fn as_enumerator_mut(&mut self) -> &mut EnumeratorInner {
         unsafe { &mut self.kind.enumerator }
-    }
-
-    pub(super) unsafe fn as_generator(&self) -> &GeneratorInner {
-        unsafe { &self.kind.generator }
-    }
-
-    pub(super) unsafe fn as_generator_mut(&mut self) -> &mut GeneratorInner {
-        unsafe { &mut self.kind.generator }
     }
 
     pub(super) fn as_io_buffer(&self) -> &IoBufferInner {
