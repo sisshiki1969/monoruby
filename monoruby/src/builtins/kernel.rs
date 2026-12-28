@@ -5725,6 +5725,18 @@ pub(crate) fn frame_method_names(store: &Store, cfp: Cfp) -> Option<(IdentId, Id
     }))
 }
 
+/// The name the native method running in `cfp` was called by: the second of
+/// [`frame_method_names`], which asks for the entry only when it can change
+/// the answer. A dispatch by the function's own name answers that name,
+/// whether or not the entry is the frame's.
+pub(crate) fn native_callee_name(store: &Store, cfp: Cfp) -> Option<IdentId> {
+    let name = store[cfp.lfp().func_id()].name()?;
+    if dispatched_name(store, cfp).is_none_or(|dispatched| dispatched.name == name) {
+        return Some(name);
+    }
+    frame_method_names(store, cfp).map(|(_, callee)| callee)
+}
+
 /// The control frame that owns the method body `outer` — for a block,
 /// `caller` is the block's frame, several frames below.
 fn method_frame(caller: Cfp, outer: Lfp) -> Option<Cfp> {
@@ -6815,16 +6827,9 @@ pub(super) fn dup_generic(
 #[inline(always)]
 fn dup_object(vm: &mut Executor, globals: &mut Globals, self_val: Value) -> Result<Value> {
     if let Some(module) = self_val.is_class_or_module() {
-        if module.id() == BASIC_OBJECT_CLASS {
-            return Err(MonorubyErr::typeerr("can't copy the root class"));
-        }
-        // Module/Class duplicates must own their own method/constant tables,
-        // otherwise `undef_method`, `define_method`, etc. on the copy would
-        // mutate the original. `delegate.rb` relies on this by duping Kernel,
-        // stripping a few methods, then `include`-ing the dup.
-        let dup_module = globals.store.duplicate_module(module.id());
-        globals.finalizers.copy(self_val, dup_module.as_val());
-        return Ok(dup_module.as_val());
+        let copy = copy_class_or_module(globals, module)?;
+        run_class_copy_hook(vm, globals, copy, self_val, IdentId::INITIALIZE_DUP, None)?;
+        return Ok(copy);
     }
     refuse_uncopyable(globals, self_val)?;
     let mut copy = self_val.dup();
@@ -6903,6 +6908,58 @@ fn blank_before_copy_hooks(copy: &mut Value) {
         Some(ObjTy::REGEXP) => *copy.as_regexp_inner_mut() = RegexpInner::uninitialized(),
         _ => {}
     }
+}
+
+/// The copy of a class or a module that `dup` and `clone` start from.
+/// `delegate.rb` relies on its having tables of its own: it dups Kernel,
+/// strips a few methods, then includes the dup.
+fn copy_class_or_module(globals: &mut Globals, module: Module) -> Result<Value> {
+    if module.id() == BASIC_OBJECT_CLASS {
+        return Err(MonorubyErr::typeerr("can't copy the root class"));
+    }
+    if module.is_singleton().is_some() {
+        return Err(MonorubyErr::typeerr("can't copy singleton class"));
+    }
+    let copy = globals.store.duplicate_module(module.id()).as_val();
+    globals.finalizers.copy(module.as_val(), copy);
+    Ok(copy)
+}
+
+/// Run `hook`, `initialize_dup` or `initialize_clone`, on the *copy* of
+/// the class or module *original*, unless nobody has redefined the hooks.
+fn run_class_copy_hook(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    copy: Value,
+    original: Value,
+    hook: IdentId,
+    kw: Option<Hashmap>,
+) -> Result<()> {
+    let version = Globals::class_version();
+    if globals
+        .store
+        .uses_default_copy_hooks(copy.class(), version)
+    {
+        return Ok(());
+    }
+    // The class table keeps `copy` alive.
+    vm.invoke_method_inner(globals, hook, copy, &[original], None, kw)?;
+    Ok(())
+}
+
+/// The keywords `clone` passes `initialize_clone`: `freeze:`, when it was
+/// given one.
+fn clone_hook_keywords(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    freeze_arg: Option<Value>,
+) -> Result<Option<Hashmap>> {
+    let Some(v) = freeze_arg else {
+        return Ok(None);
+    };
+    let mut map = RubyMap::default();
+    map.insert(Value::symbol(IdentId::get_id("freeze")), v, vm, globals)?;
+    Ok(Some(Hashmap::new(Value::hash(map))))
 }
 
 /// CRuby's `BARE_STRING_P`: a String of class `String` itself that has no
@@ -7025,12 +7082,19 @@ fn clone_object(
         _ => self_val.is_frozen(),
     };
 
+    if let Some(module) = self_val.is_class_or_module() {
+        let mut copy = copy_class_or_module(globals, module)?;
+        let kw = clone_hook_keywords(vm, globals, freeze_arg)?;
+        run_class_copy_hook(vm, globals, copy, self_val, IdentId::INITIALIZE_CLONE, kw)?;
+        if target_frozen {
+            copy.set_frozen();
+            globals.store.get_metaclass(copy.as_class_id()).as_val().set_frozen();
+        }
+        return Ok(copy);
+    }
     refuse_uncopyable(globals, self_val)?;
     let mut copy = self_val.clone_value();
     globals.finalizers.copy(self_val, copy);
-    if self_val.is_class_or_module().is_some() {
-        return Ok(copy);
-    }
     // Keep the copy mutable while the copy hook runs (CRuby freezes only
     // afterwards), so a hook may still initialise a to-be-frozen copy.
     copy.clear_frozen();
@@ -7064,13 +7128,7 @@ fn clone_object(
         blank_before_copy_hooks(&mut copy);
         let temp = vm.temp_len();
         vm.temp_push(copy);
-        let kw = if let Some(v) = freeze_arg {
-            let mut map = RubyMap::default();
-            map.insert(Value::symbol(IdentId::get_id("freeze")), v, vm, globals)?;
-            Some(Hashmap::new(Value::hash(map)))
-        } else {
-            None
-        };
+        let kw = clone_hook_keywords(vm, globals, freeze_arg)?;
         vm.invoke_method_inner(
             globals,
             IdentId::INITIALIZE_CLONE,

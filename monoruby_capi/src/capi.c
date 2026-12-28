@@ -4082,6 +4082,8 @@ num2ptr(VALUE v)
 }
 
 static VALUE block_proc_new(rb_block_call_func_t func, VALUE arg, VALUE block, int iterates);
+static const struct capi_method *last_func(const struct capi_frame *f);
+static ID block_callee(const struct capi_frame *f);
 
 /* The size block of an enumerator with a C size function: data is
  * [size_fn, obj, args, enumerator]. */
@@ -4129,20 +4131,23 @@ rb_enumeratorize(VALUE obj, VALUE meth, int argc, const VALUE *argv)
     return rb_enumeratorize_with_size_kw(obj, meth, argc, argv, NULL, 0);
 }
 
+/* In a C function run as a block, both are those of the method the block
+ * was made in. */
 ID
 rb_frame_this_func(void)
 {
-    const struct capi_method *m = frame()->owner->method;
+    const struct capi_method *m = last_func(frame()->owner);
     return m ? m->mid : 0;
 }
 
 ID
 rb_frame_callee(void)
 {
-    if (!frame()->owner->method)
-        return 0;
+    const struct capi_frame *f = frame()->owner;
+    if (!f->method)
+        return block_callee(f);
     MrValue name = api->frame_callee(ctx());
-    return name == MR_UNDEF ? rb_frame_this_func() : SYM2ID(R(name));
+    return name == MR_UNDEF ? f->method->mid : SYM2ID(R(name));
 }
 
 VALUE
@@ -7008,8 +7013,10 @@ struct capi_block {
     rb_block_call_func_t func;
     VALUE arg;
     VALUE block;
-    /* The method that made the block (`last_func`). */
+    /* The method that made the block (`last_func`), and the name it was
+     * called by (`rb_frame_callee`). */
     const struct capi_method *method;
+    ID callee;
     /* For `rb_block_call` / `rb_iterate`, which `rb_iter_break` leaves. */
     int iterates;
 };
@@ -7031,6 +7038,14 @@ last_func(const struct capi_frame *f)
         return f->method;
     const struct capi_block *b = running_block(f);
     return b ? b->method : NULL;
+}
+
+/* `rb_frame_callee` on the owner frame `f` of a call that is no method's. */
+static ID
+block_callee(const struct capi_frame *f)
+{
+    const struct capi_block *b = running_block(f);
+    return b ? b->callee : 0;
 }
 
 static void
@@ -7096,6 +7111,7 @@ block_proc_new(rb_block_call_func_t func, VALUE arg, VALUE block, int iterates)
     b->arg = arg;
     b->block = block;
     b->method = last_func(frame()->owner);
+    b->callee = rb_frame_callee();
     b->iterates = iterates;
     VALUE obj = check(api->native_new(ctx(), M(block_class), b, &block_ops));
     VALUE m = BCALL(rb_cObject, "method", obj, 1, ID2SYM(rb_intern("call")));
@@ -13705,9 +13721,11 @@ rb_sourceline(void)
 int
 rb_frame_method_id_and_class(ID *idp, VALUE *klassp)
 {
-    ID id = rb_frame_this_func();
-    if (!id)
+    /* (Not in a C block, which does not know its method's receiver.) */
+    const struct capi_method *m = frame()->owner->method;
+    if (!m)
         return 0;
+    ID id = m->mid;
     if (idp)
         *idp = id;
     if (klassp) {

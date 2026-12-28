@@ -1258,6 +1258,11 @@ impl Value {
         }
     }
 
+    /// See [`RValue::copy_var_table`]. Both are heap objects.
+    pub(crate) fn copy_var_table(&mut self, from: Value) {
+        self.rvalue_mut().copy_var_table(from.rvalue());
+    }
+
     pub(crate) fn change_class(&mut self, new_class_id: ClassId) {
         if let Some(rv) = self.try_rvalue_mut() {
             rv.change_class(new_class_id, true);

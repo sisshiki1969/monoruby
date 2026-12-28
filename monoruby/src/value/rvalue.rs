@@ -1996,6 +1996,13 @@ impl RValue {
         self.write_barrier(val);
     }
 
+    /// Take over the instance variables that `from` keeps in its table.
+    /// The two must have the same layout.
+    pub(crate) fn copy_var_table(&mut self, from: &RValue) {
+        self.var_table = from.var_table.clone();
+        self.write_barrier_bulk();
+    }
+
     pub(crate) fn extend_ivar(&mut self, heap_len: usize) {
         match &mut self.var_table {
             Some(v) => {

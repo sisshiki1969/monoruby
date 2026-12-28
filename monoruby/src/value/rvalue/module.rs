@@ -268,6 +268,34 @@ impl Module {
         self.include_or_prepend_module(module, true, true)
     }
 
+    /// Give `self`, a class made as a copy of `original` that has no chain
+    /// yet, iclasses of its own for the modules `original` was given by
+    /// `include` and `prepend`, in the same order. They end at `above`, or
+    /// where `original`'s do when that is `None`.
+    pub(crate) fn copy_mixins(&mut self, original: Module, above: Option<Module>) {
+        let mut iclasses = vec![];
+        let mut end = original.superclass();
+        while let Some(module) = end
+            && module.is_iclass()
+        {
+            iclasses.push(module);
+            end = module.superclass();
+        }
+        let mut superclass = above.or(end);
+        for iclass in iclasses.into_iter().rev() {
+            // The origin stands for the class itself, here for the copy.
+            let is_origin = original.origin().is_some_and(|o| o.0 == iclass.0);
+            let of = if is_origin { *self } else { iclass };
+            let iclass = of.make_iclass(superclass);
+            if is_origin {
+                self.origin = Some(iclass);
+                self.0.write_barrier(iclass.as_val());
+            }
+            superclass = Some(iclass);
+        }
+        self.set_superclass(superclass);
+    }
+
     pub fn get_real_class(&self) -> Module {
         let mut class = *self;
         while class.is_singleton_like() || class.is_iclass() {
