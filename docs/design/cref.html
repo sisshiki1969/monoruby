@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-72504fd2.js";
+            window.path_to_searchindex_js = "../searchindex-59624db3.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -393,14 +393,20 @@ and everything that shares the scope sees it.</li>
 </ul>
 <h3 id="methods"><a class="header" href="#methods">Methods</a></h3>
 <p>The frame of a method has no <code>outer</code>. Where a <code>def</code> in its body goes is
-known when the method is defined: <code>ISeqInfo::nested_definee</code>. One <code>def</code> may
-run for several classes:</p>
+known when the method is defined, and so is the body whose default visibility
+a bare <code>private</code> in it sets: <code>ISeqInfo::cref</code>, a <code>MethodCref</code> of the two. One
+<code>def</code> may run for several classes:</p>
 <pre><code class="language-ruby">a, b = 2.times.map { Class.new { def outer; def inner; end; end } }
 a.new.outer   # defines a#inner
 </code></pre>
-<p>The iseq is shared, so it lists every definee it was given, and
-<code>method_definee</code> takes the one that the receiver has the method from. With
-one definee, the usual case, there is nothing to choose.</p>
+<p>The iseq is shared, so from the second scope on it keeps one <code>MethodCref</code> per
+class that owns the method (<code>ISeqInfo::cref_of</code>), and <code>method_cref</code>
+takes the one of the class that the receiver has the method from. The owner of
+<code>def self.foo</code> and <code>def obj.foo</code> is the singleton class. With one scope, the
+usual case, there is nothing to choose.</p>
+<p><code>Module#dup</code> and the singleton class of a <code>clone</code> get the methods with the
+definee rewritten to the copy, where it was the original
+(<code>Store::copy_method_crefs</code>; CRuby’s <code>rewrite_cref</code>).</p>
 <h3 id="toggles"><a class="header" href="#toggles">Toggles</a></h3>
 <p><code>set_default_visibility</code> implements a bare <code>public</code> / <code>private</code> /
 <code>protected</code> / <code>module_function</code>: it sets both the visibility and the
@@ -415,8 +421,21 @@ was written in, so</p>
   def foo; end    # private
 end
 </code></pre>
-<p>works there. Here, the frames of the callers are searched for the one that
-defines into the same class.</p>
+<p>works there. Here, the callers are searched for the frame of the body the
+method was defined in (<code>MethodCref::home</code>), running for the same class. Another
+body that defines into that class is not affected.</p>
+<p>After the body is over its Procs and Bindings still see the toggle:</p>
+<pre><code class="language-ruby">class C
+  Q = proc { def z; end }
+  def self.hide = private
+end
+C.hide
+C::Q.call    # C#z is private
+</code></pre>
+<p>There is no frame to write to then, so the toggle is kept on the iseq of the
+body, with the class it ran for (<code>ISeqInfo::late_toggle</code>), and <code>def_scope</code>
+reads it before the word of the frame. It is forgotten when the body runs
+again, or when a later toggle finds the frame.</p>
 <p>Builtins that act on their caller’s scope (<code>private</code>, <code>attr_*</code>,
 <code>define_method</code>, <code>autoload</code>) find the caller with <code>def_scope_caller</code>, which
 passes over the methods of <code>builtins/*.rb</code> as well as the native ones:
@@ -453,7 +472,7 @@ from there, except directly in a class body, where it is the frame’s
 <tr><td>Receiver-mode (<code>instance_eval</code>)</td><td><code>CREF_FL_SINGLETON</code> + <code>klass_or_self = receiver</code></td><td><code>ScopeKind::SelfSingleton</code>, the receiver being <code>self</code></td></tr>
 <tr><td><code>def</code> definee</td><td><code>CREF_CLASS_FOR_DEFINITION</code> (auto-promotes to singleton when flag set)</td><td><code>def_scope(..).context.definee(..)</code></td></tr>
 <tr><td>Constant chain</td><td>walks <code>cref.next</code>, skipping <code>PUSHED_BY_EVAL</code></td><td>the iseq’s static <code>lexical_context</code></td></tr>
-<tr><td>Method body</td><td>the method entry’s cref</td><td><code>ISeqInfo::nested_definee</code></td></tr>
+<tr><td>Method body</td><td>the method entry’s cref</td><td><code>ISeqInfo::cref_of(owner)</code></td></tr>
 <tr><td>Eval cref dup</td><td><code>vm_cref_dup</code></td><td>a word of kind <code>Inherit</code> with the caller’s toggles</td></tr>
 <tr><td>Refinements</td><td>first-class field on <code>rb_cref_t</code></td><td>interned set id on the iseq (<code>ISeqInfo::refinements</code>)</td></tr>
 <tr><td><code>Kernel#load(path, true)</code> wrap</td><td>extra cref above toplevel</td><td>the toplevel iseq’s <code>lexical_context</code> is <code>[wrap]</code></td></tr>
@@ -463,14 +482,9 @@ from there, except directly in a class body, where it is the frame’s
 <hr>
 <h2 id="known-gaps"><a class="header" href="#known-gaps">Known gaps</a></h2>
 <ul>
-<li>A toggle called in a method reaches a class body only while that body is
-running, and the one that is found is the nearest caller that defines into
-the class. CRuby writes to the cref of the very class body the method was
-written in, which later procs of that body still see.</li>
-<li>When one <code>def self.foo</code> or <code>def obj.foo</code> ran for several scopes, the
-definee of a <code>def</code> in its body is told from the receiver only if the
-receiver is one of the scopes’ classes (or inherits from one); otherwise
-it is the last one.</li>
+<li>A body has one <code>ISeqInfo::late_toggle</code>, the last. When one block ran for
+several classes (<code>Class.new</code> in a loop) and a method of each called
+<code>private</code> after its body was over, only the Procs of the last class see it.</li>
 </ul>
 
                     </main>

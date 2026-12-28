@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-72504fd2.js";
+            window.path_to_searchindex_js = "../searchindex-59624db3.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -458,6 +458,9 @@ alias のエントリなら、位置は alias を書いたクラスではなく�
 Method / UnboundMethod が持ち、<code>super_method</code> はそこから 1 つ先のエントリと
 位置を求める(<code>super_method_entry</code>)。<code>bind</code> / <code>bind_call</code> は、CRuby と同じく
 最初の出現とする。</p>
+<p>メソッドの中からさらに invoker を通ると(<code>Thread.new</code> の <code>initialize</code> など)、
+記録は上書きされる。退避した記録へは <code>InvokedFunc::outer</code> で辿れるので、
+<code>Executor::invoked_func</code> は内側から順に見ていく。</p>
 <p>記録した CFP が、フレームの 1 つ下の CFP と一致すれば、そのディスパッチがこの
 フレームに入ったものである。ラッパーの <code>proc.func_id()</code> が実行中の本体と一致する
 ことも確かめるので、古い記録が残っていても誤用されない。</p>
@@ -481,17 +484,23 @@ Enumerator、<code>Binding#eval</code> では、<code>super</code> の時点で�
 (<code>[$~, $_, ScopeWord, [名前, モジュール, refinement]]</code>、
 <code>Lfp::super_entry</code>)で、フレームの配置は変わらない。<code>method_position</code> は記録が
 あればそれを答える。</p>
-<p>記録するのは必要なときだけである:</p>
+<p>記録するのは、本体とレシーバからエントリが一つに決まらないときだけである
+(<code>runtime::entry_is_certain</code> でないとき)。<code>__method__</code> も同じエントリの元の
+名前を答えるので、同じ記録を使う。</p>
 <ul>
-<li>ブロック自身かその内側に <code>super</code> / <code>defined?(super)</code> / <code>__method__</code> がある
-(<code>ISeqInfo::has_super</code>。バイトコード生成時に外側へ向かって印を付ける)。
-<code>__method__</code> は、一つの Proc が複数の名前のメソッドになっているとき
-(<code>FuncInfo::has_several_proc_methods</code>)に、同じエントリの元の名前を答える。
-<code>eval</code> と <code>binding</code> の呼び出しも、後から <code>super</code> を持ち込めるので同じに
-扱う。Binding は常に対象とする。</li>
-<li>本体が <code>super_is_static</code> でない。答えは (クラスバージョン, クラス) ごとに
-iseq に覚えておく(<code>ISeqInfo::static_super</code>)。</li>
+<li>ほとんどの本体は、一つのクラス(モジュールではない)だけのメソッドで、名前も
+一つである。クラスは祖先チェーンに一度しか現れないので、レシーバを見なくても
+決まる。メソッド表に登録するときに FuncId ごとに付ける印
+(<code>ISeqInfo::entries</code>、<code>Store::note_method_entry</code>)で判定する。</li>
+<li>モジュールのメソッドや、複数のクラスに入った <code>def</code> は、レシーバのチェーンでの
+出現を数える。答えは (クラスバージョン, クラス) ごとに iseq に覚えておく
+(<code>ISeqInfo::certain_entry</code>)。</li>
+<li>一つの Proc が複数の名前のメソッドになっているとき
+(<code>FuncInfo::has_several_proc_methods</code>)は、必ず記録する。</li>
 </ul>
+<p>ブロックに <code>super</code> や <code>__method__</code> が書かれているかどうかは見ない。<code>Proc#binding</code>、
+<code>instance_eval</code>、別名の <code>eval</code> や <code>binding</code> で、後から持ち込めるからである
+(#3184)。呼び出しの名前からは判定できない。</p>
 <hr>
 <h2 id="5-キャッシュとの整合"><a class="header" href="#5-キャッシュとの整合">5. キャッシュとの整合</a></h2>
 <p>super の解決結果はコールサイトのインラインキャッシュに

@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-72504fd2.js";
+            window.path_to_searchindex_js = "../searchindex-59624db3.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -775,7 +775,7 @@ narrow (verified):</p>
 </div>
 <p>A method body therefore only ever needs a <strong>read-only snapshot taken at
 <code>def</code></strong> — which is precisely what <code>ISeqInfo::lexical_context</code> and
-<code>ISeqInfo::nested_definee</code> already are. Method frames need no new slot.</p>
+<code>ISeqInfo::cref</code> already are. Method frames need no new slot.</p>
 <p>The same applies to the JIT: it compiles method / block / loop bodies and
 resolves methods at <em>compile</em> time, in Rust, with a live frame in hand. It
 never needs to load a cref from machine code, so none of the emitted
