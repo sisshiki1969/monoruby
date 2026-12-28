@@ -1750,6 +1750,7 @@ fn string_match_named(
     re: &Regexp,
     name: &[u8],
 ) -> Result<Value> {
+    re.check()?;
     let members = re.get_group_members(name);
     if members.is_empty() {
         return Err(MonorubyErr::indexerr(format!(
@@ -4534,6 +4535,7 @@ fn slice_(
                 };
                 match name {
                     Some(name) => {
+                        re.check()?;
                         let members = re.get_group_members(&name);
                         if members.is_empty() {
                             return Err(MonorubyErr::indexerr(format!(
@@ -7350,6 +7352,7 @@ fn string_strscan_match(
             STRING_CLASS,
         ));
     };
+    re.check()?;
     // In place when the engine view *is* the byte buffer: ASCII-only
     // content under any encoding, or valid UTF-8. A subject in another
     // encoding Onigmo has a native codec for (BINARY with 8-bit content,

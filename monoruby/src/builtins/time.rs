@@ -241,6 +241,11 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(TIME_CLASS, builtin_sig("now", TIME_NOW_SIG).class_method());
     globals.define_builtin(TIME_CLASS, builtin_sig("at", TIME_AT_SIG).class_method());
     globals.store[TIME_CLASS].set_alloc_func(time_alloc_func);
+    let init_copy_fid = globals.define_builtin(
+        TIME_CLASS,
+        builtin_sig("initialize_copy", TIME_INITIALIZE_COPY_SIG).private(),
+    );
+    globals.store.add_replacing_initialize_copy(init_copy_fid);
 
     globals.define_builtin(TIME_CLASS, builtin("gmtime", gmtime, 0).aliases(&["utc"]));
     globals.define_builtin(TIME_CLASS, builtin("gmt?", gmt_, 0).aliases(&["utc?"]));
@@ -332,6 +337,7 @@ fn deconstruct_keys_(
     _: BytecodePtr,
     arg: Value,
 ) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     let self_ = lfp.self_val();
     let t = self_.as_time();
 
@@ -412,7 +418,8 @@ fn wday_val(self_val: Value) -> u32 {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/sunday=3f.html]
 #[monoruby_builtin]
-fn sunday_q(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn sunday_q(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     Ok(Value::bool(wday_val(lfp.self_val()) == 0))
 }
 
@@ -423,7 +430,8 @@ fn sunday_q(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/monday=3f.html]
 #[monoruby_builtin]
-fn monday_q(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn monday_q(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     Ok(Value::bool(wday_val(lfp.self_val()) == 1))
 }
 
@@ -436,10 +444,11 @@ fn monday_q(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr
 #[monoruby_builtin]
 fn tuesday_q(
     _vm: &mut Executor,
-    _globals: &mut Globals,
+    globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     Ok(Value::bool(wday_val(lfp.self_val()) == 2))
 }
 
@@ -452,10 +461,11 @@ fn tuesday_q(
 #[monoruby_builtin]
 fn wednesday_q(
     _vm: &mut Executor,
-    _globals: &mut Globals,
+    globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     Ok(Value::bool(wday_val(lfp.self_val()) == 3))
 }
 
@@ -468,10 +478,11 @@ fn wednesday_q(
 #[monoruby_builtin]
 fn thursday_q(
     _vm: &mut Executor,
-    _globals: &mut Globals,
+    globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     Ok(Value::bool(wday_val(lfp.self_val()) == 4))
 }
 
@@ -482,7 +493,8 @@ fn thursday_q(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/friday=3f.html]
 #[monoruby_builtin]
-fn friday_q(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn friday_q(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     Ok(Value::bool(wday_val(lfp.self_val()) == 5))
 }
 
@@ -495,10 +507,11 @@ fn friday_q(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr
 #[monoruby_builtin]
 fn saturday_q(
     _vm: &mut Executor,
-    _globals: &mut Globals,
+    globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     Ok(Value::bool(wday_val(lfp.self_val()) == 6))
 }
 
@@ -513,7 +526,8 @@ fn saturday_q(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/dst=3f.html]
 #[monoruby_builtin]
-fn dst_q(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn dst_q(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     Ok(Value::bool(time_is_dst(lfp.self_val().as_time())))
 }
 
@@ -553,6 +567,7 @@ pub(crate) fn time_is_dst(t: &TimeInner) -> bool {
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/zone.html]
 #[monoruby_builtin]
 fn zone(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     let self_ = lfp.self_val();
     // A time built from a timezone object reports that object as its
     // zone; a time a `Marshal.load` rebuilt reports the dumped name.
@@ -584,6 +599,7 @@ fn zone(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/getgm.html]
 #[monoruby_builtin]
 fn getutc(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     let self_ = lfp.self_val();
     let (instant, cycles) = self_.as_time().instant();
     derived_time(globals, self_, TimeInner::Utc(instant, cycles))
@@ -607,6 +623,7 @@ fn getlocal(
     _: BytecodePtr,
     arg0_: Option<Value>,
 ) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     let new = if let Some(arg0) = arg0_.filter(|v| !v.is_nil()) {
         // A timezone object (responding to `#utc_to_local`) re-zones the
         // time and becomes its `#zone`.
@@ -668,7 +685,8 @@ fn getlocal(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/to_a.html]
 #[monoruby_builtin]
-fn to_a(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn to_a(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     let self_ = lfp.self_val();
     let t = self_.as_time();
 
@@ -743,11 +761,12 @@ fn to_a(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 #[monoruby_builtin]
 fn _dump(
     _vm: &mut Executor,
-    _globals: &mut Globals,
+    globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
     _arg0: Option<Value>,
 ) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     let self_ = lfp.self_val();
     let t = self_.as_time();
     let is_utc = t.is_utc();
@@ -1012,6 +1031,7 @@ fn iso8601(
     _: BytecodePtr,
     arg0: Option<Value>,
 ) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     let digits = if let Some(a) = arg0 {
         let v = a.num2long(vm, globals)?;
         // CRuby has no ceiling here: it renders an exact rational, so
@@ -1089,7 +1109,8 @@ fn iso8601(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/asctime.html]
 #[monoruby_builtin]
-fn asctime(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn asctime(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     let self_ = lfp.self_val();
     let t = self_.as_time();
     // The year is spelled here rather than by chrono, which writes a
@@ -1140,8 +1161,9 @@ fn apply_subsec(
     self_: Value,
     mode: i8,
     precision: u32,
-) -> (TimeInner, num::BigInt, num::BigInt) {
+) -> Result<(TimeInner, num::BigInt, num::BigInt)> {
     use num::Integer;
+    ensure_initialized(globals, self_)?;
     let inner = self_.as_time();
     let (num, den) = exact_subsec_parts(globals, self_);
     let scale = num::BigInt::from(10i64).pow(precision);
@@ -1182,7 +1204,7 @@ fn apply_subsec(
             TimeInner::Utc(result, *cycles)
         }
     };
-    (inner, frac_num, scale)
+    Ok((inner, frac_num, scale))
 }
 
 ///
@@ -1203,7 +1225,7 @@ fn floor_(
     arg0: Option<Value>,
 ) -> Result<Value> {
     let p = precision_arg(vm, globals, arg0)?;
-    let (inner, fnum, fden) = apply_subsec(globals, lfp.self_val(), -1, p);
+    let (inner, fnum, fden) = apply_subsec(globals, lfp.self_val(), -1, p)?;
     let derived = derived_time(globals, lfp.self_val(), inner)?;
     globals
         .store
@@ -1230,7 +1252,7 @@ fn ceil_(
     arg0: Option<Value>,
 ) -> Result<Value> {
     let p = precision_arg(vm, globals, arg0)?;
-    let (inner, fnum, fden) = apply_subsec(globals, lfp.self_val(), 1, p);
+    let (inner, fnum, fden) = apply_subsec(globals, lfp.self_val(), 1, p)?;
     let derived = derived_time(globals, lfp.self_val(), inner)?;
     globals
         .store
@@ -1257,7 +1279,7 @@ fn round_(
     arg0: Option<Value>,
 ) -> Result<Value> {
     let p = precision_arg(vm, globals, arg0)?;
-    let (inner, fnum, fden) = apply_subsec(globals, lfp.self_val(), 0, p);
+    let (inner, fnum, fden) = apply_subsec(globals, lfp.self_val(), 0, p)?;
     let derived = derived_time(globals, lfp.self_val(), inner)?;
     globals
         .store
@@ -1309,9 +1331,8 @@ fn time_now(
 ///
 /// Private hook called by `Class#new`; same argument handling as the old
 /// `Time.new` builtin (shared `time_build`), writing the computed time
-/// into the allocated receiver. Divergence from CRuby (documented):
-/// `Time.allocate` is a valid epoch time rather than an "uninitialized
-/// Time" that raises TypeError, and re-initializing is permitted.
+/// into the allocated receiver. A Time is initialized once; the
+/// arguments are read before that is checked, as in CRuby.
 ///
 #[monoruby_builtin]
 fn time_initialize(
@@ -1329,30 +1350,91 @@ fn time_initialize(
     #[kw] r#in: Option<Value>,
     #[kw] precision: Option<Value>,
 ) -> Result<Value> {
-    let mut self_ = lfp.self_val();
-    self_.ensure_not_frozen(&globals.store)?;
+    let self_ = lfp.self_val();
     let cls = self_.real_class(&globals.store).id();
     // `.find_timezone` (used to resolve String zones) is a class-level
     // hook: look it up on the receiver's class.
     let class_val = globals.store[cls].get_module().as_val();
     let args = [arg0, arg1, arg2, arg3, arg4, arg5, arg6];
     let built = time_build(vm, globals, args, r#in, precision, class_val, cls)?;
-    *self_.as_time_mut() = built.as_time().clone();
-    // The timezone-object path (`Time.new(..., tz)` where tz responds to
-    // `local_to_utc`) stores the zone object on the built value's
-    // ZONE_IVAR — carry it over to the real receiver.
-    if let Some(zone) = globals.store.get_ivar(built, IdentId::get_id(ZONE_IVAR)) {
-        globals
-            .store
-            .set_ivar(self_, IdentId::get_id(ZONE_IVAR), zone)?;
+    self_.ensure_not_frozen(&globals.store)?;
+    fill_uninitialized(globals, self_, built)?;
+    Ok(self_)
+}
+
+/// Check that the instant of *time* has been set: `Time.allocate`, and a
+/// copy whose `initialize_copy` never reached Time's, have none (CRuby's
+/// `GetTimeval`).
+#[inline]
+fn ensure_initialized(globals: &Globals, time: Value) -> Result<()> {
+    if time.as_time().is_initialized() {
+        Ok(())
+    } else {
+        Err(uninitialized_time(globals, time))
     }
-    // …and so does a sub-nanosecond value, which the `TimeInner` copied
-    // above cannot hold.
-    if let Some(sub) = globals.store.get_ivar(built, IdentId::get_id(SUBSEC_IVAR)) {
-        globals
-            .store
-            .set_ivar(self_, IdentId::get_id(SUBSEC_IVAR), sub)?;
+}
+
+#[cold]
+#[inline(never)]
+fn uninitialized_time(globals: &Globals, time: Value) -> MonorubyErr {
+    MonorubyErr::typeerr(format!(
+        "uninitialized {}",
+        time.get_real_class_name(&globals.store)
+    ))
+}
+
+/// Make *time*, which has no instant yet, the time *from* is. The caller
+/// has checked that it is not frozen.
+fn fill_uninitialized(globals: &mut Globals, mut time: Value, from: Value) -> Result<()> {
+    if time.as_time().is_initialized() {
+        return Err(MonorubyErr::typeerr(format!(
+            "already initialized {}",
+            time.get_real_class_name(&globals.store)
+        )));
     }
+    *time.as_time_mut() = from.as_time().clone();
+    // The timezone object of `Time.new(..., tz)`, where tz responds to
+    // `local_to_utc`, and a sub-nanosecond value: what the `TimeInner`
+    // cannot hold.
+    for name in [ZONE_IVAR, SUBSEC_IVAR] {
+        let name = IdentId::get_id(name);
+        if let Some(v) = globals.store.get_ivar(from, name) {
+            globals.store.set_ivar(time, name, v)?;
+        }
+    }
+    Ok(())
+}
+
+///
+/// ### Time#initialize_copy
+///
+/// - initialize_copy(orig) -> self
+///
+/// What fills a copy: `dup` / `clone` hand the copy hooks an
+/// uninitialized Time (`kernel::blank_before_copy_hooks`). As
+/// `initialize`, it fills a Time once.
+#[monoruby_builtin]
+fn time_initialize_copy(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    orig: Value,
+) -> Result<Value> {
+    let self_ = lfp.self_val();
+    if self_.id() == orig.id() {
+        return Ok(self_);
+    }
+    self_.ensure_not_frozen(&globals.store)?;
+    if orig.ty() != Some(ObjTy::TIME)
+        || self_.real_class(globals).id() != orig.real_class(globals).id()
+    {
+        return Err(MonorubyErr::typeerr(
+            "initialize_copy should take same class object",
+        ));
+    }
+    ensure_initialized(globals, orig)?;
+    fill_uninitialized(globals, self_, orig)?;
     Ok(self_)
 }
 
@@ -2704,6 +2786,7 @@ fn time_at(
                 "can't convert Time into an exact number",
             ));
         }
+        ensure_initialized(globals, secs_val)?;
         let inner = secs_val.as_time().clone();
         // `Time.at(time, in: zone)` re-zones the copy, exactly as the
         // numeric form does; the early return used to drop `in:`.
@@ -2828,10 +2911,11 @@ pub(crate) fn time_nano_new(secs: i64, nsec: i64) -> Result<Value> {
     Ok(Value::new_time(localize(dt, cycles)))
 }
 
-/// Allocator for `Time` and its subclasses.
+/// Allocator for `Time` and its subclasses. The result is uninitialized:
+/// `initialize` or `initialize_copy` gives it its instant, and until then
+/// every method that reads one raises.
 pub(crate) extern "C" fn time_alloc_func(class_id: ClassId, _: &mut Globals) -> Value {
-    let time_info = TimeInner::Utc(DateTime::<Utc>::default(), 0);
-    Value::new_time_with_class(time_info, class_id)
+    Value::new_time_with_class(TimeInner::uninitialized(), class_id)
 }
 
 ///
@@ -3418,7 +3502,8 @@ fn generate_time<Tz: TimeZone>(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/gmt=3f.html]
 #[monoruby_builtin]
-fn gmt_(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn gmt_(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     let b = lfp.self_val().as_time().is_utc();
     Ok(Value::bool(b))
 }
@@ -3435,6 +3520,7 @@ fn gmt_(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/gmtime.html]
 #[monoruby_builtin]
 fn gmtime(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     let mut self_val = lfp.self_val();
     if self_val.as_time().is_utc() {
         return Ok(self_val);
@@ -3467,6 +3553,7 @@ fn localtime(
     _: BytecodePtr,
     arg0_: Option<Value>,
 ) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     let mut self_val = lfp.self_val();
     if let Some(arg0) = arg0_.filter(|v| !v.is_nil()) {
         // A timezone object (`#utc_to_local`) re-zones the receiver in
@@ -3529,6 +3616,15 @@ fn localtime(
 /// Time spells it (`can't modify frozen Time: …`).
 pub(crate) fn time_inspect(store: &Store, time: &RValue) -> String {
     let t = time.as_time();
+    if !t.is_initialized() {
+        // `Time#inspect` raises; this is for what shows an object of any
+        // class.
+        return format!(
+            "#<{}:0x{:016x} uninitialized>",
+            store.get_class_name(time.real_class(store).id()),
+            time.id()
+        );
+    }
     // Unlike `to_s`, `inspect` shows the sub-second part: as digits
     // with trailing zeros trimmed (`.123456`, `.1`, `.123456789`) when
     // it is a whole number of nanoseconds, and otherwise — CRuby does
@@ -3568,6 +3664,7 @@ pub(crate) fn time_inspect(store: &Store, time: &RValue) -> String {
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/inspect.html]
 #[monoruby_builtin]
 fn inspect(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     let body = time_inspect(&globals.store, lfp.self_val().rvalue());
     let mut v = Value::string(body);
     // CRuby returns `Time#inspect` as a US-ASCII string.
@@ -3594,6 +3691,7 @@ fn strftime(
     _: BytecodePtr,
     arg0: Value,
 ) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     let fmt_str = arg0.coerce_to_str(vm, globals)?;
     let self_val = lfp.self_val();
     let inner = self_val.as_time().clone();
@@ -4182,7 +4280,8 @@ const MONTH_UPPER_ABBR: [&str; 12] = [
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/to_s.html]
 #[monoruby_builtin]
-fn to_s(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn to_s(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     let self_ = lfp.self_val();
     let t = self_.as_time();
     // The year is spelled here rather than by chrono, which writes a
@@ -4209,7 +4308,8 @@ fn to_s(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/year.html]
 #[monoruby_builtin]
-fn year(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn year(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     Ok(Value::integer(lfp.self_val().as_time().year() as _))
 }
 
@@ -4220,7 +4320,8 @@ fn year(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/mon.html]
 #[monoruby_builtin]
-fn month(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn month(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     Ok(Value::integer(lfp.self_val().as_time().month() as _))
 }
 
@@ -4231,7 +4332,8 @@ fn month(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/day.html]
 #[monoruby_builtin]
-fn day(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn day(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     Ok(Value::integer(lfp.self_val().as_time().day() as _))
 }
 
@@ -4241,7 +4343,8 @@ fn day(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// Returns the day of the year (1..366).
 #[monoruby_builtin]
-fn yday(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn yday(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     let d = match lfp.self_val().as_time() {
         TimeInner::Local(t, ..) => t.ordinal(),
         TimeInner::Utc(t, ..) => t.ordinal(),
@@ -4255,7 +4358,8 @@ fn yday(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// Returns the day of the week (0=Sunday .. 6=Saturday).
 #[monoruby_builtin]
-fn wday(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn wday(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     let w = match lfp.self_val().as_time() {
         TimeInner::Local(t, ..) => t.weekday().num_days_from_sunday(),
         TimeInner::Utc(t, ..) => t.weekday().num_days_from_sunday(),
@@ -4266,28 +4370,32 @@ fn wday(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// ### Time#hour
 #[monoruby_builtin]
-fn hour(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn hour(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     Ok(Value::integer(lfp.self_val().as_time().hour() as _))
 }
 
 ///
 /// ### Time#min
 #[monoruby_builtin]
-fn min_(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn min_(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     Ok(Value::integer(lfp.self_val().as_time().minute() as _))
 }
 
 ///
 /// ### Time#sec
 #[monoruby_builtin]
-fn sec_(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn sec_(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     Ok(Value::integer(lfp.self_val().as_time().second() as _))
 }
 
 ///
 /// ### Time#usec
 #[monoruby_builtin]
-fn usec(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn usec(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     Ok(Value::integer(
         (lfp.self_val().as_time().nanosecond() / 1_000) as _,
     ))
@@ -4296,7 +4404,8 @@ fn usec(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// ### Time#nsec
 #[monoruby_builtin]
-fn nsec(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn nsec(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     Ok(Value::integer(lfp.self_val().as_time().nanosecond() as _))
 }
 
@@ -4304,6 +4413,7 @@ fn nsec(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 /// ### Time#subsec
 #[monoruby_builtin]
 fn subsec(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     // A time carrying a sub-nanosecond value answers it exactly, as
     // CRuby does; otherwise this is the nanoseconds over a second,
     // reduced — `Time.at(0, 3).subsec` is `(3/1000000)`, not a Float.
@@ -4325,7 +4435,8 @@ fn subsec(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 ///
 /// ### Time#to_i
 #[monoruby_builtin]
-fn to_i(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn to_i(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     Ok(Value::integer(lfp.self_val().as_time().timestamp()))
 }
 
@@ -4333,6 +4444,7 @@ fn to_i(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 /// ### Time#to_f
 #[monoruby_builtin]
 fn to_f(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     if let Some((num, den)) = exact_instant_small(globals, lfp.self_val())
         && let Some(f) = time_ratio_to_f64_small(num, den)
     {
@@ -4353,6 +4465,7 @@ fn to_f(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/to_r.html]
 #[monoruby_builtin]
 fn to_r(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     let self_ = lfp.self_val();
     let (num, den) = exact_instant_parts(globals, self_);
     Ok(Value::rational(num, den))
@@ -4363,10 +4476,11 @@ fn to_r(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 #[monoruby_builtin]
 fn utc_offset(
     _vm: &mut Executor,
-    _globals: &mut Globals,
+    globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     match lfp.self_val().as_time() {
         // A fractional offset is answered as the exact Rational it was
         // given, as CRuby does; the `FixedOffset` beside it is the
@@ -4520,10 +4634,12 @@ fn sub(
     _: BytecodePtr,
     rhs_rv: Value,
 ) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     let self_ = lfp.self_val();
     if let Some(rv) = rhs_rv.try_rvalue()
         && rv.ty() == ObjTy::TIME
     {
+        ensure_initialized(globals, rhs_rv)?;
         // The difference is computed exactly and only then made a
         // Float, so a sub-nanosecond part on either side counts.
         if let (Some((ln, ld)), Some((rn, rd))) = (
@@ -4566,6 +4682,7 @@ fn add(
     _: BytecodePtr,
     rhs_rv: Value,
 ) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     let self_ = lfp.self_val();
     // The offset is coerced as an exact number so Rational / Float /
     // `#to_r` arguments keep sub-microsecond precision; a Time (which has
@@ -4602,6 +4719,11 @@ pub type Cycles = i32;
 // The cycles ride in the padding of the object's cell: a `Time` is no
 // larger for them.
 const _: () = assert!(std::mem::size_of::<TimeInner>() <= 48);
+
+/// The cycles of a `Time` that has no instant yet
+/// ([`TimeInner::uninitialized`]): no time is that far away
+/// ([`MAX_CYCLES`]).
+const UNINITIALIZED: Cycles = Cycles::MIN;
 
 /// The seconds of a 400-year Gregorian cycle.
 const CYCLE_SECS: i64 = 146_097 * 86_400;
@@ -4848,11 +4970,18 @@ fn time_cmp_via_spaceship(
     Err(crate::executor::op::cmperr(&globals.store, self_val, other))
 }
 
-fn time_cmp_opt(globals: &Globals, self_: Value, other: Value) -> Option<std::cmp::Ordering> {
-    let rv = other.try_rvalue()?;
-    if rv.ty() != ObjTy::TIME {
-        return None;
+/// How the instants of two times compare; `None` when *other* is not a
+/// Time.
+fn time_cmp_opt(
+    globals: &Globals,
+    self_: Value,
+    other: Value,
+) -> Result<Option<std::cmp::Ordering>> {
+    ensure_initialized(globals, self_)?;
+    if other.ty() != Some(ObjTy::TIME) {
+        return Ok(None);
     }
+    ensure_initialized(globals, other)?;
     // The exact instants, so two times that differ only below the
     // nanosecond do not compare equal.
     if let (Some((ln, ld)), Some((rn, rd))) = (
@@ -4860,11 +4989,11 @@ fn time_cmp_opt(globals: &Globals, self_: Value, other: Value) -> Option<std::cm
         exact_instant_small(globals, other),
     ) && let (Some(a), Some(b)) = (ln.checked_mul(rd), rn.checked_mul(ld))
     {
-        return Some(a.cmp(&b));
+        return Ok(Some(a.cmp(&b)));
     }
     let (ln, ld) = exact_instant_parts(globals, self_);
     let (rn, rd) = exact_instant_parts(globals, other);
-    Some((ln * rd).cmp(&(rn * ld)))
+    Ok(Some((ln * rd).cmp(&(rn * ld))))
 }
 
 /// `Time#<=>` — returns -1/0/1 against another Time. For a non-Time
@@ -4883,7 +5012,7 @@ fn cmp(
     other: Value,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
-    if let Some(ord) = time_cmp_opt(globals, self_val, other) {
+    if let Some(ord) = time_cmp_opt(globals, self_val, other)? {
         return Ok(Value::integer(match ord {
             std::cmp::Ordering::Less => -1,
             std::cmp::Ordering::Equal => 0,
@@ -4928,7 +5057,7 @@ fn lt(
     _: BytecodePtr,
     arg0: Value,
 ) -> Result<Value> {
-    let ord = match time_cmp_opt(globals, lfp.self_val(), arg0) {
+    let ord = match time_cmp_opt(globals, lfp.self_val(), arg0)? {
         Some(ord) => ord,
         None => time_cmp_via_spaceship(vm, globals, lfp.self_val(), arg0)?,
     };
@@ -4943,7 +5072,7 @@ fn le(
     _: BytecodePtr,
     arg0: Value,
 ) -> Result<Value> {
-    let ord = match time_cmp_opt(globals, lfp.self_val(), arg0) {
+    let ord = match time_cmp_opt(globals, lfp.self_val(), arg0)? {
         Some(ord) => ord,
         None => time_cmp_via_spaceship(vm, globals, lfp.self_val(), arg0)?,
     };
@@ -4958,7 +5087,7 @@ fn gt(
     _: BytecodePtr,
     arg0: Value,
 ) -> Result<Value> {
-    let ord = match time_cmp_opt(globals, lfp.self_val(), arg0) {
+    let ord = match time_cmp_opt(globals, lfp.self_val(), arg0)? {
         Some(ord) => ord,
         None => time_cmp_via_spaceship(vm, globals, lfp.self_val(), arg0)?,
     };
@@ -4973,7 +5102,7 @@ fn ge(
     _: BytecodePtr,
     arg0: Value,
 ) -> Result<Value> {
-    let ord = match time_cmp_opt(globals, lfp.self_val(), arg0) {
+    let ord = match time_cmp_opt(globals, lfp.self_val(), arg0)? {
         Some(ord) => ord,
         None => time_cmp_via_spaceship(vm, globals, lfp.self_val(), arg0)?,
     };
@@ -4988,8 +5117,12 @@ fn eq(
     _: BytecodePtr,
     arg0: Value,
 ) -> Result<Value> {
+    // `Comparable#==` answers for an object and itself without `<=>`.
+    if lfp.self_val().id() == arg0.id() {
+        return Ok(Value::bool(true));
+    }
     Ok(Value::bool(
-        time_cmp_opt(globals, lfp.self_val(), arg0) == Some(std::cmp::Ordering::Equal),
+        time_cmp_opt(globals, lfp.self_val(), arg0)? == Some(std::cmp::Ordering::Equal),
     ))
 }
 
@@ -5006,7 +5139,7 @@ fn eql(
     // display offset is not part of identity, so a `Time.utc` and
     // its `getlocal("+09:00")` are `eql?`.
     Ok(Value::bool(
-        time_cmp_opt(globals, lfp.self_val(), arg0) == Some(std::cmp::Ordering::Equal),
+        time_cmp_opt(globals, lfp.self_val(), arg0)? == Some(std::cmp::Ordering::Equal),
     ))
 }
 
@@ -5014,6 +5147,7 @@ fn eql(
 /// instant (UTC seconds + nanoseconds), not the tagged enum.
 #[monoruby_builtin]
 fn hash(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    ensure_initialized(globals, lfp.self_val())?;
     use num::Integer;
     use std::hash::{Hash, Hasher};
     // The exact instant, reduced, so it is canonical: two times that
@@ -5028,6 +5162,17 @@ fn hash(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 }
 
 impl TimeInner {
+    /// What `Time.allocate` holds: no instant. Every method checks for it
+    /// (`ensure_initialized`) before it reads one.
+    pub(crate) fn uninitialized() -> Self {
+        TimeInner::Utc(DateTime::<Utc>::default(), UNINITIALIZED)
+    }
+
+    #[inline]
+    pub(crate) fn is_initialized(&self) -> bool {
+        self.cycles() != UNINITIALIZED
+    }
+
     fn utc(&mut self) {
         *self = match self {
             TimeInner::Local(t, _, cycles) => TimeInner::Utc((*t).into(), *cycles),

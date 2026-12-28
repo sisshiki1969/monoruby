@@ -3879,6 +3879,7 @@ fn marshal_dump_regexp(
     // block carrying the encoding ivar plus any user
     // ivars. A Regexp always needs the 'I' wrapper.
     let re = obj.as_regexp_inner();
+    re.check()?;
     let src = re.source_bytes().to_vec();
     // CRuby's dump byte uses the Ruby-level option
     // bits: i=1, x=2, m=4, FIXEDENCODING=0x10,
