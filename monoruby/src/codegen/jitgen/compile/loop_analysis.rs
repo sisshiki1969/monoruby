@@ -464,7 +464,7 @@ impl<'a> JitContext<'a> {
             match self.compile_instruction(&mut ir, &mut state, bc_pos)? {
                 CompileResult::Continue => {}
                 CompileResult::Branch(dest_bb) => {
-                    self.new_branch(bc_pos, dest_bb, state, EdgeFacts::default());
+                    self.finish_block(&mut ir, state, bc_pos, Some(dest_bb));
                     return Ok(());
                 }
                 CompileResult::Cease => return Ok(()),
@@ -488,7 +488,7 @@ impl<'a> JitContext<'a> {
         }
 
         if !is_last {
-            self.prepare_next(state, end, EdgeFacts::default());
+            self.finish_block(&mut ir, state, end, None);
         }
 
         Ok(())

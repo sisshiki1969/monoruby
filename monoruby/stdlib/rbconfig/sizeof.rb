@@ -1,5 +1,6 @@
 begin
-  # The host CRuby answers for this platform. It runs without the Bundler
+  # Only use a CRuby for this target (the host can differ under QEMU).
+  # It runs without the Bundler
   # environment a `Bundler.setup` in this process exported (`RUBYOPT=
   # -rbundler/setup`, `BUNDLER_SETUP`, and `GEM_HOME` pointing at
   # monoruby's own gem home): the query needs no gems, and under that
@@ -9,7 +10,9 @@ begin
     .to_h { |k| [k, nil] }
   _result = IO.popen(
     _env,
-    ["ruby", "-e", 'require "rbconfig/sizeof"; p [RbConfig::SIZEOF, RbConfig::LIMITS]'],
+    ["ruby", "-e", 'exit unless RUBY_PLATFORM == ARGV.first
+                     require "rbconfig/sizeof"
+                     p [RbConfig::SIZEOF, RbConfig::LIMITS]', RUBY_PLATFORM],
     err: File::NULL, &:read
   )
   _sizeof, _limits = eval(_result)
@@ -17,7 +20,8 @@ begin
   RbConfig::SIZEOF = _sizeof
   RbConfig::LIMITS = _limits
 rescue
-  # Fallback for x86-64 Linux when ruby is not available in PATH
+  # LP64 fallback when no matching Ruby is available.
+  arm_linux = RUBY_PLATFORM.start_with?("aarch64-linux")
   RbConfig::SIZEOF = {
     "int" => 4, "short" => 2, "long" => 8, "long long" => 8,
     "__int128" => 16, "off_t" => 8, "void*" => 8, "float" => 4,
@@ -41,8 +45,12 @@ rescue
     "_Decimal32" => 4, "_Decimal64" => 8, "_Decimal128" => 16,
     "__float80" => 16,
   }
+  if arm_linux
+    RbConfig::SIZEOF.delete("__float128")
+    RbConfig::SIZEOF.delete("__float80")
+  end
   RbConfig::LIMITS = {
-    "CHAR_MIN" => -128, "CHAR_MAX" => 127,
+    "CHAR_MIN" => arm_linux ? 0 : -128, "CHAR_MAX" => arm_linux ? 255 : 127,
     "UCHAR_MAX" => 255,
     "SHRT_MIN" => -32768, "SHRT_MAX" => 32767,
     "USHRT_MAX" => 65535,

@@ -340,13 +340,7 @@ impl<'a> JitContext<'a> {
                     return Ok(ir);
                 }
                 CompileResult::Branch(dest_bb) => {
-                    // §9 9d-B: flush pool residents before the branch state is
-                    // recorded — the merge machinery is R15/stack-only, so a
-                    // successor must never inherit a pool-resident (`Alloc`) slot.
-                    // a successor block starts with an empty GP
-                    // register file (the file is never carried across a merge).
-                    state.flush_gp_keep_pin(&mut ir);
-                    self.new_branch(bc_pos, dest_bb, state, ir.edge_facts());
+                    self.finish_block(&mut ir, state, bc_pos, Some(dest_bb));
                     return Ok(ir);
                 }
                 CompileResult::Return(ret) => {
@@ -399,13 +393,7 @@ impl<'a> JitContext<'a> {
         }
 
         if !last {
-            // §9 9d-B: flush pool residents before the fall-through state is
-            // recorded for the next block (the merge machinery is stack-only).
-            // the last instruction may be a GP-aware binop, so
-            // flush the GP residents before the fall-through state is recorded —
-            // the successor block starts with an empty register file.
-            state.flush_gp_keep_pin(&mut ir);
-            self.prepare_next(state, end, ir.edge_facts())
+            self.finish_block(&mut ir, state, end, None);
         }
 
         Ok(ir)
@@ -449,10 +437,24 @@ impl<'a> JitContext<'a> {
         Ok(CompileResult::Raise)
     }
 
-    fn prepare_next(&mut self, state: AbstractState, end: BcIndex, facts: EdgeFacts) {
-        let next_idx = end + 1;
-        let next_bbid = self.iseq().bb_info.is_bb_head(next_idx).unwrap();
-        self.new_continue(end, next_bbid, state, facts);
+    /// Record an explicit branch or the fall-through to the next block.
+    /// Both loop analysis and code generation must release block-local GP
+    /// residents before the successor installs its loop pins. Only the pins
+    /// themselves can survive the edge, even when the IR is discarded.
+    fn finish_block(
+        &mut self,
+        ir: &mut AsmIr,
+        mut state: AbstractState,
+        end: BcIndex,
+        branch: Option<BasicBlockId>,
+    ) {
+        state.flush_gp_keep_pin(ir);
+        if let Some(dest) = branch {
+            self.new_branch(end, dest, state, ir.edge_facts());
+        } else {
+            let next = self.iseq().bb_info.is_bb_head(end + 1).unwrap();
+            self.new_continue(end, next, state, ir.edge_facts());
+        }
     }
 
     ///

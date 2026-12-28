@@ -10,7 +10,12 @@ publish = false
 name = "nokogiri_native"
 crate-type = ["cdylib"]
 
+# Which zlib the bundled libxml2 is linked with (see libxml2-src/Cargo.toml).
+[features]
+default = ["bundled-zlib"]
+bundled-zlib = ["libxml2-src/bundled-zlib"]
+
 [dependencies]
 monoruby-ext = { path = "../../monoruby_ext" }
-libxml2-src = { path = "../../libxml2-src" }
+libxml2-src = { path = "../../libxml2-src", default-features = false }
 libc = "0.2"

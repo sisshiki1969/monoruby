@@ -8,7 +8,15 @@ links = "xml2"
 build = "build.rs"
 publish = false
 
+# zlib, with which libxml2 reads gzip-compressed files as nokogiri's does.
+# `bundled-zlib` (the default) compiles the copy libz-sys carries and links it
+# statically; without it libz-sys links the platform's, if there is one.
+[features]
+default = ["bundled-zlib"]
+bundled-zlib = ["libz-sys/static"]
+
 [dependencies]
+libz-sys = { version = "1.1", default-features = false, features = ["libc"] }
 
 [build-dependencies]
 cc = "1.0"

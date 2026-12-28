@@ -149,6 +149,45 @@ fn disable_gems_leaves_gem_undefined() {
     assert_eq!(got, "[nil, nil, false]");
 }
 
+#[test]
+fn a_static_host_extension_is_visible_to_rubygems() {
+    let got = run(
+        &[],
+        r#"
+        require "tmpdir"
+        Dir.mktmpdir do |base|
+          ENV["MONORUBY_HOST_GEM_PATH"] = [base, ENV["MONORUBY_HOST_GEM_PATH"]].compact.join(File::PATH_SEPARATOR)
+          spec = Gem::Specification.new do |s|
+            s.name = "static_fixture"
+            s.version = "1.0"
+            s.extensions = ["ext/extconf.rb"]
+          end
+          file = File.join(base, "specifications", spec.spec_name)
+          FileUtils.mkdir_p(File.dirname(file))
+          File.write(file, spec.to_ruby_for_cache)
+          gems = File.join(base, "gems")
+          stub = -> { Gem::StubSpecification.gemspec_stub(file, base, gems) }
+          normal = stub.call.extension_dir
+          static = File.join(File.dirname(normal) + "-static", spec.full_name)
+          FileUtils.mkdir_p(static)
+          File.write(File.join(static, "gem.build_complete"), "")
+          # A gem being installed has no gem tree yet.
+          installing = stub.call.extension_dir
+          FileUtils.mkdir_p(File.join(gems, spec.full_name))
+          host = stub.call
+          explicit = stub.call
+          explicit.extension_dir = normal
+          p [installing == normal, host.extension_dir == static, !host.missing_extensions?,
+             host.to_spec.extension_dir == static, explicit.extension_dir == normal]
+          FileUtils.mkdir_p(normal)
+          File.write(File.join(normal, "gem.build_complete"), "")
+          p stub.call.extension_dir == normal
+        end
+        "#,
+    );
+    assert_eq!(got, "[true, true, true, true, true]\ntrue");
+}
+
 /// A host gem directory monoruby started with stays on `Gem.path` after
 /// the program clears `GEM_PATH` itself. ruby-bench's harness does that
 /// before it has the host's `bundle install` put gems there; since

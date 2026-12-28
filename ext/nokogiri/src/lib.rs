@@ -367,7 +367,7 @@ fn nokogiri_init(ctx: &mut Ctx) -> Result<()> {
     let v = ctx.str(loaded);
     ctx.const_set(nokogiri, "LIBXML_LOADED_VERSION", v);
     ctx.const_set(nokogiri, "LIBXML_ICONV_ENABLED", Value::bool(true));
-    ctx.const_set(nokogiri, "LIBXML_ZLIB_ENABLED", Value::bool(false));
+    ctx.const_set(nokogiri, "LIBXML_ZLIB_ENABLED", Value::bool(true));
     ctx.const_set(nokogiri, "LIBXML_HTTP_ENABLED", Value::bool(true));
     let v = ctx.str("default");
     ctx.const_set(nokogiri, "LIBXML_MEMORY_MANAGEMENT", v);

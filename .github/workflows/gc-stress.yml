@@ -85,10 +85,9 @@ jobs:
     timeout-minutes: 350
     env:
       CARGO_TERM_COLOR: always
-      # 20-min per-test cap instead of the default 10: under stress the
-      # heaviest JIT warm-up tests legitimately run for minutes. A genuinely
-      # hung test is still terminated and named. (`bin/test` sets this itself
-      # for scope=full; setting it here too keeps both scopes consistent.)
+      # Allow 20 minutes per test for JIT warm-up under stress, with a
+      # longer timeout for the optional RuboCop benchmark in scope=full.
+      # bin/test also selects this profile for that scope.
       NEXTEST_PROFILE: gc-stress
       # A runaway allocation aborts with a size report + backtrace, and
       # nextest then names the offending test, instead of the runner dying.

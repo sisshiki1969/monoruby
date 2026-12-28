@@ -8,6 +8,9 @@
 
 #![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
 
+// Only the library: libxml2's C code calls zlib.
+use libz_sys as _;
+
 use core::ffi::{c_char, c_double, c_int, c_long, c_uchar, c_ulong, c_ushort, c_void};
 
 pub type xmlChar = c_uchar;
