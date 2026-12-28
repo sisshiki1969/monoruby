@@ -2113,20 +2113,14 @@ unsafe extern "C" fn mr_class_new(ctx: *mut MrContext, superclass: MrValue) -> M
 unsafe extern "C" fn mr_frame_callee(ctx: *mut MrContext) -> MrValue {
     // SAFETY: the table's contract.
     let (vm, globals) = unsafe { parts(ctx) };
+    // The layer asks for the method whose C function is running, and only
+    // for one (`frame()->owner->method`): its frame is the innermost.
+    let cfp = vm.cfp();
     // SAFETY: the context's `frame` is the calling method's, set by the
-    // trampoline; null only inside `Init_`.
-    let frame = unsafe { (*ctx).frame };
-    let mut cfp = Some(vm.cfp());
-    while let Some(f) = cfp {
-        // A C function run as a block has frames of its own above the
-        // method's.
-        if f.lfp().as_ptr() as usize == frame as usize {
-            return crate::builtins::kernel::frame_method_names(&globals.store, f)
-                .map_or(MR_UNDEF, |(_, callee)| Value::symbol(callee).id());
-        }
-        cfp = f.prev();
-    }
-    MR_UNDEF
+    // trampoline.
+    debug_assert_eq!(cfp.lfp().as_ptr() as usize, unsafe { (*ctx).frame } as usize);
+    crate::builtins::kernel::frame_method_names(&globals.store, cfp)
+        .map_or(MR_UNDEF, |(_, callee)| Value::symbol(callee).id())
 }
 
 /// See [`MrApi::fatal_class`].
