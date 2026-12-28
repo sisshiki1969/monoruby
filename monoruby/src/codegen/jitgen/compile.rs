@@ -1698,9 +1698,16 @@ impl<'a> JitContext<'a> {
                 });
             }
             TraceIr::DefinedSuper { dst } => {
-                state.def_S(dst);
-                let using_fpr = state.get_using_fpr(ir);
-                ir.push(AsmInst::DefinedSuper { dst, using_fpr });
+                if let Some(answer) = self.fold_defined_super(state, ir) {
+                    state.def_C(dst, answer);
+                    self.restore_unfrozen(Some(dst));
+                } else {
+                    state.def_S(dst);
+                    // It asks the frame.
+                    ir.set_frameless_violation();
+                    let using_fpr = state.get_using_fpr(ir);
+                    ir.push(AsmInst::DefinedSuper { dst, using_fpr });
+                }
             }
             TraceIr::DefinedGvar { dst, name } => {
                 state.def_S(dst);
@@ -2847,6 +2854,49 @@ impl<'a> JitContext<'a> {
             Some(_) => None,
             None => Some(self.store[self.iseq().mother().0].func_id()),
         }
+    }
+
+    ///
+    /// The answer of `defined?(super)` in the body being compiled, when it
+    /// is the same for every frame that runs this code: the "super" String
+    /// or nil. Guards the class version and records what was assumed, as a
+    /// `super` that is called does. As in `runtime::defined_super`, a
+    /// method that only a refinement defines does not count.
+    ///
+    fn fold_defined_super(
+        &mut self,
+        state: &mut AbstractState,
+        ir: &mut AsmIr,
+    ) -> Option<Value> {
+        let self_class = state.class(SlotId::self_())?;
+        if self.super_is_ambiguous(Some(self_class)) {
+            return None;
+        }
+        let mother_fid = self.store[self.iseq().mother().0].func_id();
+        let mother = &self.store[mother_fid];
+        if !mother.is_method() {
+            return None;
+        }
+        let func_id = self.store.check_super(
+            self_class,
+            mother_fid,
+            mother.name()?,
+            RefinementSetId::EMPTY,
+        );
+        self.deps.inline_method_cache.push(InlineCacheEntry {
+            recv_class: CachedClass::from_class(self_class),
+            name: None,
+            refinements: RefinementSetId::EMPTY,
+            func_id,
+            super_of: Some(mother_fid),
+            visibility: None,
+            caller: None,
+        });
+        self.guard_class_version(state, ir, true);
+        Some(match func_id {
+            Some(_) => self.store.defined_answer(DefinedAnswer::Super),
+            None => Value::nil(),
+        })
     }
 
     ///

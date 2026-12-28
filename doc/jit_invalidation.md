@@ -213,11 +213,17 @@ Two details that are easy to get wrong:
   before the block became one is thrown away by
   `Store::set_proc_method_body`) and not a body that occupies several positions in the
   ancestry (`compile/method_call.rs` deopts both). The method-name index
-  files the entry under that body's name. Before this the salvage needed
-  the executing frame and failed without it, so every unit with a
-  specialized `initialize` that calls `super` (`Class#new` inlining one)
-  recompiled on *every* class-version move: shipit, whose Loofah
-  `extend`s each node it scrubs, filled the 1 GiB code page that way.
+  files the entry under that body's name; a body that `define_method` puts
+  under another name takes one more position in the ancestry, so
+  `Store::insert_method` invalidates by the body's own name as well (#3229).
+  `defined?(super)` is folded with the same record, whose `func_id` is `None`
+  where there is no `super`. `check_super` also answers `None` for a body in
+  several positions, so `Store::resolution_holds` counts them then. Before
+  `super_of` the salvage needed the executing frame and failed without it,
+  so every unit with a specialized `initialize` that calls `super`
+  (`Class#new` inlining one) recompiled on *every* class-version move:
+  shipit, whose Loofah `extend`s each node it scrubs, filled the 1 GiB code
+  page that way.
 
 **Specialized children salvage their owner.** A child's guard reads the
 owner's word, and the owner's cache map covers the child's call sites, so

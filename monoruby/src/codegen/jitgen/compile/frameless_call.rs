@@ -577,6 +577,9 @@ fn body_ok(store: &Store, iseq_id: ISeqId, block: bool, given: bool) -> bool {
             // whose method does not finds out through its outer word
             // (`AsmIr::reads_outer_word`). The same goes for `block_given?`.
             | TraceIr::DefinedYield { .. }
+            // A constant, unless the answer depends on the frame, which is
+            // caught as a violation.
+            | TraceIr::DefinedSuper { .. }
             | TraceIr::InlineCache => true,
             // A short multiple assignment copies an `Array` in place and
             // deopts on anything else (`AsmInst::ExpandArrayGuarded`).

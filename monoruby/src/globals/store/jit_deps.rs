@@ -384,7 +384,7 @@ impl Store {
     /// through salvage (re-validated and re-stamped if the resolution it
     /// recorded still holds, recompiled otherwise) — exactly what a bump
     /// of the global word did to it, without touching any other unit.
-    fn jit_method_changed(&mut self, name: IdentId) {
+    pub(super) fn jit_method_changed(&mut self, name: IdentId) {
         let mut units: Vec<JitUnitId> = self.jit_deps.jit_wildcard_units.iter().copied().collect();
         if let Some(set) = self.jit_deps.jit_method_deps.get(&name) {
             units.extend(set.iter().copied());

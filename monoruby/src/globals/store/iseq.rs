@@ -212,6 +212,23 @@ pub(crate) enum TraceSiteKind {
 }
 
 ///
+/// What was found out about the method entries of one class that have a
+/// body (`runtime::certain_entry`), good while the class version stands.
+///
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CertainEntry {
+    pub version: u32,
+    /// `None`: nothing was asked yet.
+    pub self_class: Option<ClassId>,
+    /// `runtime::entry_is_certain`.
+    pub is_certain: bool,
+    /// The method that `super` in the body calls where no refinement is
+    /// active, asked for only where that is the same for every frame of the
+    /// class. The outer `None`: not asked yet (only `defined?(super)` does).
+    pub unrefined_super: Option<Option<FuncId>>,
+}
+
+///
 /// Information of instruction sequences.
 ///
 #[derive(Clone)]
@@ -430,10 +447,10 @@ pub struct ISeqInfo {
     ///
     pub(crate) has_super: bool,
     ///
-    /// `runtime::entry_is_certain` for the receivers of one class, and the
-    /// class version it was asked under.
+    /// What was last found out about the method entries that have this
+    /// body.
     ///
-    pub(crate) certain_entry: std::cell::Cell<(u32, Option<ClassId>, bool)>,
+    pub(crate) certain_entry: std::cell::Cell<CertainEntry>,
     ///
     /// The methods this body is or was the body of. Where this names one
     /// class, a frame of the body says by itself which method entry it was
