@@ -118,3 +118,4 @@ $stderr = STDOUT
 P.define_const(ProcioOuter, "K", 2)
 $stderr = STDERR
 p ProcioOuter::K
+p P.util_tables

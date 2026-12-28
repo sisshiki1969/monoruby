@@ -392,7 +392,7 @@ memo is unlimited."
 
 License: Ruby or BSD-2-Clause; see LEGAL for the files under other terms
 
-The standard library and default gems (lib/, default_gems/); the C extensions date, digest, etc, openssl, socket, stringio and zlib built against the C API layer (ext/); st.c (public domain) and parts of the C API headers (include/, capi/).
+The standard library and default gems (lib/, default_gems/); the C extensions cgi/escape, date, digest, etc, openssl, socket, stringio and zlib built against the C API layer (ext/); st.c (public domain) and parts of the C API headers (include/, capi/).
 
 licenses/ruby/COPYING:
 

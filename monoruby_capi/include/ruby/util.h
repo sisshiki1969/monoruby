@@ -11,6 +11,11 @@
 extern "C" {
 #endif
 
+/* The value of a digit in bases up to 36 by its byte, -1 for any other. */
+RUBY_EXTERN const signed char ruby_digit36_to_number_table[];
+/* The hexadecimal digits, lower case and then upper case. */
+RUBY_EXTERN const char ruby_hexdigits[];
+
 char *ruby_strdup(const char *str);
 unsigned long ruby_strtoul(const char *str, char **endptr, int base);
 double ruby_strtod(const char *str, char **endptr);
