@@ -2221,10 +2221,6 @@ impl Value {
         RValue::new_uninit_enumerator(class_id).pack()
     }
 
-    pub(crate) fn new_generator(proc: Proc) -> Self {
-        RValue::new_generator(proc).pack()
-    }
-
     pub(crate) fn new_binding(outer_lfp: Lfp, pc: Option<BytecodePtr>) -> Self {
         RValue::new_binding(outer_lfp, pc).pack()
     }
@@ -4078,18 +4074,6 @@ impl Value {
         assert_eq!(ObjTy::ARITHMETIC_SEQUENCE, self.rvalue().ty());
         // SAFETY: The assert ensures this RValue contains an arithmetic sequence.
         unsafe { self.rvalue_mut().as_arithmetic_sequence_mut() }
-    }
-
-    pub fn as_generator_inner(&self) -> &GeneratorInner {
-        assert_eq!(ObjTy::GENERATOR, self.rvalue().ty());
-        // SAFETY: The assert ensures this RValue contains a generator.
-        unsafe { self.rvalue().as_generator() }
-    }
-
-    pub fn as_generator_inner_mut(&mut self) -> &mut GeneratorInner {
-        assert_eq!(ObjTy::GENERATOR, self.rvalue().ty());
-        // SAFETY: The assert ensures this RValue contains a generator.
-        unsafe { self.rvalue_mut().as_generator_mut() }
     }
 
     pub fn as_binding_inner(&self) -> &BindingInner {

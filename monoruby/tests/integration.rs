@@ -175,6 +175,7 @@ mod forward_builtin;
 mod forwarded_block_yield;
 mod forwarding_depth;
 mod forwarding_megamorphic;
+mod generator;
 mod generic_send_cache;
 mod forwarding_recompile;
 mod fp_inline_const_operand;

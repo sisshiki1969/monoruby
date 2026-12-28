@@ -300,13 +300,75 @@ class Enumerator
   __define_twin :each_with_object, :with_object
 
   # The object behind `Enumerator.new { |y| ... }`; `each` runs the body.
+  # `Enumerator#initialize` (src/builtins/enumerator.rs) makes one without
+  # calling `new`.
   class Generator
     include Enumerable
+
+    # A C struct in CRuby, with no `_dump_data`: `Marshal.dump` refuses it.
+    @__no_dump_data = true
+
+    protected attr_reader :__proc
+
+    # The body is the block or, with one argument, that Proc.
+    def initialize(*args, &block)
+      if args.empty?
+        raise LocalJumpError, "no block given" unless block
+        proc = block
+      else
+        unless args.size == 1
+          raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1)"
+        end
+        proc = args[0]
+        unless Proc === proc
+          raise TypeError, "wrong argument type #{proc.class} (expected Proc)"
+        end
+        warn "given block not used", uplevel: 0 if block
+      end
+      if frozen?
+        raise FrozenError.new("can't modify frozen #{self.class}: #{inspect}", receiver: self)
+      end
+      @__proc = proc
+    end
+
+    private def initialize_copy(other)
+      return self if other.equal?(self)
+      super
+      unless (proc = other.__proc)
+        raise ArgumentError, "uninitialized generator"
+      end
+      @__proc = proc
+      self
+    end
+
+    # The body runs on the caller's stack: only external iteration
+    # (`#next` / `#peek`) has to suspend it, and that fiber is the
+    # Enumerator's. The arguments reach the body after the yielder;
+    # `Enumerator::Lazy`'s head stage passes `#force`'s through this way.
+    #
+    # The yielder can outlive this call or be reached through a binding, so
+    # it holds the consumer's block as a Proc from the start.
+    def each(*args, &block)
+      unless (body = @__proc)
+        raise ArgumentError, "uninitialized generator"
+      end
+      y = Yielder.__for(block)
+      # Without a splat the JIT compiles the call in line.
+      args.empty? ? body.__call(y) : body.__call(y, *args)
+    end
   end
 
   class Yielder
     # A C struct in CRuby, with no `_dump_data`: `Marshal.dump` refuses it.
     @__no_dump_data = true
+
+    # Exactly one value, and the yielder itself as the answer, so that
+    # `y << 1 << 2` chains; the block's own value is what `yield` returns.
+    def <<(value)
+      __no_block unless (block = @__proc)
+      block.__call(value)
+      self
+    end
 
     # `obj.each(&yielder)` — CRuby's `yielder_to_proc` wraps the yielder
     # so it can stand in for a block.
