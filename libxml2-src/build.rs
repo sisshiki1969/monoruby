@@ -5,8 +5,8 @@
 //! are the checked-in unix versions in `config/`, and `libxml/xmlversion.h`
 //! / `libxslt/xsltconfig.h` / `libexslt/exsltconfig.h` are generated here
 //! from the upstream templates with the feature set nokogiri builds
-//! (`--with-c14n --with-debug --with-threads`, no legacy / zlib / lzma /
-//! http / ftp / python; libxslt without crypto and plugins).
+//! (`--with-c14n --with-debug --with-threads` and the HTTP client, no legacy
+//! / zlib / lzma / ftp / python; libxslt without crypto and plugins).
 
 use std::env;
 use std::fs;
@@ -39,6 +39,7 @@ const SOURCES: &[&str] = &[
     "debugXML",
     "HTMLparser",
     "HTMLtree",
+    "nanohttp",
     "xmlsave",
     "pattern",
     "xmlreader",
@@ -67,7 +68,7 @@ const FEATURES: &[(&str, u8)] = &[
     ("WRITER", 1),
     ("SAX1", 1),
     ("FTP", 0),
-    ("HTTP", 0),
+    ("HTTP", 1),
     ("VALID", 1),
     ("HTML", 1),
     ("LEGACY", 0),

@@ -368,8 +368,7 @@ fn nokogiri_init(ctx: &mut Ctx) -> Result<()> {
     ctx.const_set(nokogiri, "LIBXML_LOADED_VERSION", v);
     ctx.const_set(nokogiri, "LIBXML_ICONV_ENABLED", Value::bool(true));
     ctx.const_set(nokogiri, "LIBXML_ZLIB_ENABLED", Value::bool(false));
-    // libxml2 is built without its HTTP client (`WITH_HTTP` 0).
-    ctx.const_set(nokogiri, "LIBXML_HTTP_ENABLED", Value::bool(false));
+    ctx.const_set(nokogiri, "LIBXML_HTTP_ENABLED", Value::bool(true));
     let v = ctx.str("default");
     ctx.const_set(nokogiri, "LIBXML_MEMORY_MANAGEMENT", v);
     ctx.const_set(nokogiri, "PACKAGED_LIBRARIES", Value::bool(true));

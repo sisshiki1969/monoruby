@@ -1960,6 +1960,89 @@ fn nokogiri_xinclude() {
     );
 }
 
+/// Documents at `http://` addresses, which libxml2's own HTTP client fetches
+/// unless `NONET` is on (#3171): XInclude, external DTDs, schemas, `document()`
+/// in XSLT.
+#[test]
+fn nokogiri_http() {
+    compare(
+        r##"
+        require "socket"
+        %w[http_proxy HTTP_PROXY no_proxy].each { |k| ENV.delete(k) }
+        server = TCPServer.new("127.0.0.1", 0)
+        port = server.addr[1]
+        pages = {
+          "/xml" => ["200 OK", "text/xml", "<x>hi</x>"],
+          "/text" => ["200 OK", "text/plain", "some <text> &\n"],
+          "/bad" => ["200 OK", "text/xml", "<x><y></x>"],
+          "/latin1" => ["200 OK", "text/xml; charset=ISO-8859-1", "<x>caf\xE9</x>".b],
+          "/moved" => ["302 Found", "text/xml", "", "Location: http://127.0.0.1:#{port}/xml\r\n"],
+          "/big" => ["200 OK", "text/xml", "<x>#{"0123456789" * 20_000}</x>"],
+          "/empty" => ["200 OK", "text/xml", ""],
+          "/dtd" => ["200 OK", "application/xml-dtd",
+            "<!ELEMENT r (#PCDATA)><!ENTITY e 'from the dtd'><!ATTLIST r a CDATA 'dflt'>"],
+          "/xsd" => ["200 OK", "text/xml",
+            '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="xs:integer"/></xs:schema>'],
+        }
+        # The server is a process of its own: libxml2 fetches inside one native
+        # call, which keeps the GVL, so a thread could not answer it.
+        pid = fork do
+          $stdout.reopen(File::NULL)
+          loop do
+            s = server.accept
+            path = s.gets.to_s.split[1]
+            while (l = s.gets) && l != "\r\n"; end
+            status, type, body, extra = pages[path] || ["404 Not Found", "text/html", "<html>no</html>"]
+            s.write "HTTP/1.0 #{status}\r\nContent-Type: #{type}\r\n",
+              "Content-Length: #{body.bytesize}\r\n#{extra}\r\n", body
+            s.close
+          end
+        end
+        server.close
+        begin
+          base = "http://127.0.0.1:#{port}"
+          show = ->(&b) do
+            v = begin; b.call; rescue => e; [e.class, e.message]; end
+            puts v.inspect.gsub(port.to_s, "PORT")
+          end
+          x = Nokogiri::XML
+          po = x::ParseOptions
+          p Nokogiri::VERSION_INFO["libxml"]["http_enabled"], Nokogiri::LIBXML_HTTP_ENABLED
+          %w[/xml /text /bad /latin1 /moved /big /none /empty].product(["", 'parse="text"']).each do |path, attrs|
+            p [path, attrs]
+            xml = %{<r xmlns:xi="http://www.w3.org/2003/XInclude"><xi:include href="#{base}#{path}" #{attrs}/></r>}
+            [po::RECOVER, po::STRICT, po::DEFAULT_XML].each do |opt|
+              show.() do
+                d = x.parse(xml, nil, nil, opt | po::XINCLUDE)
+                [d.root.to_xml[0, 300], d.root.to_xml.size, d.errors.map(&:to_s)]
+              end
+            end
+          end
+          dtd = %{<!DOCTYPE r SYSTEM "#{base}/dtd"><r>&e;</r>}
+          [po::DTDLOAD | po::NOENT | po::DTDATTR, po::DTDLOAD | po::DTDVALID, po::DTDLOAD | po::NOENT | po::NONET].each do |opt|
+            show.() do
+              d = x.parse(dtd, nil, nil, opt | po::RECOVER)
+              [d.root.to_xml, d.errors.map(&:to_s), d.external_subset&.elements&.keys]
+            end
+          end
+          xsd = %{<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:include schemaLocation="#{base}/xsd"/></xs:schema>}
+          [po::DEFAULT_SCHEMA, po::DEFAULT_SCHEMA & ~po::NONET].each do |opt|
+            show.() do
+              s = x::Schema.new(xsd, po.new(opt))
+              [s.errors.map(&:to_s), s.validate(x.parse("<r>a</r>")).map(&:to_s), s.validate(x.parse("<r>1</r>"))]
+            end
+          end
+          xsl = %{<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+            <xsl:template match="/"><o><xsl:copy-of select="document('#{base}/xml')"/></o></xsl:template></xsl:stylesheet>}
+          show.() { Nokogiri::XSLT(xsl).transform(x.parse("<a/>")).to_xml }
+        ensure
+          Process.kill(:KILL, pid)
+          Process.wait(pid)
+        end
+        "##,
+    );
+}
+
 /// The two other natives the extension lacked: `Document#remove_namespaces!`
 /// and `Node#create_external_subset`.
 #[test]
