@@ -4336,6 +4336,8 @@ fn is_made_up_eval_name(path: &std::path::Path) -> bool {
 /// one, `==` comes back here with the same pair. It is answered nil then:
 /// what CRuby's `cmp_equal` does with its own guard around the `<=>`, and
 /// whatever stands between the two (an `==` that calls `super`, #3185).
+/// Where `==` is `Comparable#==` itself that answer is known without the
+/// round, which would call a `<=>` that got here by `super` a second time.
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Object/i/=3c=3d=3e.html]
 #[monoruby_builtin]
@@ -4349,6 +4351,13 @@ fn obj_cmp(
     let self_val = lfp.self_val();
     if self_val.id() == other.id() {
         return Ok(Value::integer(0));
+    }
+    if let Some(eq) = globals
+        .store
+        .funcall_eq(self_val.class(), Globals::class_version())
+        && globals.store.is_comparable_eq(eq)
+    {
+        return Ok(Value::nil());
     }
     crate::value::exec_recursive_obj_cmp(self_val.id(), other.id(), || {
         let equal = vm.eq_values_bool(globals, self_val, other)?;

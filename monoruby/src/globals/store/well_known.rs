@@ -88,6 +88,9 @@ pub(super) struct WellKnown {
     /// `Hash#each`'s `FuncId` (builtins/hash.rb), as `array_each_fid`:
     /// [`Store::hash_each_is_basic`].
     hash_each_fid: Option<FuncId>,
+    /// `Comparable#==` (builtins/comparable.rb), as `array_each_fid`:
+    /// [`Store::is_comparable_eq`].
+    comparable_eq_fid: Option<FuncId>,
     /// `FuncId` of the native twin of `Class#new` a call site resolves to
     /// instead when its scope may refine `initialize` — see
     /// [`Store::site_target`].
@@ -206,6 +209,7 @@ impl WellKnown {
             hash_hash_fid: None,
             class_new_fid: None,
             array_each_fid: None,
+            comparable_eq_fid: None,
             hash_each_fid: None,
             class_new_refined_fid: None,
             struct_initialize_fid: None,
@@ -288,6 +292,20 @@ impl Store {
         self.well_known.hash_each_fid = self
             .search_method_by_class_id(HASH_CLASS, IdentId::EACH)
             .and_then(|e| e.func_id());
+    }
+
+    /// Record `Comparable#==`'s `FuncId`, once comparable.rb has run.
+    pub(crate) fn record_comparable_eq_fid(&mut self) {
+        self.well_known.comparable_eq_fid = self
+            .get_constant_noautoload(OBJECT_CLASS, IdentId::get_id("Comparable"))
+            .and_then(|v| v.is_class_or_module())
+            .and_then(|m| self.search_method_by_class_id(m.id(), IdentId::_EQ))
+            .and_then(|e| e.func_id());
+    }
+
+    /// Whether `fid` is the builtin `Comparable#==`.
+    pub(crate) fn is_comparable_eq(&self, fid: FuncId) -> bool {
+        self.well_known.comparable_eq_fid == Some(fid)
     }
 
     /// Whether `each` on a Hash of class `class_id` (a subclass or a

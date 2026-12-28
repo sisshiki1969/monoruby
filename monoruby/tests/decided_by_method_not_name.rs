@@ -132,6 +132,7 @@ fn kernel_cmp_recursion() {
           [t.() { a <=> b }, t.() { a <=> a }, t.() { a <=> 3 }, t.() { a == b }, t.() { a <=> b }]
         end
         res << [{ a: 1 } <=> { a: 2 }, { a: 1 } <=> { a: 1 }, { [1] => { b: 2 } } <=> { [1] => { b: 2 } }]
+        res << (1..2).map { a = DnCount.new; [a == DnCount.new, a.calls] }
         res << [Object.instance_method(:<=>).owner, Object.instance_method(:<=>).arity, nil <=> nil, nil <=> 1]
         res
         "#,
@@ -139,6 +140,11 @@ fn kernel_cmp_recursion() {
         class DnSuperEq; include Comparable; def ==(o) = super; end
         class DnPlain; include Comparable; end
         class DnSuperCmp; include Comparable; def <=>(o) = super; end
+        class DnCount
+          include Comparable
+          def calls = @calls
+          def <=>(o) = (@calls = (@calls || 0) + 1; super)
+        end
         class DnOwnEq; include Comparable; def ==(o) = o.is_a?(DnOwnEq); end
         class DnOddClass; def class = :x; end
         class DnRaise; def ==(o) = raise("boom"); end

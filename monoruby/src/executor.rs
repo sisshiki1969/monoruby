@@ -917,6 +917,8 @@ impl Executor {
             globals.store.record_class_new_fid();
             // Likewise `Array#each`, which array.rb defines.
             globals.store.record_array_each_fid();
+            // Likewise `Comparable#==`, which comparable.rb defines.
+            globals.store.record_comparable_eq_fid();
             // Likewise, the `Range` methods range.rb defines exist only now.
             crate::builtins::range::init_recv_escape_ruby(globals);
             crate::builtins::array::init_recv_escape_ruby(globals);
