@@ -13,12 +13,13 @@ pub(super) fn init(globals: &mut Globals) {
     // (`lfp.try_arg(1)`) and forwarded to the target method as keywords,
     // so `m.call(a: 1)` reaches `def foo(a:)` / `def foo(**kw)` correctly
     // instead of degrading into a positional Hash.
-    globals.define_builtin(
+    let call_fid = globals.define_builtin(
         METHOD_CLASS,
         builtin_sig("call", CALL_SIG)
             .aliases(&["[]", "==="])
             .inline(inline_gen2!(method_object_call)),
     );
+    globals.store.set_method_object_call_fid(call_fid);
     globals.define_builtin_func(METHOD_CLASS, "arity", arity, 0);
     globals.define_builtin_func(METHOD_CLASS, "to_proc", to_proc, 0);
     globals.define_builtin_func(METHOD_CLASS, "source_location", source_location, 0);

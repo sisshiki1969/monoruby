@@ -116,6 +116,10 @@ pub(super) struct WellKnown {
     /// the runtime name lookup — see `CallSiteInfo::send_direct` and
     /// `JitContext::compile_method_call`.
     object_send_fids: Vec<FuncId>,
+    /// The builtin `Kernel#public_send`.
+    public_send_fid: Option<FuncId>,
+    /// The builtin `Method#call` (`#[]` and `#===` are the same function).
+    method_object_call_fid: Option<FuncId>,
     /// The native builtins that have a block form, each with the name of
     /// the form; see [`Store::block_form_of`].
     block_forms: HashMap<FuncId, IdentId>,
@@ -210,6 +214,8 @@ impl WellKnown {
             errno_numbers: vec![],
             errno_ivar: None,
             object_send_fids: vec![],
+            public_send_fid: None,
+            method_object_call_fid: None,
             block_forms: HashMap::default(),
             block_form_names: BLOCK_FORMS
                 .iter()
@@ -451,6 +457,26 @@ impl Store {
     /// Whether `fid` is a builtin `send` / `__send__`.
     pub(crate) fn is_object_send(&self, fid: FuncId) -> bool {
         self.well_known.object_send_fids.contains(&fid)
+    }
+
+    /// Record the builtin `Kernel#public_send`.
+    pub(crate) fn set_public_send_fid(&mut self, fid: FuncId) {
+        self.well_known.public_send_fid = Some(fid);
+    }
+
+    /// Whether `fid` is the builtin `public_send`.
+    pub(crate) fn is_public_send(&self, fid: FuncId) -> bool {
+        self.well_known.public_send_fid == Some(fid)
+    }
+
+    /// Record the builtin `Method#call`.
+    pub(crate) fn set_method_object_call_fid(&mut self, fid: FuncId) {
+        self.well_known.method_object_call_fid = Some(fid);
+    }
+
+    /// Whether `fid` is the builtin `Method#call`.
+    pub(crate) fn is_method_object_call(&self, fid: FuncId) -> bool {
+        self.well_known.method_object_call_fid == Some(fid)
     }
 
     ///

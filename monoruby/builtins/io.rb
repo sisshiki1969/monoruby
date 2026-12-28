@@ -178,7 +178,7 @@ class IO
         begin
           io.close
         rescue IOError => e
-          raise unless e.message.include?("closed stream")
+          raise unless IO.__closed_stream_error?(e)
         end
       end
     end

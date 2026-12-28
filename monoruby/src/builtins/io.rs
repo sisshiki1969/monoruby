@@ -117,6 +117,10 @@ pub(super) fn init(globals: &mut Globals) {
         IO_CLASS,
         builtin_sig("copy_stream", IO_COPY_STREAM_SIG).class_method(),
     );
+    globals.define_builtin(
+        IO_CLASS,
+        builtin_sig("__closed_stream_error?", CLOSED_STREAM_ERROR_P_SIG).class_method(),
+    );
     globals.define_builtin(IO_CLASS, builtin("set_encoding", set_encoding, 1).max(3));
     globals.define_builtin_func(IO_CLASS, "set_encoding_by_bom", set_encoding_by_bom, 0);
     globals.define_builtin_func(IO_CLASS, "external_encoding", external_encoding, 0);
@@ -8784,6 +8788,30 @@ fn io_copy_stream(
     vm.with_temp_scope(|vm| copy_stream_body(vm, globals, arg0, arg1, arg2, arg3))
 }
 
+/// Whether the exception given is the one a closed stream raises, which
+/// the block form of `IO.open` takes for "closed already" (CRuby's
+/// `ignore_closed_stream`): one whose own message, not what `#message`
+/// answers, is exactly "closed stream".
+#[monoruby_builtin]
+fn closed_stream_error_p(
+    _: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    exc: Value,
+) -> Result<Value> {
+    let Some(ex) = exc.is_exception() else {
+        return Ok(Value::bool(false));
+    };
+    // A message that is no String is not that one, whatever it reads as.
+    let closed = ex.mesg.is_none_or(|mesg| mesg.is_rstring().is_some())
+        && super::exception::message_value(&globals.store, exc)
+            .as_rstring_inner()
+            .as_bytes()
+            == b"closed stream";
+    Ok(Value::bool(closed))
+}
+
 /// [`io_copy_stream`]'s work, inside its temp scope: what this pushes on
 /// the temp stack stays rooted until the copy is over.
 fn copy_stream_body(
@@ -9003,111 +9031,109 @@ fn copy_stream_body(
             }
         };
 
+        // CRuby's `copy_stream_fallback`: an EOFError ends the copy,
+        // whichever end raises it.
         let mut copied: u64 = 0;
-        match (&src, &mut src_val) {
-            // IO source with an explicit offset: pread(2)-style reads on
-            // the raw fd, leaving the source's own position untouched.
-            (_, Some(v)) if src_offset.is_some() => {
-                let fd = v.as_io_inner().fileno()?;
-                let mut offset = src_offset.unwrap() as libc::off_t;
-                loop {
-                    let want = match copy_length {
-                        Some(l) => ((l - copied) as usize).min(CHUNK),
-                        None => CHUNK,
-                    };
-                    if want == 0 {
-                        break;
-                    }
-                    let mut buf = vec![0u8; want];
-                    // SAFETY: fd is a live descriptor; buf is a valid
-                    // writable buffer of `want` bytes.
-                    let n = unsafe {
-                        libc::pread(fd, buf.as_mut_ptr() as *mut libc::c_void, want, offset)
-                    };
-                    if n < 0 {
-                        let err = std::io::Error::last_os_error();
-                        // A pipe/socket source cannot seek: ESPIPE.
-                        return Err(MonorubyErr::errno_plain(&globals.store, &err));
-                    }
-                    if n == 0 {
-                        break;
-                    }
-                    buf.truncate(n as usize);
-                    write_chunk(vm, globals, &buf)?;
-                    copied += n as u64;
-                    offset += n as libc::off_t;
-                }
-            }
-            // IO source at its current position: readpartial-style
-            // streaming so pipe data flows through without waiting for
-            // EOF (and the source position advances).
-            (_, Some(v)) => {
-                loop {
-                    let want = match copy_length {
-                        Some(l) => ((l - copied) as usize).min(CHUNK),
-                        None => CHUNK,
-                    };
-                    if want == 0 {
-                        break;
-                    }
-                    let mut vv = *v;
-                    let chunk = blocking_io_region(vm, globals, vv, libc::POLLIN, |store| {
-                        vv.as_io_inner_mut().readpartial(want, store)
-                    })?;
-                    if chunk.is_empty() {
-                        break;
-                    }
-                    write_chunk(vm, globals, &chunk)?;
-                    copied += chunk.len() as u64;
-                }
-            }
-            // Object source: dispatch #readpartial/#read(len, buf) until
-            // nil (read) or EOFError (readpartial).
-            (Src::Obj(obj, meth), _) => {
-                let meth = *meth;
-                let is_readpartial = meth == IdentId::get_id("readpartial");
-                loop {
-                    let want = match copy_length {
-                        Some(l) => ((l - copied) as usize).min(CHUNK),
-                        None => CHUNK,
-                    };
-                    if want == 0 {
-                        break;
-                    }
-                    let buf = Value::string_from_str("");
-                    let r = vm.invoke_method_inner(
-                        globals,
-                        meth,
-                        *obj,
-                        &[Value::integer(want as i64), buf],
-                        None,
-                        None,
-                    );
-                    let chunk = match r {
-                        Ok(v) if v.is_nil() => break,
-                        Ok(v) => v,
-                        Err(err) => {
-                            // #readpartial signals EOF by raising EOFError.
-                            if is_readpartial && err.message().contains("end of file") {
-                                break;
-                            }
-                            return Err(err);
+        let mut copy = || -> Result<()> {
+            match (&src, &mut src_val) {
+                // IO source with an explicit offset: pread(2)-style reads on
+                // the raw fd, leaving the source's own position untouched.
+                (_, Some(v)) if src_offset.is_some() => {
+                    let fd = v.as_io_inner().fileno()?;
+                    let mut offset = src_offset.unwrap() as libc::off_t;
+                    loop {
+                        let want = match copy_length {
+                            Some(l) => ((l - copied) as usize).min(CHUNK),
+                            None => CHUNK,
+                        };
+                        if want == 0 {
+                            break;
                         }
-                    };
-                    let Some(bytes) = chunk.is_rstring() else {
-                        return Err(MonorubyErr::typeerr("read should return a String"));
-                    };
-                    let bytes = bytes.as_bytes().to_vec();
-                    if bytes.is_empty() {
-                        break;
+                        let mut buf = vec![0u8; want];
+                        // SAFETY: fd is a live descriptor; buf is a valid
+                        // writable buffer of `want` bytes.
+                        let n = unsafe {
+                            libc::pread(fd, buf.as_mut_ptr() as *mut libc::c_void, want, offset)
+                        };
+                        if n < 0 {
+                            let err = std::io::Error::last_os_error();
+                            // A pipe/socket source cannot seek: ESPIPE.
+                            return Err(MonorubyErr::errno_plain(&globals.store, &err));
+                        }
+                        if n == 0 {
+                            break;
+                        }
+                        buf.truncate(n as usize);
+                        write_chunk(vm, globals, &buf)?;
+                        copied += n as u64;
+                        offset += n as libc::off_t;
                     }
-                    write_chunk(vm, globals, &bytes)?;
-                    copied += bytes.len() as u64;
                 }
+                // IO source at its current position: readpartial-style
+                // streaming so pipe data flows through without waiting for
+                // EOF (and the source position advances).
+                (_, Some(v)) => {
+                    loop {
+                        let want = match copy_length {
+                            Some(l) => ((l - copied) as usize).min(CHUNK),
+                            None => CHUNK,
+                        };
+                        if want == 0 {
+                            break;
+                        }
+                        let mut vv = *v;
+                        let chunk = blocking_io_region(vm, globals, vv, libc::POLLIN, |store| {
+                            vv.as_io_inner_mut().readpartial(want, store)
+                        })?;
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        write_chunk(vm, globals, &chunk)?;
+                        copied += chunk.len() as u64;
+                    }
+                }
+                // Object source: dispatch #readpartial/#read(len, buf) until
+                // nil (read) or EOFError (readpartial). What is copied is what
+                // the method left in the buffer; its value only says whether
+                // `read` is at the end.
+                (Src::Obj(obj, meth), _) => {
+                    let is_read = *meth == IdentId::get_id("read");
+                    let buf = Value::bytes(vec![]);
+                    vm.temp_push(buf);
+                    // What is left to copy. A source that gives more than it
+                    // was asked for takes it below 0, and the copy goes on to
+                    // the end then, as in CRuby.
+                    let mut rest = copy_length.map(|l| l as i64);
+                    while rest != Some(0) {
+                        let want = rest.map_or(CHUNK as i64, |rest| rest.min(CHUNK as i64));
+                        let res = vm.invoke_method_inner(
+                            globals,
+                            *meth,
+                            *obj,
+                            &[Value::integer(want), buf],
+                            None,
+                            None,
+                        )?;
+                        if is_read && res.is_nil() {
+                            break;
+                        }
+                        let bytes = buf.as_rstring_inner().as_bytes().to_vec();
+                        write_chunk(vm, globals, &bytes)?;
+                        copied += bytes.len() as u64;
+                        rest = rest.map(|rest| rest - bytes.len() as i64);
+                        if is_read && bytes.is_empty() {
+                            break;
+                        }
+                    }
+                }
+                _ => unreachable!(),
             }
-            _ => unreachable!(),
+            Ok(())
+        };
+        match copy() {
+            Err(err) if !err.is_eof_error(&globals.store) => Err(err),
+            _ => Ok(copied),
         }
-        Ok(copied)
     });
 
     // Close only the endpoints this call opened (path forms); IO

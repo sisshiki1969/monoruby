@@ -254,6 +254,10 @@ struct MethodPosition {
      直接の呼び出しに変えるので、`send` のコールサイトからは送られた名前を読む
      (`called_name`)。`Method#call` / `===` / `[]` も同様で、レシーバの
      Method オブジェクトから名前と位置を読む(`called_method_object`)。
+     `send` や `Method#call` かどうかはコールサイトの名前の綴りではなく、その名前を
+     レシーバで引いた FuncId で決める(`Store::is_object_send`、
+     `is_method_object_call`)。別名で呼ばれることも、クラスが自分の `send` を
+     持つこともあるからである(#3183)。
    - **super(32/33)**: 呼び出し元フレームの `MethodPosition` を再帰的に求め、
      その位置の直後から同じ名前を引いて当たったエントリ。1.3 の連鎖も、別の本体を
      挟む連鎖(`X(mod3) → Y(mod2) → X(mod1)`)も、これで正しい位置になる。

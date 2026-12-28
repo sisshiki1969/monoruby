@@ -1574,9 +1574,9 @@ impl<'a> MarshalReader<'a> {
         let module = resolve_class(vm, globals, class_sym)?;
         let class_name = class_sym.get_name();
         // Rational / Complex dump via #marshal_dump but are immutable
-        // numerics with no Ruby-level allocator or #marshal_load; rebuild
-        // them through their Kernel constructor (`Rational(n, d)` /
-        // `Complex(r, i)`) from the two-element payload array.
+        // numerics with no Ruby-level allocator or #marshal_load; build
+        // them from the two-element payload array. (Not by calling
+        // `Kernel#Rational` / `#Complex`, which a program can redefine.)
         if class_name == "Rational" || class_name == "Complex" {
             let idx = self.objects.len();
             self.user_protocol_slots.insert(idx);
@@ -1592,21 +1592,24 @@ impl<'a> MarshalReader<'a> {
                     parts.len()
                 )));
             }
-            // The constructor converts (a String, nil's TypeError, …);
-            // the loader takes the parts of the number as they are.
-            if class_name == "Rational" {
-                if !parts.iter().all(|v| v.is_integer()) {
-                    return Err(cold_type_err("not an integer"));
+            // The parts of the number are taken as they are: nothing is
+            // converted.
+            let result = if class_name == "Rational" {
+                let integer = |v: Value| match v.unpack() {
+                    RV::Fixnum(i) => Ok(IntegerRepr::from(i)),
+                    RV::BigInt(b) => Ok(IntegerRepr::from(b.clone())),
+                    _ => Err(cold_type_err("not an integer")),
+                };
+                let (num, den) = (integer(parts[0])?, integer(parts[1])?);
+                if den == IntegerRepr::from(0i64) {
+                    return Err(MonorubyErr::divide_by_zero());
                 }
+                Value::rational(num, den)
             } else {
-                for v in parts.iter() {
-                    Real::try_from(&globals.store, *v)?;
-                }
-            }
-            let ctor = IdentId::get_id(&class_name);
-            let args: Vec<Value> = parts.iter().copied().collect();
-            let recv = globals.main_object;
-            let result = vm.invoke_method_inner(globals, ctor, recv, &args, None, None)?;
+                let re = Real::try_from(&globals.store, parts[0])?;
+                let im = Real::try_from(&globals.store, parts[1])?;
+                Value::complex(re, im)
+            };
             self.objects[idx] = result;
             return Ok(result);
         }

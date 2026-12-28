@@ -1253,6 +1253,20 @@ impl MonorubyErr {
     /// `redo`), which have no exception class. Used by `Kernel#loop`, which
     /// terminates on `StopIteration` and any user subclass of it.
     pub fn is_stop_iteration(&self, store: &Store) -> bool {
+        self.is_kind_of(store, STOP_ITERATION_CLASS)
+    }
+
+    /// Whether this error is an `EOFError` (or a subclass of it).
+    pub(crate) fn is_eof_error(&self, store: &Store) -> bool {
+        store
+            .get_constant_noautoload(OBJECT_CLASS, IdentId::get_id("EOFError"))
+            .and_then(|v| v.is_class_or_module())
+            .is_some_and(|m| self.is_kind_of(store, m.id()))
+    }
+
+    /// Whether this error is an exception of the class *class_id* or of a
+    /// subclass of it. The internal control-flow kinds are none.
+    fn is_kind_of(&self, store: &Store, class_id: ClassId) -> bool {
         match &self.kind {
             MonorubyErrKind::MethodReturn(..)
             | MonorubyErrKind::BlockBreak(..)
@@ -1264,7 +1278,7 @@ impl MonorubyErr {
             _ => {
                 let mut module = Some(store[self.class_id()].get_module());
                 while let Some(m) = module {
-                    if m.id() == STOP_ITERATION_CLASS {
+                    if m.id() == class_id {
                         return true;
                     }
                     module = m.superclass();

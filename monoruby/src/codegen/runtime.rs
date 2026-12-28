@@ -1029,13 +1029,13 @@ fn method_position_of(
     };
     let called = |callid: CallSiteId| {
         let caller = cfp.prev()?.lfp();
-        if let Some(method) = called_method_object(globals, callid, caller)
+        if let Some(method) = called_method_object(store, callid, caller)
             && let method = method.as_method()
             && runs_body(method.func_id())
         {
             return method_object(method.func_id(), method.lookup_name(store), method.place());
         }
-        named(called_name(globals, callid, caller)?)
+        named(called_name(store, callid, caller, home.self_val())?)
     };
     let noted = vm.invoked_func().filter(|n| runs_body(n.func_id));
     let by_noted = || {
@@ -1227,49 +1227,91 @@ fn super_target(
     })
 }
 
-/// The Method object whose `call` (`===`, `[]`) at
+/// The Method object whose `call` (`===`, `[]`, or an alias of them) at
 /// *callid* of the frame *caller* JIT code turned into a call of its
 /// function (`builtins/method.rs`'s `method_object_call`), so that
 /// the callee was entered from the call site of the `call`.
-fn called_method_object(globals: &Globals, callid: CallSiteId, caller: Lfp) -> Option<Value> {
-    let callsite = &globals.store[callid];
-    let name = callsite.name?;
-    if name != IdentId::CALL && name != IdentId::_TEQ && name != IdentId::_INDEX {
-        return None;
-    }
-    let recv = caller.register(callsite.recv)?;
-    recv.is_method().map(|_| recv)
+///
+/// Asked of what the site calls on the receiver, not of the name: a
+/// program may alias `call`. The register of a receiver JIT code did not
+/// write back can hold a Method of an earlier use, which this rules out as
+/// well: that is not what `call` was called on.
+pub(crate) fn called_method_object(
+    store: &Store,
+    callid: CallSiteId,
+    caller: Lfp,
+) -> Option<Value> {
+    let recv = caller.register(store[callid].recv)?;
+    recv.is_method()?;
+    let name = called_name(store, callid, caller, recv)?;
+    let called = store.check_method_for_class(recv.class(), name)?;
+    store
+        .is_method_object_call(called.func_id()?)
+        .then_some(recv)
 }
 
-/// The name the frame entered from *callid* (a plain method call in
-/// the frame *caller*) was called under: the callsite's own name, or —
-/// when JIT code turned `send(:name, ...)` / `__send__` into a call of
-/// the target itself, so the callee was entered from the `send`
-/// callsite — the name sent. For `send(:lit, ...)` the JIT compiles
-/// the call through the site's twin (`send_direct`, the literal
-/// bytecodegen read off); otherwise `object_send_inline` looks the
-/// name up at run time from the arguments it wrote back, so it is read
-/// back from the caller's first argument register (`send(*args)`
-/// passes them as one Array). `send` reaches the method only with a
-/// Symbol or a String there; anything else answers `None`, and the
-/// frame's own method name is used.
-fn called_name(globals: &Globals, callid: CallSiteId, caller: Lfp) -> Option<IdentId> {
-    let callsite = &globals.store[callid];
-    let name = callsite.name?;
-    if name != IdentId::SEND && name != IdentId::__SEND__ {
-        return Some(name);
+/// The name the frame entered from *callid* (a plain method call on
+/// *recv* in the frame *caller*) was called under: the callsite's own
+/// name, or — when JIT code turned `send(:name, ...)` / `__send__` into a
+/// call of the target itself, so the callee was entered from the `send`
+/// callsite — the name sent, which may be `send` again.
+///
+/// Whether the site is a `send` is asked of what its name is for the
+/// receiver: the builtin may be called by an alias, and a class may have
+/// a `send` of its own.
+///
+/// For `send(:lit, ...)` the JIT compiles the call through the site's twin
+/// (`send_direct`, the literal bytecodegen read off); otherwise the name is
+/// among the arguments, which are written back then (`object_send_inline`
+/// looks it up at run time from there; `send(*args)` passes them as one
+/// Array). `send` reaches the method only with a Symbol or a String there.
+pub(crate) fn called_name(
+    store: &Store,
+    callid: CallSiteId,
+    caller: Lfp,
+    recv: Value,
+) -> Option<IdentId> {
+    let mut callsite = &store[callid];
+    let mut name = callsite.name?;
+    // How many of the site's arguments were names sent.
+    let mut taken = 0;
+    loop {
+        let direct = callsite.send_direct.filter(|_| taken == 0);
+        let sent = match direct {
+            Some(direct) => store[direct].name,
+            None => sent_argument(callsite, caller, taken),
+        };
+        // No name to send (most call sites): not a `send`.
+        let Some(sent) = sent else {
+            return Some(name);
+        };
+        let called = store.check_method_for_class(recv.class(), name)?;
+        if !store.is_object_send(called.func_id()?) {
+            return Some(name);
+        }
+        name = sent;
+        match direct {
+            Some(direct) => callsite = &store[direct],
+            None => taken += 1,
+        }
     }
-    if let Some(direct) = callsite.send_direct {
-        return globals.store[direct].name;
-    }
-    let mut first = caller.register(callsite.args)?;
-    if callsite.object_send_single_splat() {
-        first = first.try_array_ty()?.first().copied()?;
-    }
-    match first.try_symbol() {
+}
+
+/// The *index*-th argument of *callsite* in the frame *caller*, when it is
+/// one that names a method.
+fn sent_argument(callsite: &CallSiteInfo, caller: Lfp, index: usize) -> Option<IdentId> {
+    let arg = match callsite.splat_pos().first() {
+        Some(&splat) if splat <= index => *caller
+            .register(callsite.args + splat)?
+            .try_array_ty()?
+            .get(index - splat)?,
+        _ if index < callsite.pos_num => caller.register(callsite.args + index)?,
+        _ => return None,
+    };
+    match arg.try_symbol() {
         Some(sym) => Some(sym),
         None => Some(IdentId::get_id(
-            first.is_rstring_inner()?.to_str().ok()?.as_ref(),
+            arg.is_rstring_inner()?.to_str().ok()?.as_ref(),
         )),
     }
 }
