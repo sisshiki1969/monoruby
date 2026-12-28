@@ -29,7 +29,7 @@ ex. def f(a,(b,c),d,e=42,f:100) => pos_num = 4
    - 位置引数だけのサイト（`CallSiteInfo::positional_only`）: `fill_positional_args` のあと、キーワード仮引数を未設定にする（`handle_keyword_simple`）。ブロックリテラルつきの呼び出し（`a.each { }` は `SendSimple` にならない）や rest 仮引数を持つ呼び出し先がここを通る。
    - 位置引数とリテラルの `k: v` だけのサイト（`CallSiteInfo::literal_keywords`）: `bind_literal_keywords` が呼び出し先のキーワード仮引数ごとにサイトのキーワードを探して書く。仮引数に無いキーワードは `**rest` があれば Hash に集め、無ければ一般の経路に戻して「unknown keyword」を作らせる。
 
-   どちらにも当てはまらない呼び出し（splat、`**hash`、`...` の転送、`ruby2_keywords` や `**nil` の呼び出し先、値 1 個を展開しうるブロック）は `set_callee_frame_arguments` に進む。
+   どちらにも当てはまらない呼び出し（splat、`**hash`、`...` の転送、`**nil` の呼び出し先、`ruby2_keywords` の呼び出し先にキーワードを渡すもの、値 1 個を展開しうるブロック）は `set_callee_frame_arguments` に進む。
 
 JIT がコンパイルしたコードの呼び出しは、この節の 1・2 を通らない（コンパイル時に束縛を決める）。実行時に解決する汎用の呼び出しだけが 3 を通る。
 

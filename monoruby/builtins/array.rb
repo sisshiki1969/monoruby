@@ -200,9 +200,10 @@ class Array
   # walk the elements with `each`: an Array subclass that overrides
   # `each` gets Enumerable's method (#2219). (`group_by` below and
   # `grep`, `inject` / `reduce` and `sort_by`, written in Rust, make the
-  # same test.)
-  def each_with_index
-    return super unless __each_basic?
+  # same test.) Arguments are `each`'s, so with any it is Enumerable's
+  # method as well: `Array#each` refuses them, a subclass's may not.
+  def each_with_index(*args)
+    return super unless args.empty? && __each_basic?
     return __sized_enum(:each_with_index, :size) unless __block_given?
     i = 0
     while i < __size
