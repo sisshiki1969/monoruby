@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-17a5ab62.js";
+            window.path_to_searchindex_js = "searchindex-a160574d.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -16982,6 +16982,38 @@ Rust 側がバッファを書き換えると 0 に戻る。以前は毎回書い
 <code>rb_str_locktmp</code> のロック。</li>
 </ul>
 <p>テスト: <code>tests/capi/capi_{define,strbuf,errinfo,iter}.c</code>。</p>
+<h3 id="338-cgiescape-も-cruby-の-c-拡張に段階-2931983204"><a class="header" href="#338-cgiescape-も-cruby-の-c-拡張に段階-2931983204">3.38 cgi/escape も CRuby の C 拡張に（段階 29、#3198、#3204）</a></h3>
+<p><code>cgi/escape</code> は <code>stdlib/cgi/escape.rb</code>（Ruby 実装）が vendored の
+<code>cgi/escape.rb</code> を隠していて、<code>escapeElement</code> / <code>unescapeElement</code> が無く、
+<code>to_str</code> を持つ引数や不正なバイト列の扱いも違っていた（#3198）。CRuby 4.0.9 の
+<code>ext/cgi/escape/escape.c</code>（cgi gem 0.5.1 と同じ）をそのまま
+<code>monoruby_capi/ext/cgi/escape/</code> に置き、<code>ext/cgi/escape.so</code> としてビルドする。
+Ruby 側は vendored の <code>cgi/escape.rb</code> で、CRuby と同じく
+<code>require 'cgi/escape.so'</code> する。</p>
+<p>足したのは <code>ruby/util.h</code> の <code>ruby_hexdigits</code>・
+<code>ruby_digit36_to_number_table</code> と、<code>ruby_malloc_size_overflow</code> /
+<code>ruby_malloc_add_size_overflow</code> の宣言と本体。前の 2 つが無いために、<code>gem install cgi</code>
+の拡張はビルドできても読めなかった（#3204）。</p>
+<p>速さ（1 回、<code>CGI.</code> の各メソッド、Ir は呼び出し側のループを除く）:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th></th><th>以前</th><th>いま</th></tr>
+</thead>
+<tbody>
+<tr><td><code>escapeHTML</code>、27 バイト、置換なし</td><td>840</td><td>1,551</td></tr>
+<tr><td><code>escapeHTML</code>、22 バイト、置換 7 箇所</td><td>1,299</td><td>1,887</td></tr>
+<tr><td><code>escapeHTML</code>、1,100 バイト（置換 350 箇所）</td><td>30,813</td><td>17,188</td></tr>
+<tr><td><code>escape</code></td><td>26,788</td><td>7,160</td></tr>
+<tr><td><code>unescape</code></td><td>16,001</td><td>9,255</td></tr>
+<tr><td><code>unescapeHTML</code></td><td>30,364</td><td>8,771</td></tr>
+</tbody>
+</table>
+</div>
+<p>短い <code>escapeHTML</code> は層の入口の分だけ遅くなった（48 → 92 ns、CRuby は
+106 ns）。テンプレートが使う <code>ERB::Escape.html_escape</code> は別で、
+<code>stdlib/erb/escape.rb</code> のまま。</p>
+<p>テスト: <code>tests/erb_escape.rs</code>、ruby/spec <code>library/cgi</code>（全通過）。</p>
 <h2 id="4-abi-への追加mrapi末尾に追記版は据え置き"><a class="header" href="#4-abi-への追加mrapi末尾に追記版は据え置き">4. ABI への追加（<code>MrApi</code>、末尾に追記、版は据え置き）</a></h2>
 <div class="table-wrapper">
 <table>
@@ -17114,6 +17146,7 @@ Encoding オブジェクトは層がインデックスごとにキャッシュ�
 <tr><td>26</td><td><code>ruby/ractor.h</code>: Ractor ローカル記憶域、共有可能オブジェクト、<code>HAVE_RB_EXT_RACTOR_SAFE</code></td><td>済（§3.35、<code>tests/capi/capi_ractor.c</code>、#3087）</td></tr>
 <tr><td>27</td><td><code>ruby/atomic.h</code>、<code>rb_len_t</code> など Ruby 4.1 の拡張が使う追加分</td><td>済（§3.36、<code>tests/capi/capi_atomic.c</code>、#3146）</td></tr>
 <tr><td>28</td><td>メソッドを名前ごとに、<code>RSTRING_PTR</code> の NUL、<code>rb_errinfo</code> と <code>$!</code>、ブロック・定数・クラスの細かな差</td><td>済（§3.37、<code>tests/capi/capi_{define,strbuf,errinfo,iter}.c</code>、ruby/spec <code>optional/capi</code> の失敗 69 → 11、#3200〜#3203）</td></tr>
+<tr><td>29</td><td>CRuby の <code>ext/cgi/escape</code> を層でビルドして同梱（<code>stdlib/cgi/escape.rb</code> を削除）、<code>ruby_hexdigits</code>、<code>ruby_digit36_to_number_table</code></td><td>済（§3.38、ruby/spec <code>library/cgi</code> 全通過、#3198 #3204）</td></tr>
 </tbody>
 </table>
 </div>
