@@ -687,6 +687,19 @@ fn build_capi_extensions(capi_dir: &Path) {
             linux: &["_GNU_SOURCE"],
             macos: &[],
         },
+        // CRuby 4.0.9's `ext/cgi/escape` (the cgi gem 0.5.1's), which the
+        // vendored `cgi/escape.rb` requires as `cgi/escape.so`.
+        Ext {
+            name: "cgi/escape",
+            dir: "cgi/escape",
+            files: &["escape.c"],
+            defines: &[],
+            zlib: false,
+            openssl: false,
+            openssl_variant: &[],
+            linux: &[],
+            macos: &[],
+        },
         // CRuby 4.0.9's `ext/digest` (the digest gem 3.2.1): `digest.so`
         // and one extension per algorithm under `digest/`, named as their
         // `require` does (`ext::find_extension`). The algorithms are the

@@ -2003,6 +2003,38 @@ pin を 4.1 に動かすときに一緒に変える。
 
 テスト: `tests/capi/capi_{define,strbuf,errinfo,iter}.c`。
 
+### 3.38 cgi/escape も CRuby の C 拡張に（段階 29、#3198、#3204）
+
+`cgi/escape` は `stdlib/cgi/escape.rb`（Ruby 実装）が vendored の
+`cgi/escape.rb` を隠していて、`escapeElement` / `unescapeElement` が無く、
+`to_str` を持つ引数や不正なバイト列の扱いも違っていた（#3198）。CRuby 4.0.9 の
+`ext/cgi/escape/escape.c`（cgi gem 0.5.1 と同じ）をそのまま
+`monoruby_capi/ext/cgi/escape/` に置き、`ext/cgi/escape.so` としてビルドする。
+Ruby 側は vendored の `cgi/escape.rb` で、CRuby と同じく
+`require 'cgi/escape.so'` する。
+
+足したのは `ruby/util.h` の `ruby_hexdigits`・
+`ruby_digit36_to_number_table` と、`ruby_malloc_size_overflow` /
+`ruby_malloc_add_size_overflow` の宣言と本体。前の 2 つが無いために、`gem install cgi`
+の拡張はビルドできても読めなかった（#3204）。
+
+速さ（1 回、`CGI.` の各メソッド、Ir は呼び出し側のループを除く）:
+
+| | 以前 | いま |
+|---|---|---|
+| `escapeHTML`、27 バイト、置換なし | 840 | 1,551 |
+| `escapeHTML`、22 バイト、置換 7 箇所 | 1,299 | 1,887 |
+| `escapeHTML`、1,100 バイト（置換 350 箇所） | 30,813 | 17,188 |
+| `escape` | 26,788 | 7,160 |
+| `unescape` | 16,001 | 9,255 |
+| `unescapeHTML` | 30,364 | 8,771 |
+
+短い `escapeHTML` は層の入口の分だけ遅くなった（48 → 92 ns、CRuby は
+106 ns）。テンプレートが使う `ERB::Escape.html_escape` は別で、
+`stdlib/erb/escape.rb` のまま。
+
+テスト: `tests/erb_escape.rs`、ruby/spec `library/cgi`（全通過）。
+
 ## 4. ABI への追加（`MrApi`、末尾に追記、版は据え置き）
 
 | 項目 | 用途 |
@@ -2130,6 +2162,7 @@ Encoding オブジェクトは層がインデックスごとにキャッシュ�
 | 26 | `ruby/ractor.h`: Ractor ローカル記憶域、共有可能オブジェクト、`HAVE_RB_EXT_RACTOR_SAFE` | 済（§3.35、`tests/capi/capi_ractor.c`、#3087） |
 | 27 | `ruby/atomic.h`、`rb_len_t` など Ruby 4.1 の拡張が使う追加分 | 済（§3.36、`tests/capi/capi_atomic.c`、#3146） |
 | 28 | メソッドを名前ごとに、`RSTRING_PTR` の NUL、`rb_errinfo` と `$!`、ブロック・定数・クラスの細かな差 | 済（§3.37、`tests/capi/capi_{define,strbuf,errinfo,iter}.c`、ruby/spec `optional/capi` の失敗 69 → 11、#3200〜#3203） |
+| 29 | CRuby の `ext/cgi/escape` を層でビルドして同梱（`stdlib/cgi/escape.rb` を削除）、`ruby_hexdigits`、`ruby_digit36_to_number_table` | 済（§3.38、ruby/spec `library/cgi` 全通過、#3198 #3204） |
 
 ## 6. 既知の制約
 

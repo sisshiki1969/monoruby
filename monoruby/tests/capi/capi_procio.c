@@ -571,6 +571,25 @@ define_const(VALUE self, VALUE klass, VALUE name, VALUE val)
     return Qnil;
 }
 
+static VALUE
+size_overflow(VALUE m, VALUE add)
+{
+    if (RTEST(add))
+        ruby_malloc_add_size_overflow(3, 4);
+    ruby_malloc_size_overflow(5, 6);
+    return Qnil;
+}
+
+/* util.c's tables, which cgi's extension reads. */
+static VALUE
+util_tables(VALUE m)
+{
+    VALUE digits = rb_ary_new();
+    for (int i = 0; i < 256; i++)
+        rb_ary_push(digits, INT2FIX(ruby_digit36_to_number_table[i]));
+    return rb_ary_new_from_args(2, rb_str_new_cstr(ruby_hexdigits), digits);
+}
+
 void
 Init_capi_procio(void)
 {
@@ -621,4 +640,6 @@ Init_capi_procio(void)
     rb_define_module_function(m, "define_class_under", define_class_under, 3);
     rb_define_module_function(m, "undef_method", undef_method, 2);
     rb_define_module_function(m, "define_const", define_const, 3);
+    rb_define_module_function(m, "util_tables", util_tables, 0);
+    rb_define_module_function(m, "size_overflow", size_overflow, 1);
 }

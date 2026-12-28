@@ -6795,8 +6795,8 @@ fn byte_encoding_succ_format_misc() {
 
 #[test]
 fn cgi_escape_html_byte_scan() {
-    // `CGI.escapeHTML` is `String#__escape_html` for ASCII-compatible
-    // encodings; every case is checked against CRuby's C extension.
+    // `CGI.escapeHTML` of CRuby's `cgi/escape.so` (monoruby_capi/ext/cgi)
+    // for ASCII-compatible encodings.
     run_tests(&[
         r#"require "cgi"; CGI.escapeHTML(%q{<a href="x">Tom & Jerry's</a>})"#,
         // A copy even when nothing needs escaping: new object, unfrozen,
@@ -7424,10 +7424,9 @@ fn a_tr_style_set_is_refused_when_it_is_not_characters() {
 
 #[test]
 fn escape_html_rejects_a_non_ascii_compatible_encoding() {
-    // `cgi/escape.rb` keeps UTF-16/32 on the table path; the byte scan
+    // `erb/escape.rb` hands UTF-16/32 to `CGI.escapeHTML`; the byte scan
     // itself refuses them, since its five bytes would land inside
     // code units there.
-    run_test_error(r#""a<b".encode("UTF-16LE").__escape_html"#);
     run_test_error(r#""a<b".encode("UTF-16LE").__erb_escape_html"#);
 }
 

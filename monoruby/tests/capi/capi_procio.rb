@@ -118,3 +118,5 @@ $stderr = STDOUT
 P.define_const(ProcioOuter, "K", 2)
 $stderr = STDERR
 p ProcioOuter::K
+p P.util_tables
+p t { P.size_overflow(false) }, t { P.size_overflow(true) }

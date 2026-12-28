@@ -64,7 +64,7 @@ fn erb_escape_html_escape() {
 
 #[test]
 fn cgi_escape_html_non_ascii_compatible() {
-    // cgi's Ruby `escapeHTML` path: the table and the pattern encoded into
+    // cgi's Ruby `escapeHTML`, which the C extension's calls for these: the table and the pattern encoded into
     // the string's encoding, a dummy one (UTF-16, UTF-32) through its
     // ASCII-compatible twin.
     run_test_once(
@@ -75,5 +75,32 @@ fn cgi_escape_html_non_ascii_compatible() {
           [r.encoding.to_s, r.encode("UTF-8")]
         end
         "#,
+    );
+}
+
+/// CRuby's own `cgi/escape`: what the Ruby stand-in lacked (#3198).
+#[test]
+fn cgi_escape_is_crubys() {
+    run_test_once(
+        r##"
+        require "cgi/escape"
+        o = Object.new; def o.to_str = "a <b>"
+        t = ->(&b) { b.call rescue [$!.class, $!.message] }
+        html = '<BR><A HREF="url"></A>'
+        esc = CGI.escapeHTML(html)
+        [
+          CGI.escapeElement(html, "A", "IMG"), CGI.escapeElement(html, ["A", "IMG"]),
+          CGI.unescapeElement(esc, "A", "IMG"), CGI.unescapeElement(esc, ["A", "IMG"]),
+          %i[escape unescape escapeURIComponent unescapeURIComponent escapeHTML unescapeHTML].map { |m|
+            [t.() { CGI.send(m, nil) }, t.() { CGI.send(m, o) }, t.() { CGI.send(m, "") },
+             t.() { CGI.send(m, "é +%C3%A9%zz&lt;&#233;&#x3042;&bogus;~") }, CGI.method(m).owner.to_s]
+          },
+          CGI.unescapeHTML("&lt;\xff&gt;").bytes, CGI.unescape("%FF").valid_encoding?,
+          CGI.unescape("%A4%A2", "EUC-JP").encoding.to_s,
+          CGI.class_variable_get(:@@accept_charset).to_s,
+          CGI.ancestors.first(3).map(&:to_s), CGI.new.escapeHTML("<"),
+          $LOADED_FEATURES.grep(/cgi/).map { |f| File.basename(f, ".*") },
+        ]
+        "##,
     );
 }

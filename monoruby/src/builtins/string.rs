@@ -73,10 +73,7 @@ pub(super) fn init(globals: &mut Globals) {
     // must not dispatch through `<<`, which a subclass may alias *to*
     // `concat` (ActiveSupport::SafeBuffer) — that would recurse forever.
     globals.define_builtin(STRING_CLASS, builtin_sig("__shl", SHL_SIG));
-    // The byte scan behind `CGI.escapeHTML` (stdlib/cgi/escape.rb): the C
-    // extension's job, which was a `gsub(regex, hash)` here.
-    globals.define_builtin_func(STRING_CLASS, "__escape_html", escape_html, 0);
-    // The same scan behind `ERB::Escape.html_escape` (stdlib/erb/escape.rb),
+    // The byte scan behind `ERB::Escape.html_escape` (stdlib/erb/escape.rb),
     // which hands back the receiver itself when nothing needs escaping.
     globals.define_builtin_func(STRING_CLASS, "__erb_escape_html", erb_escape_html, 0);
     globals.define_builtin(STRING_CLASS, builtin_sig("%", REM_SIG));
@@ -11432,43 +11429,19 @@ fn reverse(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 }
 
 ///
-/// ### String#__escape_html
-///
-/// - __escape_html -> String
-///
-/// `CGI.escapeHTML` for an ASCII-compatible encoding: a byte scan that
-/// rewrites the five characters `& < > " '` and copies everything else,
-/// which is exactly what CRuby's C extension (`optimized_escape_html`)
-/// does. The result is a new, unfrozen String in the receiver's encoding
-/// even when nothing needed escaping (CRuby returns a copy there too);
-/// multibyte and invalid sequences pass through untouched, since in every
-/// ASCII-compatible encoding those five bytes never occur inside a
-/// multibyte character. Only ASCII is inserted, so the receiver's code
-/// range still describes the result. `stdlib/cgi/escape.rb` routes the
-/// non-ASCII-compatible encodings (UTF-16/32) elsewhere before calling this.
-///
-#[monoruby_builtin]
-fn escape_html(
-    _vm: &mut Executor,
-    _globals: &mut Globals,
-    lfp: Lfp,
-    _: BytecodePtr,
-) -> Result<Value> {
-    let self_val = lfp.self_val();
-    Ok(escape_html_inner(self_val, "__escape_html")?
-        .unwrap_or_else(|| Value::string_from_inner(self_val.as_rstring_inner().clone())))
-}
-
-///
 /// ### String#__erb_escape_html
 ///
 /// - __erb_escape_html -> String
 ///
-/// `ERB::Escape.html_escape` for an ASCII-compatible encoding: the scan of
-/// `String#__escape_html`, except that a receiver with nothing to escape
-/// is returned itself (frozen or not, subclass or not), as erb's C
-/// extension (`erb/escape.so`, `optimized_escape_html`) returns its
-/// argument there. An escaped result is a plain String.
+/// `ERB::Escape.html_escape` for an ASCII-compatible encoding: a byte scan
+/// that rewrites the five characters `& < > " '` and copies everything
+/// else, as erb's C extension (`erb/escape.so`, `optimized_escape_html`)
+/// does. A receiver with nothing to escape is returned itself (frozen or
+/// not, subclass or not); an escaped result is a plain String in the
+/// receiver's encoding. Multibyte and invalid sequences pass through
+/// untouched, since in every ASCII-compatible encoding those five bytes
+/// never occur inside a multibyte character, and only ASCII is inserted,
+/// so the receiver's code range still describes the result.
 ///
 #[monoruby_builtin]
 fn erb_escape_html(
@@ -11478,18 +11451,12 @@ fn erb_escape_html(
     _: BytecodePtr,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
-    Ok(escape_html_inner(self_val, "__erb_escape_html")?.unwrap_or(self_val))
-}
-
-/// The byte scan shared by `__escape_html` and `__erb_escape_html`:
-/// `None` when `self_val` holds none of the five characters.
-fn escape_html_inner(self_val: Value, name: &str) -> Result<Option<Value>> {
     let inner = self_val.as_rstring_inner();
     let enc = inner.encoding();
     if !enc.is_ascii_compatible() {
-        return Err(MonorubyErr::argumenterr(format!(
-            "{name}: encoding must be ASCII-compatible"
-        )));
+        return Err(MonorubyErr::argumenterr(
+            "__erb_escape_html: encoding must be ASCII-compatible",
+        ));
     }
     let bytes = inner.as_bytes();
     let extra: usize = bytes
@@ -11502,7 +11469,7 @@ fn escape_html_inner(self_val: Value, name: &str) -> Result<Option<Value>> {
         })
         .sum();
     if extra == 0 {
-        return Ok(None);
+        return Ok(self_val);
     }
     let mut out = Vec::with_capacity(bytes.len() + extra);
     for &b in bytes {
@@ -11515,11 +11482,11 @@ fn escape_html_inner(self_val: Value, name: &str) -> Result<Option<Value>> {
             _ => out.push(b),
         }
     }
-    Ok(Some(Value::string_from_inner(RStringInner::from_vec_cr(
+    Ok(Value::string_from_inner(RStringInner::from_vec_cr(
         out,
         enc,
         inner.code_range(),
-    ))))
+    )))
 }
 
 ///

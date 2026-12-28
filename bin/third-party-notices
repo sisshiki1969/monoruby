@@ -100,7 +100,7 @@ def components
       name: "Ruby (CRuby) 4.0.9",
       license: "Ruby or BSD-2-Clause; see LEGAL for the files under other terms",
       what: "The standard library and default gems (lib/, default_gems/); the C extensions " \
-            "date, digest, etc, openssl, socket, stringio and zlib built against the C API " \
+            "cgi/escape, date, digest, etc, openssl, socket, stringio and zlib built against the C API " \
             "layer (ext/); st.c (public domain) and parts of the C API headers (include/, capi/).",
       files: %w[licenses/ruby/COPYING licenses/ruby/BSDL licenses/ruby/LEGAL],
     ),
