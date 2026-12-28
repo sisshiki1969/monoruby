@@ -47,10 +47,10 @@ class String
   # `bytesize` / `getbyte` / `yield` here, which makes this about 3x
   # faster per byte.
   def each_byte
-    return __sized_enum(:each_byte, :bytesize) unless block_given?
+    return __sized_enum(:each_byte, :__bytesize) unless __block_given?
     i = 0
-    while i < bytesize
-      yield getbyte(i)
+    while i < __bytesize
+      yield __getbyte(i)
       i += 1
     end
     self
@@ -58,17 +58,17 @@ class String
 
   # Empties the string in place. Encoding is preserved.
   def clear
-    bytesplice(0, bytesize, "")
+    __bytesplice(0, __bytesize, "")
     self
   end
 
   # `rb_str_upto_each`'s "both ends are all digits" test.
   def __all_digits?
-    n = bytesize
+    n = __bytesize
     return false if n == 0
     i = 0
     while i < n
-      b = getbyte(i)
+      b = __getbyte(i)
       return false if b < 48 || b > 57
       i += 1
     end
@@ -80,13 +80,13 @@ class String
     # Symbol, an object without `to_str`) raises TypeError before
     # we look at length / `<=>`.
     max = __to_str(max) unless max.is_a?(String)
-    return to_enum(:upto, max, exclusive) unless block_given?
+    return __sized_enum(:upto, nil, max, exclusive) unless __block_given?
     # Encoding compatibility: CRuby raises `Encoding::CompatibilityError`
     # when the receiver and `max` have incompatible encodings (matters
     # for non-ASCII content; pure-ASCII strings remain compatible
     # across all ASCII-compatible encodings).
     # Two ASCII-only Strings are compatible whatever their encodings.
-    if !(ascii_only? && max.ascii_only?) && Encoding.compatible?(self, max).nil?
+    if !(__ascii_only? && max.ascii_only?) && Encoding.compatible?(self, max).nil?
       raise Encoding::CompatibilityError,
             "incompatible character encodings: #{self.encoding} and #{max.encoding}"
     end
@@ -102,7 +102,7 @@ class String
     if __all_digits? && max.__all_digits?
       from = self.to_i
       to = max.to_i
-      width = self.length
+      width = __length
       if exclusive
         from.upto(to - 1) { |i| yield i.to_s.rjust(width, "0") }
       else
@@ -110,7 +110,7 @@ class String
       end
       return self
     end
-    if length == 1 && max.length == 1 && ascii_only? && max.ascii_only?
+    if __length == 1 && max.length == 1 && __ascii_only? && max.ascii_only?
       from = bytes[0]
       to = max.bytes[0]
       stop = exclusive ? to - 1 : to
@@ -123,7 +123,7 @@ class String
     # for an empty receiver: `"".succ` is `""`, so `"".upto("")` would
     # otherwise yield for ever (it is `[]` in CRuby, since `""` is
     # already `max.succ`), and `"".upto("a")` yields exactly once.
-    n = (self <=> max)
+    n = __cmp(max)
     return self if n > 0 || (exclusive && n == 0)
     after_end = max.succ
     current = self

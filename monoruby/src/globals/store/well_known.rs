@@ -315,17 +315,20 @@ impl Store {
     /// in another shape. One probe of the method cache; false without the
     /// bootstrap.
     pub(crate) fn hash_each_is_basic(&self, class_id: ClassId) -> bool {
-        let basic = self.well_known.hash_each_fid;
-        basic.is_some()
-            && self
-                .lookup_method(
-                    class_id,
-                    IdentId::EACH,
-                    RefinementSetId::EMPTY,
-                    Globals::class_version(),
-                )
-                .and_then(|e| e.func_id())
-                == basic
+        self.is_builtin_hash_each(
+            self.lookup_method(
+                class_id,
+                IdentId::EACH,
+                RefinementSetId::EMPTY,
+                Globals::class_version(),
+            )
+            .and_then(|e| e.func_id()),
+        )
+    }
+
+    /// Whether what `each` resolved to is the builtin `Hash#each`.
+    pub(crate) fn is_builtin_hash_each(&self, fid: Option<FuncId>) -> bool {
+        fid.is_some() && fid == self.well_known.hash_each_fid
     }
 
     /// Whether `each` on an Array of class `class_id` (a subclass or a

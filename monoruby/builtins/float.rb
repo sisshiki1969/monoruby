@@ -70,7 +70,7 @@ class Float
   def coerce(other)
     return [other, self] if other.is_a?(Float)
     return [other.to_f, self] if other.is_a?(Integer)
-    [Float(other), self]
+    [__Float(other), self]
   end
 
   def numerator

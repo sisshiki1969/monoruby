@@ -48,7 +48,7 @@ class Rational
 
   def coerce(other)
     if other.is_a?(Integer)
-      [Rational(other, 1), self]
+      [__Rational(other, 1), self]
     elsif other.is_a?(Float)
       [other, to_f]
     elsif other.is_a?(Rational)
@@ -59,9 +59,9 @@ class Rational
       imag = other.imaginary
       if imag.is_a?(Integer) && imag == 0 || imag.is_a?(Rational) && imag == 0
         real = other.real
-        [real.is_a?(Float) ? real.to_r : Rational(real), self]
+        [real.is_a?(Float) ? real.to_r : __Rational(real), self]
       else
-        [other, Complex(self, 0)]
+        [other, __Complex(self, 0)]
       end
     else
       raise TypeError, "#{other.class} can't be coerced into Rational"
@@ -90,13 +90,13 @@ class Rational
     lo = self - eps
     hi = self + eps
     # If 0 is within [lo, hi] the simplest answer is 0/1.
-    return Rational(0, 1) if lo <= 0
+    return __Rational(0, 1) if lo <= 0
     p0, q0 = 0, 1
     p1, q1 = 1, 0
-    loop do
+    while true
       pm = p0 + p1
       qm = q0 + q1
-      med = Rational(pm, qm)
+      med = __Rational(pm, qm)
       if med < lo
         k = ((lo * qm - pm) / (p1 - lo * q1)).ceil
         p0 = p0 + k * p1
@@ -106,7 +106,7 @@ class Rational
         p1 = p1 + k * p0
         q1 = q1 + k * q0
       else
-        return Rational(pm, qm)
+        return __Rational(pm, qm)
       end
     end
   end

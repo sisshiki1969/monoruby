@@ -43,7 +43,9 @@ pub(crate) fn init(globals: &mut Globals) {
     // (`RSTRUCT_GET`), never through the member accessors, so a
     // subclass overriding `name` still gets its stored `name` from
     // `to_h` (Rails' `ParamsWrapper::Options` relies on that).
-    globals.define_builtin(STRUCT_CLASS, builtin("size", size, 0).aliases(&["length"]));
+    let size_fid =
+        globals.define_builtin(STRUCT_CLASS, builtin("size", size, 0).aliases(&["length"]));
+    globals.add_internal_names(STRUCT_CLASS, &[("__size", size_fid)]);
     globals.define_builtin(STRUCT_CLASS, builtin("__members", members_raw, 0).private());
     globals.define_builtin(
         STRUCT_CLASS,

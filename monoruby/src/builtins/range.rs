@@ -25,21 +25,30 @@ pub(super) fn init(globals: &mut Globals) {
         builtin_sig("initialize_copy", RANGE_INITIALIZE_COPY_SIG).private(),
     );
     globals.store.add_replacing_initialize_copy(init_copy_fid);
-    globals.define_builtin(
+    let begin_fid = globals.define_builtin(
         RANGE_CLASS,
         builtin("begin", begin, 0).inline(inline_gen2!(range_begin)),
     );
     // `first` / `last` are Ruby (builtins/range.rb), which answer an
     // endpoint without a call; `first(n)` comes here.
     globals.define_builtin(RANGE_CLASS, builtin_sig("__first", FIRST_SIG).private());
-    globals.define_builtin(
+    let end_fid = globals.define_builtin(
         RANGE_CLASS,
         builtin("end", end, 0).inline(inline_gen2!(range_end)),
     );
-    globals.define_builtin(
+    let exclude_end_fid = globals.define_builtin(
         RANGE_CLASS,
         builtin("exclude_end?", exclude_end, 0).inline(inline_gen2!(range_exclude_end)),
     );
+    // `RANGE_BEG`, `RANGE_END` and `RANGE_EXCL` for builtins/range.rb.
+    // Public, since it asks them of other Ranges as well.
+    for (name, fid) in [
+        ("__begin", begin_fid),
+        ("__end", end_fid),
+        ("__exclude_end?", exclude_end_fid),
+    ] {
+        globals.add_method(RANGE_CLASS, IdentId::get_id(name), fid, Visibility::Public);
+    }
     globals.define_builtin_func(RANGE_CLASS, "each", each, 0);
     //globals.define_builtin_func(RANGE_CLASS, "reject", reject, 0);
     globals.define_builtin(
@@ -807,11 +816,7 @@ fn builtin_each_q(
     Ok(Value::bool(each_is_builtin(globals, lfp.self_val())))
 }
 
-/// `__builtin_each_q` in compiled code, where the receiver's class is
-/// known: the answer itself. The resolution of `each` it stands on is
-/// recorded as the unit's assumption, so a later definition of `each`
-/// that changes it fails the unit's class-version guard for good
-/// (`doc/jit_invalidation.md`).
+/// `__builtin_each_q` in compiled code.
 fn range_builtin_each_q(
     state: &mut AbstractState,
     _: &mut AsmIr,
@@ -820,6 +825,24 @@ fn range_builtin_each_q(
     callid: CallSiteId,
     recv_class: Option<CachedClass>,
     _: Option<CachedClass>,
+) -> bool {
+    each_known(state, ctx, store, callid, recv_class, |found| {
+        store.is_builtin_range_each(found)
+    })
+}
+
+/// "Is `each` of the receiver still the builtin one?" in compiled code,
+/// where the receiver's class is known: the answer itself, which *builtin*
+/// gives for what `each` resolves to. That resolution is recorded as the
+/// unit's assumption, so a later definition of `each` that changes it fails
+/// the unit's class-version guard for good (`doc/jit_invalidation.md`).
+pub(super) fn each_known(
+    state: &mut AbstractState,
+    ctx: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    recv_class: Option<CachedClass>,
+    builtin: impl Fn(Option<FuncId>) -> bool,
 ) -> bool {
     let callsite = &store[callid];
     if !callsite.is_simple() {
@@ -837,10 +860,7 @@ fn range_builtin_each_q(
         )
         .and_then(|e| e.func_id());
     ctx.assume_funcall_resolution(class, IdentId::EACH, found);
-    state.def_C(
-        callsite.dst,
-        Immediate::bool(store.is_builtin_range_each(found)),
-    );
+    state.def_C(callsite.dst, Immediate::bool(builtin(found)));
     true
 }
 

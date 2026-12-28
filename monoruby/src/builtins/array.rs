@@ -130,9 +130,7 @@ pub(super) fn init(globals: &mut Globals) {
     // private name (the same function, so the same inline code);
     // `__aref` is `rb_ary_entry`, which takes an Integer and nothing
     // else.
-    for (name, fid) in [("__size", size_fid), ("__aset", aset_fid)] {
-        globals.add_method(ARRAY_CLASS, IdentId::get_id(name), fid, Visibility::Private);
-    }
+    globals.add_internal_names(ARRAY_CLASS, &[("__size", size_fid), ("__aset", aset_fid)]);
     // `size` once more, for the callers that are not the Array itself:
     // the count of values a block of Enumerable's was called with
     // (builtins/array.rb, `__values_pack`).

@@ -52,7 +52,7 @@ pub(super) fn init(globals: &mut Globals) {
         STRING_CLASS,
         builtin_sig("===", EQ_SIG).inline(inline_gen2!(string_eq_gen)),
     );
-    globals.define_builtin(
+    let cmp_fid = globals.define_builtin(
         STRING_CLASS,
         builtin_sig("<=>", CMP_SIG).inline(inline_gen2!(string_cmp3_gen)),
     );
@@ -140,13 +140,13 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(STRING_CLASS, builtin_sig("index", STRING_INDEX_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("rindex", STRING_RINDEX_SIG));
-    globals.define_builtin(
+    let length_fid = globals.define_builtin(
         STRING_CLASS,
         builtin("length", length, 0)
             .aliases(&["size"])
             .inline(inline_gen2!(string_length_gen)),
     );
-    globals.define_builtin(
+    let bytesize_fid = globals.define_builtin(
         STRING_CLASS,
         builtin("bytesize", bytesize, 0).inline(inline_gen2!(string_bytesize)),
     );
@@ -163,12 +163,13 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(STRING_CLASS, builtin_sig("rjust", RJUST_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("lines", LINES_SIG));
     globals.define_builtin_func(STRING_CLASS, "bytes", bytes, 0);
-    globals.define_builtin(
+    let getbyte_fid = globals.define_builtin(
         STRING_CLASS,
         builtin_sig("getbyte", GETBYTE_SIG).inline(inline_gen2!(string_getbyte)),
     );
     globals.define_builtin(STRING_CLASS, builtin_sig("byteslice", BYTESLICE_SIG));
-    globals.define_builtin(STRING_CLASS, builtin("bytesplice", bytesplice, 2).max(5));
+    let bytesplice_fid =
+        globals.define_builtin(STRING_CLASS, builtin("bytesplice", bytesplice, 2).max(5));
     globals.define_builtin(
         STRING_CLASS,
         builtin_sig("setbyte", SETBYTE_SIG).inline(inline_gen2!(string_setbyte)),
@@ -279,10 +280,21 @@ pub(super) fn init(globals: &mut Globals) {
         builtin("valid_encoding?", super::encoding::valid_encoding, 0)
             .inline(inline_gen2!(string_valid_encoding_gen)),
     );
-    globals.define_builtin(
+    let ascii_only_fid = globals.define_builtin(
         STRING_CLASS,
         builtin("ascii_only?", super::encoding::ascii_only, 0)
             .inline(inline_gen2!(string_ascii_only_gen)),
+    );
+    globals.add_internal_names(
+        STRING_CLASS,
+        &[
+            ("__cmp", cmp_fid),
+            ("__length", length_fid),
+            ("__bytesize", bytesize_fid),
+            ("__getbyte", getbyte_fid),
+            ("__bytesplice", bytesplice_fid),
+            ("__ascii_only?", ascii_only_fid),
+        ],
     );
     globals.define_builtin(
         STRING_CLASS,

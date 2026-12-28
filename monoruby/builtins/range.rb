@@ -1,17 +1,18 @@
 class Range
   include Enumerable
   
-  # The size of the Enumerator a block-less `each` / `map` / `flat_map`
-  # makes: `size`, with the TypeError it raises for a Range that cannot be
-  # iterated (CRuby's `range_enum_size`).
+  # The size of the Enumerator a block-less `each` makes: `size`, with the
+  # TypeError it raises for a Range that cannot be iterated (CRuby's
+  # `range_enum_size`). That of `map` / `flat_map`, Enumerable's methods in
+  # CRuby, is asked of the receiver by the name `size`.
   private def __each_size
-    size
+    __size
   end
 
   def each
-    return __sized_enum(:each, :__each_size) unless block_given?
-    i = self.begin
-    e = self.end
+    return __sized_enum(:each, :__each_size) unless __block_given?
+    i = __begin
+    e = __end
     # Integer fast path: both endpoints are Integers — by far the most
     # common shape, and the one CRuby's `range_each` also takes first,
     # before any `succ` check. A plain `<=` / `+ 1` replaces the generic
@@ -22,7 +23,7 @@ class Range
     # the JIT to run it inline, with the caller's block, when the block is
     # small too (`frameless_call.rs`, "Iterators").
     if i.is_a?(Integer) && e.is_a?(Integer)
-      last = self.exclude_end? ? e - 1 : e
+      last = __exclude_end? ? e - 1 : e
       while i <= last
         yield i
         i += 1
@@ -42,7 +43,7 @@ class Range
     unless i.respond_to?(:succ)
       raise TypeError, "can't iterate from #{i.class}"
     end
-    excl = self.exclude_end?
+    excl = __exclude_end?
     if e.nil?
       # Use `while true`, not `Kernel#loop`: `loop` rescues StopIteration,
       # which would swallow a StopIteration raised by the yielded block
@@ -93,12 +94,12 @@ class Range
   # `range_reverse_size`. An Integer begin with any Numeric end is
   # counted as `size` counts it.
   private def __reverse_each_size
-    b = self.begin
-    e = self.end
+    b = __begin
+    e = __end
     raise TypeError, "can't iterate from NilClass" if e.nil?
     if b.is_a?(Integer)
       raise TypeError, "can't iterate from #{e.class}" unless e.is_a?(Numeric)
-      return size
+      return __size
     end
     if b.nil?
       # Beginless is only iterable when end is Integer.
@@ -112,10 +113,10 @@ class Range
   def reverse_each(&block)
     # The Enumerator is made first, as in CRuby: a Range that cannot be
     # walked backwards raises when it is iterated or sized.
-    return __sized_enum(:reverse_each, :__reverse_each_size) unless block_given?
-    b = self.begin
-    e = self.end
-    excl = self.exclude_end?
+    return __sized_enum(:reverse_each, :__reverse_each_size) unless __block_given?
+    b = __begin
+    e = __end
+    excl = __exclude_end?
 
     raise TypeError, "can't iterate from NilClass" if e.nil?
 
@@ -135,7 +136,7 @@ class Range
       end
       i = top
       if b.nil?
-        loop do
+        while true
           yield i
           i -= 1
         end
@@ -177,14 +178,14 @@ class Range
   # (`__builtin_each_q`, which compiled code knows the answer of): a
   # program's own `Range#each`, or a subclass's, is what CRuby walks.
   def map(&block)
-    return __sized_enum(__frame_this_func, :__each_size) unless block
+    return __sized_enum(__frame_this_func, :size) unless block
     res = __builtin_map(&block) if __builtin_each_q
     res.nil? ? super : res
   end
   __define_twin :collect, :map
 
   def flat_map(&block)
-    return __sized_enum(__frame_this_func, :__each_size) unless block
+    return __sized_enum(__frame_this_func, :size) unless block
     res = __builtin_flat_map(&block) if __builtin_each_q
     res.nil? ? super : res
   end
@@ -194,12 +195,12 @@ class Range
   # builtin one, a Range of Integers is counted through here, and any
   # other is walked with a block of one parameter.
   def reject
-    return super unless block_given? && __builtin_each_q
+    return super unless __block_given? && __builtin_each_q
     res = []
-    i = self.begin
-    e = self.end
+    i = __begin
+    e = __end
     if i.is_a?(::Integer) && e.is_a?(::Integer)
-      e -= 1 if exclude_end?
+      e -= 1 if __exclude_end?
       while i <= e
         res << i unless yield(i)
         i += 1
@@ -211,9 +212,9 @@ class Range
   end
 
   def bsearch(&block)
-    b = self.begin
-    e = self.end
-    excl = self.exclude_end?
+    b = __begin
+    e = __end
+    excl = __exclude_end?
 
     # Reject non-numeric ranges unconditionally (including when no block).
     numeric_b = b.nil? || b.is_a?(Numeric)
@@ -223,8 +224,8 @@ class Range
       raise TypeError, "can't do binary search for #{sample.class}"
     end
 
-    unless block_given?
-      return to_enum(:bsearch)
+    unless __block_given?
+      return __sized_enum(:bsearch, nil)
     end
 
     has_float = b.is_a?(Float) || e.is_a?(Float) ||
@@ -263,8 +264,8 @@ class Range
   def include?(val)
     fast = __cover_num_q(val)
     return fast unless fast.nil?
-    b = self.begin
-    e = self.end
+    b = __begin
+    e = __end
     # Fully-open range: accept "linear" values (CRuby's linear_object_p:
     # Numeric and Time), reject anything else as "inclusion
     # undecidable".
@@ -296,7 +297,7 @@ class Range
       fast = __str_include_char_q(val)
       return fast unless fast.nil?
       # The rest of it is `rb_str_upto_each`, not `each`.
-      b.upto(e, exclude_end?) { |s| return true if s == val }
+      b.upto(e, __exclude_end?) { |s| return true if s == val }
       return false
     end
     # Both endpoints present and non-linear: `range_include` gives up
@@ -313,17 +314,17 @@ class Range
   # It returns nil when the shape does not apply (non-Integer endpoints or
   # init), which is never a real sum, so anything else falls back here.
   def sum(init = 0)
-    unless block_given?
+    unless __block_given?
       res = __builtin_sum(init)
       return res unless res.nil?
       # The same formula adds an initial value that is neither an Integer
       # nor a Float by `rb_int_plus(init, sum)`, which coerces: the sum is
       # asked to `coerce` the initial value, so `(1..3).sum(nil)` is
       # Integer#coerce's TypeError and `(1..3).sum(1r)` is 7.0.
-      b = self.begin
-      e = self.end
+      b = __begin
+      e = __end
       if ::Integer === b && ::Integer === e && !(::Float === init)
-        e -= 1 if exclude_end?
+        e -= 1 if __exclude_end?
         return init if e < b
         x, y = ((e - b + 1) * (e + b) / 2).coerce(init)
         return x + y
@@ -346,9 +347,9 @@ class Range
   # any argument to `range_first`); with one, Enumerable's `min` takes
   # nil for "no count".
   def min(n = (no_n = true; nil), &block)
-    raise RangeError, "cannot get the minimum of beginless range" if self.begin.nil?
+    raise RangeError, "cannot get the minimum of beginless range" if __begin.nil?
     if block
-      if self.end.nil?
+      if __end.nil?
         raise RangeError, "cannot get the minimum of endless range with custom comparison method"
       end
       # `range_min` hands a call with a block to Enumerable#min.
@@ -378,23 +379,23 @@ class Range
   end
 
   def max(n = (no_n = true; nil), &block)
-    e = self.end
+    e = __end
     raise RangeError, "cannot get the maximum of endless range" if e.nil?
     if block
-      if self.begin.nil?
+      if __begin.nil?
         raise RangeError, "cannot get the maximum of beginless range with custom comparison method"
       end
       return super(&block) if n.nil?
       return super(n, &block)
     end
     if n.nil?
-      if exclude_end? && !e.is_a?(Numeric)
+      if __exclude_end? && !e.is_a?(Numeric)
         # CRuby's Enumerable fallback: an exclusive range with a
         # non-numeric, succ-iterable end is iterated to its rightmost
         # element (the numeric fast path below instead raises
         # "cannot exclude non Integer end value" for e.g. Float ends —
         # which cover?'s range-argument rescue relies on).
-        if self.begin.nil?
+        if __begin.nil?
           raise RangeError, "cannot get the maximum of beginless range with custom comparison method"
         end
         return super()
@@ -405,8 +406,8 @@ class Range
     if e.is_a?(Integer)
       # Arithmetic from the top: handles beginless ends and huge spans
       # ((0...2**64).max(2)) without iterating from the start.
-      hi = exclude_end? ? e - 1 : e
-      b = self.begin
+      hi = __exclude_end? ? e - 1 : e
+      b = __begin
       lo = hi - n + 1
       unless b.nil?
         c = (b <=> hi)
@@ -450,31 +451,31 @@ class Range
   # Integers (a beginless one included) whose `each` is Range's own, and
   # the last of `to_a` for any other.
   def first(n = (no_n = true; nil))
-    b = self.begin
+    b = __begin
     raise RangeError, "cannot get the first element of beginless range" if b.nil?
     return b if no_n
     __first(n, __builtin_each_q)
   end
 
   def last(n = (no_n = true; nil))
-    e = self.end
+    e = __end
     raise RangeError, "cannot get the last element of endless range" if e.nil?
     return e if no_n
     __last_n(n)
   end
 
   private def __last_n(n)
-    b = self.begin
-    e = self.end
+    b = __begin
+    e = __end
     unless e.is_a?(::Integer) && (b.nil? || b.is_a?(::Integer)) && __builtin_each_q
       return to_a.last(n)
     end
     len = nil
     if b.nil?
-      e -= 1 if exclude_end?
+      e -= 1 if __exclude_end?
     else
       len = e - b
-      if exclude_end?
+      if __exclude_end?
         e -= 1
       else
         len += 1
@@ -507,20 +508,20 @@ class Range
   # the JIT compiles both blocks into one loop.
   def count(item = (no_item = true; nil))
     return super(item) unless no_item
-    if block_given?
+    if __block_given?
       return super() unless __builtin_each_q
       n = 0
       each { |x| n += 1 if yield(x) }
       return n
     end
-    b = self.begin
-    e = self.end
+    b = __begin
+    e = __end
     return ::Float::INFINITY if b.nil? || e.nil?
     if b.is_a?(::Integer)
       if e.is_a?(::Integer)
         n = e - b
         return 0 if n < 0
-        return exclude_end? ? n : n + 1
+        return __exclude_end? ? n : n + 1
       elsif e.is_a?(::Float) && e.infinite?
         return e > 0 ? e : 0
       end
@@ -532,7 +533,7 @@ class Range
   # `each` is here for the same reason as `count`'s.
   def all?(pattern = (no_pattern = true; nil))
     return super(pattern) unless no_pattern
-    return super() unless block_given? && __builtin_each_q
+    return super() unless __block_given? && __builtin_each_q
     each { |x| return false unless yield(x) }
     true
   end
@@ -545,15 +546,15 @@ class Range
     return false if __range_empty_q(self)
     return false if __range_empty_q(other)
 
-    s_b = self.begin
-    s_e = self.end
-    o_b = other.begin
-    o_e = other.end
+    s_b = __begin
+    s_e = __end
+    o_b = other.__begin
+    o_e = other.__end
 
     if !s_e.nil? && !o_b.nil?
       cmp = (s_e <=> o_b)
       return false if cmp.nil?
-      if self.exclude_end?
+      if __exclude_end?
         return false if cmp <= 0
       else
         return false if cmp < 0
@@ -563,7 +564,7 @@ class Range
     if !o_e.nil? && !s_b.nil?
       cmp = (o_e <=> s_b)
       return false if cmp.nil?
-      if other.exclude_end?
+      if other.__exclude_end?
         return false if cmp <= 0
       else
         return false if cmp < 0
@@ -583,8 +584,8 @@ class Range
   # TypeError (`Object can't be coerced into Integer`), raised when the
   # iteration starts, not when the Enumerator is made (#1988).
   def step(step_arg = (no_step = true; nil), &block)
-    b = self.begin
-    e = self.end
+    b = __begin
+    e = __end
     b_num = b.is_a?(Numeric)
     e_num = e.is_a?(Numeric)
     str_b = b.is_a?(String) || b.is_a?(Symbol)
@@ -603,13 +604,13 @@ class Range
 
     # `block_given?`, not `block`: reading the parameter would make the
     # Proc, and forwarding it with `&block` below does not.
-    unless block_given?
+    unless __block_given?
       # An ArithmeticSequence only for what is one: numeric endpoints
       # (a beginless range included — `ary[(..-1) % 3]` slices with it)
       # *and* a numeric step. Any other step makes a plain Enumerator,
       # whose size is unknown.
       if step_num && ((b_num && (e.nil? || e_num)) || (b.nil? && e_num))
-        return Enumerator::ArithmeticSequence.__build(b, e, step_arg, self.exclude_end?)
+        return Enumerator::ArithmeticSequence.__build(b, e, step_arg, __exclude_end?)
           .__set_origin(self, :step, no_step ? [] : [step_arg])
       end
       if b.nil?
@@ -638,9 +639,12 @@ class Range
   # with a block, the same sequence without one, and only the Enumerator
   # (`#<Enumerator: 1..5:%(x)>`) or ArithmeticSequence (`((1..10).%(2))`)
   # it returns remembers which spelling made it.
+  alias __step step
+  private :__step
+
   def %(step_arg, &block)
-    return step(step_arg, &block) if block_given?
-    seq = step(step_arg)
+    return __step(step_arg, &block) if __block_given?
+    seq = __step(step_arg)
     if seq.is_a?(Enumerator::ArithmeticSequence)
       seq.__set_origin(self, :%, [step_arg])
     else
@@ -692,7 +696,7 @@ class Range
       return nil if hi.nil?
       step = 1
       b = hi
-      loop do
+      while true
         candidate = hi - step
         v = yield(candidate)
         c = __bsearch_classify(v)
@@ -709,7 +713,7 @@ class Range
     if hi.nil?
       step = 1
       hi = b
-      loop do
+      while true
         candidate = b + step
         v = yield(candidate)
         c = __bsearch_classify(v)
@@ -806,8 +810,8 @@ class Range
   end
 
   def __cover_val_q(val)
-    b = self.begin
-    e = self.end
+    b = __begin
+    e = __end
     unless b.nil?
       c = (b <=> val)
       return false if c.nil?
@@ -816,7 +820,7 @@ class Range
     unless e.nil?
       c = (val <=> e)
       return false if c.nil?
-      if self.exclude_end?
+      if __exclude_end?
         return false if c >= 0
       else
         return false if c > 0
@@ -827,18 +831,18 @@ class Range
 
   # Port of CRuby's r_cover_range_p (range.c).
   def __cover_range_q(val)
-    s_e = self.end
-    v_b = val.begin
-    v_e = val.end
+    s_e = __end
+    v_b = val.__begin
+    v_e = val.__end
 
-    return false if v_b.nil? && !self.begin.nil?
+    return false if v_b.nil? && !__begin.nil?
     return false if v_e.nil? && !s_e.nil?
 
     # An empty or backward other is never covered.
     if !v_b.nil? && !v_e.nil?
       c = (v_b <=> v_e)
       return false if c.nil?
-      return false if c > (val.exclude_end? ? -1 : 0)
+      return false if c > (val.__exclude_end? ? -1 : 0)
     end
 
     return false if !v_b.nil? && !__cover_val_q(v_b)
@@ -856,9 +860,9 @@ class Range
       cmp_end = 0
     end
 
-    if exclude_end? == val.exclude_end?
+    if __exclude_end? == val.__exclude_end?
       return cmp_end >= 0
-    elsif exclude_end?
+    elsif __exclude_end?
       return cmp_end > 0
     elsif cmp_end >= 0
       return true
@@ -879,18 +883,18 @@ class Range
   end
 
   def __range_empty_q(r)
-    b = r.begin
-    e = r.end
+    b = r.__begin
+    e = r.__end
     return false if b.nil? || e.nil?
     cmp = (b <=> e)
     return true if cmp.nil?
-    r.exclude_end? ? cmp >= 0 : cmp > 0
+    r.__exclude_end? ? cmp >= 0 : cmp > 0
   end
 
   def __range_step_numeric(step_arg, &block)
-    b = self.begin
-    e = self.end
-    excl = self.exclude_end?
+    b = __begin
+    e = __end
+    excl = __exclude_end?
     use_float = b.is_a?(Float) || e.is_a?(Float) || step_arg.is_a?(Float)
 
     if use_float
@@ -912,7 +916,7 @@ class Range
       end
       if e.nil?
         i = 0
-        loop do
+        while true
           yield beg + i * unit
           i += 1
         end
@@ -922,7 +926,7 @@ class Range
         return if n.nan? || n < 0
         if n.infinite?
           i = 0
-          loop do
+          while true
             yield beg + i * unit
             i += 1
           end
@@ -954,7 +958,7 @@ class Range
     else
       i = b
       if e.nil?
-        loop do
+        while true
           yield i
           i += step_arg
         end
@@ -993,8 +997,8 @@ class Range
   # first element is always yielded, and a step of zero or less never
   # counts down to another one (the walk still runs to the end).
   def __range_step_succ(n)
-    b = self.begin
-    e = self.end
+    b = __begin
+    e = __end
     sym = b.is_a?(Symbol)
     count = 1
     if e.nil?
@@ -1008,7 +1012,7 @@ class Range
         s = s.succ
       end
     else
-      (sym ? b.name : b).upto(sym ? e.name : e, self.exclude_end?) do |s|
+      (sym ? b.name : b).upto(sym ? e.name : e, __exclude_end?) do |s|
         count -= 1
         if count == 0
           yield(sym ? s.to_sym : s)
@@ -1031,9 +1035,9 @@ class Range
   # a Numeric — the first `+` raises what `Integer#+` / `Float#+` raise
   # for it, or goes through its `coerce`.
   def __range_step_generic(step)
-    b = self.begin
-    e = self.end
-    excl = self.exclude_end?
+    b = __begin
+    e = __end
+    excl = __exclude_end?
     v = b
 
     if e.nil?
@@ -1078,9 +1082,9 @@ class Range
   end
 
   def __range_step_size(step_arg)
-    b = self.begin
-    e = self.end
-    excl = self.exclude_end?
+    b = __begin
+    e = __end
+    excl = __exclude_end?
     return Float::INFINITY if e.nil?
     return nil unless b.is_a?(Numeric)
     return nil unless step_arg.nil? || step_arg.is_a?(Numeric)
@@ -1132,32 +1136,35 @@ class Range
   # itself yields one value at a time, so the walk below needs no rest
   # parameter (3.5x the cost per element).
   def to_a
-    raise RangeError, "cannot convert endless range to an array" if self.end.nil?
+    raise RangeError, "cannot convert endless range to an array" if __end.nil?
     return super unless __builtin_each_q
     res = []
     each { |x| res << x }
     res
   end
   __define_twin :entries, :to_a
+  # What `Enumerable#sort` collects a Range with: an endless one raises.
+  alias __enum_to_a to_a
+  private :__enum_to_a
 
   def ==(other)
     return false unless other.is_a?(Range)
-    return false unless self.exclude_end? == other.exclude_end?
-    self.begin == other.begin && self.end == other.end
+    return false unless __exclude_end? == other.__exclude_end?
+    __begin == other.__begin && __end == other.__end
   end
 
   def eql?(other)
     return false unless other.is_a?(Range)
-    return false unless self.exclude_end? == other.exclude_end?
-    self.begin.eql?(other.begin) && self.end.eql?(other.end)
+    return false unless __exclude_end? == other.__exclude_end?
+    __begin.eql?(other.__begin) && __end.eql?(other.__end)
   end
 
   def hash
-    [self.begin, self.end, self.exclude_end?].hash
+    [__begin, __end, __exclude_end?].hash
   end
 
   def to_set(*args, &block)
-    if self.end.nil?
+    if __end.nil?
       raise RangeError, "cannot convert endless range to a set"
     end
     if args.empty? && block.nil?
@@ -1177,14 +1184,14 @@ class Range
   # begin with no end is infinite; anything else is `nil` when the begin
   # can be iterated from (it has `succ`), and a TypeError when it cannot.
   def size
-    b = self.begin
-    e = self.end
+    b = __begin
+    e = __end
 
     if b.is_a?(Integer)
       if e.is_a?(Integer)
         diff = e - b
         return 0 if diff < 0
-        return exclude_end? ? diff : diff + 1
+        return __exclude_end? ? diff : diff + 1
       end
       # A Float end: counted in C doubles, as `(1..3.5).step(1)` is.
       return __float_size if e.is_a?(Float)
@@ -1193,7 +1200,7 @@ class Range
         # arithmetic.
         return 0 if b > e
         n = (e - b).div(1)
-        n += 1 if !exclude_end? || e > b + n * 1
+        n += 1 if !__exclude_end? || e > b + n * 1
         return n
       end
       return Float::INFINITY if e.nil?
@@ -1202,4 +1209,7 @@ class Range
     raise TypeError, "can't iterate from #{b.class}" unless b.respond_to?(:succ)
     nil
   end
+  # `range_size` for the methods above, whatever a subclass's `size` is.
+  alias __size size
+  private :__size
 end

@@ -113,6 +113,11 @@ pub(super) fn init(globals: &mut Globals) -> Module {
             .inline(inline_gen2!(kernel_block_given)),
     );
     globals.store.set_block_given_fid(block_given_fid);
+    // What builtins/*.rb asks: `block_given?` itself (the same function, so
+    // the same inline code) under a name no program defines. CRuby's
+    // methods ask `rb_block_given_p()`, which a class's own `block_given?`
+    // does not change (#3186).
+    globals.add_internal_names(kernel_class, &[("__block_given?", block_given_fid)]);
     globals.define_builtin(
         kernel_class,
         builtin_sig("format", FORMAT_SIG).module_function(),
@@ -144,13 +149,20 @@ pub(super) fn init(globals: &mut Globals) -> Module {
         kernel_class,
         builtin_sig("__float", KERNEL_FLOAT_SIG).module_function(),
     );
-    globals.define_builtin(
+    let complex_fid = globals.define_builtin(
         kernel_class,
         builtin_sig("Complex", KERNEL_COMPLEX_SIG).module_function(),
     );
-    globals.define_builtin(
+    let rational_fid = globals.define_builtin(
         kernel_class,
         builtin_sig("Rational", KERNEL_RATIONAL_SIG).module_function(),
+    );
+    // The conversions the numeric methods of builtins/*.rb are written
+    // with: a program's own `Rational()` / `Complex()` is not theirs
+    // (#3195).
+    globals.add_internal_names(
+        kernel_class,
+        &[("__Complex", complex_fid), ("__Rational", rational_fid)],
     );
     globals.define_builtin(
         kernel_class,
@@ -526,12 +538,13 @@ pub(super) fn init(globals: &mut Globals) -> Module {
         kernel_class,
         builtin("__write_error_str", super::io::kernel_write_error_str, 1).private(),
     );
-    globals.define_builtin(
+    let instance_of_fid = globals.define_builtin(
         kernel_class,
         builtin_sig("instance_of?", INSTANCE_OF_SIG)
             .inline(inline_gen2!(kernel_instance_of))
             .any_receiver(),
     );
+    globals.add_internal_names(kernel_class, &[("__instance_of?", instance_of_fid)]);
     globals.define_builtin(
         kernel_class,
         builtin_sig("instance_variable_defined?", IV_DEFINED_SIG),

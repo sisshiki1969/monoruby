@@ -136,7 +136,7 @@ class Monitor
   def synchronize
     # A C function's `rb_yield` reports a missing block in other words
     # than a Ruby method's `yield`.
-    raise LocalJumpError, "no block given" unless block_given?
+    raise LocalJumpError, "no block given" unless __block_given?
     # `enter` and `exit` spelled out, with the current fiber looked up
     # once for both, as monitor_synchronize does.
     cur = Fiber.current

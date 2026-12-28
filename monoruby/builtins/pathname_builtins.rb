@@ -572,7 +572,7 @@ class Pathname
   #     # yields "usr", "bin", and "ruby".
   #
   def each_filename # :yield: filename
-    return to_enum(__method__) unless block_given?
+    return to_enum(__method__) unless __block_given?
     _, names = split_names(@path)
     names.each {|filename| yield filename }
     nil
@@ -604,7 +604,7 @@ class Pathname
   # It doesn't access the filesystem.
   #
   def descend
-    return to_enum(__method__) unless block_given?
+    return to_enum(__method__) unless __block_given?
     vs = []
     ascend {|v| vs << v }
     vs.reverse_each {|v| yield v }
@@ -637,7 +637,7 @@ class Pathname
   # It doesn't access the filesystem.
   #
   def ascend
-    return to_enum(__method__) unless block_given?
+    return to_enum(__method__) unless __block_given?
     path = @path
     yield self
     while r = chop_basename(path)
@@ -1094,7 +1094,7 @@ end
 class Pathname    # * Dir *
   # See <tt>Dir.glob</tt>.  Returns or yields Pathname objects.
   def Pathname.glob(*args, **kwargs) # :yield: pathname
-    if block_given?
+    if __block_given?
       Dir.glob(*args, **kwargs) {|f| yield self.new(f) }
     else
       Dir.glob(*args, **kwargs).map {|f| self.new(f) }
@@ -1109,7 +1109,7 @@ class Pathname    # * Dir *
   # See Dir.glob.
   # This method uses the +base+ keyword argument of Dir.glob.
   def glob(*args, **kwargs) # :yield: pathname
-    if block_given?
+    if __block_given?
       Dir.glob(*args, **kwargs, base: @path) {|f| yield self + f }
     else
       Dir.glob(*args, **kwargs, base: @path).map {|f| self + f }
@@ -1131,7 +1131,7 @@ class Pathname    # * Dir *
   #
   # This method has existed since 1.8.1.
   def each_entry(&block) # :yield: pathname
-    return to_enum(__method__) unless block_given?
+    return to_enum(__method__) unless __block_given?
     Dir.foreach(@path) {|f| yield self.class.new(f) }
   end
 

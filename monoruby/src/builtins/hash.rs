@@ -78,7 +78,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(HASH_CLASS, builtin_sig("<=", LE_SIG));
     globals.define_builtin(HASH_CLASS, builtin_sig(">", GT_SIG));
     globals.define_builtin(HASH_CLASS, builtin_sig(">=", GE_SIG));
-    globals.define_builtin(
+    let aref_fid = globals.define_builtin(
         HASH_CLASS,
         builtin_sig("[]", INDEX_SIG).inline(inline_gen2!(hash_index)),
     );
@@ -118,7 +118,6 @@ pub(super) fn init(globals: &mut Globals) {
     // Internals of the Ruby-level `Hash#each` (builtins/hash.rb). `each`
     // lives in Ruby so that a `h.each { .. }` call site can inline both the
     // method and the block; these three are the parts that cannot.
-    globals.define_builtin_func(HASH_CLASS, "__pairs", pairs, 0);
     // The block-shape question `Hash#map` (builtins/hash.rb) asks about its
     // own block, answered without capturing it into a Proc.
     globals.define_builtin(
@@ -129,6 +128,13 @@ pub(super) fn init(globals: &mut Globals) {
     // How the methods Hash has in place of Enumerable's (`find`, `min_by`,
     // `flat_map`) are to hand a pair to their block.
     globals.define_builtin_func(HASH_CLASS, "__pair_block", pair_block, 0);
+    // Whether the ones that walk the entries for `each` may.
+    globals.define_builtin(
+        HASH_CLASS,
+        builtin("__each_basic?", each_basic, 0)
+            .private()
+            .inline(inline_gen2!(hash_each_basic)),
+    );
     // A fresh, empty Hash pre-sized for n entries — the result-hash
     // allocation for the Ruby-side bulk builders (to_h / transform_*),
     // skipping the inline→boxed→indexed growth ladder.
@@ -161,7 +167,7 @@ pub(super) fn init(globals: &mut Globals) {
         HASH_CLASS,
         builtin_sig("__iter_end", ITER_END_SIG).inline(inline_gen2!(hash_iter_end_gen)),
     );
-    globals.define_builtin(
+    let aset_fid = globals.define_builtin(
         HASH_CLASS,
         builtin_sig("[]=", INDEX_ASSIGN_SIG).inline(inline_gen2!(hash_index_assign)),
     );
@@ -177,7 +183,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.store.add_replacing_initialize_copy(init_copy_fid);
     globals.define_builtin_func(HASH_CLASS, "compare_by_identity", compare_by_identity, 0);
     globals.define_builtin_func(HASH_CLASS, "rehash", rehash, 0);
-    globals.define_builtin(HASH_CLASS, builtin_sig("delete", DELETE_SIG));
+    let delete_fid = globals.define_builtin(HASH_CLASS, builtin_sig("delete", DELETE_SIG));
     // collect/map: implemented in Ruby (builtins/hash.rb) for arity adaptation and subclass support
     globals.define_builtin(HASH_CLASS, builtin("each", each, 0).aliases(&["each_pair"]));
     // each_key / each_value: implemented in Ruby (builtins/hash.rb) on the
@@ -196,7 +202,7 @@ pub(super) fn init(globals: &mut Globals) {
         builtin("empty?", empty_, 0).inline(inline_gen2!(hash_empty)),
     );
     globals.define_builtin(HASH_CLASS, builtin_sig("fetch", FETCH_SIG));
-    globals.define_builtin(
+    let include_fid = globals.define_builtin(
         HASH_CLASS,
         builtin_sig("include?", INCLUDE_SIG)
             .aliases(&["has_key?", "key?", "member?"])
@@ -215,7 +221,7 @@ pub(super) fn init(globals: &mut Globals) {
         builtin_sig("merge!", MERGE__SIG).aliases(&["update"]),
     );
     globals.define_builtin(HASH_CLASS, builtin_sig("__merge_kwd", MERGE_KWD_SIG));
-    globals.define_builtin(
+    let size_fid = globals.define_builtin(
         HASH_CLASS,
         builtin("size", size, 0)
             .aliases(&["length"])
@@ -236,13 +242,39 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(HASH_CLASS, "values", values, 0);
     globals.define_builtin_func(HASH_CLASS, "dup", dup, 0);
     globals.define_builtin(HASH_CLASS, builtin_sig("clone", CLONE_SIG));
-    globals.define_builtin(
+    let identity_fid = globals.define_builtin(
         HASH_CLASS,
         builtin("compare_by_identity?", compare_by_identity_, 0)
             .inline(inline_gen2!(hash_compare_by_identity)),
     );
     globals.define_builtin(HASH_CLASS, builtin_sig("values_at", VALUES_AT_SIG));
-    globals.define_builtin_func(HASH_CLASS, "to_h", to_h, 0);
+    let to_a_fid = globals.define_builtin_func(HASH_CLASS, "to_a", to_a, 0);
+    // The block-less `Hash#to_h` (builtins/hash.rb).
+    globals.define_builtin(HASH_CLASS, builtin("__plain_hash", plain_hash, 0).private());
+    globals.define_builtin(HASH_CLASS, builtin_sig("slice", SLICE_SIG));
+    globals.define_builtin(HASH_CLASS, builtin_sig("except", EXCEPT_SIG));
+    globals.define_builtin(HASH_CLASS, builtin_sig("fetch_values", FETCH_VALUES_SIG));
+    globals.define_builtin_func(HASH_CLASS, "compact", compact, 0);
+    globals.define_builtin_func(HASH_CLASS, "compact!", compact_, 0);
+    globals.define_builtin(
+        HASH_CLASS,
+        builtin("__modify_check", modify_check, 0).private(),
+    );
+    globals.add_internal_names(
+        HASH_CLASS,
+        &[
+            ("__size", size_fid),
+            ("__aset", aset_fid),
+            ("__delete", delete_fid),
+            ("__compare_by_identity?", identity_fid),
+            ("__to_a", to_a_fid),
+        ],
+    );
+    // Public: `Hash#to_proc`'s lambda and `transform_keys` ask another
+    // Hash, or this one from a block whose `self` may be another object.
+    for (name, fid) in [("__aref", aref_fid), ("__key?", include_fid)] {
+        globals.add_method(HASH_CLASS, IdentId::get_id(name), fid, Visibility::Public);
+    }
 
     // ENV is a plain Object (extended with Enumerable in
     // builtins/env.rb) that keeps no state: its methods read and write
@@ -1801,6 +1833,39 @@ fn pair_block(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
     Ok(Value::integer(kind.unwrap_or(3)))
 }
 
+///
+/// ### Hash#__each_basic? (internal)
+///
+/// Whether `each` on this Hash is still the builtin one: what the methods
+/// of builtins/hash.rb that are Enumerable's in CRuby ask before they stand
+/// in for it.
+#[monoruby_builtin]
+fn each_basic(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    Ok(Value::bool(
+        globals.store.hash_each_is_basic(lfp.self_val().class()),
+    ))
+}
+
+/// `__each_basic?` in compiled code.
+fn hash_each_basic(
+    state: &mut AbstractState,
+    _: &mut AsmIr,
+    ctx: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    recv_class: Option<CachedClass>,
+    _: Option<CachedClass>,
+) -> bool {
+    super::range::each_known(state, ctx, store, callid, recv_class, |found| {
+        store.is_builtin_hash_each(found)
+    })
+}
+
 /// ### Hash#__key_at (internal)
 ///
 /// The key of the `index`-th entry in insertion order, or `nil` when out of
@@ -1890,18 +1955,13 @@ fn live_at(
 }
 
 ///
-/// ### Hash#__pairs (internal)
+/// ### Hash#to_a
 ///
-/// A snapshot of the entries as `[[k, v], ...]`.
+/// - to_a -> [[key, value], ...]
 ///
-/// `each` yields from this rather than indexing the live hash: deleting
-/// during iteration is explicitly allowed, and it shifts the entry vector,
-/// so an index-based traversal would skip the entry after each deletion.
-/// Snapshotting also means a key whose `#hash` no longer matches its stored
-/// slot (`Hash#rehash`, mutable keys) is still yielded.
-///
+/// [https://docs.ruby-lang.org/ja/latest/method/Hash/i/to_a.html]
 #[monoruby_builtin]
-fn pairs(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn to_a(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let hash = lfp.self_val().as_hash();
     Ok(Value::array_from_iter(
         hash.iter().map(|(k, v)| Value::array2(k, v)),
@@ -1986,7 +2046,13 @@ fn get_or_key(
 ///
 #[monoruby_builtin]
 fn dup_table(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let mut inner = lfp.self_val().as_hashmap_inner().clone_inner();
+    table_copy(vm, globals, lfp.self_val())
+}
+
+/// `hash_dup_with_compare_by_id`: a plain Hash with the pairs and the
+/// comparison mode of *val*, and no default.
+fn table_copy(vm: &mut Executor, globals: &mut Globals, val: Value) -> Result<Value> {
+    let mut inner = val.as_hashmap_inner().clone_inner();
     // clone_inner copies the default (`Hash#dup` semantics); drop it.
     inner
         .as_mut()
@@ -3431,34 +3497,187 @@ fn values_at(
     })
 }
 
-/// ### Hash#to_h
+///
+/// ### Hash#__plain_hash (internal)
+///
+/// `Hash#to_h` without a block on an instance of a subclass: its pairs, its
+/// default (value or proc) and its comparison mode in a plain Hash. Nothing
+/// is asked of the receiver, whose class may define `each` or `default` for
+/// itself.
 #[monoruby_builtin]
-fn to_h(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    if let Some(bh) = lfp.block() {
-        let data = vm.get_block_data(globals, bh)?;
-        let hash = lfp.self_val().as_hash();
-        let pairs: Vec<(Value, Value)> = hash.iter().collect();
-        // Accumulate into a rooted Ruby Hash (not a bare Rust RubyMap):
-        // the entries come from the block's fresh return Arrays and must
-        // survive the following block calls.
-        vm.with_temp_scope(|vm| {
-            vm.temp_push(Value::hash(RubyMap::default()));
-            let map_idx = vm.temp_len() - 1;
-            for (k, v) in pairs {
-                let result = vm.invoke_block(globals, &data, &[k, v])?;
-                let arr = result.expect_array_ty(globals)?;
-                if arr.len() != 2 {
-                    return Err(MonorubyErr::typeerr(
-                        "wrong element type (expected array with 2 elements)",
-                    ));
-                }
-                vm.temp_at(map_idx).as_hash().insert(arr[0], arr[1], vm, globals)?;
-            }
-            Ok(vm.temp_at(map_idx))
-        })
-    } else {
-        Ok(lfp.self_val())
+fn plain_hash(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(Value::hash_from_inner(
+        lfp.self_val().as_hashmap_inner().clone_inner(),
+    ))
+}
+
+///
+/// ### Hash#__modify_check (internal)
+///
+/// `rb_hash_modify_check`. The methods in builtins/hash.rb test
+/// `__frozen?` themselves and come here only to raise.
+#[monoruby_builtin]
+fn modify_check(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    lfp.self_val().ensure_not_frozen(&globals.store)?;
+    Ok(Value::nil())
+}
+
+///
+/// ### Hash#slice
+///
+/// - slice(*keys) -> Hash
+///
+/// A plain Hash with the comparison mode of the receiver.
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/Hash/i/slice.html]
+#[monoruby_builtin]
+fn slice(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[variadic] keys: &[Value],
+) -> Result<Value> {
+    let hash = lfp.self_val().as_hash();
+    let mut inner = HashmapInner::default();
+    if hash.is_compare_by_identity() {
+        inner.compare_by_identity(vm, globals)?;
     }
+    let result = Value::hash_from_inner(inner);
+    vm.with_temp_scope(|vm| {
+        // A key's `#hash` / `#eql?` may run between one pair and the next.
+        vm.temp_push(result);
+        for k in keys {
+            if let Some(v) = hash.get(*k, vm, globals)? {
+                result.as_hash().aset(*k, v, vm, globals)?;
+            }
+        }
+        Ok(result)
+    })
+}
+
+///
+/// ### Hash#except
+///
+/// - except(*keys) -> Hash
+///
+/// CRuby starts from `hash_dup_with_compare_by_id`, not from `dup`: the
+/// result is a plain Hash without a default, whatever the receiver is.
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/Hash/i/except.html]
+#[monoruby_builtin]
+fn except(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[variadic] keys: &[Value],
+) -> Result<Value> {
+    let result = table_copy(vm, globals, lfp.self_val())?;
+    vm.with_temp_scope(|vm| {
+        vm.temp_push(result);
+        for k in keys {
+            result.as_hash().remove(*k, vm, globals)?;
+        }
+        Ok(result)
+    })
+}
+
+///
+/// ### Hash#fetch_values
+///
+/// - fetch_values(*keys) -> Array
+/// - fetch_values(*keys) {|key| ... } -> Array
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/Hash/i/fetch_values.html]
+#[monoruby_builtin]
+fn fetch_values(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[variadic] keys: &[Value],
+) -> Result<Value> {
+    let self_val = lfp.self_val();
+    vm.with_temp_scope(|vm| {
+        let res = Value::array_with_capacity(keys.len());
+        vm.temp_push(res);
+        for k in keys {
+            let v = match self_val.as_hash().get(*k, vm, globals)? {
+                Some(v) => v,
+                None => match lfp.block() {
+                    Some(bh) => vm.invoke_block_once(globals, bh, &[*k])?,
+                    None => return Err(key_not_found(globals, self_val, *k)),
+                },
+            };
+            res.as_array().push(v);
+        }
+        Ok(res)
+    })
+}
+
+///
+/// ### Hash#compact
+///
+/// - compact -> Hash
+///
+/// `rb_hash_dup` without the pairs whose value is nil: an instance of the
+/// receiver's class with its default and its instance variables, for which
+/// no copy hook (`initialize_copy`) runs.
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/Hash/i/compact.html]
+#[monoruby_builtin]
+fn compact(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let self_val = lfp.self_val();
+    let mut copy = self_val.dup();
+    let real = self_val.real_class(&globals.store).id();
+    if copy.class() != real {
+        copy.change_class_fresh(real);
+        globals.store.relayout_ivars(copy, self_val.class());
+    }
+    delete_nil_values(vm, globals, copy.as_hash())?;
+    Ok(copy)
+}
+
+///
+/// ### Hash#compact!
+///
+/// - compact! -> self | nil
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/Hash/i/compact.html]
+#[monoruby_builtin]
+fn compact_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let self_val = lfp.self_val();
+    self_val.ensure_not_frozen(&globals.store)?;
+    let hash = self_val.as_hash();
+    let size = hash.len();
+    delete_nil_values(vm, globals, hash)?;
+    Ok(if hash.len() == size {
+        Value::nil()
+    } else {
+        self_val
+    })
+}
+
+/// Delete the pairs of *hash* whose value is nil. No Ruby code runs: a
+/// pair is deleted by its position, not looked up by its key.
+fn delete_nil_values(vm: &mut Executor, globals: &mut Globals, mut hash: Hashmap) -> Result<()> {
+    if hash.delete_nil_values_inline() || !hash.iter().any(|(_, v)| v.is_nil()) {
+        return Ok(());
+    }
+    hash.walk(vm, globals, |vm, globals, i, _, v| {
+        if v.is_nil() {
+            let mut hash = hash;
+            hash.delete_at(i, vm, globals)?;
+        }
+        Ok(false)
+    })?;
+    Ok(())
 }
 
 // ENV object
@@ -4772,6 +4991,15 @@ fn env_slice(
     })
 }
 
+/// The KeyError of `fetch` and `fetch_values`.
+fn key_not_found(globals: &Globals, hash: Value, key: Value) -> MonorubyErr {
+    MonorubyErr::keyerr_with(
+        format!("key not found: {}", key.inspect(&globals.store)),
+        hash,
+        key,
+    )
+}
+
 ///
 /// ### Hash#fetch
 ///
@@ -4792,9 +5020,7 @@ fn fetch(
     let hash = lfp.self_val().as_hash();
     let s = if let Some(bh) = lfp.block() {
         if arg1_.is_some() {
-            let warn_id = IdentId::get_id("warn");
-            let msg = Value::string_from_str("warning: block supersedes default value argument");
-            vm.invoke_method_inner(globals, warn_id, lfp.self_val(), &[msg], None, None)?;
+            vm.ruby_warn_caller(globals, "warning: block supersedes default value argument")?;
         }
         match hash.get(arg0, vm, globals)? {
             Some(v) => v,
@@ -4809,11 +5035,7 @@ fn fetch(
         match hash.get(arg0, vm, globals)? {
             Some(v) => v,
             None => {
-                return Err(MonorubyErr::keyerr_with(
-                    format!("key not found: {}", arg0.inspect(&globals.store)),
-                    lfp.self_val(),
-                    arg0,
-                ));
+                return Err(key_not_found(globals, lfp.self_val(), arg0));
             }
         }
     };

@@ -106,8 +106,8 @@ impl<'a> JitContext<'a> {
         {
             return None;
         }
-        if let Some((fid, visibility)) = block_given {
-            let name = Some(IdentId::get_id("block_given?"));
+        if let Some((called, fid, visibility)) = block_given {
+            let name = Some(called);
             self.deps.inline_method_cache.push(InlineCacheEntry {
                 recv_class,
                 name,
@@ -126,7 +126,8 @@ impl<'a> JitContext<'a> {
 /// Walk the method *iseq_id* along the path the call site *callid* takes
 /// into it. If that path ends in `return m(a0, .., an)` — `m` called on
 /// `self`, the arguments being the site's own in order — the name `m`, and
-/// the `Kernel#block_given?` the walk folded on the way, if any.
+/// the `Kernel#block_given?` the walk folded on the way, if any, with the
+/// name it was called by (`builtins/*.rb` goes by `__block_given?`).
 ///
 /// *resolve* answers what a name called on `self` resolves to.
 ///
@@ -136,7 +137,7 @@ fn forward_walk(
     iseq_id: ISeqId,
     callid: CallSiteId,
     resolve: impl Fn(IdentId) -> Option<(FuncId, Visibility)>,
-) -> Option<(IdentId, Option<(FuncId, Visibility)>)> {
+) -> Option<(IdentId, Option<(IdentId, FuncId, Visibility)>)> {
     let iseq = &store[iseq_id];
     let func = &store[func_id];
     let cs = &store[callid];
@@ -218,12 +219,11 @@ fn forward_walk(
                     return None;
                 }
                 let name = inner.name?;
-                if inner.pos_num == 0 && name == IdentId::get_id("block_given?") {
-                    let resolved = resolve(name)?;
-                    if !store.is_kernel_block_given(resolved.0) {
-                        return None;
-                    }
-                    block_given = Some(resolved);
+                if inner.pos_num == 0
+                    && let Some((fid, visibility)) = resolve(name)
+                    && store.is_kernel_block_given(fid)
+                {
+                    block_given = Some((name, fid, visibility));
                     if let Some(dst) = inner.dst {
                         *held.get_mut(slot(dst))? = Held::Const(Value::bool(given));
                     }

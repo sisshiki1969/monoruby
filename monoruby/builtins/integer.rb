@@ -21,7 +21,7 @@ class Integer
   private def __times_size = self > 0 ? self : 0
 
   def times
-    return __sized_enum(:times, :__times_size) unless block_given?
+    return __sized_enum(:times, :__times_size) unless __block_given?
     i = 0
     while i < self
       yield i
@@ -53,7 +53,7 @@ class Integer
   end
 
   def upto(limit)
-    unless block_given?
+    unless __block_given?
       return __sized_enum_by_args(:upto, :__upto_size, limit)
     end
     i = self
@@ -65,7 +65,7 @@ class Integer
   end
 
   def downto(limit)
-    unless block_given?
+    unless __block_given?
       return __sized_enum_by_args(:downto, :__downto_size, limit)
     end
     i = self
@@ -264,7 +264,7 @@ class Integer
   def coerce(other)
     return [other, self] if other.is_a?(Integer)
     return [other, to_f] if other.is_a?(Float)
-    [Float(other), to_f]
+    [__Float(other), to_f]
   end
 
   def numerator
@@ -276,11 +276,11 @@ class Integer
   end
 
   def to_r
-    Rational(self, 1)
+    __Rational(self, 1)
   end
 
   def rationalize(eps = nil)
-    Rational(self, 1)
+    __Rational(self, 1)
   end
 
   def self.sqrt(n)
@@ -289,7 +289,7 @@ class Integer
     return 0 if n == 0
     # Newton's method for integer square root
     x = 1 << ((n.bit_length + 1) / 2)
-    loop do
+    while true
       y = (x + n / x) / 2
       break x if y >= x
       x = y

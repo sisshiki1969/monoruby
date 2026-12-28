@@ -188,7 +188,7 @@ class Thread
   end
 
   def []=(key, value)
-    Kernel.raise FrozenError, "can't modify frozen thread locals" if frozen?
+    Kernel.raise FrozenError, "can't modify frozen thread locals" if __frozen?
     k = __thread_key(key)
     if value.nil?
       # CRuby: assigning nil removes the fiber-local (`key?` / `keys`
@@ -220,7 +220,7 @@ class Thread
     t = k.nil? ? nil : __fiber_local_table(false)
     if t && t.key?(k)
       t[k]
-    elsif block_given?
+    elsif __block_given?
       warn "warning: block supersedes default value argument" unless default.empty?
       yield(key)
     elsif !default.empty?
@@ -237,7 +237,7 @@ class Thread
   end
 
   def thread_variable_set(key, value)
-    Kernel.raise FrozenError, "can't modify frozen thread locals" if frozen?
+    Kernel.raise FrozenError, "can't modify frozen thread locals" if __frozen?
     k = __thread_key(key)
     __thread_variables(true)[k] = value
   end
@@ -557,7 +557,7 @@ class Thread
     end
 
     def synchronize
-      raise ThreadError, "must be called with a block" unless block_given?
+      raise ThreadError, "must be called with a block" unless __block_given?
       lock
       begin
         yield

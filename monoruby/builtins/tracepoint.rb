@@ -325,7 +325,7 @@ class TracePoint::InstructionSequence
   def code_location = __info[4, 4]
 
   def each_child
-    return to_enum(:each_child) unless block_given?
+    return to_enum(:each_child) unless __block_given?
     ::Kernel.__iseq_children(@__id).each { |id| yield ::TracePoint::InstructionSequence.__of_id(id) }
     self
   end
