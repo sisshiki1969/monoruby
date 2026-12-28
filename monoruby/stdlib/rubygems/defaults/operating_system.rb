@@ -24,6 +24,32 @@ module Gem
     )
   end
 
+  class BasicSpecification
+    alias_method :__monoruby_rubygems_extension_dir, :extension_dir
+
+    # A static host CRuby stores its extensions under <api>-static.
+    # RubyGems must see its build marker before the host_extension hook
+    # can rebuild the extension for monoruby. Keep explicit locations
+    # and monoruby's own installation directory unchanged.
+    def extension_dir
+      return @extension_dir if @extension_dir
+      dir = __monoruby_rubygems_extension_dir
+      return dir unless loaded_from && have_extensions? && !default_gem?
+      return dir if File.file?(File.join(dir, "gem.build_complete"))
+      return dir unless File.basename(extensions_dir) == Gem.ruby_api_version
+
+      static = File.join("#{File.dirname(dir)}-static", full_name)
+      return dir unless File.file?(File.join(static, "gem.build_complete"))
+      # Gem::Installer removes the gem tree before asking where to build.
+      return dir unless File.directory?(full_gem_path) && File.file?(loaded_from)
+      return dir if File.identical?(base_dir, Gem.default_dir)
+      host = ENV["MONORUBY_HOST_GEM_PATH"].to_s.split(File::PATH_SEPARATOR)
+      return dir unless host.any? { |path| File.identical?(path, base_dir) }
+
+      @extension_dir = static
+    end
+  end
+
   ##
   # The default gems (bundler, json, ...) keep coming from the host CRuby
   # the runtime probe found, when there is one: its

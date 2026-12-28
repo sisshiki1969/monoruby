@@ -180,37 +180,16 @@ fn main() {
     // tarball) simply omits it.
     emit_git_revision();
 
-    // Best-effort host `RUBY_PLATFORM`. This is the *only* place the build
-    // still consults a host `ruby`, and it is purely additive: when no
-    // suitable host Ruby is present the runtime derives the platform from a
-    // `cfg!`-based default (see `globals::ruby_platform`). Its sole purpose
-    // is to recover the macOS Darwin major version (e.g. `arm64-darwin23`),
-    // which rubygems keys each gem's built-extension directory on
-    // (`extensions/<arch>/<api>/<gem>`); the `cfg!` default omits it. On
-    // Linux the `cfg!` default already equals the host string, so a missing
-    // host Ruby costs nothing there.
-    let mut probed_platform = None;
-    if let Some(ruby) = find_ruby()
-        && let Ok(output) = Command::new(&ruby)
-            .args(["-e", "print(RUBY_PLATFORM)"])
-            .output()
-        && output.status.success()
-    {
-        let plat = String::from_utf8_lossy(&output.stdout);
-        let plat = plat.trim();
-        if !plat.is_empty() {
-            println!("cargo:rustc-env=MONORUBY_RUBY_PLATFORM={plat}");
-            // Human-facing breadcrumb (mirrors ruby_version above); the
-            // runtime reads the baked-in env var, not this file.
-            let _ = fs::write(lib_path.join("ruby_platform"), plat);
-            probed_platform = Some(plat.to_string());
-        }
-    }
+    // The interpreter, its public C header and the diagnostic file must
+    // all describe the target, even when a different host Ruby is present.
+    let platform = ruby_platform();
+    println!("cargo:rustc-env=MONORUBY_RUBY_PLATFORM={platform}");
+    let _ = fs::write(lib_path.join("ruby_platform"), &platform);
 
     for (src, dst) in &sources {
         copy_dir_all(src, dst).unwrap();
     }
-    install_platform_header(&staging.join("include"), probed_platform.as_deref());
+    install_platform_header(&staging.join("include"), &platform);
     install_cruby_header_names(&staging.join("include"));
     // CRuby installs ext/digest's header as `ruby/digest.h`, the API a
     // C extension implements a `Digest::Base` algorithm against (#2393).
@@ -448,11 +427,9 @@ fn build_capi_archive(capi_dir: &Path) {
     }
 }
 
-/// Write `include/ruby/monoruby_platform.h`, which `ruby/config.h` reads
-/// for `RUBY_PLATFORM`: the string the interpreter reports
-/// (`globals::ruby_platform`), so a C extension sees the same platform as
-/// Ruby code, the macOS Darwin version included.
-fn install_platform_header(include_dir: &Path, probed: Option<&str>) {
+/// Use Cargo's target. On native builds a matching Ruby can refine it,
+/// notably with the Darwin major version used in gem extension paths.
+fn ruby_platform() -> String {
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let fallback = match (arch.as_str(), os.as_str()) {
@@ -461,7 +438,23 @@ fn install_platform_header(include_dir: &Path, probed: Option<&str>) {
         ("aarch64", _) => "aarch64-linux",
         _ => "x86_64-linux",
     };
-    let platform = probed.unwrap_or(fallback);
+    if !cross_compiling()
+        && let Some(ruby) = find_ruby()
+        && let Ok(output) = Command::new(&ruby)
+            .args(["-e", "print(RUBY_PLATFORM)"])
+            .output()
+        && output.status.success()
+    {
+        let plat = String::from_utf8_lossy(&output.stdout);
+        let plat = plat.trim();
+        if plat.starts_with(fallback) {
+            return plat.to_owned();
+        }
+    }
+    fallback.to_owned()
+}
+
+fn install_platform_header(include_dir: &Path, platform: &str) {
     fs::write(
         include_dir.join("ruby/monoruby_platform.h"),
         format!(

@@ -15,6 +15,13 @@
 #include <sys/sysmacros.h>
 #endif
 
+/* CRuby's configure defines this only for shared builds. Compare the
+ * effective value (ruby.c defaults to "lib") while still requiring
+ * monoruby's header to supply its own definition. */
+#if !defined(MONORUBY_CAPI_RUBY_CONFIG_H) && !defined(LIBDIR_BASENAME)
+#define LIBDIR_BASENAME "lib"
+#endif
+
 #define CAPI_S1(...) #__VA_ARGS__
 #define CAPI_S2(...) CAPI_S1(__VA_ARGS__)
 #define E(...) { #__VA_ARGS__, CAPI_S2(__VA_ARGS__) }
