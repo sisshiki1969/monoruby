@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-59624db3.js";
+            window.path_to_searchindex_js = "../searchindex-06de44bc.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -905,7 +905,8 @@ include するだけの 1 行ヘッダとして <code>include/</code> に生成�
 <code>rb_marshal_dump</code> / <code>rb_marshal_load</code>、<code>rb_copy_generic_ivar</code>、
 <code>rb_enumeratorize</code> / <code>_with_size</code> / <code>_with_size_kw</code>（<code>to_enum</code>; size 関数は
 受けるだけ）、<code>rb_frame_this_func</code> / <code>rb_frame_callee</code>（<code>capi_frame</code> が
-実行中の <code>capi_method</code> を持つ）、<code>RETURN_ENUMERATOR</code> 系マクロ、
+実行中の <code>capi_method</code> を持つ。C 関数のブロックの中では、<code>capi_block</code> が
+覚えている「ブロックを作ったメソッド」とその呼ばれた名前。#3213）、<code>RETURN_ENUMERATOR</code> 系マクロ、
 <code>rb_backref_get</code> / <code>rb_backref_set</code>（§4 の ABI 追加 <code>backref_get</code> /
 <code>backref_set</code>）、<code>LONG_LONG</code>、<code>PRI_SIZE_PREFIX</code> / <code>PRIdSIZE</code> 系、
 <code>DECIMAL_SIZE_OF_BITS</code> / <code>DECIMAL_SIZE_OF</code>、<code>rb_strlen_lit</code>、
@@ -1468,7 +1469,7 @@ ArgumentError、クラス / モジュール以外は TypeError、文言も同じ
 ファイバーローカル（<code>Thread.current[:__recursive_key__]</code>）の Hash に、
 呼び出したメソッドの ID ごとの identity Hash を置く。メソッドは
 <code>capi_cur</code> を上って最初の C メソッドのフレームから取る（C 関数の
-ブロックのフレームでは <code>rb_frame_this_func</code> が 0 になるため）。
+ブロックなら、ブロックを作ったメソッド）。
 <code>_outer</code> は <code>rb_catch_obj</code> / <code>rb_throw_obj</code> で最外の呼び出しまで戻る。</li>
 <li><strong>警告</strong>: <code>rb_warning_category_t</code>、<code>rb_category_warn</code> / <code>rb_category_warning</code>
 （<code>Warning[cat]</code> を見て <code>Warning.warn(msg, category:)</code>。<code>NONE</code> は出さない）、
