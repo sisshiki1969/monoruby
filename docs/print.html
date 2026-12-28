@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-2ff9ef04.js";
+            window.path_to_searchindex_js = "searchindex-17a5ab62.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -15135,7 +15135,8 @@ Mach-O の <code>LC_SYMTAB</code>）に <code>monoruby_capi_init</code> があ�
 <code>capi_dispatch</code> は <code>MR_UNDEF</code> を返し、保留中のエラーがそのまま Ruby の
 例外になる。</li>
 <li><code>rb_protect</code> はエラーを <code>error_take</code> で例外オブジェクトとして取り出し
-<code>rb_errinfo</code> に置く。<code>rb_jump_tag</code> / <code>rb_ensure</code> / <code>rb_rescue2</code> はこの上。
+<code>rb_errinfo</code> に置く（置き場所はインタプリタ、§3.37）。<code>rb_jump_tag</code> /
+<code>rb_ensure</code> / <code>rb_rescue2</code> はこの上。
 <code>error_take</code> は <code>rescue</code> 節と同じキャッチ地点で、<code>Executor::take_ex_obj</code>
 で取り出す: <code>raise x</code> なら <code>x</code> そのもの（ivar もそのまま）、インタプリタ
 が上げた例外なら <code>NameError#name</code> / <code>KeyError#key</code> / <code>LoadError#path</code>
@@ -15167,8 +15168,8 @@ temp stack はメソッド呼び出し（と <code>Init_</code>）が戻った�
 <code>RARRAY_CONST_PTR</code> は前回のコピーと同じ位置に同じ値がある要素は積み直さ
 ない（その呼び出しの temp stack に既にある）ので、変わらない Array の
 ポインタをループで取り直しても temp stack は伸びない。
-<code>rb_errinfo</code> は呼び出しをまたいで残るので temp stack ではなく pin する
-（<code>errinfo_set</code>）。</p>
+<code>rb_errinfo</code> は呼び出しをまたいで残るので、temp stack ではなく
+インタプリタが持つ（ABI の <code>errinfo_set</code>、§3.37）。</p>
 <p>呼び出しを越えて C のグローバル変数に持つ値は CRuby と同じく
 <code>rb_gc_register_address</code> / <code>rb_global_variable</code>（アドレスを毎回読む新しい
 ABI 項目 <code>gc_register_address</code>）か <code>rb_gc_register_mark_object</code>（pin）。</p>
@@ -15280,11 +15281,13 @@ callback が NULL なら自分のブロックをそのまま渡す。</p>
 （<code>Exception</code> 直下なので Ruby 側の <code>rescue</code> に捕まらず、<code>ensure</code> は走る）を
 投げ、<code>rb_block_call</code> / <code>rb_iterate</code> が受け止めて値を返す。</p>
 <h3 id="39-rb_call_super-と-struct"><a class="header" href="#39-rb_call_super-と-struct">3.9 <code>rb_call_super</code> と Struct</a></h3>
-<p><code>rb_call_super</code> は新しい ABI 項目 <code>call_super</code>: コンテキストのフレーム
+<p><code>rb_call_super</code> は新しい ABI 項目 <code>call_super</code>（いまは <code>call_super_kw</code>、
+§3.37）: コンテキストのフレーム
 （この C メソッド自身の lfp）の <code>FuncId</code> と名前、<code>self</code> のクラスから
 <code>Store::check_super</code> で次の定義を引き、<code>invoke_func_inner</code> で呼ぶ。
 ブロックは呼び出し元のものを渡す（CRuby の <code>rb_call_super</code> と同じ）。
-メソッドの外（<code>Init_</code>）では RuntimeError。</p>
+上に定義がなければ <code>method_missing</code> へ。メソッドの外（<code>Init_</code>）では
+RuntimeError。</p>
 <p><code>rb_struct_define</code> / <code>rb_struct_define_under</code> は <code>Struct.new</code> に、
 <code>rb_struct_new</code> / <code>aref</code> / <code>aset</code> / <code>getmember</code> / <code>members</code> / <code>size</code> は
 それぞれの Ruby メソッドに委ねる。<code>rb_obj_call_init</code> は private の
@@ -15780,8 +15783,11 @@ monoruby の <code>IdentId</code> は 1 から順に振っていて 43（<code>'
 それだけで一致する。</li>
 <li><strong>同じ C 関数を 2 つの名前で定義したら 1 つのメソッド</strong>: CRuby の
 <code>Method#==</code> は cfunc の同一性で見るので <code>Date#mday == Date#day</code>。層の
-<code>define_cfunc</code> は (関数, クラス, arity, 可視性) を覚えていて、2 度目は
-<code>alias_method</code>（特異メソッドなら特異クラスの）にする。</li>
+<code>define_cfunc</code> は名前ごとに別のメソッドを作り、C 関数のアドレスを
+メソッドに覚えさせる（ABI <code>define_method_func</code>）。<code>Method#==</code> と <code>#hash</code>
+はそのアドレスと arity で決まる。以前は 2 度目を <code>alias_method</code> にして
+いたので、あとから 1 つ目を定義し直した・消したときに 2 つ目の super や
+名前が 1 つ目のものになっていた（#3200）。</li>
 <li><strong><code>$~</code></strong>: C メソッドが <code>rb_funcall(re, "match", str)</code> した結果は呼び出し元
 Ruby フレームの <code>$~</code> に入る（CRuby と同じ、ネイティブ呼び出しは自分の
 フレームを持たない）。date のパーサは <code>rb_backref_get</code> で退避して
@@ -16945,6 +16951,37 @@ Ractor ローカル記憶域は本物にした。<code>rb_ractor_local_storage_v
 pin を 4.1 に動かすときに一緒に変える。</p>
 <p>テスト: <code>tests/capi/capi_atomic.c</code>（CRuby 4.0.9 と比較。4.0.9 に無い
 マクロは <code>#ifdef</code> の内側）。</p>
+<h3 id="337-rubyspec-optionalcapi-に残っていた差段階-2832003203"><a class="header" href="#337-rubyspec-optionalcapi-に残っていた差段階-2832003203">3.37 ruby/spec <code>optional/capi</code> に残っていた差（段階 28、#3200〜#3203）</a></h3>
+<p><code>optional/capi</code> の失敗を 69 件から 11 件に減らした（残りは §6 に挙げた制約）。</p>
+<ul>
+<li><strong>メソッド定義（#3200）</strong>: 同じ C 関数を複数の名前・クラスに定義しても、
+それぞれが独立したメソッドになる（§3.17）。<code>rb_call_super</code> は自分の名前と
+所有クラスから次を探すので、その取り違えも無くなった。</li>
+<li><strong><code>rb_str_*</code> の長さ（#3201）</strong>: <code>RSTRING_PTR</code> が NUL を書くのは、その長さで
+まだ書いていないときだけ。<code>RStringInner::c_term</code> に「長さ + 1」を覚え、
+Rust 側がバッファを書き換えると 0 に戻る。以前は毎回書いていたので、
+<code>rb_str_set_len</code> の前に末尾より先へ書いたバイトが、2 度目の <code>RSTRING_PTR</code>
+で 1 つ壊れた。NUL の幅は UTF-16 で 2、UTF-32 で 4。
+<code>rb_str_modify_expand</code> / <code>rb_str_buf_new</code> は長さを変えずに容量だけを広げる
+（ABI <code>str_modify_expand</code>）。</li>
+<li><strong><code>rb_errinfo</code>（#3202）</strong>: 層の変数ではなくインタプリタ
+（<code>Executor::c_errinfo</code>、ファイバーごと）が持ち、Ruby の <code>$!</code> からも見える。
+例外が Ruby のフレームに届くと消える（CRuby の <code>vm_exec</code> と同じ）。
+<code>rb_rescue2</code> / <code>rb_ensure</code> は終わると前の値に戻す。その値は <code>rb_protect</code>
+の入口で 1 回読むので、例外の起きない <code>rb_rescue</code> は 1 回 178 → 197 Ir。</li>
+<li><strong>ブロック（#3203）</strong>: <code>rb_proc_new</code> の Proc は <code>lambda?</code> が false
+（<code>ProcInner::c_function</code>）。<code>rb_block_lambda</code> は Proc で渡されたブロックを
+そのまま返す。C のメソッドの中の <code>rb_iter_break</code> は、いま動いている Ruby の
+ブロックの <code>break</code> と同じ（<code>runtime::iter_break</code>）。<code>rb_iterate</code> のブロックは
+最初の <code>rb_funcallv</code> が受け取る（<code>capi_thread.pass_block</code>）。</li>
+<li><strong>定数・クラス（#3203）</strong>: 定数名でない名前の <code>rb_const_set</code> /
+<code>rb_const_get</code> / <code>rb_const_defined</code> は、Ruby からは見えない定数として働く
+（<code>rb_define_const</code> は警告も出す）。<code>rb_const_remove</code>、<code>rb_eFatal</code>、
+<code>inherited</code> を呼ばない <code>rb_class_new</code>、<code>rb_define_class</code> /
+<code>rb_define_module</code> / <code>rb_const_set</code> での <code>const_added</code>、
+<code>rb_str_locktmp</code> のロック。</li>
+</ul>
+<p>テスト: <code>tests/capi/capi_{define,strbuf,errinfo,iter}.c</code>。</p>
 <h2 id="4-abi-への追加mrapi末尾に追記版は据え置き"><a class="header" href="#4-abi-への追加mrapi末尾に追記版は据え置き">4. ABI への追加（<code>MrApi</code>、末尾に追記、版は据え置き）</a></h2>
 <div class="table-wrapper">
 <table>
@@ -17001,7 +17038,15 @@ pin を 4.1 に動かすときに一緒に変える。</p>
 | <code>time_new</code> | <code>rb_time_new</code> / <code>rb_time_nano_new</code>: <code>Time.at</code> を呼ばずに地方時の Time を作る（5,760 Ir → 2,340 Ir） |
 | <code>obj_alloc</code> | <code>rb_obj_alloc</code>: <code>allocate</code> を呼ばずにクラスのアロケータを直接（840 Ir → 340 Ir） |
 | <code>foreign_ctx</code> | 層のフレームの外で走っている拡張の関数のための文脈: このスレッドが GVL を持ったまま C への呼び出し（Fiddle の外部呼び出しか、別の拡張のメソッド）の中にいれば <code>MrContext</code> と呼び出しの通し番号を渡して 2、インタプリタのスレッドだがその状態でなければ 1、インタプリタのスレッドでなければ 0（<code>ruby_native_thread_p</code>、§3.33） |
-| <code>foreign_return</code> | <code>foreign_ctx</code> が教える C への呼び出しが戻るときに <code>f(data)</code> を走らせる（§3.33）。<code>foreign_ctx</code> が 2 を返さないところでは -1 |</p>
+| <code>foreign_return</code> | <code>foreign_ctx</code> が教える C への呼び出しが戻るときに <code>f(data)</code> を走らせる（§3.33）。<code>foreign_ctx</code> が 2 を返さないところでは -1 |
+| <code>define_method_func</code> | <code>rb_define_method</code> 系: C 関数のアドレスを覚えたメソッドを作る（§3.37） |
+| <code>call_super_kw</code> | <code>rb_call_super_kw</code> / <code>rb_call_super</code>: 末尾の Hash をキーワードとして渡せる。定義が無ければ <code>method_missing</code> |
+| <code>errinfo_get</code> / <code>errinfo_set</code> | <code>rb_errinfo</code> / <code>rb_set_errinfo</code>: インタプリタが持つ値（§3.37） |
+| <code>str_modify_expand</code> | <code>rb_str_modify_expand</code>、<code>rb_str_buf_new</code>: 長さを変えずに容量を足す |
+| <code>str_tmplock</code> | <code>rb_str_locktmp</code> / <code>rb_str_unlocktmp</code> |
+| <code>block_lambda</code> / <code>proc_no_lambda</code> | <code>rb_block_lambda</code>、<code>rb_proc_new</code> の Proc の <code>lambda?</code> |
+| <code>iter_break</code> | C のメソッドの中の <code>rb_iter_break_value</code> |
+| <code>const_remove</code> / <code>fatal_class</code> / <code>class_new</code> | <code>rb_const_remove</code>、<code>rb_eFatal</code>、<code>rb_class_new</code> |</p>
 <p>あわせて <code>ary_push</code> / <code>hash_set</code> が frozen なレシーバを拒むようにした
 （以前は素通りしていた）。</p>
 <p><strong>CRuby が呼び出しなしで処理する関数は組み込みを直接起動する。</strong> 以前の
@@ -17068,6 +17113,7 @@ Encoding オブジェクトは層がインデックスごとにキャッシュ�
 <tr><td>25</td><td>あとから付いた alloc 関数を既存のサブクラスへ、Fiddle から呼ばれた拡張の関数の文脈（ABI <code>foreign_ctx</code>）、<code>long</code> を超える <code>to_int</code> の符号なし変換</td><td>済（§3.33、<code>tests/capi/capi_gaps.c</code>、ffi gem の C 拡張が手直しなしでスペック 5,014 / 5,033 例通過、#2594 #2595 #2596）</td></tr>
 <tr><td>26</td><td><code>ruby/ractor.h</code>: Ractor ローカル記憶域、共有可能オブジェクト、<code>HAVE_RB_EXT_RACTOR_SAFE</code></td><td>済（§3.35、<code>tests/capi/capi_ractor.c</code>、#3087）</td></tr>
 <tr><td>27</td><td><code>ruby/atomic.h</code>、<code>rb_len_t</code> など Ruby 4.1 の拡張が使う追加分</td><td>済（§3.36、<code>tests/capi/capi_atomic.c</code>、#3146）</td></tr>
+<tr><td>28</td><td>メソッドを名前ごとに、<code>RSTRING_PTR</code> の NUL、<code>rb_errinfo</code> と <code>$!</code>、ブロック・定数・クラスの細かな差</td><td>済（§3.37、<code>tests/capi/capi_{define,strbuf,errinfo,iter}.c</code>、ruby/spec <code>optional/capi</code> の失敗 69 → 11、#3200〜#3203）</td></tr>
 </tbody>
 </table>
 </div>
@@ -17088,11 +17134,13 @@ finalize）。<code>rb_gc_mark</code> 系だけが使える。</li>
 ポインタで呼び、そこから例外が出ると abort する（Rust のフレームを
 飛び越えられない）。<code>rb_nogvl</code> の区間と、§3.33 の <code>frame_leave</code> を通らずに
 間接的に Ruby を走らせる API 関数の間は <code>capi_cur</code> が残る。</li>
-<li><code>rb_iter_break</code> は隠し例外で実装しているので、<code>rb_block_call</code> /
-<code>rb_iterate</code> の外（<code>rb_funcall</code> で呼んだメソッドに渡した
-<code>rb_proc_new</code> の Proc の中など）で使うとその例外が外へ出る。</li>
-<li><code>rb_proc_new</code> の Proc は <code>Method#to_proc</code> 由来なので <code>lambda?</code> が true
-（CRuby は false）。arity は同じ -1。</li>
+<li><code>rb_iter_break</code> は、<code>rb_block_call</code> / <code>rb_iterate</code> のブロックでは隠し例外、
+C のメソッドの中では動いている Ruby のブロックの <code>break</code> として働く。
+どちらでもないところ（<code>rb_proc_new</code> の Proc の中、<code>proc { }.call</code> で走る
+ブロックが呼んだメソッドの中）では LocalJumpError
+（<code>unexpected break</code>）。CRuby は後者では <code>call</code> から戻る。</li>
+<li><code>rb_frame_callee</code> は、エイリアスで呼ばれたメソッドの中でも元の名前を
+返す（#3207）。</li>
 <li>alloc 関数は遅延して呼ばれる（§3.7）。ペイロードが読まれるか、その
 インスタンスで C のメソッドが走るまでは alloc 関数はまだ走っておらず、
 alloc 関数が置く ivar も無い（§3.18）。写すのは <code>#instance_variables</code> に
@@ -17141,15 +17189,11 @@ US-ASCII / UTF-8（層の ID はバイト列で引くので、UTF-16 の Symbol 
 encoding が落ちる）。</li>
 <li><code>rb_struct_define_without_accessor</code> は親が Struct のときだけ使え、
 alloc 関数は無視する。<code>rb_set_foreach</code> は呼んだ時点の要素の写しを回す。</li>
-<li><code>rb_class_new</code> は <code>Class.new</code> なので親の <code>inherited</code> が呼ばれる（CRuby の
-<code>rb_class_new</code> は呼ばない）。<code>rb_method_basic_definition_p</code> はソース位置
-の有無で決める近似。<code>rb_io_mode</code> は <code>FMODE_CREATE</code> / <code>FMODE_TRUNC</code> を
-返さない（core が開いたときのフラグを持たない）。<code>rb_io_set_write_io</code>
+<li><code>rb_method_basic_definition_p</code> はソース位置の有無で決める近似。
+<code>rb_io_mode</code> は <code>FMODE_CREATE</code> / <code>FMODE_TRUNC</code> を返さない（core が開いた
+ときのフラグを持たない）。<code>rb_io_set_write_io</code>
 と <code>rb_io_stdio_file</code> は無い。<code>rb_exc_fatal</code> は <code>fatal</code> にはせず、
 渡した例外をそのまま上げる。</li>
-<li><code>rb_call_super</code> はエイリアスで二つの名前に定義した同じ C 関数の
-super を区別しない。<code>rb_errinfo</code> は Ruby の <code>$!</code> と別物（<code>rb_protect</code>
-の中で <code>$!</code> を設定しない）。</li>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="ネイティブ拡張の動的ロード"><a class="header" href="#ネイティブ拡張の動的ロード">ネイティブ拡張の動的ロード</a></h1>
