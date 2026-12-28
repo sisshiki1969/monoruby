@@ -241,4 +241,49 @@ class IO
     end
   end
   private_class_method :__class_write
+
+  # Have `scheduler` wait for `events` on `io`, with an entry in `waits`
+  # (the IO's own list) while it does: what `#close` finds there. An entry
+  # is the fiber, its thread, its scheduler, the events, and the Queue of
+  # a close that waits for the fiber to leave.
+  def self.__fiber_wait(waits, scheduler, io, events, timeout)
+    wait = [Fiber.current, Thread.current, scheduler, events, nil]
+    waits << wait
+    begin
+      scheduler.io_wait(io, events, timeout)
+    ensure
+      waits.delete(wait)
+      wait[4]&.push(true)
+    end
+  end
+
+  # The IO of `waits` has been closed for `events`. A scheduler without
+  # `#fiber_interrupt` leaves the raising to the thread, as in CRuby.
+  def self.__interrupt_fiber_waits(waits, events)
+    current = Thread.current
+    error = IOError.new("stream closed in another thread")
+    left = Thread::Queue.new
+    count = 0
+    raise_here = false
+    waits.dup.reverse_each do |wait|
+      fiber, thread, scheduler, waited, = wait
+      next if waited & events == 0 || !thread.alive?
+      if scheduler.respond_to?(:fiber_interrupt)
+        # A closing fiber that blocks the thread the scheduler runs on
+        # cannot wait for what the scheduler does next.
+        if thread != current || !Fiber.blocking?
+          wait[4] = left
+          count += 1
+        end
+        scheduler.fiber_interrupt(fiber, error)
+      elsif thread == current
+        raise_here = true
+      else
+        thread.raise(error)
+      end
+    end
+    count.times { left.pop }
+    raise error if raise_here
+  end
+  private_class_method :__fiber_wait, :__interrupt_fiber_waits
 end

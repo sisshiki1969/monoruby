@@ -1177,6 +1177,11 @@ impl IoInner {
         self.flush_in(store, ON_WRITE)
     }
 
+    /// The flush of a close: [`Self::flush`] but for a failure's message.
+    pub(crate) fn flush_on_close(&mut self, store: &Store) -> Result<()> {
+        self.flush_in(store, ON_CLOSE)
+    }
+
     /// [`Self::flush`], naming `func` in a failure's message
     /// ([`ON_WRITE`] or [`ON_CLOSE`]).
     fn flush_in(&mut self, store: &Store, func: &str) -> Result<()> {
@@ -1348,6 +1353,14 @@ impl IoInner {
     /// wait lasts as long as the child does, and holding the GVL across it stops every other Ruby thread for the
     /// duration (closing a `sleep 30` child's IO froze them for 30 s).
     pub fn close_detaching_child(&mut self, store: &Store) -> Result<Option<u32>> {
+        self.close_detaching(store).map(|(child, _)| child)
+    }
+
+    /// [`Self::close_detaching_child`], also handing back what the stream
+    /// was over: its descriptors stay open until that is dropped. For a
+    /// close that has to let go of the fibers waiting on the stream before
+    /// the descriptor number can be used again.
+    pub fn close_detaching(&mut self, store: &Store) -> Result<(Option<u32>, IoKind)> {
         if self.is_closed() {
             return Err(self.closed_error());
         }
@@ -1373,10 +1386,7 @@ impl IoInner {
             self.with_write_buf(|w| w.discard());
         }
         let popen_result = if let IoKind::Popen(popen) = &mut self.kind {
-            let popen = Rc::get_mut(popen).unwrap();
-            popen.reader = None;
-            popen.writer = None;
-            popen.child.take()
+            Rc::get_mut(popen).unwrap().child.take()
         } else {
             None
         };
@@ -1387,7 +1397,7 @@ impl IoInner {
             IoKind::File(file) if file.has_path => Some(file.name.clone()),
             _ => None,
         };
-        self.kind = IoKind::Closed(retained.map(Box::new));
+        let kind = std::mem::replace(&mut self.kind, IoKind::Closed(retained.map(Box::new)));
         if let Err(err) = flushed {
             // The child is not waited for here: the error goes up instead
             // of the status, like `rb_io_close` raising out of
@@ -1395,7 +1405,7 @@ impl IoInner {
             let _ = popen_result;
             return Err(err);
         }
-        Ok(popen_result)
+        Ok((popen_result, kind))
     }
 
     /// A freshly-closed stream (`IO.allocate`, `IO.pipe`'s pre-init
@@ -1467,27 +1477,34 @@ impl IoInner {
 
     /// `IO#close_write` on a popen stream: drop the write side, and close
     /// the whole thing once the read side is gone too.
-    pub fn popen_close_write(&mut self) {
+    ///
+    /// The side dropped is handed back: its descriptor stays open until
+    /// the caller drops it (see [`Self::close_detaching`]).
+    pub(crate) fn popen_close_write(&mut self) -> Option<IoWriter<std::process::ChildStdin>> {
+        let mut writer = None;
         if let IoKind::Popen(popen) = &mut self.kind {
             let popen = Rc::get_mut(popen).unwrap();
             popen.finalize_writer();
-            popen.writer = None;
+            writer = popen.writer.take();
             if popen.reader.is_none() {
                 self.close_kind();
             }
         }
+        writer
     }
 
     /// `IO#close_read` on a popen stream; mirror of
     /// [`Self::popen_close_write`].
-    pub fn popen_close_read(&mut self) {
+    pub(crate) fn popen_close_read(&mut self) -> Option<IoReader<std::process::ChildStdout>> {
+        let mut reader = None;
         if let IoKind::Popen(popen) = &mut self.kind {
             let popen = Rc::get_mut(popen).unwrap();
-            popen.reader = None;
+            reader = popen.reader.take();
             if popen.writer.is_none() {
                 self.close_kind();
             }
         }
+        reader
     }
 
     pub(super) fn stdin() -> Self {
@@ -1822,6 +1839,18 @@ impl IoInner {
             IoKind::Stderr => stderr_buf().buffered_len() > 0,
             _ => false,
         }
+    }
+
+    /// Whether the write buffer, of any kind of stream, holds something
+    /// the kernel has not got yet.
+    pub(crate) fn owes_write(&mut self) -> bool {
+        self.with_write_buf(|w| w.buffered_len() > 0)
+            .unwrap_or(false)
+    }
+
+    /// Give up on what the write buffer holds.
+    pub(crate) fn discard_write(&mut self) {
+        self.with_write_buf(|w| w.discard());
     }
 
     fn pushback_cell(&self) -> Option<&RefCell<Vec<u8>>> {

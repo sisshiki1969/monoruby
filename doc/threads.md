@@ -269,6 +269,19 @@ Mutex / Queue / SizedQueue / ConditionVariable は **thread.rb の純 Ruby 実�
   `IO.popen(cmd) { |io| io.read }` と同じ経路(`builtins::spawn`)で子を作る(#2221)ので、
   バッククォートは stdout のパイプを読み切ってからフックに渡す(stderr は子がそのまま継承)。
   待ちを自分で行う場合は GVL を手放すので、子が走っている間も他スレッドは動く。
+- IO の待ちも同じプロトコルに乗る(#3199)。non-blocking fiber でスケジューラがあれば、
+  `blocking_io_region`(§7)は他スレッドがいなくても fd を `NonblockGuard` で non-blocking に
+  し、would-block を `io_wait(io, events, nil)` で待つ。`IO#wait*` と C API の `rb_io_wait`
+  (ソケットの `accept` / `recv` など)も `scheduler_io_wait` を通る。待っている間は
+  IO の隠しインスタンス変数 `@__fiber_waits` に 1 件載る(`IO.__fiber_wait`、CRuby の
+  `rb_io::blocking_operations`)。`IO#close` / `close_read` / `close_write` と `IO.pipe` /
+  `IO.popen` のブロックの終わりは、ストリームを閉じた状態にしてから、載っている fiber ごとに
+  スケジューラの `fiber_interrupt(fiber, IOError)` を呼び、全員が抜けるまで待って、それから
+  fd を閉じる(`close_stream`。スケジューラが番号を監視対象から外す前に、同じ番号が使われない
+  ようにするため)。`fiber_interrupt` が無ければ待っている側のスレッドに IOError を raise する。
+  CRuby との違いは 2 つ: `IO#read` などで待つ fiber に CRuby は `fiber_interrupt` を 2 回
+  (read とその待ちで 1 回ずつ)呼ぶが、ここでは 1 回。スケジューラが走るスレッドを閉じる側が
+  ブロックする場合(blocking fiber からの `close`)、CRuby は永久に待つが、ここでは待たない。
 - **Monitor**(`builtins/monitor.rb`)は CRuby の `ext/monitor/monitor.c` を Ruby で書いたもので、
   Mutex + 所有 **Fiber**(`@__owner`)+ 進入回数(`@__count`)。`@__count` を読み書きするのは所有者
   だけ、`@__owner` が変わるのは mutex を握っている間だけなので、この 2 つに別のロックは要らない。
@@ -384,6 +397,9 @@ fd を持たない旧 `blocking_region` は全サイトが `blocking_io_region` 
 - 生存スレッドがいないのにマーカーが浮上した場合(`read_nonblock` /
   `write_nonblock` が恒久的に nonblocking 化した fd)は、シグナル割り込み可能な
   素の `poll(2)` で待つ(CRuby も nonblocking fd 上のバッファド IO はブロックする)。
+- `IO#flush` / `#syswrite` と、`#close` が残りを書き出すところ(`flush_for_close`)も同じ
+  経路を通る。割り込まれた `close` はストリームを開いたまま残し、書き込みに失敗した
+  `close` は閉じてから raise する。
 - 標準ストリーム(fd 0–2)はガード対象外: open file description を親シェルと
   共有しており、異常終了でフラグが漏れると外側の IO を壊すため
   (古典的な「nonblocking stdout」問題)。入口 park のみでカバーする。

@@ -10393,8 +10393,10 @@ VALUE
 rb_io_wait(VALUE io, VALUE events, VALUE timeout)
 {
     VALUE scheduler = rb_fiber_scheduler_current();
+    /* The scheduler's io_wait, with the wait entered in what IO#close
+     * interrupts. */
     if (!NIL_P(scheduler))
-        return rb_fiber_scheduler_io_wait(scheduler, io, events, timeout);
+        return BCALLS("__scheduler_wait", rb_cIO, 3, io, events, timeout);
     if (NIL_P(timeout) && rb_obj_respond_to(io, rb_intern("timeout"), 0))
         timeout = BCALL(rb_cIO, "timeout", io, 0);
     VALUE r = BCALL(rb_cIO, "wait", io, 2, events, timeout);
