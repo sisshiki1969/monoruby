@@ -6894,6 +6894,47 @@ fn uminus_deduplicates_through_the_fstring_table() {
 }
 
 #[test]
+fn string_range_protocol_precedes_integer_conversion() {
+    run_test_once(
+        r#"
+        class Span
+          def initialize(first) = @first = first
+          def begin = @first
+          def end = -1
+          def exclude_end? = true
+          def to_int = 0
+          def inspect = "span"
+        end
+        span = Span.new(1)
+        bad = Span.new(5)
+        s = +"aébz"
+        s[span] = "X"
+        text = +"aébz"
+        bytes = "a\xffbz".b
+        err = ((s[bad] = "Y") rescue [$!.class, $!.message])
+        [s, err, text.slice!(span), text.slice!(bad), text, bytes.slice!(span).bytes, bytes.bytes]
+        "#,
+    );
+}
+
+#[test]
+fn index_assign_resolves_range_before_replacement() {
+    run_test_once(
+        r#"
+        def attempt = (yield rescue [$!.class, $!.message])
+        s = +"abc"
+        replacement = Object.new
+        replacement.define_singleton_method(:to_str) { s.replace("abcdef"); "X" }
+        extra = attempt { s[0..1, 1] = "X" }
+        bad = attempt { s[4.5...8.5] = replacement }
+        before = s.dup
+        s[-2..] = replacement
+        [extra, bad, before, s]
+        "#,
+    );
+}
+
+#[test]
 fn slice_bang_range_folds_negative_bounds_first() {
     // `rb_range_beg_len` order: a negative bound folds against the
     // length before `exclude_end` trims one off. Doing it the other

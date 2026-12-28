@@ -13,6 +13,7 @@ use crate::ast::{ConstInfo, Node, NodeKind};
 
 pub mod coerce;
 pub mod numeric;
+pub(crate) mod range_bounds;
 pub mod rvalue;
 
 pub use numeric::*;

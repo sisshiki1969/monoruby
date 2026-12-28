@@ -248,35 +248,10 @@ fn shipped_install_root() -> Option<PathBuf> {
     root.join("builtins").is_dir().then(|| root.to_path_buf())
 }
 
-/// The `<arch>-<os>` platform string monoruby reports as `RUBY_PLATFORM`.
-///
-/// This is also the name of the arch-specific subdirectory inside the
-/// vendored stdlib snapshot: CRuby keys `rbconfig.rb` and
-/// `rbconfig/sizeof.rb` under `<rubylibdir>/<arch>/`, and
-/// `bin/vendor-ruby-stdlib` preserves that layout, so the value here must
-/// match the directory that was actually vendored.
-///
-/// When a host CRuby was present at build time, `build.rs` bakes its exact
-/// `RUBY_PLATFORM` into `MONORUBY_RUBY_PLATFORM` (crucially including the
-/// macOS Darwin major version, e.g. `arm64-darwin23`). Otherwise we fall
-/// back to a `cfg!`-derived default. Centralising it here keeps the
-/// `$LOAD_PATH` arch-dir prepend, the `require` stub lookup, and the
-/// `RUBY_PLATFORM` constant from drifting apart (previously every site
-/// hard-coded `x86_64-linux`, which was wrong on aarch64 / macOS).
+/// The target platform selected by build.rs for Ruby, the arch-specific
+/// load path and the C extension header.
 pub(crate) fn ruby_platform() -> &'static str {
-    const DEFAULT_PLATFORM: &str = if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
-        "arm64-darwin"
-    } else if cfg!(all(target_arch = "x86_64", target_os = "macos")) {
-        "x86_64-darwin"
-    } else if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
-        "aarch64-linux"
-    } else {
-        "x86_64-linux"
-    };
-    option_env!("MONORUBY_RUBY_PLATFORM")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_PLATFORM)
+    env!("MONORUBY_RUBY_PLATFORM")
 }
 
 /// Inline generator for an ordinary builtin.
@@ -1511,12 +1486,8 @@ impl Globals {
                 }
             }
         };
-        // prepend monoruby-specific lib directory so it can override CRuby stdlib files.
-        // CRuby ships some stdlib files (e.g. `rbconfig/sizeof.rb`) under a
-        // platform-specific subdirectory and adds that subdir to `$LOAD_PATH`
-        // alongside the generic one; mirror that here so a bare
-        // `require "rbconfig/sizeof"` resolves to the arch-specific stub
-        // (`ruby_platform()` — the same string vendored as the subdir name).
+        // Search monoruby's generic and target-specific stdlib directories
+        // before the host Ruby's files, including under cross-compilation.
         //
         // The install root's `ext/` follows: the C extensions monoruby
         // builds (`openssl.so`, `etc.so`, ...) live there, as CRuby's live
@@ -1585,13 +1556,7 @@ impl Globals {
         // RUBY_PLATFORM mirrors CRuby's `<arch>-<os>` convention so Ruby
         // code that branches on it (e.g. fiddle test fixtures picking
         // libc.so.6 vs libSystem.B.dylib) sees the right thing on the
-        // host monoruby is actually running on. When a host CRuby was
-        // present at build time, build.rs bakes its exact RUBY_PLATFORM
-        // into MONORUBY_RUBY_PLATFORM — crucially including the macOS
-        // Darwin major version (e.g. `arm64-darwin23`), which startup.rb
-        // feeds into `RbConfig::CONFIG["arch"]` so rubygems finds each
-        // gem's built C-extension directory. The cfg!-derived default is
-        // only the fallback when no Ruby was available at build time.
+        // host monoruby is actually running on.
         let platform = ruby_platform();
         // The commit build.rs found at HEAD, if the source tree was a git
         // checkout. Like CRuby, `RUBY_DESCRIPTION` carries its first 10 hex
@@ -3080,6 +3045,40 @@ impl Globals {
 #[cfg(test)]
 mod tests {
     use crate::tests::*;
+
+    // Compare to the Rust target, since the oracle Ruby may run on the
+    // other side of a cross build.
+    #[test]
+    fn ruby_platform_matches_target() {
+        let cpu = if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+            "arm64"
+        } else {
+            std::env::consts::ARCH
+        };
+        assert_eq!(super::ruby_platform().split('-').next(), Some(cpu));
+        run_test_no_result_check(
+            r#"
+            require "rbconfig"
+            cpu = RUBY_PLATFORM.split("-").first
+            raise unless Ruby::PLATFORM == RUBY_PLATFORM
+            raise unless RbConfig::CONFIG["arch"] == RUBY_PLATFORM
+            raise unless RbConfig::CONFIG["host_cpu"] == cpu
+            raise unless RbConfig::MAKEFILE_CONFIG["target_cpu"] == cpu
+            "#,
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn rbconfig_sizeof_uses_target_char_signedness() {
+        run_test_no_result_check(
+            r#"
+            require "rbconfig/sizeof"
+            raise unless RbConfig::LIMITS.values_at("CHAR_MIN", "CHAR_MAX") == [0, 255]
+            raise if RbConfig::SIZEOF.key?("__float80")
+            "#,
+        );
+    }
 
     #[test]
     fn ruby_constants() {

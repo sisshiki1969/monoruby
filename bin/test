@@ -69,8 +69,8 @@ FEATURE_LIST=stress-spill-pool
 if [ "$GC_STRESS_ON" = "1" ]; then
   FEATURE_LIST="$FEATURE_LIST,gc-stress"
   # Per-safepoint collection makes the heaviest JIT warm-up tests take minutes,
-  # so use the `gc-stress` nextest profile (a 20-min per-test cap instead of
-  # 10). Selected by env var rather than `--profile`, which `cargo llvm-cov`
+  # so use the `gc-stress` nextest profile (20 min by default, more for
+  # RuboCop). Selected by env var rather than `--profile`, which `cargo llvm-cov`
   # would consume as the *cargo* profile.
   export NEXTEST_PROFILE=gc-stress
 fi

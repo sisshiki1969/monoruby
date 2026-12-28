@@ -1680,14 +1680,8 @@ module Enumerable
     if ::Regexp === pattern && !block
       # No block: Regexp#match? avoids setting $~ / Regexp.last_match.
       __gather_each do |x|
-        str = if x.is_a?(String)
-          x
-        elsif x.is_a?(Symbol)
-          x.to_s
-        else
-          __check_str(x)
-        end
-        res << x if str && pattern.match?(str)
+        # grep_regexp_i checks convertibility, then matches x itself.
+        res << x if (::String === x || ::Symbol === x || __check_str(x)) && pattern.match?(x)
         nil
       end
     else
@@ -1711,14 +1705,7 @@ module Enumerable
     res = []
     if ::Regexp === pattern && !block
       __gather_each do |x|
-        str = if x.is_a?(String)
-          x
-        elsif x.is_a?(Symbol)
-          x.to_s
-        else
-          __check_str(x)
-        end
-        res << x unless str && pattern.match?(str)
+        res << x unless (::String === x || ::Symbol === x || __check_str(x)) && pattern.match?(x)
         nil
       end
     else

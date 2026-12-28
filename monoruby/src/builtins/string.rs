@@ -3,6 +3,7 @@ use smallvec::SmallVec;
 
 use super::*;
 use crate::codegen::jitgen::deopt_log::DeoptCause;
+use crate::value::range_bounds::RangeMode;
 use crate::value::rvalue::{
     CodepointErr, MbcPiece, char_width_at, is_utf8_char_head, mbc_walker, utf8_char_count,
     utf8_nth_char_offset, walk_mbc,
@@ -1356,13 +1357,6 @@ fn conv_index(i: i64, len: usize) -> Option<usize> {
     }
 }
 
-fn get_range(s: &str, index: usize, len: usize) -> std::ops::Range<usize> {
-    let mut iter = s.char_indices().skip(index).peekable();
-    let start = iter.peek().map(|(i, _)| *i).unwrap_or(s.len());
-    let end = iter.nth(len).map(|(i, _)| i).unwrap_or(s.len());
-    start..end
-}
-
 /// How many characters `String#[]` takes for its optional length: one
 /// without it, none for a length it answers nil or "" for.
 fn substr_char_len(len: Option<i64>) -> usize {
@@ -1782,77 +1776,6 @@ fn string_match_named(
     Ok(Value::nil())
 }
 
-/// Resolve a Range index for `String#[]=` against `char_len` in CRuby's
-/// `rb_range_beg_len` order: a negative bound folds against the length
-/// *first*, and only then does `exclude_end` trim one off the end.
-/// Doing the exclusive adjustment first is what made `s[0...0] = ""`
-/// wrap its end to the last character and wipe the receiver. Returns
-/// `(begin, count)`, or `None` when the begin is out of range.
-fn assign_range_beg_count(
-    start_raw: Option<i64>,
-    end_raw: Option<i64>,
-    exclude_end: bool,
-    char_len: usize,
-) -> Option<(usize, usize)> {
-    let len = char_len as i64;
-    let mut beg = start_raw.unwrap_or(0);
-    if beg < 0 {
-        beg += len;
-        if beg < 0 {
-            return None;
-        }
-    }
-    if beg > len {
-        return None;
-    }
-    // An endless range runs to the very end, with no inclusive bump.
-    let mut end = match end_raw {
-        Some(e) => {
-            let e = if e < 0 { e + len } else { e };
-            if exclude_end { e } else { e + 1 }
-        }
-        None => len,
-    };
-    if end < beg {
-        end = beg;
-    }
-    if end > len {
-        end = len;
-    }
-    Some((beg as usize, (end - beg) as usize))
-}
-
-/// The two bounds of a Range as `Option<i64>`, with `nil` (a beginless or
-/// endless bound) mapping to `None` and everything else going through
-/// `to_int`. Paired with `assign_range_beg_count`.
-fn range_bounds(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    info: &RangeInner,
-) -> Result<(Option<i64>, Option<i64>)> {
-    let start = match info.start().is_nil() {
-        true => None,
-        false => Some(info.start().num2long(vm, globals)?),
-    };
-    let end = match info.end().is_nil() {
-        true => None,
-        false => Some(info.end().num2long(vm, globals)?),
-    };
-    Ok((start, end))
-}
-
-/// CRuby's `RangeError` wording for an out-of-range `String#[]=` index.
-fn assign_range_error(
-    start_raw: Option<i64>,
-    end_raw: Option<i64>,
-    exclude_end: bool,
-) -> MonorubyErr {
-    let beg = start_raw.map(|v| v.to_string()).unwrap_or_default();
-    let fin = end_raw.map(|v| v.to_string()).unwrap_or_default();
-    let dots = if exclude_end { "..." } else { ".." };
-    MonorubyErr::rangeerr(format!("{beg}{dots}{fin} out of range"))
-}
-
 ///
 /// ### String#[]=
 ///
@@ -1960,42 +1883,24 @@ fn index_assign(
     // once the replacement is in hand: a String that `to_str` answered is
     // referenced from nowhere else, so a collection would free the bytes
     // about to be spliced in.
-    enum Target {
-        /// `s[idx] = val` / `s[idx, len] = val`, the length checked.
-        Index(i64, Option<usize>),
-        /// `s[range] = val`: the converted bounds and `exclude_end`.
-        Range(Option<i64>, Option<i64>, bool),
+    let self_ = lfp.self_val();
+    let args = arg0_val
+        .index_args(
+            vm,
+            globals,
+            arg1_opt,
+            || self_.as_rstring_inner().char_length(),
+            RangeMode::StringWrite,
+        )?
+        .expect("out-of-bounds string writes raise RangeError");
+    if let Some(len) = args.len
+        && len < 0
+    {
+        return Err(MonorubyErr::indexerr(format!("negative length {len}")));
     }
-    let target = if let Some(info) = arg0_val.is_range() {
-        let start_raw = match info.start().is_nil() {
-            true => None,
-            false => Some(info.start().num2long(vm, globals)?),
-        };
-        let end_raw = match info.end().is_nil() {
-            true => None,
-            false => Some(info.end().num2long(vm, globals)?),
-        };
-        Target::Range(start_raw, end_raw, info.exclude_end())
-    } else {
-        let idx = match arg0_val.try_fixnum() {
-            Some(idx) => idx,
-            None => arg0_val.num2long(vm, globals)?,
-        };
-        let len = match arg1_opt {
-            Some(a1) => match a1.num2long(vm, globals)? {
-                len if len < 0 => {
-                    return Err(MonorubyErr::indexerr(format!("negative length {len}")));
-                }
-                len => Some(len as usize),
-            },
-            None => None,
-        };
-        Target::Index(idx, len)
-    };
 
     let subst_val = replacement_string(vm, globals, arg_val)?;
     let subst_inner = subst_val.as_rstring_inner();
-    let self_ = lfp.self_val();
     // `get_range` walks the receiver's declared encoding (O(1) on a
     // single-byte-optimizable one) and `bytesplice_with` settles the
     // result's encoding and code range from the two operands, so the
@@ -2004,31 +1909,11 @@ fn index_assign(
     // and three scans of the whole receiver for one `s[i] = c`, #2658.)
     let inner = self_.as_rstring_inner();
     let char_len = inner.char_length();
-    let (start, len) = match target {
-        Target::Index(idx, len) => {
-            let start = if idx == char_len as i64 {
-                char_len
-            } else {
-                match conv_index(idx, char_len) {
-                    Some(i) => i,
-                    None => return Err(index_out_of_string(idx)),
-                }
-            };
-            let len = match len {
-                Some(len) => len,
-                None if start == char_len => 0,
-                None => 1,
-            };
-            (start, len)
-        }
-        Target::Range(start_raw, end_raw, exclude_end) => {
-            match assign_range_beg_count(start_raw, end_raw, exclude_end, char_len) {
-                Some(v) => v,
-                None => return Err(assign_range_error(start_raw, end_raw, exclude_end)),
-            }
-        }
-    };
-    let r = inner.get_range(start, len);
+    // The replacement's to_str can change the size. Recheck the resolved
+    // start against the new size without reinterpreting a negative range.
+    let start = conv_index(args.start, char_len).ok_or_else(|| index_out_of_string(args.start))?;
+    let len = args.len.unwrap_or(1) as usize;
+    let r = inner.get_range(start, len.min(char_len - start));
     replace_byte_range(globals, self_, r.start, r.end, subst_inner)?;
     Ok(arg_val)
 }
@@ -4432,90 +4317,11 @@ fn slice_(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    mut arg0: Value,
-    mut arg1: Option<Value>,
+    arg0: Value,
+    arg1: Option<Value>,
 ) -> Result<Value> {
     lfp.self_val().ensure_string_mutable(vm, globals)?;
-    fn slice_sub(mut self_val: Value, mut lhs: String, r: std::ops::Range<usize>) -> Value {
-        // Both halves keep the receiver's encoding (US-ASCII, UTF8-MAC),
-        // whatever view the cut was made on.
-        let enc = self_val.as_rstring_inner().encoding();
-        let res = Value::string_from_inner(RStringInner::from_encoding_scanned(
-            lhs[r.clone()].as_bytes(),
-            enc,
-        ));
-        lhs.replace_range(r, "");
-        *self_val.as_rstring_inner_mut() = RStringInner::from_encoding_scanned(lhs.as_bytes(), enc);
-        res
-    }
     let self_ = lfp.self_val();
-    // An index or length that is not an Integer yet is converted before
-    // the receiver is read, as `rb_str_slice_bang` does (`NUM2LONG` on
-    // both, then the cut): its `to_int` may change the receiver. A
-    // Regexp, a Range or a lone String keep their own routes below.
-    if arg0.is_regex().is_none() {
-        let index_form =
-            arg1.is_some() || (arg0.is_range().is_none() && arg0.is_rstring().is_none());
-        if index_form && arg0.try_fixnum().is_none() {
-            arg0 = Value::integer(arg0.num2long(vm, globals)?);
-        }
-        if let Some(a1) = arg1
-            && a1.try_fixnum().is_none()
-        {
-            arg1 = Some(Value::integer(a1.num2long(vm, globals)?));
-        }
-    }
-    // Non-UTF-8 receiver: resolve the character index/range with the
-    // encoding-aware `get_range`, return the removed substring (tagged
-    // with the receiver's encoding) and splice it out byte-wise. Only
-    // the Integer / Integer+len / Range forms (Regexp / String-needle
-    // on non-UTF-8 remain documented follow-ups).
-    // A receiver whose bytes are broken for its own encoding takes the
-    // byte route too: `get_range` walks the declared encoding and
-    // counts each invalid byte as one character, where rebuilding a
-    // Rust `String` would just raise (CRuby's "treats invalid bytes as
-    // single bytes").
-    let byte_route = {
-        let inner = self_.as_rstring_inner();
-        !inner.encoding().is_utf8_compatible() || !inner.is_valid_encoding()
-    };
-    if byte_route && (arg0.try_fixnum().is_some() || arg0.is_range().is_some()) {
-        let enc = self_.as_rstring_inner().encoding();
-        let char_len = self_.as_rstring_inner().char_length();
-        let (start, count): (usize, usize) = if let Some(i) = arg0.try_fixnum() {
-            let idx = match conv_index(i, char_len) {
-                Some(i) => i,
-                None => return Ok(Value::nil()),
-            };
-            if let Some(a1) = arg1 {
-                match a1.num2long(vm, globals)? {
-                    l if l < 0 => return Ok(Value::nil()),
-                    l => (idx, l as usize),
-                }
-            } else if idx < char_len {
-                (idx, 1)
-            } else {
-                return Ok(Value::nil());
-            }
-        } else {
-            let info = arg0.is_range().unwrap();
-            let (start_raw, end_raw) = range_bounds(vm, globals, info)?;
-            // `rb_range_beg_len` order again: fold the negative bounds
-            // against the length first, then trim for `exclude_end`.
-            match assign_range_beg_count(start_raw, end_raw, info.exclude_end(), char_len) {
-                Some(v) => v,
-                None => return Ok(Value::nil()),
-            }
-        };
-        let r = self_.as_rstring_inner().get_range(start, count);
-        if r.is_empty() && arg1.is_none() && arg0.try_fixnum().is_some() {
-            return Ok(Value::nil());
-        }
-        let removed = RStringInner::from_encoding(&self_.as_rstring_inner()[r.clone()], enc);
-        let empty = RStringInner::from_str_scanned("");
-        replace_byte_range(globals, self_, r.start, r.end, &empty)?;
-        return Ok(Value::string_from_inner(removed));
-    }
     // A Regexp, over any receiver: walked as `String#[]` walks it — the
     // raw bytes under their Onigmo codec (#1377), or the UTF-8 view —
     // and the match cut out byte-wise. `$~` is over the receiver in its
@@ -4617,61 +4423,35 @@ fn slice_(
         replace_byte_range(globals, self_, pos, pos + removed.len(), &empty)?;
         return Ok(Value::string_from_inner(removed));
     }
-    let lhs = self_.expect_string(globals)?;
-    if let Some(i) = arg0.try_fixnum() {
-        let index = match conv_index(i, lhs.chars().count()) {
-            Some(i) => i,
-            None => return Ok(Value::nil()),
-        };
-        if let Some(arg1) = arg1 {
-            let len = match arg1.num2long(vm, globals)? {
-                i if i < 0 => return Ok(Value::nil()),
-                i => i as usize,
-            };
-            let r = get_range(&lhs, index, len);
-            Ok(slice_sub(lfp.self_val(), lhs, r))
-        } else {
-            let r = get_range(&lhs, index, 1);
-            if !r.is_empty() {
-                Ok(slice_sub(lfp.self_val(), lhs, r))
-            } else {
-                Ok(Value::nil())
-            }
-        }
-    } else if let Some(info) = arg0.is_range() {
-        let char_len = lhs.chars().count();
-        let (start_raw, end_raw) = range_bounds(vm, globals, info)?;
-        let (start, len) =
-            match assign_range_beg_count(start_raw, end_raw, info.exclude_end(), char_len) {
-                Some(v) => v,
-                None => return Ok(Value::nil()),
-            };
-        let r = get_range(&lhs, start, len);
-        Ok(slice_sub(lfp.self_val(), lhs, r))
-    } else {
-        // Anything else is an index (`NUM2LONG`) — a String with a
-        // second argument included, which is a TypeError.
-        let i = arg0.num2long(vm, globals)?;
-        let index = match conv_index(i, lhs.chars().count()) {
-            Some(i) => i,
-            None => return Ok(Value::nil()),
-        };
-        if let Some(arg1) = arg1 {
-            let len = match arg1.num2long(vm, globals)? {
-                i if i < 0 => return Ok(Value::nil()),
-                i => i as usize,
-            };
-            let r = get_range(&lhs, index, len);
-            Ok(slice_sub(lfp.self_val(), lhs, r))
-        } else {
-            let r = get_range(&lhs, index, 1);
-            if !r.is_empty() {
-                Ok(slice_sub(lfp.self_val(), lhs, r))
-            } else {
-                Ok(Value::nil())
-            }
-        }
+    let Some(args) = arg0.index_args(
+        vm,
+        globals,
+        arg1,
+        || self_.as_rstring_inner().char_length(),
+        RangeMode::Read,
+    )? else {
+        return Ok(Value::nil());
+    };
+    let Ok(count) = usize::try_from(args.len.unwrap_or(1)) else {
+        return Ok(Value::nil());
+    };
+    let inner = self_.as_rstring_inner();
+    let size = inner.char_length();
+    let Some(start) = conv_index(args.start, size) else {
+        return Ok(Value::nil());
+    };
+    if start == size && args.len.is_none() {
+        return Ok(Value::nil());
     }
+    // get_range walks the declared encoding and counts each broken byte
+    // as one character. Only convert to byte offsets after all Ruby calls.
+    let r = inner.get_range(start, count.min(size - start));
+    let removed = RStringInner::from_encoding(&inner[r.clone()], inner.encoding());
+    if !r.is_empty() {
+        let empty = RStringInner::from_str_scanned("");
+        replace_byte_range(globals, self_, r.start, r.end, &empty)?;
+    }
+    Ok(Value::string_from_inner(removed))
 }
 
 /// Compute the new byte-end after `chomp(rs)`. Operates on raw

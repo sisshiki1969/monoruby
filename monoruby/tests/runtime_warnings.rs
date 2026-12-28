@@ -210,6 +210,43 @@ fn binary_regexp_methods() {
     );
 }
 
+/// The warning can re-enter Ruby while the subject exists only as the
+/// result of converting a Symbol or calling to_str. Each fresh /n regexp
+/// warns on its first non-ASCII UTF-8 subject.
+#[test]
+fn binary_regexp_keeps_converted_subjects_alive() {
+    run_test_once(
+        r#"
+        module Warning
+          def self.warn(message, **)
+            $calls << :warn if message.include?("historical")
+            /nested/.match("nested")
+            GC.start
+          end
+        end
+        class Subject
+          def initialize(list = nil) = @list = list
+          def to_str = (@list&.clear; $calls << :to_str; "éa".dup)
+          def label = :original
+        end
+        class Position
+          def to_int = ($calls << :to_int; GC.start; 0)
+        end
+        def binary = Regexp.new("a", Regexp::NOENCODING)
+        $calls = []
+        s = Subject.new
+        pos = Position.new
+        results = [binary =~ :éa, binary === s, binary.match(s, pos)&.to_s,
+                   binary.match?(:éa, pos), [s].grep(binary).size,
+                   binary.match(nil, pos), binary.match?(nil, pos)]
+        list = []
+        list << Subject.new(list)
+        results << list.grep(binary) { |item| item.label }
+        [results, $calls]
+        "#,
+    );
+}
+
 /// The warning says where the match was called.
 #[test]
 fn binary_regexp_place() {

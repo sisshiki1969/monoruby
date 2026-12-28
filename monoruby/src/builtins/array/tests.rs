@@ -647,7 +647,7 @@ fn fill() {
             a.fill(-2) { |i| i * 10 }
             a"##,
     ]);
-    // fill with no arguments fills with nil
+    // Without a block the item is required.
     run_test_error(
         r#"
             a = [1, 2, 3]
@@ -3022,6 +3022,152 @@ fn fill_start_length_edge_cases() {
         // A Range start plus a length argument is a TypeError.
         r#"begin; [1, 2, 3].fill("x", 1..2, 5); rescue TypeError; :te; end"#,
     ]);
+}
+
+#[test]
+fn fill_location_with_and_without_block() {
+    run_test(
+        r#"
+        def attempt = (yield rescue $!.class)
+        [[nil], [nil, 1], [3, nil], [3, 0], [3, -1], [-9, 1],
+         [1...4], [0..1, 1], [0..1, nil]].map do |args|
+          [attempt { [1, 2].fill(:x, *args) }, attempt { [1, 2].fill(*args) { :x } }]
+        end
+        "#,
+    );
+}
+
+#[test]
+fn fill_checks_frozen_after_arguments_and_length_after_yield() {
+    run_test(
+        r#"
+        def attempt = (yield rescue $!.class)
+        frozen = [1].freeze
+        result = [attempt { frozen.fill }, attempt { frozen.fill(1, 2, 3) { :x } },
+                  attempt { frozen.fill(:x, :bad) }, attempt { frozen.fill(-9..2) { :x } },
+                  attempt { frozen.fill(:x, 0, -1) }, attempt { frozen.fill(0, 0) { :x } }]
+        a = [1, 2, 3]
+        seen = []
+        a.fill { |i| seen << i; a.clear if i == 1; :x }
+        [result, a, seen]
+        "#,
+    );
+}
+
+#[test]
+fn fill_range_protocol_and_conversion_order() {
+    // The freshly returned endpoints must survive the next Ruby call.
+    run_test_once(
+        r#"
+        $log = []
+        class Bound
+          def initialize(n) = @n = n
+          def to_int = ($log << @n; @n)
+        end
+        class Span
+          def begin = ($log << :begin; Bound.new(1))
+          def end = ($log << :end; GC.start; Bound.new(3))
+          def exclude_end? = ($log << :exclude; GC.start; true)
+          def to_int = ($log << :start; 0)
+        end
+        span = Span.new
+        a = [0, 0, 0, 0].fill(:x, span)
+        b = [0, 0, 0, 0].fill(span) { |i| i }
+        c = [0, 0].fill(span, Bound.new(1)) { :x }
+        [a, b, c, $log]
+        "#,
+    );
+}
+
+#[test]
+fn fill_uses_the_length_at_each_conversion() {
+    run_test_once(
+        r#"
+        a = [1, 2, 3]
+        index = Object.new
+        index.define_singleton_method(:to_int) { a << 4; -1 }
+        length = Object.new
+        length.define_singleton_method(:to_int) { a.clear; 1 }
+        a.fill(:x, index, length)
+
+        b = [1, 2, 3]
+        span = Object.new
+        span.define_singleton_method(:begin) { b << 4; -1 }
+        def span.end = nil
+        def span.exclude_end? = true
+        b.fill(span) { |i| i }
+        [a, b]
+        "#,
+    );
+}
+
+#[test]
+fn fill_checks_size_without_overflow() {
+    run_test(
+        r#"
+        max = 2**63 - 1
+        def attempt = (yield rescue [$!.class, $!.message])
+        [attempt { [1].fill(9, max, 0) }, attempt { [1].fill(2, max) { :x } },
+         attempt { [1].fill(9, 0..max) }, attempt { [1].fill(1..max) { :x } }]
+        "#,
+    );
+}
+
+#[test]
+fn fill_and_slice_range_boundaries() {
+    run_test(
+        r#"
+        def attempt = (yield rescue $!.class)
+        ranges = [..1, -2...-1, 1..., 1..6, 3..3, 5..1, 5.., -4..1,
+                  0...0, 0..-9, (1..3).step(2)]
+        ranges.map do |range|
+          a = [1, 2, 3]
+          removed = attempt { a.slice!(range) }
+          [removed, a, attempt { [1, 2, 3].fill(:x, range) },
+           attempt { [1, 2, 3].fill(range) { |i| i } }]
+        end
+        "#,
+    );
+}
+
+#[test]
+fn fill_and_slice_range_fallback_and_errors() {
+    run_test_once(
+        r#"
+        $log = []
+        class Index
+          def begin = ($log << :begin; -9)
+          def to_int = ($log << :index; 1)
+        end
+        class Span < Index
+          def end = self
+          def exclude_end? = false
+          def to_int = ($log << :end; 2)
+          def inspect = ($log << :inspect; "span")
+        end
+        a = [1, 2, 3].fill(:x, Index.new)
+        b = a.slice!(Span.new)
+        c = (a.fill(:z, Span.new) rescue [$!.class, $!.message])
+        d = (a.slice!(-9, nil) rescue $!.class)
+        [a, b, c, d, $log]
+        "#,
+    );
+}
+
+#[test]
+fn slice_bang_rechecks_frozen_only_when_removing() {
+    run_test_once(
+        r#"
+        [0, 1, 9].map do |n|
+          a = [1, 2, 3]
+          span = Object.new
+          span.define_singleton_method(:begin) { a.freeze; n }
+          def span.end = 1
+          def span.exclude_end? = true
+          [(a.slice!(span) rescue $!.class), a]
+        end
+        "#,
+    );
 }
 
 #[test]

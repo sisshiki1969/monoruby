@@ -123,6 +123,58 @@ fn grep_regexp_matches_any_encoding() {
 }
 
 #[test]
+fn grep_does_not_call_the_receivers_conversion_helper_for_strings() {
+    run_test_once(
+        r#"
+        class Entries
+          include Enumerable
+          def each
+            yield "x"
+            yield :y
+          end
+          def __check_str(value)
+            raise "unexpected conversion"
+          end
+        end
+        [Entries.new.grep(/x/), Entries.new.grep_v(/x/)]
+        "#,
+    );
+}
+
+#[test]
+fn grep_checks_then_matches_the_original_element() {
+    // The first conversion removes the only reference in the receiver.
+    // The match uses the result of the second conversion.
+    run_test_once(
+        r#"
+        class Subject
+          def initialize(list)
+            @list = list
+            @calls = 0
+          end
+          attr_reader :calls
+          def to_str
+            @list.clear
+            GC.start
+            @calls += 1
+            @calls == 1 ? "first" : "second"
+          end
+        end
+        [:grep, :grep_v].map do |method|
+          [true, false].map do |array|
+            list = []
+            list << Subject.new(list)
+            source = array ? list : list.each
+            found = source.send(method, method == :grep ? /second/ : /first/)
+            GC.start
+            [list.empty?, found.map(&:calls)]
+          end
+        end
+        "#,
+    );
+}
+
+#[test]
 fn array_builtins_root_values_across_ruby() {
     run_test_once(
         r##"

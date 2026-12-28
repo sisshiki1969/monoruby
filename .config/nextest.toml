@@ -15,3 +15,11 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 # `gc-stress`; unspecified keys inherit from `profile.default`.
 [profile.gc-stress]
 slow-timeout = { period = "60s", terminate-after = 20 }
+
+# With ruby-bench installed, RuboCop loads its plugins and autocorrects
+# the full fixture with caching off. Collecting at every safepoint took
+# 77 minutes on a four-CPU Linux host. Keep the full comparison and give
+# only this test extra time under stress.
+[[profile.gc-stress.overrides]]
+filter = 'binary_id(=gem_tests::gems) & test(=ruby_bench_outputs::rubocop_autocorrects_like_cruby)'
+slow-timeout = { period = "60s", terminate-after = 120 }

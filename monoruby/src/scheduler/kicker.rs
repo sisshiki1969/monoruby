@@ -580,9 +580,18 @@ mod tests {
                     GvlLess,
                     "r, w = IO.pipe; fork { w.close; r.read }; r.close; Process.waitall",
                 ),
-                (GvlLess, "system('sleep 5')"),
-                (GvlLess, "`sleep 5`"),
-                (GvlLess, "IO.popen(['sleep', '5']).close"),
+                // Keep the command blocked until its parent dies. Unlike
+                // sleep, cat then sees EOF and releases the test runner's
+                // output pipes immediately. Only the parent owns the writer.
+                (
+                    GvlLess,
+                    "r, w = IO.pipe; STDIN.reopen(r); system('cat'); w.close",
+                ),
+                (GvlLess, "r, w = IO.pipe; STDIN.reopen(r); `cat`; w.close"),
+                (
+                    GvlLess,
+                    "r, w = IO.pipe; STDIN.reopen(r); IO.popen(['cat']).close; w.close",
+                ),
                 // `flock` against another open file description of the
                 // same file never returns.
                 (

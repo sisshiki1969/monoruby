@@ -231,6 +231,24 @@ fn symbol_to_proc() {
 }
 
 #[test]
+fn yield_distinguishes_symbol_from_a_block_body() {
+    // Exercise the same yield sites with a bare Symbol, a materialized
+    // Symbol proc and a normal block. The first two consume the first
+    // argument as the receiver, including on the generic yield path.
+    run_test(
+        r#"
+        def one(x) = yield x
+        def two(x, y) = yield x, y
+        def dispatch(sym, op)
+          [one(2, &sym), one(3, &sym.to_proc), one(4) { |n| n + 1 },
+           two(7, 3, &op), two(7, 3, &op.to_proc), two(7, 3) { |x, y| x * y }]
+        end
+        [dispatch(:even?, :-), dispatch(:odd?, :+), [1, 2].map(&:even?)]
+        "#,
+    );
+}
+
+#[test]
 fn symbol_to_s_encoding() {
     run_tests(&[
         r#":hello.to_s.encoding.to_s"#,

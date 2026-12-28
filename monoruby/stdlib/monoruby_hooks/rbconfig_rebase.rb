@@ -134,8 +134,20 @@ RbConfig::CONFIG['UNICODE_EMOJI_VERSION'] =
 # (`__rbconfig_dependents` walks the references natively; in Ruby the walk
 # cost three times the rest of the rebase). `arch` goes in too, so the
 # `*archdir`s carry the running platform. The keys set *after* this
-# (`rubylibdir` / `rubyarchdir`, `arch`, `DLEXT`, ...) are set on the
+# (`rubylibdir` / `rubyarchdir`, `DLEXT`, ...) are set on the
 # expanded result.
+# The snapshot was built on x86_64-linux. Keep the full platform for
+# RubyGems extension paths but strip the Darwin version from target_os
+# for ffi. host_cpu and host_os expand from the target keys below.
+# Avoid a regex here, which would leak $~ into the user's top level.
+__host_cpu, __host_os_full = RUBY_PLATFORM.split('-', 2)
+__host_cpu = 'x86_64' if __host_cpu.nil? || __host_cpu.empty?
+__host_os_full = 'linux' if __host_os_full.nil? || __host_os_full.empty?
+__host_os =
+  if __host_os_full.start_with?('darwin') then 'darwin'
+  elsif __host_os_full.start_with?('linux') then 'linux'
+  else __host_os_full
+  end
 begin
   mk = RbConfig::MAKEFILE_CONFIG
   conf = RbConfig::CONFIG
@@ -145,6 +157,8 @@ begin
   end
   base['RUBY_EXEC_PREFIX'] = conf['exec_prefix']
   base['arch'] = RUBY_PLATFORM
+  base['target_cpu'] = __host_cpu
+  base['target_os'] = __host_os
   base.each do |k, v|
     mk[k] = v.dup
     conf[k] = v.dup
@@ -155,46 +169,6 @@ begin
   deps.each { |k| conf[k] = mk[k].dup }
   deps.each { |k| RbConfig.expand(conf[k]) }
 end
-
-# The vendored rbconfig.rb hard-codes `target_os` / `target_cpu` to
-# `linux` / `x86_64` (it is a snapshot of an x86_64-linux CRuby build).
-# Platform-aware gems — most notably the `ffi` gem's
-# `FFI::Platform::OS` / `LIBSUFFIX` / `mac?` and its `map_library_name`
-# — read these keys to pick library naming (`libfoo.so` vs
-# `libfoo.dylib`) and search paths (`/opt/homebrew/lib` etc.). Without
-# this override, `dlopen` on macOS tries `libfoo.so` and fails for
-# every shared library. Derive the values from `RUBY_PLATFORM`, which
-# `Globals::new` sets to the actually-running host. When a host CRuby
-# was present at build time this is its exact RUBY_PLATFORM, so on
-# macOS it carries the Darwin major version (e.g. `arm64-darwin23`);
-# otherwise it is a cfg-derived default (`arm64-darwin`, `x86_64-darwin`,
-# `aarch64-linux`, or `x86_64-linux`).
-#
-# `arch` / `sitearch` must reproduce the host's value verbatim
-# (including the Darwin version): rubygems keys each gem's built
-# C-extension directory on `Gem::Platform.local` — which parses this
-# `arch` — so a stripped `arm64-darwin` would look in a nonexistent
-# `extensions/arm64-darwin/...` and warn that every C-extension gem is
-# unbuilt. host_os/target_os stay version-stripped (`darwin` / `linux`)
-# for ffi's substring matching. Avoid regex here — a `$~` write at this
-# top-level scope would leak `defined?($&)` truthiness into user code.
-__host_cpu, __host_os_full = RUBY_PLATFORM.split('-', 2)
-__host_cpu = 'x86_64' if __host_cpu.nil? || __host_cpu.empty?
-__host_os_full = 'linux' if __host_os_full.nil? || __host_os_full.empty?
-__host_os =
-  if __host_os_full.start_with?('darwin') then 'darwin'
-  elsif __host_os_full.start_with?('linux') then 'linux'
-  else __host_os_full
-  end
-RbConfig::CONFIG['host_os']    = __host_os
-RbConfig::CONFIG['host_cpu']   = __host_cpu
-RbConfig::CONFIG['target_os']  = __host_os
-RbConfig::CONFIG['target_cpu'] = __host_cpu
-# RUBY_PLATFORM is frozen, and no RbConfig value is (#2384).
-RbConfig::CONFIG['arch']       = RUBY_PLATFORM.dup
-RbConfig::CONFIG['sitearch']   = RUBY_PLATFORM.dup
-RbConfig::CONFIG['target']     = "#{__host_cpu}-pc-#{__host_os}"
-RbConfig::CONFIG['host']       = "#{__host_cpu}-pc-#{__host_os}"
 
 # `DLEXT` / `SOEXT` come from the same x86_64-linux snapshot, so they
 # report `so` on every host. On macOS CRuby reports `bundle` / `dylib`,
@@ -224,8 +198,8 @@ end
 # `RbConfig::CONFIG` wholesale. `Gem::BUNDLED_GEMS` reads them as "the
 # standard library" and rubygems' extension builder as "already on the
 # default load path"; both mean monoruby's own tree. `<install root>/lib/
-# <arch>` stays on `$LOAD_PATH` for the `rbconfig.rb` / `rbconfig/sizeof.rb`
-# it holds, but no extension is there, so it is not the archdir (ruby/spec
+# <arch>` stays on `$LOAD_PATH` for platform-specific Ruby files, but
+# no extension is there, so it is not the archdir (ruby/spec
 # looks for `etc.so` in it, and `Gem::BUNDLED_GEMS` takes a feature
 # resolved under it for the standard library's).
 begin
