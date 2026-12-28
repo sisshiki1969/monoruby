@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-a160574d.js";
+            window.path_to_searchindex_js = "searchindex-b24be98d.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -17078,7 +17078,8 @@ Ruby 側は vendored の <code>cgi/escape.rb</code> で、CRuby と同じく
 | <code>str_tmplock</code> | <code>rb_str_locktmp</code> / <code>rb_str_unlocktmp</code> |
 | <code>block_lambda</code> / <code>proc_no_lambda</code> | <code>rb_block_lambda</code>、<code>rb_proc_new</code> の Proc の <code>lambda?</code> |
 | <code>iter_break</code> | C のメソッドの中の <code>rb_iter_break_value</code> |
-| <code>const_remove</code> / <code>fatal_class</code> / <code>class_new</code> | <code>rb_const_remove</code>、<code>rb_eFatal</code>、<code>rb_class_new</code> |</p>
+| <code>const_remove</code> / <code>fatal_class</code> / <code>class_new</code> | <code>rb_const_remove</code>、<code>rb_eFatal</code>、<code>rb_class_new</code> |
+| <code>frame_callee</code> | <code>rb_frame_callee</code>: 呼ばれた名前（<code>alias</code> なら別名の方。#3207） |</p>
 <p>あわせて <code>ary_push</code> / <code>hash_set</code> が frozen なレシーバを拒むようにした
 （以前は素通りしていた）。</p>
 <p><strong>CRuby が呼び出しなしで処理する関数は組み込みを直接起動する。</strong> 以前の
@@ -17172,8 +17173,6 @@ C のメソッドの中では動いている Ruby のブロックの <code>break
 どちらでもないところ（<code>rb_proc_new</code> の Proc の中、<code>proc { }.call</code> で走る
 ブロックが呼んだメソッドの中）では LocalJumpError
 （<code>unexpected break</code>）。CRuby は後者では <code>call</code> から戻る。</li>
-<li><code>rb_frame_callee</code> は、エイリアスで呼ばれたメソッドの中でも元の名前を
-返す（#3207）。</li>
 <li>alloc 関数は遅延して呼ばれる（§3.7）。ペイロードが読まれるか、その
 インスタンスで C のメソッドが走るまでは alloc 関数はまだ走っておらず、
 alloc 関数が置く ivar も無い（§3.18）。写すのは <code>#instance_variables</code> に
