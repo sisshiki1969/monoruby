@@ -20,6 +20,37 @@ this_func(VALUE self)
     return rb_ary_new_from_args(2, ID2SYM(rb_frame_this_func()), ID2SYM(rb_frame_callee()));
 }
 
+/* The same in a function run as a block (#3213). */
+static VALUE
+this_func_block(RB_BLOCK_CALL_FUNC_ARGLIST(x, data))
+{
+    return this_func(x);
+}
+
+static VALUE
+in_block_call(VALUE self)
+{
+    return rb_block_call(rb_ary_new_from_args(1, self), rb_intern("map"), 0, NULL, this_func_block, Qnil);
+}
+
+static VALUE
+in_proc(VALUE self)
+{
+    return rb_proc_new(this_func_block, Qnil);
+}
+
+static VALUE
+nested_block(RB_BLOCK_CALL_FUNC_ARGLIST(x, data))
+{
+    return rb_ary_new_from_args(3, this_func(x), in_block_call(x), rb_funcall(x, rb_intern("in_ruby"), 0));
+}
+
+static VALUE
+in_nested_block(VALUE self)
+{
+    return rb_block_call(rb_ary_new_from_args(1, self), rb_intern("map"), 0, NULL, nested_block, Qnil);
+}
+
 static VALUE
 one(VALUE self)
 {
@@ -42,6 +73,9 @@ d_method(VALUE self, VALUE klass, VALUE name, VALUE which)
       case 2: rb_define_method(klass, n, this_func, 0); break;
       case 3: rb_define_method(klass, n, one, 0); break;
       case 4: rb_define_method(klass, n, two, 0); break;
+      case 5: rb_define_method(klass, n, in_block_call, 0); break;
+      case 6: rb_define_method(klass, n, in_proc, 0); break;
+      case 7: rb_define_method(klass, n, in_nested_block, 0); break;
     }
     return Qnil;
 }

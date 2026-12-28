@@ -2789,131 +2789,72 @@ impl ClassInfoTable {
         self.define_class_inner(None, Some(object_class), None, true, None)
     }
 
-    /// Create an anonymous duplicate of `original_class` that owns its own
-    /// method table. Used by `Module#dup` / `Module#clone` so that subsequent
-    /// `undef_method`, `define_method`, constant assignment, etc. on the copy
-    /// do not bleed into the original module/class.
+    /// The class or module that `Module#dup` / `#clone` make of
+    /// *original_class* (CRuby's `rb_mod_init_copy`): anonymous, under no
+    /// parent, of the same superclass, and with tables of its own, so that
+    /// what is defined on it afterwards does not reach the original.
     ///
-    /// The new module inherits the same superclass as the original, has no
-    /// name, and is registered under no parent. Its methods, constants,
-    /// constant source locations, and class variables are deep-cloned. The
-    /// new module is a plain module (ObjTy::MODULE) regardless of whether
-    /// the original was a class or module — matching CRuby's behaviour of
-    /// producing an anonymous duplicate usable for `include`.
+    /// Methods, constants, class variables, the mixed-in modules and the
+    /// object's own instance variables are copied, and so is the singleton
+    /// class.
     pub(crate) fn duplicate_module(&mut self, original_class: ClassId) -> Module {
-        let orig = &self[original_class];
-        let orig_module = self.get_module(original_class);
-        let is_module = orig.instance_ty.is_none();
-        let instance_ty = orig.instance_ty;
-        // Snapshot data we need to copy before borrowing mut.
-        let methods = orig.methods.clone();
-        let constants = orig.constants.clone();
-        let constant_locations = orig.constant_locations.clone();
-        let class_variables = orig.class_variables.clone();
-        let alloc_func = orig.alloc_func;
-
-        // The original may have prepended modules. In that case its
-        // `superclass` chain looks like: head -> IM_p1 -> IM_p2 -> ...
-        // -> origin -> real_super. Cloning `superclass` directly would
-        // make the dup share the original's prepend iclasses (bad: the
-        // dup's content would still surface via the original's origin).
-        // Instead, take the dup's *real* super (the part below the
-        // origin) and re-prepend each module on the dup so it gets its
-        // own iclass set.
-        let (real_super, prepended_module_ids): (Option<Module>, Vec<ClassId>) = {
-            if let Some(origin) = orig_module.origin() {
-                // Collect prepended module ids in chain order: walk
-                // head.super through origin, gathering iclasses.
-                let mut ids = Vec::new();
-                let mut cur = orig_module.superclass();
-                while let Some(node) = cur {
-                    if node.id() == origin.id() && node.is_iclass() {
-                        // reached origin iclass — stop
-                        break;
-                    }
-                    if node.is_iclass() {
-                        ids.push(node.id());
-                    }
-                    cur = node.superclass();
-                }
-                (origin.superclass(), ids)
-            } else {
-                (orig_module.superclass(), Vec::new())
-            }
-        };
-
-        let new_id = self.add_class();
-        let class_obj = if is_module {
-            Value::module_empty(new_id, real_super)
-        } else {
-            Value::class_empty(new_id, real_super)
-        };
-        self.set_object(new_id, class_obj.as_class());
-        let info = &mut self[new_id];
-        info.name = None;
-        info.name_raw = None;
-        info.parent = None;
-        info.instance_ty = instance_ty;
-        info.methods = methods;
-        info.constants = constants;
-        info.constant_locations = constant_locations;
-        info.class_variables = class_variables;
-        info.alloc_func = alloc_func;
-        info.mark_dirty();
-
-        // Duplicate the singleton class too: CRuby's Module#initialize_copy
-        // clones the singleton class so `def self.foo` and `extend`-ed modules
-        // on the original are reachable through the dup.
-        //
-        // NOTE: must happen *before* re-prepending modules below — the
-        // metaclass's super is built from the dup's superclass at the
-        // moment `get_metaclass` runs. If we prepended first, the
-        // dup's super would already be a prepend iclass, throwing the
-        // metaclass chain off (and breaking `is_a?(Class)`).
+        let original = self.get_module(original_class);
+        let is_module = original.as_val().ty() == Some(ObjTy::MODULE);
         let orig_meta = self.get_metaclass(original_class);
-        let new_meta = self.get_metaclass(new_id);
 
-        // Re-prepend the original's prepended modules, in reverse so
-        // the resulting chain order matches the original (the iclass
-        // closest to head was the last to be prepended).
-        let mut new_module = class_obj.as_class();
-        for mod_id in prepended_module_ids.into_iter().rev() {
-            let m = self.get_module(mod_id);
-            let _ = new_module.prepend_module(m);
+        // With the layout of the instances and the allocator.
+        let new_id = self.copy_class(original_class);
+        let mut copy = if is_module {
+            let mut module = Value::module_empty(new_id, None);
+            // `Module` itself or, for `class M < Module; end; M.new`, `M`.
+            module.change_class_fresh(orig_meta.get_real_class().id());
+            module.as_class()
+        } else {
+            Value::class_empty(new_id, None).as_class()
+        };
+        copy.copy_mixins(original, None);
+        self.set_object(new_id, copy);
+        self.copy_class_tables(original_class, new_id);
+        self[new_id].alloc_own = self[original_class].alloc_own;
+        // Of a Refinement: what it refines, and for which module.
+        self[new_id].refined_class = self[original_class].refined_class;
+        self[new_id].refinement_owner = self[original_class].refinement_owner;
+
+        // The metaclass hangs off the superclass's, so the chain above has
+        // to be in place by now.
+        let mut new_meta = self.get_metaclass(new_id);
+        let above = new_meta.superclass();
+        new_meta.copy_mixins(orig_meta, above);
+        self.copy_class_tables(orig_meta.id(), new_meta.id());
+        // The instance variables are the original's slots verbatim, laid
+        // out by the original metaclass's table.
+        self[new_meta.id()].ivar_names = self[orig_meta.id()].ivar_names.clone();
+        copy.as_val().copy_var_table(original.as_val());
+        copy
+    }
+
+    /// Give the class *to*, which nothing has seen yet, the methods,
+    /// constants and class variables of *from*.
+    fn copy_class_tables(&mut self, from: ClassId, to: ClassId) {
+        let from_info = &self[from];
+        let mut methods = from_info.methods.clone();
+        // Entries stamp their defining class as `owner` (surfaced by
+        // `Method#owner`); on the copied table that must be the *new*
+        // class, as it is in CRuby.
+        for entry in methods.values_mut() {
+            if entry.owner == from {
+                entry.owner = to;
+            }
         }
-
-        // Copy singleton-class method/constant/cvar tables.
-        let orig_meta_info = &self[orig_meta.id()];
-        let m_methods = orig_meta_info.methods.clone();
-        let m_constants = orig_meta_info.constants.clone();
-        let m_constant_locations = orig_meta_info.constant_locations.clone();
-        let m_class_variables = orig_meta_info.class_variables.clone();
-        let new_meta_info = &mut self[new_meta.id()];
-        new_meta_info.methods = m_methods;
-        new_meta_info.constants = m_constants;
-        new_meta_info.constant_locations = m_constant_locations;
-        new_meta_info.class_variables = m_class_variables;
-        new_meta_info.mark_dirty();
-
-        // Replicate `extend`-ed modules (iclasses hanging off the original
-        // metaclass's superclass chain) on the new metaclass in the same
-        // order. `include_module` prepends, so walk the original chain from
-        // nearest to furthest and re-include in reverse.
-        let mut included: Vec<ClassId> = vec![];
-        let mut cur = orig_meta.superclass();
-        while let Some(sc) = cur
-            && sc.is_iclass()
-        {
-            included.push(sc.id());
-            cur = sc.superclass();
-        }
-        let mut new_meta = new_meta;
-        for mod_id in included.into_iter().rev() {
-            let module = self.get_module(mod_id);
-            let _ = new_meta.include_module(module);
-        }
-
-        class_obj.as_class()
+        let constants = from_info.constants.clone();
+        let constant_locations = from_info.constant_locations.clone();
+        let class_variables = from_info.class_variables.clone();
+        let to_info = &mut self[to];
+        to_info.methods = methods;
+        to_info.constants = constants;
+        to_info.constant_locations = constant_locations;
+        to_info.class_variables = class_variables;
+        to_info.mark_dirty();
     }
 
     /// `Kernel#clone`'s singleton-class copy (CRuby's
@@ -2937,47 +2878,14 @@ impl ClassInfoTable {
         let real = org_sc.get_real_class();
         copy.change_class(real.id());
         let mut new_sc = self.get_singleton(copy)?;
-        let org_info = &self[org_sc.id()];
-        let mut methods = org_info.methods.clone();
-        // Entries stamp their defining class as `owner` (surfaced by
-        // `Method#owner`); on the copied table that must be the *new*
-        // singleton, as it is in CRuby.
-        for entry in methods.values_mut() {
-            if entry.owner == org_sc.id() {
-                entry.owner = new_sc.id();
-            }
-        }
-        let constants = org_info.constants.clone();
-        let constant_locations = org_info.constant_locations.clone();
-        let class_variables = org_info.class_variables.clone();
+        self.copy_class_tables(org_sc.id(), new_sc.id());
         // The copy's instance variables are the original's slots verbatim,
         // laid out by the original singleton's table — which holds the
         // names set after the singleton class was made, past the ones it
         // took over from the real class. The fresh singleton copied the
         // real class's table instead; give it the layout the slots have.
-        let ivar_names = org_info.ivar_names.clone();
-        let new_info = &mut self[new_sc.id()];
-        new_info.ivar_names = ivar_names;
-        new_info.methods = methods;
-        new_info.constants = constants;
-        new_info.constant_locations = constant_locations;
-        new_info.class_variables = class_variables;
-        new_info.mark_dirty();
-        // Replicate `extend`-ed modules (iclasses on the original
-        // singleton's superclass chain) in the same order; `include_module`
-        // prepends, so walk nearest-to-furthest and re-include in reverse.
-        let mut included: Vec<ClassId> = vec![];
-        let mut cur = org_sc.superclass();
-        while let Some(sc) = cur
-            && sc.is_iclass()
-        {
-            included.push(sc.id());
-            cur = sc.superclass();
-        }
-        for mod_id in included.into_iter().rev() {
-            let module = self.get_module(mod_id);
-            let _ = new_sc.include_module(module);
-        }
+        self[new_sc.id()].ivar_names = self[org_sc.id()].ivar_names.clone();
+        new_sc.copy_mixins(org_sc, Some(real));
         Ok(())
     }
 
