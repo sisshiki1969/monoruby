@@ -2642,6 +2642,27 @@ impl<'a> HashRefMut<'a> {
         true
     }
 
+    /// Apply a positional mask to a detached table. Inline pairs stay
+    /// inline, and a boxed table keeps its stored hashes and entry order.
+    /// No Ruby code runs and no tombstones are left in the result.
+    fn retain_positions(&mut self, keep: &[Value]) {
+        self.compact_if_dirty();
+        if self.is_inline() {
+            for i in (0..self.inline_len()).rev() {
+                if !keep.get(i).is_some_and(|v| v.as_bool()) {
+                    self.inline_remove_at(i);
+                }
+            }
+            return;
+        }
+        let mut flags = keep.iter();
+        let mut next = || flags.next().is_some_and(|v| v.as_bool());
+        match &mut self.boxed_mut().content {
+            HashContent::Map(m) => m.retain(|_, _| next()),
+            HashContent::IdentMap(m) => m.retain(|_, _| next()),
+        }
+    }
+
     /// Remove the inline pair at `i`, closing the gap (insertion order
     /// is preserved, like the boxed map's `shift_remove`).
     fn inline_remove_at(&mut self, i: usize) -> Value {
@@ -3453,6 +3474,11 @@ impl Hashmap {
     /// See [`HashRefMut::delete_nil_values_inline`].
     pub(crate) fn delete_nil_values_inline(&mut self) -> bool {
         self.0.as_hashmap_inner_mut().delete_nil_values_inline()
+    }
+
+    /// See [`HashRefMut::retain_positions`].
+    pub(crate) fn retain_positions(&mut self, keep: &[Value]) {
+        self.0.as_hashmap_inner_mut().retain_positions(keep);
     }
 
     /// See [`HashRefMut::delete_at`].

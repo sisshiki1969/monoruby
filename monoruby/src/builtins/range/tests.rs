@@ -1021,6 +1021,45 @@ fn reject_include_and_max_of_a_walked_range() {
 }
 
 #[test]
+fn map_does_not_call_public_append_or_query_the_endpoint_type() {
+    run_test_once(
+        r#"
+        class Array
+          def <<(*) = raise("unexpected append")
+        end
+        class Integer
+          def is_a?(*) = raise("unexpected type check")
+        end
+        (2..4).map { |i| i + 1 }
+        "#,
+    );
+}
+
+#[test]
+fn map_and_collect_after_integer_warmup() {
+    run_test_once(
+        r#"
+        def mapping(r)
+          [r.map { |x| x * 2 }, r.collect { |*x| x }]
+        end
+        r = (1..4)
+        160.times { mapping(r) }
+        n = 2**62 - 2
+        class PairRange < Range
+          def each
+            yield 9, 8
+            yield 7
+          end
+        end
+        [mapping(r), mapping(n..(n + 3)), mapping((-n)...(-n + 2)),
+         mapping(5...5), mapping("a".."b"), mapping(PairRange.new(1, 2)),
+         (2..).map { |x| break x if x == 6 }, (1..9).collect { |x| break x if x == 3 },
+         [r.map, r.collect].map { |e| [e.inspect, e.size, e.to_a] }]
+        "#,
+    );
+}
+
+#[test]
 fn each_enumerator_size_of_a_range_that_cannot_be_iterated() {
     // #2675: `range_enum_size` is `Range#size`, with its TypeError.
     run_test(

@@ -61,17 +61,18 @@ pub(super) fn init(globals: &mut Globals) {
         builtin_sig("__str_include_char_q", STR_INCLUDE_CHAR_Q_SIG),
     );
     globals.define_builtin(RANGE_CLASS, builtin_sig("===", TEQ_SIG));
-    // Fast paths kept reachable from the Ruby-level map / flat_map
-    // (builtins/range.rb), which add the blockless Enumerator and the
-    // non-Integer walk. Each answers `nil` when its fast path does not
-    // apply, and the Ruby side falls through to `Enumerable`.
+    // The counted loops in builtins/range.rb only stand for Range's
+    // original each. An override must be called through Enumerable.
     globals.define_builtin(
         RANGE_CLASS,
         builtin("__builtin_each_q", builtin_each_q, 0)
             .private()
             .inline(inline_gen2!(range_builtin_each_q)),
     );
-    globals.define_builtin_func(RANGE_CLASS, "__builtin_map", map, 0);
+    globals.define_builtin(
+        RANGE_CLASS,
+        builtin("__integer_endpoints?", integer_endpoints, 0).private(),
+    );
     globals.define_builtin_func(RANGE_CLASS, "__builtin_flat_map", flat_map, 0);
     globals.define_builtin(RANGE_CLASS, builtin("entries", toa, 0).aliases(&["to_a"]));
     // The Float half of `Range#size` (builtins/range.rb).
@@ -798,6 +799,17 @@ fn each_is_builtin(globals: &Globals, range: Value) -> bool {
         .range_each_is_builtin(range.class(), Globals::class_version())
 }
 
+// Do not send is_a? to either endpoint. A user-defined endpoint may
+// override it or be a BasicObject without that method.
+#[monoruby_builtin]
+fn integer_endpoints(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let receiver = lfp.self_val();
+    let range = receiver.as_range();
+    Ok(Value::bool(
+        range.start().is_integer() && range.end().is_integer(),
+    ))
+}
+
 ///
 /// ### Range#__builtin_each_q
 ///
@@ -864,31 +876,8 @@ pub(super) fn each_known(
     true
 }
 
-///
-/// The Integer fast path behind `Range#map` / `#collect`: a counted loop
-/// over the two Fixnum endpoints, with no `<=>` / `succ` dispatch per
-/// element. `nil` means "not this shape" — `builtins/range.rb` then hands
-/// the call to `Enumerable#map`, which walks `Range#each`. It is called
-/// only for a Range whose `each` is the builtin one.
-#[monoruby_builtin]
-fn map(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let bh = lfp.expect_block()?;
-    let self_ = lfp.self_val();
-    let range = self_.as_range();
-    if let Some((start, end)) = range.try_fixnum() {
-        if end <= start {
-            return Ok(Value::array_from_vec(vec![]));
-        }
-
-        let iter = (start..end).map(Value::integer);
-        vm.invoke_block_map1(globals, bh, iter, (end - start).unsigned_abs() as usize)
-    } else {
-        Ok(Value::nil())
-    }
-}
-
 /// The Integer fast path behind `Range#flat_map` / `#collect_concat`,
-/// answering `nil` off it exactly as [`map`] does.
+/// answering `nil` for other endpoints to fall back to Enumerable.
 #[monoruby_builtin]
 fn flat_map(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let bh = lfp.expect_block()?;

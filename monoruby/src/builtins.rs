@@ -339,6 +339,10 @@ pub(crate) fn init_native_reflection(globals: &mut Globals) {
         (ARRAY_CLASS, "[]"),
         (COMPLEX_CLASS, "numerator"),
         (COMPLEX_CLASS, "denominator"),
+        (NUMERIC_CLASS, "nonzero?"),
+        (STRING_CLASS, "bytes"),
+        (RANGE_CLASS, "map"),
+        (HASH_CLASS, "select"),
     ] {
         let id = IdentId::get_id(name);
         let fid = globals

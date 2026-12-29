@@ -628,13 +628,16 @@ inline（≤ 3 ペア）Hash のキーとして許され、リテラルキーも
   `<` / `<=` / `>` / `>=` は遅い `<=>` 経由に落ちない。
 - `String.new`（`Class#new` と同じ本体で、`String.method(:new)` が `String` の
   メソッドになる）、`to_s` / `to_str`、`insert`、`clear`（`bytesplice` 経由）、
-  `upto`。これら以外は Rust の builtin で、`concat`、`prepend`、`chop`、
+  `upto`、`each_byte`、`bytes`。Rust の builtin には `concat`、`prepend`、`chop`、
   `delete_suffix`、`partition` / `rpartition`、`codepoints` なども
   `builtins/string.rs` にある。
 - `each_byte` は**明示的に性能上の選択**で、`bytes.each(&block)` でなく素の
   `while` ループ。前者は bytesize 個の Array と Proc を呼び出しごとに作って
   いた。ここでは JIT が `bytesize` / `getbyte` / `yield` をインライン化し、
   「バイトあたり約 3 倍速い」。
+- ブロック付きの `bytes` も直接 `yield` し、各回で長さと次のバイトを読み直す。
+  ブロック内の文字列の変更が次の反復に反映される。ブロック無しでは
+  Rust の `__byte_array` で一括して配列を作る。
 - `upto` は CRuby の 2 つの特例（全桁数字の端点は整数として、1 文字 ASCII の
   端点はバイトで反復）を再現する。
 

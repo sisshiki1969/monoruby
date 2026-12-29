@@ -56,6 +56,18 @@ class String
     self
   end
 
+  # Keep the no-block bulk copy. As in each_byte, yield directly so the
+  # JIT can inline the block and re-read the length after every yield.
+  def bytes
+    return __byte_array unless __block_given?
+    i = 0
+    while i < __bytesize
+      yield __getbyte(i)
+      i += 1
+    end
+    self
+  end
+
   # Empties the string in place. Encoding is preserved.
   def clear
     __bytesplice(0, __bytesize, "")

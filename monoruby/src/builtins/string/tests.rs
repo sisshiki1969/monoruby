@@ -2109,6 +2109,36 @@ fn lines_scan_chars_cow() {
 }
 
 #[test]
+fn bytes_keeps_a_live_index_and_returns_the_receiver() {
+    run_test_once(
+        r#"
+        class ByteString < String
+          def bytesize = raise("unexpected bytesize")
+          def getbyte(*) = raise("unexpected getbyte")
+          def each_byte = raise("unexpected each_byte")
+        end
+        def scan(s)
+          seen = []
+          result = s.bytes do |b|
+            seen << b
+            s << "c" if b == 97
+            s.replace("abX") if b == 98
+          end
+          [seen, s.bytes, result.equal?(s)]
+        end
+        160.times { scan("ab".dup) }
+        s = ByteString.new("ab")
+        m = s.method(:bytes)
+        a = "abcd".dup
+        read = []
+        a.bytes { |b| read << b; a.clear }
+        [scan(s), read, "α".bytes, "".bytes, "".bytes { raise },
+         "ab".bytes { |b| break b }, m.arity, m.parameters, m.source_location.nil?]
+        "#,
+    );
+}
+
+#[test]
 fn lines_bytes_getbyte_group() {
     run_tests(&[
         r##""aa\nbb\ncc\n".lines"##,
