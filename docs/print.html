@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-83f2591e.js";
+            window.path_to_searchindex_js = "searchindex-a0071c19.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -12622,10 +12622,17 @@ signed の <code>capa &gt; 5</code> でそのままヒープ経路に入り、�
 <p><code>runtime::get_index</code> はまず <code>basic_op_redefined_for(base_class, :[])</code> を見る。
 ディスパッチテーブル型の演算子と違ってこのヘルパ自体が実装なので、
 <code>_no_opt</code> 版と差し替えるのではなくフラグを直接読む。再定義されていれば
-<code>invoke_method</code>。<code>ARRAY_CLASS</code> アームは、Fixnum でも Range でもない添字が
-<code>Enumerator::ArithmeticSequence</code> なら <code>aseq.[](self)</code> に委ね（スライスの
-規則は AS 側にある）、それ以外は <code>to_int</code> して <code>ArrayInner::get_elem1</code>。
-続いて <code>HASH_CLASS</code> / <code>METHOD_CLASS</code> のアームがあり、他は dispatch。</p>
+<code>invoke_method_at_site</code>。<code>ARRAY_CLASS</code> アームが直接 <code>read_at</code> を呼ぶのは
+添字が Fixnum のときだけ。それ以外は呼び出し箇所の情報を保ったまま
+通常のメソッド探索に進み、<code>builtins/array.rb</code> の <code>[]</code> に到達する。
+組み込みの <code>Array</code> に単一の添字でアクセスした場合、CRuby の <code>opt_aref</code> は
+メソッドフレームを作らない。これに合わせて <code>is_opt_aref_frame</code> が
+<code>caller</code> や例外のバックトレースからこのフレームを除く。
+<code>slice</code>、引数が 2 個の呼び出し、再定義された <code>[]</code> は対象外。
+一方、<a href="design/tracepoint.html#3-ruby-のフレームと-c-のフレーム">TracePoint の規則</a> に従い、
+<code>:call</code>、<code>:return</code>、<code>:line</code> の監視中は Fixnum でも Ruby 本体を実行する。
+内部ヘルパーで発生した例外の <code>:raise</code> も呼び出し元の Ruby メソッドで通知する。
+ほかに <code>HASH_CLASS</code> の専用経路があり、<code>Method#[]</code> は通常のメソッド探索に従う。</p>
 <p>このヘルパの <code>is_func_call</code> が VM のフラグ語ではなく <code>bool</code> なのは、型を
 <code>BinaryOpFn</code> に揃えて JIT が多相サイトの残余アームとして再利用できるように
 するためである（§3.2）。</p>
@@ -12634,18 +12641,28 @@ frozen 検査（<code>FrozenError</code>）の後 <code>Array::set_index</code> 
 しない。<code>Hash#[]=</code> の並行アームは #1245 で追加された
 （<a href="#hash-の実装と最適化">hash.md</a> §2）。</p>
 <h3 id="23-添字計算"><a class="header" href="#23-添字計算">2.3 添字計算</a></h3>
-<p><code>value/rvalue/array.rs</code>:</p>
+<p><code>[]</code> と <code>slice</code> は Ruby の同じ本体で引数形式を選ぶ。開始位置と長さを
+両方指定した場合はこの順に整数へ変換する。長さの省略と明示的な <code>nil</code> は
+区別する。内部処理は非公開の凍結済みモジュール <code>Array::IndexAccess</code> に
+配列を明示的に渡すため、サブクラスに同名のメソッドがあっても影響しない。</p>
+<p><code>[]</code> と <code>slice</code> の単独の添字が等差数列なら、内部型を確認して
+<code>arithmetic_sequence::slice_array</code> を呼ぶ。<code>===</code> や添字のメソッドは呼ばない。
+ほかの形式は <code>slice!</code> や <code>[]=</code> と同じ <code>Value::index_args</code> を使う。
+これは単独の Fixnum をそのまま受け取り、ほかの単独の添字については
+<code>Value::range_beg_len</code> が範囲でないと判断した場合だけ整数変換に進む。
+範囲の正規化には変換前の要素数を使い、読み取りと削除では
+<code>IndexArgs::read_span</code> が変換後の要素数で範囲を再確認する。</p>
+<p><code>value/rvalue/array.rs</code> の操作は次のとおり。</p>
 <ul>
 <li><code>get_array_index(i64) -&gt; Option&lt;usize&gt;</code>: 負なら折り返し、それでも負なら
 <code>None</code>。</li>
-<li><code>get_elem1</code>: Range 添字（beginless / endless / exclusive、負の折り返し、
-<code>len == start → []</code> と <code>len &lt; start → nil</code> の区別）とスカラ。Range 形の
-結果は <code>slice_value</code> が作る（16 要素以上なら共有ビュー、短ければコピー。§1.4）。</li>
-<li><code>get_elem2</code>: <code>ary[start, len]</code> 形。</li>
+<li><code>slice_value</code> は範囲指定と <code>ary[start, len]</code> の結果を作る。
+16 要素以上なら共有ビューを返し、短ければコピーする（§1.4）。</li>
 <li><code>set_index</code>: 末尾より先の正の添字は nil で埋めて伸ばす、範囲外の負は
 <code>IndexError</code>。</li>
-<li><code>set_index2</code>: スライス代入の splice。自己代入は先にスナップショットを取り
-（<code>is_self</code>）、伸縮方向に応じて <code>copy_within</code>。</li>
+<li><code>set_index2</code> はスライス代入の右辺を受け取る。範囲指定でも開始位置と長さの
+指定でも、呼び出し側が先に <code>to_ary</code> を試す。自己代入はスナップショットを
+取ってから <code>splice</code> し、<code>[]=</code> は変換前の右辺を返す。</li>
 </ul>
 <h3 id="24-expandarray-と-casewhen"><a class="header" href="#24-expandarray-と-casewhen">2.4 <code>ExpandArray</code> と <code>case/when</code></a></h3>
 <p><code>runtime::expand_array</code> はユーザーが上書きした <code>respond_to?</code> を尊重してから
@@ -12657,7 +12674,11 @@ frozen 検査（<code>FrozenError</code>）の後 <code>Array::set_index</code> 
 <hr>
 <h2 id="3-jit-の経路"><a class="header" href="#3-jit-の経路">3. JIT の経路</a></h2>
 <h3 id="31-登録されているインライン生成器"><a class="header" href="#31-登録されているインライン生成器">3.1 登録されているインライン生成器</a></h3>
-<p><code>builtins/array.rs::init</code> で <code>inline_gen2!</code>（中身は <code>Box::new</code>）により登録:</p>
+<p>ネイティブ関数の生成器は <code>builtins/array.rs::init</code> で登録する。
+<code>[]</code> と <code>slice</code> は Ruby の組み込みメソッドを読み込んでから
+<code>init_recv_escape_ruby</code> で共通の <code>FuncId</code> に生成器を登録する。
+この関数の <code>native_reflection</code> により、<code>Method</code> などは可変長の C メソッドと
+同じ引数情報とソース位置を返す。実行時の引数検査は Ruby の定義に従う。</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -12762,6 +12783,8 @@ C 呼び出しに残ってしまうからである。両腕とも <code>dst</cod
 <li><strong><code>ary[start, len] = other</code></strong>（<code>array_slice_assign</code>）: 動機は optcarrot の
 <code>@bg_pixels[@scroll_xfine, 8] = ...</code> で、支配的な形は「配列の内側の
 run を同じ長さの run で置き換える」、つまりサイズが変わらない素のコピー。
+<code>a.[]=(...)</code> や <code>send(:[]=, ...)</code> の戻り値を使う場合は、結果を格納する
+必要があるので通常のメソッド呼び出しに任せる。
 ゲートは <code>may_be_fixnum(start)</code>（意図的に弱い — <code>ary[ivar, 8]</code> の start は
 抽象状態が絞っていない ivar から来るので、<code>load_fixnum</code> のガードに任せる。
 Float / Range と<strong>証明された</strong>スロットだけ断る）と、<code>len</code> が
@@ -13883,16 +13906,17 @@ Array リテラルと、<strong>32 バイトに収まる String リテラル</st
 リテラルと、<code>--debug-frozen-string-literal</code> のときは <code>deepcopy_literal</code> の
 call になる。<code>FrozenLiteral</code> は純粋なレジスタロード。</p>
 <h3 id="35-litfreeze-の畳み込みcruby-の-opt_str_freeze"><a class="header" href="#35-litfreeze-の畳み込みcruby-の-opt_str_freeze">3.5 <code>"lit".freeze</code> の畳み込み（CRuby の <code>opt_str_freeze</code>）</a></h3>
-<p><code>bytecodegen/method_call.rs</code> が、safe-nav でなく・<strong>pragma 下でなく</strong>
-（pragma 下ではリテラルが既にインターン済みオブジェクトで <code>Object#freeze</code> は
-安い no-op）・メソッドが <code>freeze</code>・引数無し・レシーバが <code>NodeKind::String</code>
-のときだけ <code>BytecodeInst::StringFreeze(reg, interned)</code> を出す。実行時の
-<code>string_freeze_literal</code> は <code>String#freeze</code> が未再定義ならインターン済み
-リテラルをそのまま返し（複製も呼び出しも無し）、再定義されていれば
-<code>dup</code> + <code>set_chilled_literal</code> + 再定義された <code>freeze</code> を dispatch する。
-BOP 表に <code>(STRING_CLASS, "freeze")</code> があり、JIT は <code>basic_op_assumable</code> の
-もとで BOP 依存を記録して定数ロードにし、再定義は本体を evict、コンパイル時
-に再定義済みなら無条件 deopt。</p>
+<p><code>bytecodegen/method_call.rs</code> は <code>NodeKind::String</code> に対する引数・ブロックなしの
+<code>.freeze</code> に <code>BytecodeInst::StringFreeze(reg, interned)</code> を出す。
+safe navigation は対象外で、<code>frozen_string_literal</code> の指定は問わない。
+VM と JIT は BOP 表の <code>(STRING_CLASS, "freeze")</code> を参照し、未再定義なら
+インターン済みリテラルをそのまま返す。JIT はこの依存を記録して定数ロードにし、
+再定義時にコンパイル済みの本体を破棄する。</p>
+<p>refinement を含む再定義が一度でもあれば、JIT は VM に戻り、
+<code>string_freeze_literal</code> が CRuby の <code>rb_str_resurrect</code> と同様に変更可能な
+複製を作る。これにより refinement が有効なスコープの外でも毎回別の
+オブジェクトになる。複製に対する <code>freeze</code> の呼び出しには、呼び出し元の
+refinement と可視性の規則が適用される。</p>
 <p>計測: <code>'abc'.freeze</code> <strong>67.6 → 9.8 ns</strong>（YJIT 26）、<code>buf &lt;&lt; 'lit'.freeze</code>
 <strong>73 → 15.9 ns</strong>（YJIT 21）。</p>
 <p><strong><code>-"lit"</code>（<code>opt_str_uminus</code>）の畳み込みは無い。</strong> <code>String#-@</code> は Rust の
@@ -13977,10 +14001,18 @@ String のハッシュ値を返すオブジェクトは同じバケットに入�
 </ul>
 <h3 id="44-to_symその他"><a class="header" href="#44-to_symその他">4.4 <code>[]</code>、<code>to_sym</code>、<code>%</code>、その他</a></h3>
 <ul>
-<li><code>String#[]</code> の Fixnum / Range 形は<strong>コピー無しの共有部分文字列</strong>。Range は
-<code>rb_range_beg_len</code> の順（負の正規化 → <code>exclude_end</code> の畳み込み）で、
-以前 <code>"abc"[0...0]</code> が折り返していたバグの記録がある。ASCII のみの
-レシーバは SevenBit キャッシュで <code>char_length</code> が O(1)。</li>
+<li><code>[]</code> / <code>slice</code> / <code>slice!</code> / <code>[]=</code> の添字は <code>index_string</code> が解釈する。
+正規表現の照合に成功してからキャプチャ名や番号を解決する。
+添字が 1 個のときは文字列による検索と範囲指定も受け付ける。
+範囲の端点は Array と共通の <code>Value::range_beg_len</code> で解決し、
+長い部分文字列には共有ビューを使う（§1.2）。</li>
+<li>開始位置と長さを指定したとき、<code>IndexOrder</code> が暗黙の整数変換の順序を表す。
+<code>[]</code> / <code>slice</code> / <code>[]=</code> は CRuby 4.0.9 の GCC ビルドに合わせて長さを先に変換する。
+CRuby でのこの順序は C コンパイラに依存する。<code>slice!</code> / <code>byteslice</code> /
+<code>bytesplice</code> は開始位置から変換する。いずれも Ruby の引数式の評価順は変わらない。</li>
+<li><code>bytesplice</code> は置換先と置換元の両方で <code>SpliceArg</code> を使う。
+置換先の指定、置換文字列、置換元の指定の順に変換し、変換後の両文字列で
+バイト位置が文字境界にあることを確認する。文字コードの互換性は置換元全体で判定する。</li>
 <li><code>to_sym</code> / <code>intern</code> は CRuby のシンボルエンコーディング正規化を実装する:
 ASCII 互換エンコーディングの ASCII のみ内容は US-ASCII に畳む
 （<code>"a".force_encoding("KOI8-R").to_sym == :a</code>）、US-ASCII / UTF-8 名は

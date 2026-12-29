@@ -35,7 +35,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-83f2591e.js";
+            window.path_to_searchindex_js = "../../searchindex-a0071c19.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2dc4913e.js"></script>
@@ -303,10 +303,17 @@ signed の <code>capa &gt; 5</code> でそのままヒープ経路に入り、�
 <p><code>runtime::get_index</code> はまず <code>basic_op_redefined_for(base_class, :[])</code> を見る。
 ディスパッチテーブル型の演算子と違ってこのヘルパ自体が実装なので、
 <code>_no_opt</code> 版と差し替えるのではなくフラグを直接読む。再定義されていれば
-<code>invoke_method</code>。<code>ARRAY_CLASS</code> アームは、Fixnum でも Range でもない添字が
-<code>Enumerator::ArithmeticSequence</code> なら <code>aseq.[](self)</code> に委ね（スライスの
-規則は AS 側にある）、それ以外は <code>to_int</code> して <code>ArrayInner::get_elem1</code>。
-続いて <code>HASH_CLASS</code> / <code>METHOD_CLASS</code> のアームがあり、他は dispatch。</p>
+<code>invoke_method_at_site</code>。<code>ARRAY_CLASS</code> アームが直接 <code>read_at</code> を呼ぶのは
+添字が Fixnum のときだけ。それ以外は呼び出し箇所の情報を保ったまま
+通常のメソッド探索に進み、<code>builtins/array.rb</code> の <code>[]</code> に到達する。
+組み込みの <code>Array</code> に単一の添字でアクセスした場合、CRuby の <code>opt_aref</code> は
+メソッドフレームを作らない。これに合わせて <code>is_opt_aref_frame</code> が
+<code>caller</code> や例外のバックトレースからこのフレームを除く。
+<code>slice</code>、引数が 2 個の呼び出し、再定義された <code>[]</code> は対象外。
+一方、<a href="../tracepoint.html#3-ruby-のフレームと-c-のフレーム">TracePoint の規則</a> に従い、
+<code>:call</code>、<code>:return</code>、<code>:line</code> の監視中は Fixnum でも Ruby 本体を実行する。
+内部ヘルパーで発生した例外の <code>:raise</code> も呼び出し元の Ruby メソッドで通知する。
+ほかに <code>HASH_CLASS</code> の専用経路があり、<code>Method#[]</code> は通常のメソッド探索に従う。</p>
 <p>このヘルパの <code>is_func_call</code> が VM のフラグ語ではなく <code>bool</code> なのは、型を
 <code>BinaryOpFn</code> に揃えて JIT が多相サイトの残余アームとして再利用できるように
 するためである（§3.2）。</p>
@@ -315,18 +322,28 @@ frozen 検査（<code>FrozenError</code>）の後 <code>Array::set_index</code> 
 しない。<code>Hash#[]=</code> の並行アームは #1245 で追加された
 （<a href="hash.html">hash.md</a> §2）。</p>
 <h3 id="23-添字計算"><a class="header" href="#23-添字計算">2.3 添字計算</a></h3>
-<p><code>value/rvalue/array.rs</code>:</p>
+<p><code>[]</code> と <code>slice</code> は Ruby の同じ本体で引数形式を選ぶ。開始位置と長さを
+両方指定した場合はこの順に整数へ変換する。長さの省略と明示的な <code>nil</code> は
+区別する。内部処理は非公開の凍結済みモジュール <code>Array::IndexAccess</code> に
+配列を明示的に渡すため、サブクラスに同名のメソッドがあっても影響しない。</p>
+<p><code>[]</code> と <code>slice</code> の単独の添字が等差数列なら、内部型を確認して
+<code>arithmetic_sequence::slice_array</code> を呼ぶ。<code>===</code> や添字のメソッドは呼ばない。
+ほかの形式は <code>slice!</code> や <code>[]=</code> と同じ <code>Value::index_args</code> を使う。
+これは単独の Fixnum をそのまま受け取り、ほかの単独の添字については
+<code>Value::range_beg_len</code> が範囲でないと判断した場合だけ整数変換に進む。
+範囲の正規化には変換前の要素数を使い、読み取りと削除では
+<code>IndexArgs::read_span</code> が変換後の要素数で範囲を再確認する。</p>
+<p><code>value/rvalue/array.rs</code> の操作は次のとおり。</p>
 <ul>
 <li><code>get_array_index(i64) -&gt; Option&lt;usize&gt;</code>: 負なら折り返し、それでも負なら
 <code>None</code>。</li>
-<li><code>get_elem1</code>: Range 添字（beginless / endless / exclusive、負の折り返し、
-<code>len == start → []</code> と <code>len &lt; start → nil</code> の区別）とスカラ。Range 形の
-結果は <code>slice_value</code> が作る（16 要素以上なら共有ビュー、短ければコピー。§1.4）。</li>
-<li><code>get_elem2</code>: <code>ary[start, len]</code> 形。</li>
+<li><code>slice_value</code> は範囲指定と <code>ary[start, len]</code> の結果を作る。
+16 要素以上なら共有ビューを返し、短ければコピーする（§1.4）。</li>
 <li><code>set_index</code>: 末尾より先の正の添字は nil で埋めて伸ばす、範囲外の負は
 <code>IndexError</code>。</li>
-<li><code>set_index2</code>: スライス代入の splice。自己代入は先にスナップショットを取り
-（<code>is_self</code>）、伸縮方向に応じて <code>copy_within</code>。</li>
+<li><code>set_index2</code> はスライス代入の右辺を受け取る。範囲指定でも開始位置と長さの
+指定でも、呼び出し側が先に <code>to_ary</code> を試す。自己代入はスナップショットを
+取ってから <code>splice</code> し、<code>[]=</code> は変換前の右辺を返す。</li>
 </ul>
 <h3 id="24-expandarray-と-casewhen"><a class="header" href="#24-expandarray-と-casewhen">2.4 <code>ExpandArray</code> と <code>case/when</code></a></h3>
 <p><code>runtime::expand_array</code> はユーザーが上書きした <code>respond_to?</code> を尊重してから
@@ -338,7 +355,11 @@ frozen 検査（<code>FrozenError</code>）の後 <code>Array::set_index</code> 
 <hr>
 <h2 id="3-jit-の経路"><a class="header" href="#3-jit-の経路">3. JIT の経路</a></h2>
 <h3 id="31-登録されているインライン生成器"><a class="header" href="#31-登録されているインライン生成器">3.1 登録されているインライン生成器</a></h3>
-<p><code>builtins/array.rs::init</code> で <code>inline_gen2!</code>（中身は <code>Box::new</code>）により登録:</p>
+<p>ネイティブ関数の生成器は <code>builtins/array.rs::init</code> で登録する。
+<code>[]</code> と <code>slice</code> は Ruby の組み込みメソッドを読み込んでから
+<code>init_recv_escape_ruby</code> で共通の <code>FuncId</code> に生成器を登録する。
+この関数の <code>native_reflection</code> により、<code>Method</code> などは可変長の C メソッドと
+同じ引数情報とソース位置を返す。実行時の引数検査は Ruby の定義に従う。</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -443,6 +464,8 @@ C 呼び出しに残ってしまうからである。両腕とも <code>dst</cod
 <li><strong><code>ary[start, len] = other</code></strong>（<code>array_slice_assign</code>）: 動機は optcarrot の
 <code>@bg_pixels[@scroll_xfine, 8] = ...</code> で、支配的な形は「配列の内側の
 run を同じ長さの run で置き換える」、つまりサイズが変わらない素のコピー。
+<code>a.[]=(...)</code> や <code>send(:[]=, ...)</code> の戻り値を使う場合は、結果を格納する
+必要があるので通常のメソッド呼び出しに任せる。
 ゲートは <code>may_be_fixnum(start)</code>（意図的に弱い — <code>ary[ivar, 8]</code> の start は
 抽象状態が絞っていない ivar から来るので、<code>load_fixnum</code> のガードに任せる。
 Float / Range と<strong>証明された</strong>スロットだけ断る）と、<code>len</code> が
