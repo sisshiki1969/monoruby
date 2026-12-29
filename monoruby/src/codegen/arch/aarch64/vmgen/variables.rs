@@ -149,15 +149,18 @@ impl Codegen {
         p
     }
 
-    /// op 28 `AliasGvar`: alias_global_var(globals, new `[pc+0]`, old `[pc+8]`).
+    /// op 28 `AliasGvar`: alias_global_var(vm, globals, new `[pc+0]`, old `[pc+8]`).
     pub(in crate::codegen) fn a64_op_alias_gvar(&mut self) -> CodePtr {
         let p = self.jit.get_current_address();
+        let raise = self.entry_raise.clone();
         monoasm_arm64!(&mut self.jit,
-            mov x0, x(GLOBALS.0);
-            ldr w1, [x(PC.0)];  // new
-            ldr w2, [x(PC.0), #(8)];  // old
+            mov x0, x(EXEC.0);
+            mov x1, x(GLOBALS.0);
+            ldr w2, [x(PC.0)];  // new
+            ldr w3, [x(PC.0), #(8)];  // old
             mov x9, (runtime::alias_global_var as *const () as u64);
             blr x9;
+            cbz x0, raise;
             add x(PC.0), x(PC.0), #(16);
         );
         self.a64_fetch_and_dispatch();

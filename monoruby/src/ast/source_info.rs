@@ -1,4 +1,4 @@
-use std::{borrow::Cow, path::PathBuf};
+use std::{borrow::Cow, cell::RefCell, collections::HashMap, path::PathBuf};
 
 pub type SourceInfoRef = std::rc::Rc<SourceInfo>;
 
@@ -129,6 +129,13 @@ pub struct SourceInfo {
     /// The source did not end in a newline and one was added (so its
     /// last line is not one `Coverage` counts, as in CRuby).
     pub newline_added: bool,
+    /// Where the method name of a call is, by the extent of the call, for
+    /// the calls whose name is on another line than the one they begin on
+    /// (`recv\n  .name`). Such a call runs on the line of the name, as in
+    /// CRuby (`message_loc` in its `prism_compile.c`), while the extent
+    /// stays what an error underlines. Filled as the calls are lowered,
+    /// which for a method body is when the method is defined.
+    message_positions: RefCell<HashMap<Loc, usize>>,
     /// How many bytes at the head of `code` are not the program's: the
     /// `# encoding:` line put in front of a source prism is to read in
     /// another encoding than UTF-8 (0 for none).
@@ -175,6 +182,7 @@ impl SourceInfo {
             hidden_ivars: false,
             untraced: false,
             newline_added,
+            message_positions: RefCell::default(),
             added_head: 0,
             path_encoding: std::cell::Cell::new(crate::value::Encoding::UTF8),
             realpath_encoding: std::cell::Cell::new(crate::value::Encoding::UTF8),
@@ -230,6 +238,7 @@ impl SourceInfo {
             hidden_ivars: false,
             untraced: false,
             newline_added,
+            message_positions: RefCell::default(),
             added_head: 0,
             path_encoding: std::cell::Cell::new(crate::value::Encoding::UTF8),
             realpath_encoding: std::cell::Cell::new(crate::value::Encoding::UTF8),
@@ -282,14 +291,31 @@ impl SourceInfo {
         self
     }
 
+    /// Note that the method name of the call at *loc* begins at byte
+    /// *message*, if that is on another line than the call's first
+    /// (see `message_positions`).
+    pub(crate) fn set_message_position(&self, loc: Loc, message: usize) {
+        if message > loc.0 && self.line_tops.line_no(message) != self.line_tops.line_no(loc.0) {
+            self.message_positions.borrow_mut().insert(loc, message);
+        }
+    }
+
+    /// The line that *loc* runs on: the one it begins on, or for a call
+    /// the one its method name is on.
     pub fn get_line(&self, loc: &Loc) -> i64 {
+        let messages = self.message_positions.borrow();
+        let pos = if messages.is_empty() {
+            loc.0
+        } else {
+            messages.get(loc).copied().unwrap_or(loc.0)
+        };
         // A position past the end of the source reports the *last* line
         // rather than one past it — the shape a `Loc` synthesised at EOF
         // (an unterminated construct) needs.
-        if loc.0 >= self.code.len() {
+        if pos >= self.code.len() {
             return self.line_tops.newlines() as i64 + self.line_offset;
         }
-        self.line_tops.line_no(loc.0) as i64 + self.line_offset
+        self.line_tops.line_no(pos) as i64 + self.line_offset
     }
 
     /// The line (as [`Self::get_line`]) and the column, in bytes from

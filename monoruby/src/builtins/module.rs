@@ -3035,13 +3035,10 @@ fn append_features(
     arg0: Value,
 ) -> Result<Value> {
     require_module_receiver(globals, lfp.self_val(), "append_features")?;
-    let mut base = arg0.expect_class_or_module(&globals.store)?;
+    let base = arg0.expect_class_or_module(&globals.store)?;
     globals.store.class_modify_check(base.id())?;
     let include_module = lfp.self_val().expect_module(globals)?;
-    base.include_module(include_module)?;
-    globals
-        .store
-        .propagate_include_to_includers(base, include_module);
+    globals.store.include_module(base, include_module)?;
     // The module may already carry a basic operation (`module M; def
     // +(o); end; end` and only then `Integer.include M`), which no
     // definition will run to mark.
@@ -3240,19 +3237,10 @@ fn prepend_features(
     arg0: Value,
 ) -> Result<Value> {
     require_module_receiver(globals, lfp.self_val(), "prepend_features")?;
-    let mut base = arg0.expect_class_or_module(&globals.store)?;
+    let base = arg0.expect_class_or_module(&globals.store)?;
     globals.store.class_modify_check(base.id())?;
     let prepend_module = lfp.self_val().as_class();
-    base.prepend_module(prepend_module)?;
-    // CRuby propagates a `Module#prepend` to every class that has
-    // already mixed in `base` — without this, an existing
-    // `subclass.include(base)` silently shadows the new prepend
-    // because subclass's chain still points at the un-modified
-    // include-iclass. Walk the class store and splice an iclass for
-    // `prepend_module` in above each iclass that wraps `base`.
-    globals
-        .store
-        .propagate_prepend_to_subclasses(base.id(), prepend_module);
+    globals.store.prepend_module(base, prepend_module)?;
     // See `append_features`: a module that already defines a basic
     // operation replaces it the moment it is spliced in.
     globals.store.check_mixin_basic_ops(prepend_module);

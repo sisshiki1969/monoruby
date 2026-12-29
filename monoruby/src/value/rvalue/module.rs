@@ -95,15 +95,9 @@ impl Module {
         // at the first iclass of its prepend chain so the resulting
         // chain order matches CRuby's: prepended modules first, the
         // module itself last.
-        if module.has_origin() {
-            if let Some(superclass) = module.superclass()
-                && superclass.is_iclass()
-            {
-                module = superclass;
-            } else {
-                return Ok(());
-            }
-        }
+        let Some(module) = module.mixin_chain() else {
+            return Ok(());
+        };
         // `include` splices *below* the class's own methods. Once
         // something has been prepended, the class's own table lives at
         // its origin iclass and the head is only the prepend-most
@@ -116,101 +110,164 @@ impl Module {
         } else {
             self.origin().unwrap_or(*self)
         };
-        self.splice_module_chain(base, module, for_prepend);
+        let stop = if for_prepend { self.origin() } else { None };
+        Self::splice_module_chain(*self, stop, base, module);
         Ok(())
     }
 
     ///
-    /// Splice iclasses for `module` and the modules it includes into
-    /// `self`'s chain right below `base` (`self` itself, its origin, or
-    /// one of its iclasses), skipping each one `self` already has.
+    /// Put iclasses for `module` and what follows it in its chain below
+    /// `at`, leaving out each one that is already between `head` (exclusive)
+    /// and `stop` (exclusive; `None`: the end of the chain): CRuby's
+    /// `do_include_modules_at`.
     ///
-    fn splice_module_chain(&mut self, mut base: Module, mut module: Module, for_prepend: bool) {
-        loop {
-            // For prepend: only treat the module as already-an-ancestor
-            // if it's in the prepend region (between head and origin).
-            // CRuby intentionally lets you prepend a module that's also
-            // included down the chain — both iclass entries appear in
-            // ancestors, and method dispatch sees the prepend first.
-            let already_present = if for_prepend {
-                module.is_ancestor_of_before_origin(*self)
-            } else {
-                module.is_ancestor_of(*self)
-            };
-            if !already_present {
-                base.include(module);
-            }
-            base = base.superclass().unwrap();
-            if let Some(superclass) = module.superclass()
-                && superclass.is_iclass()
-            {
-                module = superclass;
-            } else {
-                break;
-            }
-        }
-    }
-
-    ///
-    /// After `include_module` (a module) was included into the module
-    /// `base`, splice it into every class or module that had already
-    /// mixed `base` in: below each iclass of `base` in `self`'s chain,
-    /// as CRuby (3.0+) does for the includers of a module.
+    /// The next one goes below the one just inserted, or below the one
+    /// that was already there, unless that one comes before `at` or belongs
+    /// to a superclass.
     ///
     /// Returns whether anything was inserted.
     ///
-    pub(crate) fn propagate_include(&mut self, base: Module, mut include_module: Module) -> bool {
-        if include_module.has_origin() {
-            match include_module.superclass() {
-                Some(superclass) if superclass.is_iclass() => include_module = superclass,
-                _ => return false,
+    fn splice_module_chain(
+        head: Module,
+        stop: Option<Module>,
+        mut at: Module,
+        mut module: Module,
+    ) -> bool {
+        let mut changed = false;
+        loop {
+            let mut at_seen = head.is_same(at);
+            let mut superclass_seen = false;
+            let mut present = false;
+            let mut cur = head;
+            while let Some(next) = cur.superclass()
+                && !stop.is_some_and(|stop| stop.is_same(next))
+            {
+                at_seen |= next.is_same(at);
+                if !next.is_iclass() {
+                    superclass_seen = true;
+                } else if next.id() == module.id() {
+                    if at_seen && !superclass_seen {
+                        at = next;
+                    }
+                    present = true;
+                    break;
+                }
+                cur = next;
+            }
+            if !present {
+                at.include(module);
+                at = at.superclass().unwrap();
+                changed = true;
+            }
+            match module.superclass() {
+                Some(superclass) if superclass.is_iclass() => module = superclass,
+                _ => return changed,
             }
         }
-        let mut changed = false;
-        let mut cur = *self;
-        while let Some(next) = cur.superclass() {
-            if next.is_iclass() && next.id() == base.id() && !include_module.is_ancestor_of(next) {
-                let at = next;
-                self.splice_module_chain(at, include_module, false);
-                crate::globals::cvar_state_inc();
-                changed = true;
-                cur = at;
-            } else {
+    }
+
+    /// Whether the two are the same node of an ancestor chain: a module has
+    /// an iclass of its own for each place it is in.
+    fn is_same(self, other: Module) -> bool {
+        self.0.id() == other.0.id()
+    }
+
+    /// The first node that stands for this module when it is mixed in: what
+    /// was prepended to it comes before the module itself, and its head
+    /// holds nothing then.
+    fn mixin_chain(self) -> Option<Module> {
+        if self.has_origin() {
+            self.superclass().filter(|module| module.is_iclass())
+        } else {
+            Some(self)
+        }
+    }
+
+    /// The modules prepended to this one, from the front, with what they
+    /// bring in.
+    pub(crate) fn prepended(self) -> Vec<ClassId> {
+        let mut res = vec![];
+        if let Some(origin) = self.origin() {
+            let mut cur = self;
+            while let Some(next) = cur.superclass()
+                && !next.is_same(origin)
+            {
+                res.push(next.id());
                 cur = next;
             }
         }
-        changed
+        res
     }
 
-    /// Like `is_ancestor_of`, but only checks the prepend region of
-    /// `class` (the chain segment between `class`'s head and its
-    /// origin iclass). Used by `prepend_module` to avoid duplicate
-    /// inserts in the prepend region while still allowing the same
-    /// module to surface again via an existing include further down
-    /// the chain.
     ///
-    /// Returns true iff `self` (a module) is reachable from `class`
-    /// via super-walk, stopping at `class`'s origin iclass (exclusive).
-    fn is_ancestor_of_before_origin(self, class: Module) -> bool {
-        let origin = class.origin();
-        let mut cur = class;
-        while let Some(superclass) = cur.superclass() {
-            if let Some(o) = origin
-                && superclass.as_val() == o.as_val()
-            {
-                // Reached the origin iclass — stop. Anything past this
-                // point is either `class`'s own methods (origin) or
-                // included modules below origin.
-                return false;
-            }
-            if superclass.id() == self.id() {
-                return true;
-            }
-            cur = superclass;
-        }
-        false
+    /// The iclasses of the module *base* that belong to `self`, i.e. up to
+    /// the superclass.
+    ///
+    pub(crate) fn iclasses_of(self, base: ClassId) -> impl Iterator<Item = Module> {
+        std::iter::successors(self.superclass(), |module| module.superclass())
+            .take_while(|module| module.is_iclass())
+            .filter(move |module| module.id() == base)
     }
 
+    ///
+    /// After `module` was included into the module that `self` is an
+    /// iclass of, include it into the class or module `self` belongs to as
+    /// well, below `self`, as CRuby (3.0+) does. Not where `module` is
+    /// already an ancestor from there on.
+    ///
+    /// Returns whether anything was inserted.
+    ///
+    pub(crate) fn propagate_include(self, module: Module) -> bool {
+        if module.is_ancestor_of(self) {
+            return false;
+        }
+        match module.mixin_chain() {
+            Some(first) => Self::splice_module_chain(self, None, self, first),
+            None => false,
+        }
+    }
+
+    ///
+    /// After `module` was prepended to the module that `iclass` is an iclass
+    /// of, put it before the ones prepended to that module so far
+    /// (`prepended`) in the chain of `self`, the class or module `iclass`
+    /// belongs to.
+    ///
+    /// Returns whether anything was inserted.
+    ///
+    pub(crate) fn propagate_prepend(
+        self,
+        iclass: Module,
+        prepended: &[ClassId],
+        module: Module,
+    ) -> bool {
+        // From `self` down to `iclass`.
+        let mut nodes = vec![self];
+        while let Some(next) = nodes.last().unwrap().superclass()
+            && !next.is_same(iclass)
+        {
+            nodes.push(next);
+        }
+        // The iclasses of the modules in `prepended` stand before `iclass`,
+        // in the same order. One can be missing: it was an ancestor already
+        // when the module was mixed in.
+        let mut rest = prepended;
+        while nodes.len() > 1
+            && let last = nodes[nodes.len() - 1]
+            && !self.origin().is_some_and(|origin| origin.is_same(last))
+            && let Some(pos) = rest.iter().rposition(|id| *id == last.id())
+        {
+            rest = &rest[..pos];
+            nodes.pop();
+        }
+        let head = nodes[nodes.len() - 1];
+        match module.mixin_chain() {
+            Some(first) => Self::splice_module_chain(head, Some(iclass), head, first),
+            None => false,
+        }
+    }
+
+    /// Insert an iclass of `module` below `self`.
     fn include(&mut self, module: Module) {
         let include_module = module.make_iclass(self.superclass());
         self.superclass = Some(include_module);
@@ -286,7 +343,9 @@ impl Module {
             // The origin stands for the class itself, here for the copy.
             let is_origin = original.origin().is_some_and(|o| o.0 == iclass.0);
             let of = if is_origin { *self } else { iclass };
-            let iclass = of.make_iclass(superclass);
+            let serial = iclass.serial;
+            let mut iclass = of.make_iclass(superclass);
+            iclass.serial = serial;
             if is_origin {
                 self.origin = Some(iclass);
                 self.0.write_barrier(iclass.as_val());
@@ -328,7 +387,10 @@ impl Module {
     }
 
     fn make_iclass(&self, superclass: Option<Module>) -> Module {
-        Value::iclass(self.id(), superclass).as_class()
+        static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        let mut iclass = Value::iclass(self.id(), superclass).as_class();
+        iclass.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        iclass
     }
 
     ///
@@ -388,6 +450,10 @@ pub struct ModuleInner {
     /// Whether this module has ever been included, prepended or
     /// extended into anything (so iclasses of it may exist).
     mixed_in: bool,
+    /// Of an iclass: the order in which they were made. CRuby's list of the
+    /// iclasses of a module has the newest first, and an `include` into the
+    /// module goes by it (`Store::include_module`).
+    serial: u32,
 }
 
 impl GC<RValue> for ModuleInner {
@@ -434,6 +500,7 @@ impl ModuleInner {
             origin: None,
             class_type,
             mixed_in: false,
+            serial: 0,
         }
     }
 
@@ -484,6 +551,10 @@ impl ModuleInner {
 
     pub fn has_origin(&self) -> bool {
         self.origin.is_some()
+    }
+
+    pub(crate) fn serial(&self) -> u32 {
+        self.serial
     }
 
     pub fn is_mixed_in(&self) -> bool {

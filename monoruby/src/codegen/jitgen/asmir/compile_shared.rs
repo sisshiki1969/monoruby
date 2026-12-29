@@ -2368,9 +2368,10 @@ impl Codegen {
         );
     }
 
-    /// `alias $new $old`: `runtime::alias_global_var(globals, new, old)`.
+    /// `alias $new $old`: `runtime::alias_global_var(vm, globals, new, old)`.
     fn emit_alias_gvar(&mut self, new: IdentId, old: IdentId, using_fpr: UsingFpr) {
         let args = vec![
+            LArg::Executor,
             LArg::Globals,
             LArg::Imm(new.get() as u64),
             LArg::Imm(old.get() as u64),

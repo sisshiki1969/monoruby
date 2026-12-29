@@ -470,6 +470,13 @@ pub struct ISeqInfo {
     ///
     pub(crate) entries: MethodEntries,
     ///
+    /// Whether this body is or was a method under another name than its own
+    /// ([`FuncInfo::name`]): `alias`, or a block given to `define_method`
+    /// twice. The name a frame of it was called by is then not known from
+    /// the body (`runtime::record_callee_name`).
+    ///
+    pub(crate) has_other_name: bool,
+    ///
     /// `true` when this iseq is a singleton-class body (`class << obj`).
     /// A `return` written in such a body exits the *enclosing method*
     /// (CRuby), so bytecodegen emits a method-return there — unlike a
@@ -714,6 +721,7 @@ impl ISeqInfo {
             has_super: false,
             certain_entry: Default::default(),
             entries: MethodEntries::None,
+            has_other_name: false,
             cref: None,
             other_crefs: None,
             late_toggle: None,

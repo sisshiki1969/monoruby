@@ -333,7 +333,7 @@ Enumerator、`Binding#eval` では、`super` の時点でメソッドのフレ�
 (`generate_proc_inner` / `generate_lambda` / `generate_binding`)に、まだ
 スタックにあるうちにエントリを求め、メソッドのフレームに記録する
 (`runtime::record_super_position`)。記録先は `LFP_SVAR` のコンテナの 4 番目
-(`[$~, $_, ScopeWord, [名前, モジュール, refinement]]`、
+(`[$~, $_, ScopeWord, [名前, モジュール, refinement], 呼ばれた名前]`、
 `Lfp::super_entry`)で、フレームの配置は変わらない。`method_position` は記録が
 あればそれを答える。
 
@@ -350,6 +350,11 @@ Enumerator、`Binding#eval` では、`super` の時点でメソッドのフレ�
   (`ISeqInfo::certain_entry`)。
 - 一つの Proc が複数の名前のメソッドになっているとき
   (`FuncInfo::has_several_proc_methods`)は、必ず記録する。
+
+`__callee__` が答えるのはエントリの名前ではなく**呼ばれた名前**なので、別に記録する
+(#3218)。呼ばれた名前がメソッド自身の名前と違うときだけ、コンテナの 5 番目に置く
+(`runtime::record_callee_name`、`Lfp::callee_name`)。調べるのは、自分の名前と違う名前で
+メソッド表に登録されたことのある本体だけである(`ISeqInfo::has_other_name`)。
 
 ブロックに `super` や `__method__` が書かれているかどうかは見ない。`Proc#binding`、
 `instance_eval`、別名の `eval` や `binding` で、後から持ち込めるからである

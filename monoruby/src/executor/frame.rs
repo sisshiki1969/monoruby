@@ -598,10 +598,26 @@ impl Lfp {
     /// recorded (`runtime::record_super_position`).
     pub(crate) fn super_entry(self) -> Option<Value> {
         let container = self.svar_slot()?.try_array_ty()?;
-        container.get(SVAR_SUPER).copied()
+        container.get(SVAR_SUPER).copied().filter(|v| !v.is_nil())
     }
 
     pub(crate) fn set_super_entry(self, entry: Value) {
+        self.set_svar_element(SVAR_SUPER, entry);
+    }
+
+    /// The name this very frame's method was called by, if it was recorded
+    /// (`runtime::record_callee_name`): it is not the method's own then.
+    pub(crate) fn callee_name(self) -> Option<IdentId> {
+        let container = self.svar_slot()?.try_array_ty()?;
+        container.get(SVAR_CALLEE)?.try_symbol()
+    }
+
+    pub(crate) fn set_callee_name(self, name: IdentId) {
+        self.set_svar_element(SVAR_CALLEE, Value::symbol(name));
+    }
+
+    /// Set the element *index*, past the ones the container always has.
+    fn set_svar_element(self, index: usize, val: Value) {
         let mut container = match self.svar_slot() {
             Some(slot) => match slot.try_array_ty() {
                 Some(container) => container,
@@ -609,12 +625,10 @@ impl Lfp {
             },
             None => Value::array_from_vec(vec![Value::nil(); 3]).as_array(),
         };
-        while container.len() < SVAR_SUPER {
+        while container.len() <= index {
             container.push(Value::nil());
         }
-        if container.len() == SVAR_SUPER {
-            container.push(entry);
-        }
+        container[index] = val;
         self.set_svar_slot(container.into());
     }
 

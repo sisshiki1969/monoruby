@@ -2670,23 +2670,20 @@ fn trace_var(
     arg0: Value,
     arg1: Option<Value>,
 ) -> Result<Value> {
-    let name = gvar_trace_name(globals, arg0)?;
-    let cmd: Value = if let Some(bh) = lfp.block() {
-        vm.generate_proc(globals, bh, pc)?.into()
-    } else {
-        match arg1 {
-            Some(v) if !v.is_nil() => v,
-            _ => {
+    let cmd: Value = match arg1 {
+        Some(cmd) if cmd.is_nil() => return remove_gvar_trace(globals, arg0, None),
+        Some(cmd) => cmd,
+        None => match lfp.block() {
+            Some(bh) => vm.generate_proc(globals, bh, pc)?.into(),
+            None => {
                 return Err(MonorubyErr::argumenterr(
                     "tried to create Proc object without a block",
                 ));
             }
-        }
+        },
     };
-    // `rb_global_entry`: the variable exists from now on, whatever its
-    // name (#2159).
-    globals.gvars.declare(name);
-    globals.gvar_traces.entry(name).or_default().push(cmd);
+    let name = gvar_trace_name(globals, arg0)?;
+    globals.gvars.add_trace(name, cmd);
     Ok(Value::nil())
 }
 
@@ -2709,7 +2706,13 @@ fn untrace_var(
     arg0: Value,
     arg1: Option<Value>,
 ) -> Result<Value> {
-    let name = gvar_trace_name(globals, arg0)?;
+    remove_gvar_trace(globals, arg0, arg1.filter(|v| !v.is_nil()))
+}
+
+/// `rb_f_untrace_var`: take the hook *cmd*, or all of them, off the
+/// variable that *name* stands for.
+fn remove_gvar_trace(globals: &mut Globals, name: Value, cmd: Option<Value>) -> Result<Value> {
+    let name = gvar_trace_name(globals, name)?;
     if !globals.gvars.is_declared(name) {
         let shown = name.get_name();
         let shown = shown
@@ -2719,21 +2722,11 @@ fn untrace_var(
             "undefined global variable {shown}"
         )));
     }
-    match arg1.filter(|v| !v.is_nil()) {
-        None => {
-            let removed = globals.gvar_traces.remove(&name).unwrap_or_default();
-            Ok(Value::array_from_vec(removed))
-        }
-        Some(cmd) => {
-            if let Some(cmds) = globals.gvar_traces.get_mut(&name)
-                && let Some(pos) = cmds.iter().position(|c| c.id() == cmd.id())
-            {
-                cmds.remove(pos);
-                return Ok(Value::array_from_vec(vec![cmd]));
-            }
-            Ok(Value::nil())
-        }
+    let removed = globals.gvars.remove_trace(name, cmd);
+    if cmd.is_some() && removed.is_empty() {
+        return Ok(Value::nil());
     }
+    Ok(Value::array_from_vec(removed))
 }
 
 /// Coerce a `trace_var`/`untrace_var` variable name (Symbol or String).
@@ -5579,6 +5572,14 @@ fn call_site_at(
 /// [https://docs.ruby-lang.org/ja/latest/method/Kernel/m/__callee__.html]
 #[monoruby_builtin]
 fn callee_(vm: &mut Executor, globals: &mut Globals, _lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    // Noted when a Proc or a Binding captured the method's frame: the method
+    // may have returned.
+    if let Some(caller) = calling_ruby_frame(vm)
+        && let Some((home, _)) = caller.lfp().enclosing_method(&globals.store)
+        && let Some(name) = home.callee_name()
+    {
+        return Ok(Value::symbol(name));
+    }
     Ok(calling_method_name(vm, globals, |(dispatched, _)| {
         dispatched.name
     }))
@@ -5725,14 +5726,31 @@ pub(crate) fn frame_method_names(store: &Store, cfp: Cfp) -> Option<(IdentId, Id
         )
     } else {
         let (outer, name) = lfp.enclosing_method(store)?;
-        (
-            name,
-            method_frame(cfp, outer).and_then(|f| called_entry(store, f, outer.self_val(), name)),
-        )
+        let called =
+            method_frame(cfp, outer).and_then(|f| called_entry(store, f, outer.self_val(), name));
+        if called.is_none()
+            && let Some(callee) = outer.callee_name()
+        {
+            return Some((name, callee));
+        }
+        (name, called)
     };
     Some(called.map_or((name, name), |(dispatched, entry)| {
         (entry.original_name(), dispatched.name)
     }))
+}
+
+/// The name the Ruby method whose frame is *home* was called by, if it is
+/// not the method's own: *caller* is that frame or, for a block, one called
+/// from it. `None` as well when it cannot be told.
+pub(crate) fn called_by_other_name(store: &Store, caller: Cfp, home: Lfp) -> Option<IdentId> {
+    let (_, name) = home.enclosing_method(store)?;
+    let frame = method_frame(caller, home)?;
+    if dispatched_name(store, frame)?.name == name {
+        return None;
+    }
+    let (dispatched, _) = called_entry(store, frame, home.self_val(), name)?;
+    Some(dispatched.name)
 }
 
 /// The name the native method running in `cfp` was called by: the second of

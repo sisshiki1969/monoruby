@@ -1818,7 +1818,7 @@ impl Executor {
                 .get_gvar(IdentId::get_id("$VERBOSE"))
                 .is_some_and(|v| v.as_bool())
             {
-                self.ruby_warn(globals, "warning: too many arguments for format string")?;
+                self.ruby_warn_caller(globals, "warning: too many arguments for format string")?;
             }
         }
 

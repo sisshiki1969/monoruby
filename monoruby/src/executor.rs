@@ -210,6 +210,11 @@ const SVAR_SCOPE: usize = 2;
 /// that `super` in a block of the method reads once the frame is no longer
 /// on the stack (`Lfp::set_super_entry`).
 const SVAR_SUPER: usize = 3;
+/// Index of the name the frame's method was called by, a Symbol, where that
+/// is not the method's own: what `__callee__` in a block of the method
+/// answers once the frame is no longer on the stack
+/// (`Lfp::set_callee_name`).
+const SVAR_CALLEE: usize = 4;
 
 pub(crate) const EXECUTOR_CFP: i64 = std::mem::offset_of!(Executor, cfp) as _;
 pub(crate) const EXECUTOR_RSP_SAVE: i64 = std::mem::offset_of!(Executor, rsp_save) as _;
@@ -856,7 +861,9 @@ impl Executor {
         program_name.set_frozen();
         globals.set_gvar(IdentId::get_id("$0"), program_name);
         // $PROGRAM_NAME is an alias of $0 in Ruby; make them share one entry.
-        globals.alias_global_variable(IdentId::get_id("$PROGRAM_NAME"), IdentId::get_id("$0"));
+        globals
+            .alias_global_variable(IdentId::get_id("$PROGRAM_NAME"), IdentId::get_id("$0"))
+            .expect("no trace_var hook is running yet");
         // Capture the original program name for `Process.argv0`: a frozen
         // private copy (later `$0 = ...` assignments must not affect it),
         // stored on the Process module so every call returns the same object.
@@ -879,12 +886,18 @@ impl Executor {
             _ => Value::bool(false),
         };
         globals.set_gvar(IdentId::get_id("$VERBOSE"), verbose);
-        globals.alias_global_variable(IdentId::get_id("$-v"), IdentId::get_id("$VERBOSE"));
-        globals.alias_global_variable(IdentId::get_id("$-w"), IdentId::get_id("$VERBOSE"));
+        globals
+            .alias_global_variable(IdentId::get_id("$-v"), IdentId::get_id("$VERBOSE"))
+            .expect("no trace_var hook is running yet");
+        globals
+            .alias_global_variable(IdentId::get_id("$-w"), IdentId::get_id("$VERBOSE"))
+            .expect("no trace_var hook is running yet");
         // `$DEBUG` defaults to false (monoruby has no `-d` switch);
         // `$-d` is its alias.
         globals.set_gvar(IdentId::get_id("$DEBUG"), Value::bool(false));
-        globals.alias_global_variable(IdentId::get_id("$-d"), IdentId::get_id("$DEBUG"));
+        globals
+            .alias_global_variable(IdentId::get_id("$-d"), IdentId::get_id("$DEBUG"))
+            .expect("no trace_var hook is running yet");
         // A fresh interpreter must not see thread state left over
         // from a previous interpreter on this OS thread (test harness).
         crate::scheduler::reset();

@@ -166,7 +166,12 @@ outside can.
 CRuby's instructions carry the id of the node they were compiled from.
 monoruby's carry that node's *extent* in the source (`Loc`, a first and
 a last byte, in `ISeqInfo::sourcemap`), which is what backtrace line
-numbers come from. So:
+numbers come from. (The line is the one the extent begins on, except
+for a call whose method name is on a later line, `recv\n  .name`: such a
+call runs on the line of the name, as in CRuby. The parser notes where
+the name is, by the extent of the call, in
+`SourceInfo::message_positions`, and `SourceInfo::get_line` looks there;
+the extent itself stays the whole node's.) So:
 
 - A `Thread::Backtrace::Location` keeps the extent of the node its frame
   was executing, packed in one Integer (`kernel::node_extent_value`),
