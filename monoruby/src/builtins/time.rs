@@ -1510,17 +1510,16 @@ fn time_build(
         ));
     }
     let utc_offset_arg = in_arg.or(args[6]);
-    let (naive, cycles, fnum, fden) = from_args_skip_last(
+    let (naive, cycles, fraction) = from_args_skip_last(
         vm, globals, args[0], args[1], args[2], args[3], args[4], args[5],
-    )?
-    .ok_or_else(|| MonorubyErr::argumenterr("argument out of range"))?;
+    )?;
     let time_info = if let Some(off_arg) = utc_offset_arg {
         if off_arg.is_nil() {
             // Same shape as `Time.local(year, …)` — local-zone time.
             local_from_naive(naive, cycles, None)?
         } else if let Some(t) = time_new_with_timezone(vm, globals, naive, cycles, off_arg, cls)? {
             // A timezone object (`#local_to_utc`) rather than a utc_offset.
-            store_exact_subsec(globals, t, fnum, fden)?;
+            store_fraction(globals, t, fraction)?;
             return Ok(t);
         } else {
             match parse_utc_offset(vm, globals, off_arg) {
@@ -1545,7 +1544,7 @@ fn time_build(
                         && let Some(t) =
                             time_new_with_timezone(vm, globals, naive, cycles, tz, cls)?
                     {
-                        store_exact_subsec(globals, t, fnum, fden)?;
+                        store_fraction(globals, t, fraction)?;
                         return Ok(t);
                     }
                     return Err(e);
@@ -1556,7 +1555,7 @@ fn time_build(
         local_from_naive(naive, cycles, None)?
     };
     let built = Value::new_time_with_class(time_info, cls);
-    store_exact_subsec(globals, built, fnum, fden)?;
+    store_fraction(globals, built, fraction)?;
     exact_offset_from_wall(globals, built)?;
     Ok(built)
 }
@@ -1574,7 +1573,7 @@ fn from_args_skip_last(
     arg3: Option<Value>,
     arg4: Option<Value>,
     arg5: Option<Value>,
-) -> Result<ArgsResult> {
+) -> Result<TimeFields> {
     // The fields of `from_args`, without the final `usec` slot.
     let fields = [arg0, arg1, arg2, arg3, arg4, arg5];
     from_fields(vm, globals, fields, None)
@@ -2954,13 +2953,12 @@ fn time_local(
         arg8,
         arg9,
     ];
-    let (naive, cycles, fnum, fden) = from_args(vm, globals, &args)?
-        .ok_or_else(|| MonorubyErr::argumenterr("argument out of range"))?;
+    let (naive, cycles, fraction) = from_args(vm, globals, &args)?;
     // The C-style form's `isdst` picks the side of a fall-back, where
     // the wall clock alone is ambiguous.
     let time_info = local_from_naive(naive, cycles, isdst_arg(&args))?;
     let built = Value::new_time_with_class(time_info, cls);
-    store_exact_subsec(globals, built, fnum, fden)?;
+    store_fraction(globals, built, fraction)?;
     Ok(built)
 }
 
@@ -3032,21 +3030,33 @@ fn time_gm(
         arg8,
         arg9,
     ];
-    let (t, cycles, fnum, fden) = generate_time(vm, globals, Utc, &args)?;
+    let (t, cycles, fraction) = generate_time(vm, globals, Utc, &args)?;
     let built = Value::new_time_with_class(TimeInner::Utc(t, cycles), cls);
-    store_exact_subsec(globals, built, fnum, fden)?;
+    store_fraction(globals, built, fraction)?;
     Ok(built)
 }
 
 /// The wall clock the arguments name, the cycles it is held by
-/// ([`TimeInner`]), and the exact fractional second.
-type ArgsResult = Option<(NaiveDateTime, Cycles, num::BigInt, num::BigInt)>;
+/// ([`TimeInner`]), and the exact fraction of a second where the wall
+/// clock's nanoseconds may not state it.
+type TimeFields = (NaiveDateTime, Cycles, Option<Fraction>);
+
+/// A numerator and a positive denominator.
+type Fraction = (num::BigInt, num::BigInt);
+
+/// Keep the exact fraction of a second on the *time* just built.
+fn store_fraction(globals: &mut Globals, time: Value, fraction: Option<Fraction>) -> Result<()> {
+    match fraction {
+        Some((num, den)) => store_exact_subsec(globals, time, num, den),
+        None => Ok(()),
+    }
+}
 
 fn from_args(
     vm: &mut Executor,
     globals: &mut Globals,
     args: &[Option<Value>; 10],
-) -> Result<ArgsResult> {
+) -> Result<TimeFields> {
     // Reorder args when the 10-arg C-style form is used:
     // `Time.gm(sec, min, hour, mday, mon, year, wday, yday, isdst, tz)`.
     // The trailing four args (wday, yday, isdst, tz) are intentionally
@@ -3073,114 +3083,68 @@ fn from_args(
 }
 
 /// The `(year, mon, day, hour, min, sec)` fields and the optional `usec`
-/// of `Time.utc` / `Time.local` / `Time.new`, converted and validated.
+/// of `Time.utc` / `Time.local` / `Time.new`, converted and validated in
+/// the order of CRuby's `time_arg`: a field is refused before the next one
+/// is looked at.
 fn from_fields(
     vm: &mut Executor,
     globals: &mut Globals,
-    [year_arg, mon_arg, day_arg, hour_arg, min_arg, sec_arg]: [Option<Value>; 6],
-    usec_arg: Option<Value>,
-) -> Result<ArgsResult> {
-    let (year, cycles) = match year_arg {
-        Some(v) => match split_year(time_arg_to_i64(vm, globals, v)?) {
-            Some(split) => split,
-            None => return Ok(None),
-        },
-        None => {
-            return Err(MonorubyErr::typeerr(
-                "no implicit conversion of nil into Integer",
-            ));
+    [year, mon, day, hour, min, sec]: [Option<Value>; 6],
+    usec: Option<Value>,
+) -> Result<TimeFields> {
+    let given = |v: Option<Value>| v.filter(|v| !v.is_nil());
+    let (year, cycles) = year_arg(vm, globals, year.unwrap_or_default())?;
+    let mon = match given(mon) {
+        Some(v) => month_arg(vm, globals, v)?,
+        None => 1,
+    };
+    let day = match given(day) {
+        Some(v) => obj2ubits(vm, globals, v, 5)?,
+        None => 1,
+    };
+    let hour = match given(hour) {
+        Some(v) => obj2ubits(vm, globals, v, 5)?,
+        None => 0,
+    };
+    let min = match given(min) {
+        Some(v) => obj2ubits(vm, globals, v, 6)?,
+        None => 0,
+    };
+    // The fraction of a second is that of `usec` when there is one, and
+    // `sec` is an integer field like the others then.
+    let (sec, nsec, fraction) = match (given(sec), given(usec)) {
+        (sec, Some(usec)) => {
+            let sec = match sec {
+                Some(v) => obj2ubits(vm, globals, v, 6)?,
+                None => 0,
+            };
+            let usec = str_to_inum(vm, globals, usec)?.unwrap_or(usec);
+            if let Some(i) = usec.try_fixnum() {
+                let usec = u32::try_from(i).ok().filter(|i| *i < 1_000_000);
+                (sec, usec.map_or(u32::MAX, |i| i * 1_000), None)
+            } else {
+                let (num, den) = num_exact_rational(vm, globals, usec)?;
+                let fraction = (num, den * 1_000_000);
+                (sec, fraction_nanos(&fraction), Some(fraction))
+            }
         }
+        (Some(sec), None) => sec_arg(vm, globals, sec)?,
+        (None, None) => (0, 0, None),
     };
-    let mon = match mon_arg {
-        Some(v) if !v.is_nil() => match u32::try_from(time_month_to_i64(vm, globals, v)?) {
-            Ok(i) => i,
-            Err(_) => return Ok(None),
-        },
-        _ => 1,
-    };
-    let day = match day_arg {
-        Some(v) if !v.is_nil() => match u32::try_from(time_arg_to_i64(vm, globals, v)?) {
-            Ok(i) => i,
-            Err(_) => return Ok(None),
-        },
-        _ => 1,
-    };
-    let hour = match hour_arg {
-        Some(v) if !v.is_nil() => match u32::try_from(time_arg_to_i64(vm, globals, v)?) {
-            Ok(i) => i,
-            Err(_) => return Ok(None),
-        },
-        _ => 0,
-    };
-    let min = match min_arg {
-        Some(v) if !v.is_nil() => match u32::try_from(time_arg_to_i64(vm, globals, v)?) {
-            Ok(i) => i,
-            Err(_) => return Ok(None),
-        },
-        _ => 0,
-    };
-    // `sec` accepts Float / Rational and cascades the fractional part
-    // down into nanoseconds (CRuby semantics).
-    // `Time.gm(2000,1,1,20,15,1.75)` yields `sec=1, usec=750_000`,
-    // and `Time.gm(.., "25.0123456789".to_r)` preserves all 9 fractional
-    // digits — used by `Time#ceil(N)` / `Time#round(N)` specs.
-    // An explicit `usec`/sub-sec argument overrides the cascade
-    // *including its own fractional remainder added to nsec*.
-    let (sec, sec_fractional_nsec) = match sec_arg {
-        Some(v) if !v.is_nil() => time_sec_to_i64_nsec(vm, globals, v)?,
-        _ => (0, 0),
-    };
-    let nsec: u32 = match usec_arg {
-        // A `usec` outside a second is reported after the fields before
-        // it (`subsecx out of range`, by `build_naive_datetime`).
-        Some(v) if !v.is_nil() => time_usec_to_nsec(vm, globals, v)?.unwrap_or(u32::MAX),
-        _ => sec_fractional_nsec,
-    };
-    let sec_u32 = match u32::try_from(sec) {
-        Ok(i) => i,
-        Err(_) => return Ok(None),
-    };
-    // The exact fractional second, for the rare argument that carries
-    // one below the nanosecond: an explicit `usec` overrides the `sec`
-    // argument's own fraction, exactly as `nsec` above does. `usec` is
-    // in microseconds, so its fraction of a second is over a million.
-    let million = num::BigInt::from(1_000_000i64);
-    let billion = num::BigInt::from(1_000_000_000i64);
-    let (frac_num, frac_den) = match usec_arg {
-        Some(v) if !v.is_nil() => match arg_exact_fraction(v) {
-            Some((n, d)) => (n, d * &million),
-            None => (num::BigInt::from(nsec), billion.clone()),
-        },
-        _ => match sec_arg.filter(|v| !v.is_nil()).and_then(arg_exact_fraction) {
-            Some(pair) => pair,
-            None => (num::BigInt::from(nsec), billion.clone()),
-        },
-    };
-    Ok(Some((
-        build_naive_datetime(year, mon, day, hour, min, sec_u32, nsec)?,
+    Ok((
+        validated_naive_datetime(year, mon, day, hour, min, sec, nsec)?,
         cycles,
-        frac_num,
-        frac_den,
-    )))
+        fraction,
+    ))
 }
 
-/// Build a `NaiveDateTime` from the fields of `Time.utc` / `Time.local`
-/// / `Time.new`, as CRuby's `time_arg` does: a field that does not fit
-/// the bit width `obj2ubits` gives it is refused before any range is
-/// named, then the fields are validated in order (`validate_vtm`).
-fn build_naive_datetime(
-    year: i32,
-    mon: u32,
-    day: u32,
-    hour: u32,
-    min: u32,
-    sec: u32,
-    nsec: u32,
-) -> Result<NaiveDateTime> {
-    if mon > 15 || day > 31 || hour > 31 || min > 63 || sec > 63 {
-        return Err(MonorubyErr::argumenterr("argument out of range"));
-    }
-    validated_naive_datetime(year, mon, day, hour, min, sec, nsec)
+/// The whole nanoseconds of a fraction of a second. One outside a second
+/// answers what `validated_naive_datetime` refuses, after the fields before
+/// it (`subsecx out of range`).
+fn fraction_nanos((num, den): &Fraction) -> u32 {
+    num::Integer::div_floor(&(num * 1_000_000_000), den)
+        .to_u32()
+        .unwrap_or(u32::MAX)
 }
 
 /// CRuby's `validate_vtm` and the carries that follow it:
@@ -3272,111 +3236,81 @@ fn days_in_month(year: i32, month: u32) -> u32 {
     }
 }
 
-/// Coerce a `Time.gm` / `Time.local` numeric argument to `i64`.
-/// Accepts Integer / Float / `to_int`-respondent objects (delegated
-/// to `coerce_to_int_i64`) as well as numeric Strings — CRuby parses
-/// `"2000"` / `"08"` as base-10 integers here. Surrounding whitespace
-/// is stripped (matching `String#to_i`).
-fn time_arg_to_i64(vm: &mut Executor, globals: &mut Globals, v: Value) -> Result<i64> {
-    if let Some(s) = v.is_str() {
-        let trimmed = s.trim();
-        return trimmed.parse::<i64>().map_err(|_| {
-            MonorubyErr::argumenterr(format!("argument out of range: {:?}", trimmed))
-        });
-    }
-    v.coerce_to_int_i64(vm, globals)
-}
-
-/// Coerce the `mon` argument to an `i64` month number. Same rules as
-/// `time_arg_to_i64` plus a short-name lookup: `"jan"`/`"Jan"` → 1,
-/// `"dec"` → 12, etc. Names that don't match still fall through to the
-/// numeric parse so `"12"` works.
-fn time_month_to_i64(vm: &mut Executor, globals: &mut Globals, v: Value) -> Result<i64> {
-    let parse_str = |s: &str| -> Result<i64> {
-        let trimmed = s.trim();
-        if let Some(n) = month_name_to_num(trimmed) {
-            return Ok(n);
-        }
-        trimmed
-            .parse::<i64>()
-            .map_err(|_| MonorubyErr::argumenterr(format!("invalid value for Integer(): {:?}", s)))
+/// CRuby's `rb_str_to_inum(str, 10, TRUE)`, which is how every field reads
+/// a String: what `Integer(str, 10)` answers and refuses. `None` for
+/// anything but a String.
+fn str_to_inum(vm: &mut Executor, globals: &mut Globals, v: Value) -> Result<Option<Value>> {
+    let Some(s) = v.is_rstring_inner() else {
+        return Ok(None);
     };
-    if let Some(s) = v.is_str() {
-        return parse_str(s);
-    }
-    // A non-numeric object that responds to `#to_str` is coerced to a
-    // String first (CRuby allows a month name via `#to_str`).
-    if !v.is_integer()
-        && let Some(r) = crate::coerce::check_funcall(vm, globals, v, IdentId::TO_STR)?
+    let digits = s.as_bytes();
+    if matches!(digits.len(), 1..=9)
+        && digits.iter().all(u8::is_ascii_digit)
+        && s.encoding().is_ascii_compatible()
     {
-        if let Some(s) = r.is_str() {
-            return parse_str(s);
+        let i = digits.iter().fold(0, |i, b| i * 10 + (b - b'0') as i64);
+        return Ok(Some(Value::integer(i)));
+    }
+    let base = Some(Value::integer(10));
+    crate::builtins::kernel::kernel_integer_inner(vm, globals, v, base, true, &mut false).map(Some)
+}
+
+/// CRuby's `obj2ubits`: a field held in *bits* bits. One that does not fit
+/// is refused before any range is named.
+fn obj2ubits(vm: &mut Executor, globals: &mut Globals, v: Value, bits: u32) -> Result<u32> {
+    let v = str_to_inum(vm, globals, v)?.unwrap_or(v);
+    let i = v.num2int(vm, globals)?;
+    u32::try_from(i)
+        .ok()
+        .filter(|i| i >> bits == 0)
+        .ok_or_else(|| MonorubyErr::argumenterr("argument out of range"))
+}
+
+/// The `year` field (`obj2vint`): any Integer, as the year to hold and the
+/// cycles it is held by.
+fn year_arg(vm: &mut Executor, globals: &mut Globals, v: Value) -> Result<(i32, Cycles)> {
+    let year = match str_to_inum(vm, globals, v)? {
+        Some(i) => i,
+        None => v.coerce_to_int(vm, globals)?,
+    };
+    year.try_fixnum()
+        .and_then(split_year)
+        .ok_or_else(|| MonorubyErr::argumenterr("argument out of range"))
+}
+
+/// The `mon` field (CRuby's `month_arg`): a number, or the three letters of
+/// a month's English name in any case, also through `to_str`.
+fn month_arg(vm: &mut Executor, globals: &mut Globals, v: Value) -> Result<u32> {
+    if v.try_fixnum().is_none()
+        && let Some(s) = v.check_string_type(vm, globals)?
+    {
+        let name = s.as_rstring_inner();
+        if let Some(mon) = month_name_to_num(name.as_bytes()) {
+            return Ok(mon);
+        }
+        // An empty answer of `to_str` is passed over.
+        if !name.is_empty() {
+            return obj2ubits(vm, globals, s, 4);
         }
     }
-    v.coerce_to_int_i64(vm, globals)
+    obj2ubits(vm, globals, v, 4)
 }
 
-/// The exact fractional part of a numeric argument, as
-/// `(numerator, denominator)` in `[0, 1)`.
-///
-/// Only a `Float` or a `Rational` can carry one the nanoseconds beside
-/// it cannot state; everything else (an Integer, a String, an object
-/// coerced through `#to_int`) is answered exactly by them already, and
-/// gets `None` so no ivar is stored.
-fn arg_exact_fraction(v: Value) -> Option<(num::BigInt, num::BigInt)> {
-    use num::Integer;
-    let (num, den) = if let Some(r) = v.try_rational() {
-        (r.num().to_bigint(), r.den().to_bigint())
-    } else if let Some(f) = v.try_float() {
-        let q = num::BigRational::from_float(f)?;
-        (q.numer().clone(), q.denom().clone())
-    } else {
-        return None;
-    };
-    Some(num.mod_floor(&den)).map(|frac| (frac, den))
-}
-
-/// Coerce the `sec` argument to `(integer_seconds, fractional_nsec)`.
-/// `Float` / `Rational` cascade their fractional part into nanoseconds
-/// that propagate to the caller, matching CRuby's
-/// `Time.gm(2000, 1, 1, 0, 0, 1.75)` → `sec=1, usec=750_000` (and
-/// the analogous nsec case for high-precision Rationals like
-/// `"25.0123456789".to_r`).
-fn time_sec_to_i64_nsec(vm: &mut Executor, globals: &mut Globals, v: Value) -> Result<(i64, u32)> {
-    if let Some(f) = v.try_float() {
-        let secs = f.trunc() as i64;
-        let frac = f - f.trunc();
-        let nsec = (frac * 1_000_000_000.0).round() as i64;
-        return Ok((secs, nsec.clamp(0, 999_999_999) as u32));
+/// The `sec` field (CRuby's `obj2subsecx`), as the seconds, the nanoseconds
+/// and the exact fraction.
+fn sec_arg(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    v: Value,
+) -> Result<(u32, u32, Option<Fraction>)> {
+    if v.try_fixnum().is_some() || v.is_rstring_inner().is_some() {
+        return Ok((obj2ubits(vm, globals, v, 6)?, 0, None));
     }
-    if let Some(r) = v.try_rational() {
-        return Ok(rational_split_sec_nsec(r));
-    }
-    if let Some(s) = v.is_str() {
-        let trimmed = s.trim();
-        return Ok((
-            trimmed.parse::<i64>().map_err(|_| {
-                MonorubyErr::argumenterr(format!("argument out of range: {:?}", trimmed))
-            })?,
-            0,
-        ));
-    }
-    Ok((v.coerce_to_int_i64(vm, globals)?, 0))
-}
-
-/// Split a `Rational` into `(integer_part, fractional_nanoseconds)`
-/// using BigInt arithmetic so values like `"25.0123456789".to_r`
-/// survive full nine-digit precision (Float intermediate would
-/// truncate at ~16 significant digits).
-fn rational_split_sec_nsec(r: &RationalInner) -> (i64, u32) {
-    use num::Integer;
-    let num = r.num().to_bigint();
-    let den = r.den().to_bigint();
-    let (sec_big, rem) = num.div_mod_floor(&den);
-    let secs = sec_big.to_i64().unwrap_or(0);
-    let nsec_big = (&rem * num::BigInt::from(1_000_000_000i64)) / &den;
-    let nsec = nsec_big.to_i64().unwrap_or(0).clamp(0, 999_999_999) as u32;
-    (secs, nsec)
+    let (num, den) = num_exact_rational(vm, globals, v)?;
+    let (sec, rem) = num::Integer::div_mod_floor(&num, &den);
+    let sec = obj2ubits(vm, globals, Value::bigint(sec), 6)?;
+    let fraction = (rem, den);
+    Ok((sec, fraction_nanos(&fraction), Some(fraction)))
 }
 
 /// TypeError raised by [`num_exact_rational`] when a value cannot be
@@ -3446,38 +3380,15 @@ fn num_exact_rational(
     Err(exact_number_err(globals, v))
 }
 
-/// Coerce a `usec` argument (microseconds) to nanoseconds for the
-/// internal `NaiveTime` representation. Float / Rational fractions
-/// extend below the microsecond boundary — `Time.gm(.., 1.75)` for
-/// the usec slot stores `1_750` ns.
-fn time_usec_to_nsec(vm: &mut Executor, globals: &mut Globals, v: Value) -> Result<Option<u32>> {
-    if let Some(f) = v.try_float() {
-        let nsec = (f * 1_000.0).round() as i64;
-        return Ok(u32::try_from(nsec).ok());
-    }
-    if let Some(r) = v.try_rational() {
-        use num::Integer;
-        let num = r.num().to_bigint() * num::BigInt::from(1_000i64);
-        let den = r.den().to_bigint();
-        let val = num.div_floor(&den).to_i64().unwrap_or(-1);
-        return Ok(u32::try_from(val).ok());
-    }
-    let i = time_arg_to_i64(vm, globals, v)?;
-    Ok(u32::try_from(i.saturating_mul(1_000)).ok())
-}
-
-fn month_name_to_num(s: &str) -> Option<i64> {
-    const NAMES: [&str; 12] = [
-        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+fn month_name_to_num(s: &[u8]) -> Option<u32> {
+    const NAMES: [&[u8]; 12] = [
+        b"jan", b"feb", b"mar", b"apr", b"may", b"jun", b"jul", b"aug", b"sep", b"oct", b"nov",
+        b"dec",
     ];
-    if s.len() != 3 {
-        return None;
-    }
-    let lower = s.to_ascii_lowercase();
     NAMES
         .iter()
-        .position(|n| *n == lower.as_str())
-        .map(|i| (i + 1) as i64)
+        .position(|n| n.eq_ignore_ascii_case(s))
+        .map(|i| i as u32 + 1)
 }
 
 fn generate_time<Tz: TimeZone>(
@@ -3485,14 +3396,13 @@ fn generate_time<Tz: TimeZone>(
     globals: &mut Globals,
     tz: Tz,
     args: &[Option<Value>; 10],
-) -> Result<(DateTime<Tz>, Cycles, num::BigInt, num::BigInt)> {
-    let (naive, cycles, fnum, fden) = from_args(vm, globals, args)?
-        .ok_or_else(|| MonorubyErr::argumenterr("argument out of range"))?;
+) -> Result<(DateTime<Tz>, Cycles, Option<Fraction>)> {
+    let (naive, cycles, fraction) = from_args(vm, globals, args)?;
     let dt = match naive.and_local_timezone(tz) {
         LocalResult::Single(t) => t,
         _ => return Err(MonorubyErr::argumenterr("argument out of range")),
     };
-    Ok((dt, cycles, fnum, fden))
+    Ok((dt, cycles, fraction))
 }
 
 ///

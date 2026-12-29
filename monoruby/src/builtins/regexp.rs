@@ -168,7 +168,7 @@ fn regexp_initialize(
     *self_.as_regexp_inner_mut() = inner;
     store_regexp_timeout(globals, self_, nanos)?;
     vm.temp_clear(temp);
-    Ok(Value::nil())
+    Ok(self_)
 }
 
 ///
@@ -412,6 +412,9 @@ fn build_regexp_inner(
     arg0: Value,
     arg1: Option<Value>,
 ) -> Result<RegexpInner> {
+    if arg0.is_regex().is_some() && arg1.is_some_and(|v| !v.is_nil()) {
+        warn_flags_ignored(vm, globals)?;
+    }
     // When given an existing Regexp, carry over both source and
     // options so `Regexp.new(/abc/i) == /abc/i`. CRuby's `rb_reg_init`
     // copies the source verbatim and inherits the options unless the
@@ -442,33 +445,10 @@ fn build_regexp_inner(
     } else {
         (None, None)
     };
-    let option_provided = arg1.is_some_and(|v| !v.is_nil());
-    if arg0.is_regex().is_some() && option_provided {
-        // CRuby emits "warning: flags ignored" (without raising) when
-        // a Regexp arg is combined with explicit options. The original
-        // regex's flags are preserved.
-        warn_flags_ignored(vm, globals);
-    }
-    let option = if let Some(option) = arg1 {
-        if option.is_nil() {
-            default_option.unwrap_or(naraku_regex::ONIG_OPTION_NONE)
-        } else if arg0.is_regex().is_some() {
-            // Flags ignored; use the source regex's options unchanged.
-            default_option.unwrap_or(naraku_regex::ONIG_OPTION_NONE)
-        } else if let Some(option) = option.try_fixnum() {
-            option as i32 as u32
-        } else if let Some(s) = option.is_str() {
-            parse_option_string(s)?
-        } else if option == Value::bool(false) {
-            naraku_regex::ONIG_OPTION_NONE
-        } else if option == Value::bool(true) {
-            naraku_regex::ONIG_OPTION_IGNORECASE
-        } else {
-            warn_unexpected_regexp_option(vm, globals, option);
-            naraku_regex::ONIG_OPTION_IGNORECASE
-        }
-    } else {
-        default_option.unwrap_or(naraku_regex::ONIG_OPTION_NONE)
+    let option = match default_option {
+        // The flags of a Regexp source are kept, whatever is given.
+        Some(option) => option,
+        None => regexp_option_arg(vm, globals, arg1)?,
     };
     if arg0.is_regex().is_none() {
         return regexp_inner_from_string(vm, globals, arg0, option, default_kcode);
@@ -682,26 +662,50 @@ fn kcode_from_encoding(enc: crate::value::Encoding) -> Option<u32> {
     }
 }
 
-/// Emit CRuby's "flags ignored" warning to `$stderr`, used when
-/// `Regexp.new(/.../, opt)` is called with a Regexp source — the
-/// options in the second arg are discarded and the source regex's
-/// flags are preserved.
-fn warn_flags_ignored(vm: &mut Executor, globals: &mut Globals) {
-    let stderr_id = IdentId::get_id("$stderr");
-    let stderr = match globals.get_gvar(stderr_id) {
-        Some(v) => v,
-        None => return,
+/// CRuby's `rb_warn("flags ignored")`: options given next to a Regexp are
+/// discarded and that Regexp's own flags kept.
+fn warn_flags_ignored(vm: &mut Executor, globals: &mut Globals) -> Result<()> {
+    vm.ruby_warn_caller(globals, "warning: flags ignored")
+}
+
+/// The options argument of `Regexp.new` / `Regexp.linear_time?` next to a
+/// String (CRuby's `reg_extract_args`): an Integer, a String of flags, or a
+/// truth value for "ignore case"; anything else is true, with a warning
+/// under `$VERBOSE = true` (`rb_bool_expected`).
+fn regexp_option_arg(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    option: Option<Value>,
+) -> Result<u32> {
+    let Some(option) = option.filter(|v| !v.is_nil()) else {
+        return Ok(naraku_regex::ONIG_OPTION_NONE);
     };
-    let _ = vm.invoke_method_inner(
-        globals,
-        IdentId::get_id("write"),
-        stderr,
-        &[Value::string(
-            "warning: flags ignored\n".to_string(),
-        )],
-        None,
-        None,
-    );
+    if option.try_fixnum().is_some() {
+        // Only the flags `Regexp#options` can answer are read.
+        const MASK: u32 = naraku_regex::ONIG_OPTION_IGNORECASE
+            | naraku_regex::ONIG_OPTION_EXTEND
+            | naraku_regex::ONIG_OPTION_MULTILINE
+            | RegexpInner::FIXEDENCODING
+            | RegexpInner::NOENCODING;
+        return Ok(option.num2int(vm, globals)? as u32 & MASK);
+    }
+    if let Some(s) = option.check_string_type(vm, globals)? {
+        let s = s.as_rstring_inner();
+        return parse_option_string(&String::from_utf8_lossy(s.as_bytes()));
+    }
+    if option == Value::bool(false) {
+        return Ok(naraku_regex::ONIG_OPTION_NONE);
+    }
+    let verbose = globals.get_gvar(IdentId::GVAR_VERBOSE) == Some(Value::bool(true));
+    if verbose && option != Value::bool(true) {
+        let shown = super::encoding::rb_inspect(vm, globals, option)?;
+        let shown = String::from_utf8_lossy(shown.as_rstring_inner().as_bytes());
+        vm.ruby_warn_caller(
+            globals,
+            &format!("warning: expected true or false as ignorecase: {shown}"),
+        )?;
+    }
+    Ok(naraku_regex::ONIG_OPTION_IGNORECASE)
 }
 
 /// Parse a Ruby flag string like "im" into an Onigmo options bitmap.
@@ -730,31 +734,6 @@ fn parse_option_string(s: &str) -> Result<u32> {
         }
     }
     Ok(opt)
-}
-
-/// Emit CRuby's "expected true or false as ignorecase" warning to
-/// `$stderr`, used when `Regexp.new`'s second argument is a non-
-/// Integer / non-String / non-nil / non-bool value. We don't need to
-/// invoke `Kernel#warn` here — `complain` matchers in mspec read
-/// `$stderr.write` output, which is what the spec checks.
-fn warn_unexpected_regexp_option(vm: &mut Executor, globals: &mut Globals, option: Value) {
-    let stderr_id = IdentId::get_id("$stderr");
-    let stderr = match globals.get_gvar(stderr_id) {
-        Some(v) => v,
-        None => return,
-    };
-    let msg = format!(
-        "warning: expected true or false as ignorecase: {}\n",
-        option.inspect(&globals.store)
-    );
-    let _ = vm.invoke_method_inner(
-        globals,
-        IdentId::get_id("write"),
-        stderr,
-        &[Value::string(msg)],
-        None,
-        None,
-    );
 }
 
 ///
@@ -2127,7 +2106,9 @@ fn regexp_try_convert(
 ///
 /// ### Regexp.linear_time?
 /// - linear_time?(re) -> bool
-/// - linear_time?(string, options=0) -> bool
+/// - linear_time?(string, options=0, timeout: nil) -> bool
+///
+/// The arguments are those of `Regexp.new`; the timeout is not looked at.
 ///
 /// Whether a match of the pattern is bounded by the engine's match
 /// cache, and so runs in time linear in the subject length however the
@@ -2149,35 +2130,17 @@ fn regexp_linear_time_p(
     _: BytecodePtr,
     arg: Value,
     arg1: Option<Value>,
+    #[kw(timeout)] _timeout: Option<Value>,
 ) -> Result<Value> {
-    // If a Regexp is given, options on the second arg are ignored by
-    // CRuby (with a warning).
     if let Some(re) = arg.is_regex() {
-        if arg1.is_some() {
-            warn_flags_ignored(vm, globals);
+        if arg1.is_some_and(|v| !v.is_nil()) {
+            warn_flags_ignored(vm, globals)?;
         }
         re.check()?;
         return Ok(Value::bool(re.is_linear_time()));
     }
-    // Otherwise, compile the source to validate the pattern. The
-    // option arg may be Integer/String/nil/Boolean — we only need
-    // it for error parity, so pass nil-equivalent through unchanged.
+    let opt = regexp_option_arg(vm, globals, arg1)?;
     let s = arg.coerce_to_string(vm, globals)?;
-    let opt = if let Some(o) = arg1 {
-        if o.is_nil() {
-            0
-        } else if let Some(i) = o.try_fixnum() {
-            i as u32
-        } else if let Some(s) = o.is_str() {
-            parse_option_string(s.as_ref())?
-        } else if o == Value::bool(true) {
-            naraku_regex::ONIG_OPTION_IGNORECASE
-        } else {
-            0
-        }
-    } else {
-        0
-    };
     let re = RegexpInner::with_option(s, opt)?;
     Ok(Value::bool(re.is_linear_time()))
 }
