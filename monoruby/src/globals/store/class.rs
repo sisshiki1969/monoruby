@@ -2407,133 +2407,74 @@ impl ClassInfoTable {
             .collect()
     }
 
-    /// After `base.include_module(include_module)` runs on a module
-    /// `base`, splice `include_module` into every class or module that
-    /// had already mixed `base` in (CRuby 3.0+ `rb_include_module`'s
-    /// walk over the module's subclasses): `c.include(m1); m1.include(m2)`
-    /// makes `m2`'s methods visible on `c`'s instances, and a module that
-    /// did `extend self` sees the new module's methods on itself.
+    /// `rb_include_module`: include *module* into the class or module *base*,
+    /// and into every class or module that has already mixed the module
+    /// *base* in (CRuby 3.0+): `c.include(m1); m1.include(m2)` makes `m2`'s
+    /// methods visible on `c`'s instances, and a module that did `extend
+    /// self` sees the new module's methods on itself.
     ///
-    /// Only a module that has been mixed in somewhere can have iclasses,
-    /// so the scan over the class table is skipped for the common case of
-    /// a module including others in its own body before it is used.
-    pub(crate) fn propagate_include_to_includers(&mut self, base: Module, include_module: Module) {
-        if !base.is_module() || !base.is_mixed_in() {
-            return;
-        }
-        let candidates: Vec<Module> = self
-            .table
-            .iter()
-            .filter_map(|info| info.object)
-            .filter(|m| !m.is_iclass() && m.id() != base.id())
-            .collect();
+    /// A class can have *base* in more than one place of its chain
+    /// (prepended to it, and included in it or in a superclass). Each gets
+    /// *module*, unless it is further up already. The places are taken from
+    /// the newest on, as in CRuby, which decides whether the upper one comes
+    /// before the lower one.
+    pub(crate) fn include_module(&mut self, mut base: Module, module: Module) -> Result<()> {
+        base.include_module(module)?;
         let mut changed = false;
-        for mut module in candidates {
-            changed |= module.propagate_include(base, include_module);
+        for (_, iclass) in self.iclasses_of(base) {
+            changed |= iclass.propagate_include(module);
         }
         if changed {
-            Globals::class_version_inc();
-            Globals::const_version_inc();
+            Self::mixins_propagated();
         }
+        Ok(())
     }
 
-    /// After `base.prepend_module(prepend_module)` runs (modifying
-    /// `base`'s own chain), splice an iclass for `prepend_module` into
-    /// every other class/module whose chain already contains an iclass
-    /// that wraps `base`. This mirrors CRuby's
-    /// `rb_prepend_module` → subclass-iteration propagation step (class.c
-    /// ~L2070 in 4.0.2). Without it, a pattern like
+    /// `rb_prepend_module`: prepend *module* to the class or module *base*,
+    /// and put it before *base* in every class or module that has already
+    /// mixed the module *base* in, in each place.
     ///
-    /// ```text
-    /// b.include(a)   # b -> IA -> ...
-    /// a.prepend(m)   # only a's own chain changes
-    /// ```
+    /// Not as CRuby 4.0.9 does it when something had been prepended to
+    /// *base* before: there *module* also comes a second time, below *base*.
+    pub(crate) fn prepend_module(&mut self, mut base: Module, module: Module) -> Result<()> {
+        let prepended = base.prepended();
+        base.prepend_module(module)?;
+        let mut changed = false;
+        for (owner, iclass) in self.iclasses_of(base) {
+            changed |= owner.propagate_prepend(iclass, &prepended, module);
+        }
+        if changed {
+            Self::mixins_propagated();
+        }
+        Ok(())
+    }
+
+    /// The iclasses of the module *base* there are, the newest first, each
+    /// with the class or module it belongs to.
     ///
-    /// silently shadows `m` from `b`'s view because `b`'s chain still
-    /// points at the un-modified `IA`.
-    ///
-    /// Implementation: brute-force scan the class table. For each
-    /// class/module C ≠ `base_id`, walk C's superclass chain. If we
-    /// encounter an iclass whose `class_id == base_id` and
-    /// `prepend_module` is not already in the prepend region above it,
-    /// insert a new iclass for `prepend_module` immediately above that
-    /// iclass.
-    pub(crate) fn propagate_prepend_to_subclasses(
-        &mut self,
-        base_id: ClassId,
-        prepend_module: Module,
-    ) {
-        let prepend_id = prepend_module.id();
-        // Snapshot which class objects exist now — `prepend_module`
-        // might create new iclasses below as a side effect, but we only
-        // want to update *pre-existing* subclasses, not iclasses we add.
-        let candidates: Vec<Module> = self
+    /// Only a module that has been mixed in somewhere can have any, so the
+    /// scan over the class table is skipped for the common case of a module
+    /// that is given others in its own body, before it is used.
+    fn iclasses_of(&self, base: Module) -> Vec<(Module, Module)> {
+        if !base.is_module() || !base.is_mixed_in() {
+            return vec![];
+        }
+        let mut res: Vec<(Module, Module)> = self
             .table
             .iter()
             .filter_map(|info| info.object)
-            .filter(|m| {
-                // Skip iclasses (we walk via super through them) and
-                // singleton classes (they carry their own metaclass
-                // semantics; CRuby's propagation skips them too).
-                !m.is_iclass() && !m.is_singleton_like() && m.id() != base_id
-            })
+            .filter(|owner| !owner.is_iclass() && owner.id() != base.id())
+            .flat_map(|owner| owner.iclasses_of(base.id()).map(move |i| (owner, i)))
             .collect();
+        res.sort_by_key(|(_, iclass)| std::cmp::Reverse(iclass.serial()));
+        res
+    }
 
-        for module in candidates {
-            // Find the iclass node `IA` (wrapping base_id) in module's
-            // chain, walking head→super. We need a `&mut` reference to
-            // the predecessor of IA so we can re-link it through a new
-            // prepend iclass. Track predecessor in `prev`.
-            let mut prev = module;
-            let mut cur = match module.superclass() {
-                Some(s) => s,
-                None => continue,
-            };
-            // Track whether we've seen `prepend_id` in the prepend
-            // region of `module` above `IA` — if so, skip insertion to
-            // avoid duplicate iclasses. (The prepend region of a class
-            // with origin sits between head and origin; for a class
-            // without origin, the whole chain.)
-            let module_origin = module.origin();
-            let mut already_present = false;
-            let target_iclass = loop {
-                if cur.is_iclass() && cur.id() == prepend_id {
-                    already_present = true;
-                }
-                if cur.is_iclass() && cur.id() == base_id {
-                    break Some(cur);
-                }
-                if let Some(o) = module_origin
-                    && cur.as_val() == o.as_val()
-                {
-                    // Reached `module`'s origin without finding IA;
-                    // base isn't in `module`'s prepend-side chain, so
-                    // there is nothing to propagate to here.
-                    break None;
-                }
-                match cur.superclass() {
-                    Some(next) => {
-                        prev = cur;
-                        cur = next;
-                    }
-                    None => break None,
-                }
-            };
-            let Some(target) = target_iclass else {
-                continue;
-            };
-            if already_present {
-                continue;
-            }
-            // Insert a fresh iclass for `prepend_module` between `prev`
-            // and `target`. `prev.superclass = new_iclass`,
-            // `new_iclass.superclass = target`.
-            let new_iclass = Value::iclass(prepend_id, Some(target)).as_class();
-            let mut prev_mut = prev;
-            prev_mut.set_superclass(Some(new_iclass));
-            // An existing chain changed under its class variables.
-            crate::globals::cvar_state_inc();
-        }
+    /// Chains of other classes than the one that was named have changed.
+    fn mixins_propagated() {
+        crate::globals::cvar_state_inc();
+        Globals::class_version_inc();
+        Globals::const_version_inc();
     }
 
     pub(crate) fn get_private_method_names(&self, class_id: ClassId) -> Vec<Value> {
@@ -3586,13 +3527,19 @@ impl Store {
         }
     }
 
+    /// The function whose frame a call of the method *func_id* runs in: the
+    /// block, for one `define_method` made of a block.
+    fn method_body(&self, func_id: FuncId) -> FuncId {
+        self[func_id].proc_method_body().unwrap_or(func_id)
+    }
+
     ///
     /// *class_id* has got a method of the function *func_id*: see
     /// [`ISeqInfo::entries`].
     ///
     pub(super) fn note_method_entry(&mut self, class_id: ClassId, func_id: FuncId) {
         let is_class = !self[class_id].get_module().is_module();
-        let body = self[func_id].proc_method_body().unwrap_or(func_id);
+        let body = self.method_body(func_id);
         if let Some(iseq) = self.iseq_mut(body) {
             iseq.entries = match iseq.entries {
                 MethodEntries::None if is_class => MethodEntries::OfClass(class_id),
@@ -3636,6 +3583,12 @@ impl Store {
         self.classes[class_id].methods.insert(name, entry);
         if let Some(func_id) = func_id {
             self.note_method_entry(class_id, func_id);
+            let body = self.method_body(func_id);
+            if self[body].name() != Some(name)
+                && let Some(iseq) = self.iseq_mut(body)
+            {
+                iseq.has_other_name = true;
+            }
         }
         // Membership is on the `(class, method)` pair, not on whatever
         // entry was displaced: `Integer#!` / `#+@` / `#~`, `NilClass#==`

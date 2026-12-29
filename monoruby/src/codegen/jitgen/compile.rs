@@ -1592,12 +1592,8 @@ impl<'a> JitContext<'a> {
                 state.unset_side_effect_guard();
             }
             TraceIr::AliasGvar { new, old } => {
-                let using_fpr = state.get_using_fpr(ir);
-                ir.push(AsmInst::AliasGvar {
-                    new,
-                    old,
-                    using_fpr,
-                });
+                state.flush_gp(ir);
+                ir.alias_gvar(state, new, old);
                 state.unset_side_effect_guard();
             }
 

@@ -675,9 +675,6 @@ pub struct Globals {
     /// Dynamically loaded extensions: their method table, pins and
     /// library handles (`src/ext.rs`).
     pub(crate) ext: crate::ext::ExtState,
-    /// `Kernel#trace_var` hooks: per global-variable name, the commands
-    /// (Procs or Strings) fired after each Ruby-level assignment.
-    pub(crate) gvar_traces: std::collections::HashMap<IdentId, Vec<Value>>,
     /// The enabled `TracePoint`s (`builtins/tracepoint.rs`).
     pub(crate) trace: crate::builtins::tracepoint::TraceHooks,
     /// The exact Integer the next `srand` reports as the previous seed.
@@ -1064,10 +1061,6 @@ impl Globals {
         use alloc::GC;
         self.gvars.mark_values(|v| v.mark(alloc));
         self.special_gvars.mark(|v| v.mark(alloc));
-        self.gvar_traces
-            .values()
-            .flatten()
-            .for_each(|v| v.mark(alloc));
     }
 
     /// Record the arity of the user block driving the current
@@ -1325,7 +1318,6 @@ impl Globals {
             shipped_extension_features: std::collections::HashMap::new(),
             loading_features: std::collections::HashMap::default(),
             ext: crate::ext::ExtState::default(),
-            gvar_traces: std::collections::HashMap::default(),
             trace: Default::default(),
             random_seed_obj: Value::integer(0),
             root_fiber_objs: vec![],
@@ -2321,10 +2313,11 @@ impl Globals {
         self.gvars.define_native_hook(name, hook);
     }
 
-    /// Alias `new_name` to `old_name`. Subsequent reads and writes of
-    /// `new_name` are forwarded to `old_name`'s entry.
-    pub fn alias_global_variable(&mut self, new_name: IdentId, old_name: IdentId) {
-        self.gvars.define_alias(new_name, old_name);
+    /// Alias `new_name` to `old_name`: both names stand for the variable
+    /// `old_name` stands for now. Fails while a `trace_var` hook of the
+    /// variable that `new_name` leaves is running.
+    pub fn alias_global_variable(&mut self, new_name: IdentId, old_name: IdentId) -> Result<()> {
+        self.gvars.define_alias(new_name, old_name)
     }
 
     ///

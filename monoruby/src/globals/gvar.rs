@@ -6,8 +6,6 @@
 //! Each entry in the table is one of:
 //!
 //! - [`GvarEntry::Simple`] — a plain storage cell holding a [`Value`].
-//! - [`GvarEntry::Alias`] — a redirection to another entry, used to implement
-//!   `alias $new $old` on global variables.
 //! - [`GvarEntry::Hooked`] — an entry whose reads and writes are delegated to
 //!   a Rust getter / setter pair. This is analogous to CRuby's
 //!   `rb_define_virtual_variable` / `rb_define_hooked_variable` /
@@ -15,8 +13,10 @@
 //!
 //! The table uses a two-level structure: a `HashMap<IdentId, GvarId>` index
 //! plus a `Vec<GvarEntry>` store so that entries can be referenced by a stable
-//! numeric id (useful for alias redirection and for potential inline caching
-//! in the JIT).
+//! numeric id (which the access sites cache). An entry is a *variable* and the
+//! index says which names it has: `alias $new $old` gives `$new` the entry of
+//! `$old`, and from then on neither name is more the variable's than the other
+//! (CRuby's `rb_global_entry` / `rb_global_variable`).
 
 use super::*;
 
@@ -75,8 +75,6 @@ unsafe impl Sync for NativeGvar {}
 pub enum GvarEntry {
     /// Plain global variable — value is stored in place.
     Simple(Value),
-    /// Alias to another entry.
-    Alias(GvarId),
     /// Virtual / hooked global variable serviced by Rust callbacks.
     Hooked {
         getter: GvarGetter,
@@ -210,6 +208,17 @@ impl Globals {
     }
 }
 
+/// The `Kernel#trace_var` hooks of one variable.
+#[derive(Default)]
+struct GvarTrace {
+    /// The commands (Procs or Strings) in the order they were given. They
+    /// run newest first, as CRuby prepends each registration.
+    cmds: Vec<Value>,
+    /// The hooks are running (`block_trace`): an assignment they make to
+    /// the variable runs none, and its names cannot be aliased away.
+    running: bool,
+}
+
 /// Table of all global variables.
 #[derive(Default)]
 pub struct GvarTable {
@@ -224,16 +233,13 @@ pub struct GvarTable {
     special: Vec<Option<IdentId>>,
     /// The entry of `$=`, whose reads and writes warn.
     ignorecase: Option<GvarId>,
-    /// Moves whenever a name may start resolving to another entry (an
-    /// alias, or a hook installed over one). A `LoadGvar` / `StoreGvar`
-    /// site caches the entry its name resolved to, tagged with this
-    /// ([`GvarTable::cached_entry`]).
+    /// The `trace_var` hooks, of the variables that have any.
+    traces: HashMap<GvarId, GvarTrace>,
+    /// Moves whenever a name starts to stand for another entry (an
+    /// alias). A `LoadGvar` / `StoreGvar` site caches the entry its name
+    /// resolved to, tagged with this ([`GvarTable::cached_entry`]).
     epoch: u32,
 }
-
-/// Maximum number of alias hops that [`GvarTable::resolve`] will follow before
-/// giving up.
-const ALIAS_MAX_DEPTH: usize = 16;
 
 /// Resolve a numbered back-reference name (`$1`, `$10`, `$4294967296`, …)
 /// against the current match. `$1`..`$9` are pre-registered as hooks, so
@@ -261,7 +267,7 @@ impl GvarTable {
         Self::default()
     }
 
-    /// Look up the (non-alias) entry id for `name`, allocating a fresh
+    /// Look up the entry id for `name`, allocating a fresh
     /// [`GvarEntry::Simple(nil)`] entry on first reference.
     fn entry_id(&mut self, name: IdentId) -> GvarId {
         if let Some(&id) = self.index.get(&name) {
@@ -301,21 +307,6 @@ impl GvarTable {
         self.epoch = self.epoch.wrapping_add(1);
     }
 
-    /// Resolve `id` through any alias chain and return the terminal entry id.
-    ///
-    /// If the chain is longer than [`ALIAS_MAX_DEPTH`] the original id is
-    /// returned — this is a defensive measure against alias cycles introduced
-    /// e.g. by `alias $a $b; alias $b $a`.
-    fn resolve(&self, mut id: GvarId) -> GvarId {
-        for _ in 0..ALIAS_MAX_DEPTH {
-            match &self.entries[id.index()] {
-                GvarEntry::Alias(next) => id = *next,
-                _ => return id,
-            }
-        }
-        id
-    }
-
     /// Read `name`. Returns `nil` when the name is undefined.
     ///
     /// This takes `&mut Executor` and `&mut Globals` because hooked variables
@@ -333,7 +324,7 @@ impl GvarTable {
         site: Option<BytecodePtr>,
     ) -> Value {
         if let Some(&id) = globals.gvars.index.get(&name)
-            && globals.gvars.ignorecase == Some(globals.gvars.resolve(id))
+            && globals.gvars.ignorecase == Some(id)
         {
             // Here, not in the getter, which `defined?` runs too. A read
             // cannot raise what an override of `Warning.warn` does.
@@ -385,7 +376,6 @@ impl GvarTable {
             Some(id) => id,
             None => match gvars.index.get(&name) {
                 Some(&id) => {
-                    let id = gvars.resolve(id);
                     *cache = gvars.cache_word(id);
                     id
                 }
@@ -419,10 +409,8 @@ impl GvarTable {
             // match here (mirroring the `$1`..`$9` hook's getter).
             None => return numbered_backref(vm, name),
         };
-        let id = globals.gvars.resolve(id);
         match &globals.gvars.entries[id.index()] {
             GvarEntry::Simple(v) => Some(*v),
-            GvarEntry::Alias(_) => unreachable!("resolve() follows aliases"),
             GvarEntry::Hooked { getter, .. } => {
                 let getter = *getter;
                 getter(vm, globals, name)
@@ -451,11 +439,10 @@ impl GvarTable {
         globals: &mut Globals,
         name: IdentId,
     ) -> bool {
-        if let Some(id) = globals.gvars.index.get(&name).copied() {
-            let id = globals.gvars.resolve(id);
-            if matches!(globals.gvars.entries[id.index()], GvarEntry::Native(_)) {
-                return true;
-            }
+        if let Some(id) = globals.gvars.index.get(&name)
+            && matches!(globals.gvars.entries[id.index()], GvarEntry::Native(_))
+        {
+            return true;
         }
         Self::lookup(vm, globals, name).is_some()
     }
@@ -473,7 +460,6 @@ impl GvarTable {
         // Intern the entry first so we can assign to plain globals without
         // going through the hook path.
         let id = globals.gvars.entry_id(name);
-        let id = globals.gvars.resolve(id);
         Self::store(vm, globals, name, id, val, None)
     }
 
@@ -490,7 +476,6 @@ impl GvarTable {
             Some(id) => id,
             None => {
                 let id = globals.gvars.entry_id(name);
-                let id = globals.gvars.resolve(id);
                 *cache = globals.gvars.cache_word(id);
                 id
             }
@@ -498,7 +483,7 @@ impl GvarTable {
         Self::store(vm, globals, name, id, val, Self::cache_site(cache))
     }
 
-    /// Store `val` into the resolved entry `id` of `name`, then run the
+    /// Store `val` into the entry `id` of `name`, then run the
     /// `trace_var` hooks. `site` is the `StoreGvar` that assigns, when
     /// there is one: a deprecation warning names its line.
     fn store(
@@ -528,7 +513,6 @@ impl GvarTable {
             GvarEntry::Simple(slot) => {
                 *slot = val;
             }
-            GvarEntry::Alias(_) => unreachable!("resolve() follows aliases"),
             GvarEntry::Hooked { setter, .. } => match *setter {
                 Some(setter) => setter(vm, globals, name, val)?,
                 None => {
@@ -542,18 +526,44 @@ impl GvarTable {
                 crate::ext::gvar_native_set(vm, globals, name, hook, val)?;
             }
         }
-        // `Kernel#trace_var` hooks fire after the store, newest first
-        // (CRuby prepends each registration): a Proc command is called
-        // with the assigned value, a String command is eval'ed — via
-        // the `__gvar_trace_eval` Ruby shim, NOT the eval builtin
-        // directly: `eval` reads its caller's bytecode pc, which this
-        // runtime helper doesn't have.
-        if !globals.gvar_traces.is_empty()
-            && let Some(cmds) = globals.gvar_traces.get(&name)
+        // The hooks are the variable's, whichever of its names it was
+        // assigned by.
+        if !globals.gvars.traces.is_empty()
+            && let Some(trace) = globals.gvars.traces.get_mut(&id)
+            && !trace.running
         {
-            let cmds = cmds.clone();
-            let call = IdentId::get_id("call");
-            let eval_shim = IdentId::get_id("__gvar_trace_eval");
+            trace.running = true;
+            let cmds = trace.cmds.clone();
+            let res = Self::run_traces(vm, globals, cmds, val);
+            if let Some(trace) = globals.gvars.traces.get_mut(&id) {
+                trace.running = false;
+                if trace.cmds.is_empty() {
+                    globals.gvars.traces.remove(&id);
+                }
+            }
+            res?;
+        }
+        Ok(())
+    }
+
+    /// Run the `Kernel#trace_var` hooks `cmds` for an assignment of `val`,
+    /// newest first: a Proc command is called with the assigned value, a
+    /// String command is eval'ed — via the `__gvar_trace_eval` Ruby shim,
+    /// NOT the eval builtin directly: `eval` reads its caller's bytecode
+    /// pc, which this runtime helper doesn't have.
+    fn run_traces(
+        vm: &mut Executor,
+        globals: &mut Globals,
+        cmds: Vec<Value>,
+        val: Value,
+    ) -> Result<()> {
+        let call = IdentId::get_id("call");
+        let eval_shim = IdentId::get_id("__gvar_trace_eval");
+        vm.with_temp_scope(|vm| {
+            // A hook can take any of them off while they run.
+            for cmd in &cmds {
+                vm.temp_push(*cmd);
+            }
             for cmd in cmds.into_iter().rev() {
                 if cmd.is_str().is_some() {
                     let main = globals.main_object;
@@ -562,11 +572,41 @@ impl GvarTable {
                     vm.invoke_method_inner(globals, call, cmd, &[val], None, None)?;
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
-    /// Every registered global-variable name (Simple, Alias, or
+    /// `Kernel#trace_var`: hook `cmd` on the variable `name` stands for,
+    /// which exists from now on, whatever its name (#2159).
+    pub(crate) fn add_trace(&mut self, name: IdentId, cmd: Value) {
+        self.declare(name);
+        let id = self.index[&name];
+        self.traces.entry(id).or_default().cmds.push(cmd);
+    }
+
+    /// `Kernel#untrace_var`: take `cmd`, or every hook, off the variable
+    /// `name` stands for. Answers what was removed, newest first.
+    pub(crate) fn remove_trace(&mut self, name: IdentId, cmd: Option<Value>) -> Vec<Value> {
+        let Some(&id) = self.index.get(&name) else {
+            return vec![];
+        };
+        let Some(trace) = self.traces.get_mut(&id) else {
+            return vec![];
+        };
+        let removed = match cmd {
+            None => trace.cmds.drain(..).rev().collect(),
+            Some(cmd) => match trace.cmds.iter().rposition(|c| c.id() == cmd.id()) {
+                Some(pos) => vec![trace.cmds.remove(pos)],
+                None => vec![],
+            },
+        };
+        if trace.cmds.is_empty() && !trace.running {
+            self.traces.remove(&id);
+        }
+        removed
+    }
+
+    /// Every registered global-variable name (Simple or
     /// Hooked), for `Kernel#global_variables`.
     ///
     /// Not the interpreter's own entries — the `$!` save
@@ -604,7 +644,7 @@ impl GvarTable {
         match self.index.get(&name) {
             None => true,
             Some(&id) => matches!(
-                self.entries[self.resolve(id).index()],
+                self.entries[id.index()],
                 GvarEntry::Hooked { getter, .. } if std::ptr::fn_addr_eq(getter, undef_getter as GvarGetter)
             ),
         }
@@ -615,7 +655,7 @@ impl GvarTable {
         self.index.contains_key(&name)
     }
 
-    /// Returns `true` if `name` has any entry — Simple, Alias, or Hooked.
+    /// Returns `true` if `name` has any entry — Simple or Hooked.
     /// Used by the gvar unit tests as a cheap "is the name registered"
     /// probe; runtime `defined?` evaluation goes through
     /// [`GvarTable::defined_runtime`] instead so it can also call hook
@@ -627,13 +667,12 @@ impl GvarTable {
 
     /// Plain getter that only consults [`GvarEntry::Simple`] entries and
     /// ignores hooks. Returns `None` if `name` is unknown or is currently a
-    /// hook/alias rather than a simple value.
+    /// hook rather than a simple value.
     ///
     /// This is the fast-path used at pre-known plain global variable names
     /// (e.g. `$0`, `$!`, `$*`) where no hook is ever involved.
     pub fn get_simple(&self, name: IdentId) -> Option<Value> {
         let id = self.index.get(&name).copied()?;
-        let id = self.resolve(id);
         if let GvarEntry::Simple(v) = self.entries[id.index()] {
             Some(v)
         } else {
@@ -641,8 +680,8 @@ impl GvarTable {
         }
     }
 
-    /// Plain setter that stores into the resolved [`GvarEntry::Simple`]
-    /// entry, creating one if necessary. Hooks are bypassed — callers should
+    /// Plain setter that stores into the [`GvarEntry::Simple`] entry of
+    /// `name`, creating one if necessary. Hooks are bypassed — callers should
     /// use [`GvarTable::set`] instead when hook semantics are required.
     ///
     /// Panics if `name` resolves to a [`GvarEntry::Hooked`] entry: that
@@ -651,10 +690,12 @@ impl GvarTable {
     /// a bug at the call site.
     pub fn set_simple(&mut self, name: IdentId, val: Value) {
         let id = self.entry_id(name);
-        let id = self.resolve(id);
+        if self.is_undefined(name) {
+            self.entries[id.index()] = GvarEntry::Simple(val);
+            return;
+        }
         match &mut self.entries[id.index()] {
             GvarEntry::Simple(slot) => *slot = val,
-            GvarEntry::Alias(_) => unreachable!("resolve() follows aliases"),
             GvarEntry::Hooked { .. } | GvarEntry::Native(_) => panic!(
                 "set_simple called on hooked global variable {name}; \
                  use set_gvar through the hook API instead"
@@ -662,8 +703,8 @@ impl GvarTable {
         }
     }
 
-    /// Install a hooked entry for `name`. Replaces any previously registered
-    /// hook/alias, but if `name` already held a `Simple` value its contents
+    /// Hook the variable `name` stands for. Replaces any previously registered
+    /// hook, but if `name` already held a `Simple` value its contents
     /// are discarded.
     pub fn define_hook(
         &mut self,
@@ -673,7 +714,6 @@ impl GvarTable {
     ) {
         let id = self.entry_id(name);
         self.entries[id.index()] = GvarEntry::Hooked { getter, setter };
-        self.bump_epoch();
     }
 
     /// Install an extension's hooks for `name`, replacing whatever entry
@@ -681,33 +721,46 @@ impl GvarTable {
     pub fn define_native_hook(&mut self, name: IdentId, hook: NativeGvar) {
         let id = self.entry_id(name);
         self.entries[id.index()] = GvarEntry::Native(hook);
-        self.bump_epoch();
     }
 
-    /// Install an alias: reading or writing `new_name` is redirected to
-    /// `old_name`.
-    pub fn define_alias(&mut self, new_name: IdentId, old_name: IdentId) {
-        let target = self.entry_id(old_name);
-        let target = self.resolve(target);
-        let id = self.entry_id(new_name);
-        if id == target {
-            // alias $x $x — nothing to do.
-            return;
+    /// `rb_alias_variable`: `new_name` stands for the variable of
+    /// `old_name` from now on. The other names of the variable it stood for
+    /// so far keep that one; without any, the variable is gone and its
+    /// `trace_var` hooks with it.
+    pub fn define_alias(&mut self, new_name: IdentId, old_name: IdentId) -> Result<()> {
+        self.declare(old_name);
+        let target = self.index[&old_name];
+        let Some(&old) = self.index.get(&new_name) else {
+            // Nothing has cached an entry for a name that had none.
+            self.index.insert(new_name, target);
+            return Ok(());
+        };
+        if old == target {
+            return Ok(());
         }
-        self.entries[id.index()] = GvarEntry::Alias(target);
+        if self.traces.get(&old).is_some_and(|trace| trace.running) {
+            return Err(MonorubyErr::runtimeerr("can't alias in tracer"));
+        }
+        self.index.insert(new_name, target);
         self.bump_epoch();
+        if !self.index.values().any(|id| *id == old) {
+            self.entries[old.index()] = GvarEntry::Simple(Value::nil());
+            self.traces.remove(&old);
+        }
+        Ok(())
     }
 
     /// Iterate over the [`Value`]s stored directly in [`GvarEntry::Simple`]
-    /// entries so the GC can mark them. Hooked entries are not iterated here;
-    /// their backing storage (e.g. [`Globals::load_path`]) is marked through
-    /// its owner.
+    /// entries, and the `trace_var` hooks, so the GC can mark them. Hooked
+    /// entries are not iterated here; their backing storage (e.g.
+    /// [`Globals::load_path`]) is marked through its owner.
     pub fn mark_values<F: FnMut(Value)>(&self, mut f: F) {
         for entry in &self.entries {
             if let GvarEntry::Simple(v) = entry {
                 f(*v);
             }
         }
+        self.traces.values().flat_map(|t| &t.cmds).for_each(|v| f(*v));
     }
 }
 
@@ -988,6 +1041,12 @@ fn set_process_title(title: &[u8]) {
 /// names by hand.
 ///
 pub fn init_builtin_gvars(globals: &mut Globals) {
+    fn alias(globals: &mut Globals, new_name: IdentId, old_name: IdentId) {
+        globals
+            .alias_global_variable(new_name, old_name)
+            .expect("no trace_var hook is running yet");
+    }
+
     // --- Exception being handled (`$!`) ---------------------------------------
 
     // `$!` is per execution context in CRuby — each Fiber sees its own
@@ -1230,8 +1289,8 @@ pub fn init_builtin_gvars(globals: &mut Globals) {
         None,
     );
     // `$:` and `$-I` are aliases of `$LOAD_PATH`.
-    globals.alias_global_variable(IdentId::get_id("$:"), IdentId::get_id("$LOAD_PATH"));
-    globals.alias_global_variable(IdentId::get_id("$-I"), IdentId::get_id("$LOAD_PATH"));
+    alias(globals, IdentId::get_id("$:"), IdentId::get_id("$LOAD_PATH"));
+    alias(globals, IdentId::get_id("$-I"), IdentId::get_id("$LOAD_PATH"));
 
     // --- Loaded features ----------------------------------------------------
 
@@ -1248,7 +1307,8 @@ pub fn init_builtin_gvars(globals: &mut Globals) {
         get_loaded_features_hook,
         None,
     );
-    globals.alias_global_variable(
+    alias(
+        globals,
         IdentId::get_id("$\""),
         IdentId::get_id("$LOADED_FEATURES"),
     );
@@ -1292,9 +1352,9 @@ pub fn init_builtin_gvars(globals: &mut Globals) {
     field_gvar!("$.", lineno, set_lineno, get_lineno, set_lineno_hook);
 
     // English aliases and the command-line-flag spellings.
-    globals.alias_global_variable(IdentId::get_id("$-0"), IdentId::get_id("$/"));
-    globals.alias_global_variable(IdentId::GVAR_STDOUT_ALIAS, IdentId::GVAR_STDOUT);
-    globals.alias_global_variable(IdentId::get_id("$-F"), IdentId::get_id("$;"));
+    alias(globals, IdentId::get_id("$-0"), IdentId::get_id("$/"));
+    alias(globals, IdentId::GVAR_STDOUT_ALIAS, IdentId::GVAR_STDOUT);
+    alias(globals, IdentId::get_id("$-F"), IdentId::get_id("$;"));
 
     // --- Exception backtrace --------------------------------------------------
 
@@ -1356,22 +1416,17 @@ pub fn init_builtin_gvars(globals: &mut Globals) {
     // `$-a`, `$-l`, `$-p` mirror the corresponding CLI switches (set by
     // `set_cli_flag_gvars` during option processing in `main`) and are
     // read-only like in CRuby.
-    fn get_cli_flag(
+    fn get_cli_flag<const IDX: usize>(
         _vm: &mut Executor,
         _globals: &mut Globals,
-        name: IdentId,
+        _name: IdentId,
     ) -> Option<Value> {
-        let idx = match name.get_name().as_str() {
-            "$-a" => 0,
-            "$-l" => 1,
-            _ => 2,
-        };
-        Some(Value::bool(CLI_FLAGS[idx].load(std::sync::atomic::Ordering::Relaxed)))
+        Some(Value::bool(CLI_FLAGS[IDX].load(std::sync::atomic::Ordering::Relaxed)))
     }
 
-    for flag in ["$-a", "$-l", "$-p"] {
-        globals.define_hooked_variable(IdentId::get_id(flag), get_cli_flag, None);
-    }
+    globals.define_hooked_variable(IdentId::get_id("$-a"), get_cli_flag::<0>, None);
+    globals.define_hooked_variable(IdentId::get_id("$-l"), get_cli_flag::<1>, None);
+    globals.define_hooked_variable(IdentId::get_id("$-p"), get_cli_flag::<2>, None);
 }
 
 /// Backing store for the `$-a` / `$-l` / `$-p` command-line flag
@@ -1400,7 +1455,7 @@ fn undef_getter(_: &mut Executor, _: &mut Globals, _: IdentId) -> Option<Value> 
 /// an ordinary one (`rb_gvar_undef_setter`).
 fn undef_setter(_: &mut Executor, globals: &mut Globals, name: IdentId, val: Value) -> Result<()> {
     let gvars = &mut globals.gvars;
-    let id = gvars.resolve(gvars.index[&name]);
+    let id = gvars.index[&name];
     gvars.entries[id.index()] = GvarEntry::Simple(val);
     Ok(())
 }
@@ -1464,7 +1519,7 @@ mod tests {
         let mut t = GvarTable::new();
         t.set_simple(n("$test_def_simple"), Value::integer(1));
         t.define_hook(n("$test_def_hook"), dummy_get, None);
-        t.define_alias(n("$test_def_alias"), n("$test_def_simple"));
+        t.define_alias(n("$test_def_alias"), n("$test_def_simple")).unwrap();
         assert!(t.is_defined(n("$test_def_simple")));
         assert!(t.is_defined(n("$test_def_hook")));
         assert!(t.is_defined(n("$test_def_alias")));
@@ -1477,7 +1532,7 @@ mod tests {
         // slot and vice versa.
         let mut t = GvarTable::new();
         t.set_simple(n("$test_a"), Value::integer(1));
-        t.define_alias(n("$test_b"), n("$test_a"));
+        t.define_alias(n("$test_b"), n("$test_a")).unwrap();
         // read through alias
         assert_eq!(t.get_simple(n("$test_b")), Some(Value::integer(1)));
         // write through alias
@@ -1491,8 +1546,8 @@ mod tests {
         // $c -> $b -> $a, all reads/writes land in $a's slot.
         let mut t = GvarTable::new();
         t.set_simple(n("$test_chain_a"), Value::integer(0));
-        t.define_alias(n("$test_chain_b"), n("$test_chain_a"));
-        t.define_alias(n("$test_chain_c"), n("$test_chain_b"));
+        t.define_alias(n("$test_chain_b"), n("$test_chain_a")).unwrap();
+        t.define_alias(n("$test_chain_c"), n("$test_chain_b")).unwrap();
         t.set_simple(n("$test_chain_c"), Value::integer(7));
         assert_eq!(t.get_simple(n("$test_chain_a")), Some(Value::integer(7)));
         assert_eq!(t.get_simple(n("$test_chain_b")), Some(Value::integer(7)));
@@ -1506,8 +1561,8 @@ mod tests {
         let mut t = GvarTable::new();
         t.set_simple(n("$test_cycle_x"), Value::integer(1));
         t.set_simple(n("$test_cycle_y"), Value::integer(2));
-        t.define_alias(n("$test_cycle_x"), n("$test_cycle_y"));
-        t.define_alias(n("$test_cycle_y"), n("$test_cycle_x"));
+        t.define_alias(n("$test_cycle_x"), n("$test_cycle_y")).unwrap();
+        t.define_alias(n("$test_cycle_y"), n("$test_cycle_x")).unwrap();
         // get_simple just needs to terminate; the value it returns is
         // unspecified once a cycle is involved.
         let _ = t.get_simple(n("$test_cycle_x"));
@@ -1547,7 +1602,7 @@ mod tests {
         // Hooked, but is_defined should report true.
         let mut t = GvarTable::new();
         t.define_hook(n("$test_h_hook"), dummy_get, None);
-        t.define_alias(n("$test_h_alias"), n("$test_h_hook"));
+        t.define_alias(n("$test_h_alias"), n("$test_h_hook")).unwrap();
         assert!(t.get_simple(n("$test_h_alias")).is_none());
         assert!(t.is_defined(n("$test_h_alias")));
     }
@@ -1557,7 +1612,7 @@ mod tests {
         // `alias $x $x` must not destroy the entry.
         let mut t = GvarTable::new();
         t.set_simple(n("$test_self_alias"), Value::integer(11));
-        t.define_alias(n("$test_self_alias"), n("$test_self_alias"));
+        t.define_alias(n("$test_self_alias"), n("$test_self_alias")).unwrap();
         assert_eq!(
             t.get_simple(n("$test_self_alias")),
             Some(Value::integer(11))

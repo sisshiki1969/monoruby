@@ -226,6 +226,12 @@ impl<'pr> Lowerer<'pr> {
 
     pub(super) fn lower_call(&mut self, node: &prism::CallNode<'pr>, loc: Loc) -> Result<Node, MonorubyErr> {
         let receiver_opt = node.receiver();
+        if receiver_opt.is_some()
+            && let Some(message) = node.message_loc()
+        {
+            self.source_info
+                .set_message_position(loc, location_to_loc(&message).0);
+        }
         // What runs between reading the receiver and the call: see
         // `lower_operand_before`. A block literal runs inside the call,
         // after the receiver is in hand.

@@ -1941,6 +1941,17 @@ impl AsmIr {
         self.handle_error(error);
     }
 
+    pub(super) fn alias_gvar(&mut self, state: &AbstractFrame, new: IdentId, old: IdentId) {
+        let using_fpr = state.using_fpr_offset();
+        let error = self.new_error(state);
+        self.push(AsmInst::AliasGvar {
+            new,
+            old,
+            using_fpr,
+        });
+        self.handle_error(error);
+    }
+
     pub(super) fn check_exit(&mut self, state: &AbstractFrame, kind: NonlocalExitKind, val: SlotId) {
         let using_fpr = state.using_fpr_offset();
         let error = self.new_error(state);

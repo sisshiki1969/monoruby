@@ -43,7 +43,7 @@ four live in `Codegen` / `JitModule` (`codegen.rs`) as plain memory words.
 | `Store::insert_method` (`globals/store/class.rs`) | `def`, `define_method`, `attr_*`, `alias_method` | units that resolved that name |
 | `Store::remove_method` | `remove_method`, `undef_method` | units that resolved that name |
 | visibility update (same file) | `public` / `private` / `protected` on an existing entry | units that resolved that name |
-| `include_or_prepend_module` (`value/rvalue/module.rs`), `propagate_include_to_includers` (`globals/store/class.rs`) | `include`, `prepend` | everything |
+| `include_or_prepend_module` (`value/rvalue/module.rs`), `Store::include_module` / `Store::prepend_module` (`globals/store/class.rs`) | `include`, `prepend` | everything |
 | `import_methods` (`builtins/module.rs`), `Executor::activate_refinements` (`executor/definition.rs`) | refinement import, `using` — see [`refinements.md`](refinements.md) §6.1 | everything |
 
 The first three go through `Store::method_table_changed(name)`

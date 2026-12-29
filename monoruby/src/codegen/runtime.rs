@@ -1110,6 +1110,9 @@ pub(crate) fn record_super_position(vm: &Executor, globals: &Globals, lfp: Lfp) 
     let home = lfp.outermost().0;
     let info = &globals.store[home.func_id()];
     if let Some(iseq) = info.is_iseq() {
+        if globals.store[iseq].has_other_name {
+            record_callee_name(vm, globals, home);
+        }
         match globals.store[iseq].entries {
             // The body of a script or of a class.
             MethodEntries::None => return,
@@ -1139,6 +1142,19 @@ fn record_super_position_of(vm: &Executor, globals: &Globals, home: Lfp) {
             module,
             refinement,
         ]));
+    }
+}
+
+/// Record the name the method whose frame is *home* was called by, unless
+/// it is the method's own: `__callee__` may ask for it when the frame is no
+/// longer on the stack ([`record_super_position`]).
+#[inline(never)]
+fn record_callee_name(vm: &Executor, globals: &Globals, home: Lfp) {
+    if home.callee_name().is_none()
+        && let Some(name) =
+            crate::builtins::kernel::called_by_other_name(&globals.store, vm.cfp(), home)
+    {
+        home.set_callee_name(name);
     }
 }
 
@@ -4180,11 +4196,18 @@ pub(super) extern "C" fn set_global_var(
 /// Alias global variable `new_name` to `old_name`.
 ///
 pub(super) extern "C" fn alias_global_var(
+    vm: &mut Executor,
     globals: &mut Globals,
     new_name: IdentId,
     old_name: IdentId,
-) {
-    globals.alias_global_variable(new_name, old_name);
+) -> Option<Value> {
+    match globals.alias_global_variable(new_name, old_name) {
+        Ok(()) => Some(Value::nil()),
+        Err(err) => {
+            vm.set_error(err);
+            None
+        }
+    }
 }
 
 ///

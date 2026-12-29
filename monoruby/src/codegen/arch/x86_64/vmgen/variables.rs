@@ -290,12 +290,14 @@ impl Codegen {
     pub(super) fn vm_alias_gvar(&mut self) -> CodePtr {
         let label = self.jit.get_current_address();
         monoasm! { &mut self.jit,
-            movl rsi, [r13 - 16];   // rsi <- new (op1_l)
-            movl rdx, [r13 - 8];    // rdx <- old (extension u32)
-            movq rdi, r12;          // &mut Globals
+            movl rdx, [r13 - 16];   // rdx <- new (op1_l)
+            movl rcx, [r13 - 8];    // rcx <- old (extension u32)
+            movq rdi, rbx;          // &mut Executor
+            movq rsi, r12;          // &mut Globals
             movq rax, (runtime::alias_global_var);
             call rax;
         };
+        self.vm_handle_error();
         self.fetch_and_dispatch();
         label
     }
