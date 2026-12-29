@@ -18,7 +18,7 @@
 #
 # `--disable-did_you_mean` (and `--disable-gems`, as in CRuby) skips
 # this file, so the constant is undefined and the methods are not there.
-autoload :DidYouMean, "did_you_mean"
+Object.__core_autoload :DidYouMean, "did_you_mean"
 
 [::NameError, ::KeyError, ::LoadError, ::NoMatchingPatternKeyError].each do |klass|
   klass.class_eval do

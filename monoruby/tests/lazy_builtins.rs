@@ -31,9 +31,9 @@ fn lazy_builtins_are_not_read_at_start() {
                 Enumerator.const_defined?(:Lazy), Object.constants.include?(:Ractor)]
         b = n.()
         [Pathname, Monitor, MonitorMixin, Ractor, Enumerator::Lazy]
-        print [a, defs.uniq, b, n.(), Object.autoload?(:Pathname), Enumerator.autoload?(:Lazy)].inspect"##,
+        print [a, defs.uniq, b, n.(), Object.__core_autoload?(:Pathname), Enumerator.__core_autoload?(:Lazy)].inspect"##,
     );
-    assert_eq!(got, r#"[0, ["constant", true], 0, 4, nil, nil]"#);
+    assert_eq!(got, r#"[0, ["constant", true], 0, 4, false, false]"#);
 }
 
 #[test]
@@ -176,4 +176,69 @@ fn lazy_builtin_loaded_under_using_sees_no_refinement() {
         $r2620
         "#,
     );
+}
+
+// #3257: a program that registers its own autoload for one of these
+// constants (Bundler up to 2.7 does, for `Pathname`) finds it defined, as
+// on CRuby: nothing is registered, and `autoload?` says so.
+#[test]
+fn a_programs_autoload_leaves_the_core_alone() {
+    let code = r##"
+class << Object
+  def const_added(name) = (puts "added #{name}"; super)
+end
+names = %i[Pathname Ractor TracePoint Monitor MonitorMixin RbConfig CROSS_COMPILING
+           Gem ErrorHighlight DidYouMean SyntaxSuggest]
+p names.map { |c| autoload?(c) }, Enumerator.autoload?(:Lazy)
+names.each { |c| autoload c, "no_such_feature_3257" }
+autoload :Pathname, "pathname"
+autoload :Zork3257, "no_such_feature_3257"
+Enumerator.autoload :Lazy, "no_such_feature_3257"
+p names.map { |c| autoload?(c) }, Enumerator.autoload?(:Lazy), autoload?(:Zork3257)
+Object.singleton_class.remove_method :const_added
+p Pathname.new("a") + "b", Ractor.current.class, TracePoint.name, Monitor.new.synchronize { 1 }
+p MonitorMixin.class, RbConfig::CONFIG["ruby_version"], CROSS_COMPILING, Gem::VERSION.class
+p DidYouMean.class, SyntaxSuggest.class, ErrorHighlight.class, [1].lazy.map { _1 + 1 }.to_a
+# The name is free in another module, though.
+class Scope3257; autoload :Pathname, "scoped_3257"; end
+p Scope3257.autoload?(:Pathname), String.autoload?(:Pathname)
+# A constant that is there is no business of a frozen module either, and
+# stays located where it was assigned.
+m = Module.new
+m.const_set(:X, 1); line = __LINE__
+m.autoload :X, "no_such_feature_3257"
+p m.const_source_location(:X)[1] == line, m.freeze.autoload(:X, "no_such_feature_3257")
+p((m.autoload(:Y, "no_such_feature_3257") rescue $!.class), (m.autoload(:X, "") rescue $!.class))
+"##;
+    compare(code);
+}
+
+// `remove_const` answers what it removes, loaded or not, and the name is
+// then free for a program's own.
+#[test]
+fn a_core_constant_removed_before_its_first_use() {
+    compare(
+        r##"
+p %i[Pathname Ractor TracePoint Monitor].map { |c| Object.send(:remove_const, c).name }
+p defined?(Pathname), Enumerator.send(:remove_const, :Lazy).name
+autoload :Pathname, "no_such_feature_3257"
+p autoload?(:Pathname)
+begin; Pathname; rescue LoadError; p $!.message; end
+"##,
+    );
+}
+
+/// Run *code* as a program of its own, on monoruby and on CRuby.
+fn compare(code: &str) {
+    let run = |ruby: &std::ffi::OsStr| {
+        let out = std::process::Command::new(ruby)
+            .env_remove("RUBYOPT")
+            .args(["-W0", "-e", code])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
+    };
+    let expected = run(ruby_path().as_ref());
+    assert!(!expected.is_empty());
+    assert_eq!(run(env!("CARGO_BIN_EXE_monoruby").as_ref()), expected);
 }

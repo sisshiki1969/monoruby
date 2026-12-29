@@ -467,7 +467,7 @@ class Ractor
         true
       else
         [:Monitor, :TracePoint, :StringIO, :StringScanner].any? do |name|
-          !Object.autoload?(name) && Object.const_defined?(name) && Object.const_get(name) === obj
+          !Object.autoload?(name) && !Object.__core_autoload?(name) && Object.const_defined?(name) && Object.const_get(name) === obj
         end
       end
     end

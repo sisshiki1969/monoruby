@@ -64,6 +64,14 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(MODULE_CLASS, builtin_sig("attr_writer", ATTR_WRITER_SIG));
     globals.define_builtin(MODULE_CLASS, builtin_sig("autoload", AUTOLOAD_SIG));
     globals.define_builtin(MODULE_CLASS, builtin_sig("autoload?", AUTOLOAD_QUERY_SIG));
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin_sig("__core_autoload", CORE_AUTOLOAD_SIG),
+    );
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin_sig("__core_autoload?", CORE_AUTOLOAD_QUERY_SIG),
+    );
     // Registered as a rest-arg builtin so that the dispatch layer
     // doesn't pre-format the arity error with monoruby's default
     // "expected 0..3"; the function does its own arity check below
@@ -1023,11 +1031,20 @@ pub(super) fn autoload_on(
     if feature.as_os_str().is_empty() {
         return Err(MonorubyErr::argumenterr("empty feature name"));
     }
+    let class_id = target.as_class_id();
+    // `rb_autoload_str`: nothing to do for a constant that is there, not
+    // even for a frozen module.
+    if globals
+        .store
+        .get_constant(class_id, const_name)
+        .is_some_and(|state| state.is_defined_for_autoload())
+    {
+        return Ok(Value::nil());
+    }
     // CRuby raises a `FrozenError` *before* recording any autoload state so
     // that `frozen_module.autoload :Foo, ...` neither installs the entry
     // nor stores the constant name.
     target.ensure_not_frozen(&globals.store)?;
-    let class_id = target.as_class_id();
     // `autoload :Foo, path` naming a file that is already loaded (or is
     // the current `require`'s in-flight file) still *registers*: CRuby
     // lists the constant in `Module#constants`, fires `const_added`,
@@ -1036,10 +1053,6 @@ pub(super) fn autoload_on(
     // load, so the entry is born retired — `autoload?` answers nil and
     // `const_defined?` false for as long as the file stays loaded.
     let already_loaded = autoload_feature_already_loaded(globals, &feature);
-    let was_autoload = match globals.store.get_constant(class_id, const_name) {
-        None => true,
-        Some(state) => state.is_autoload(),
-    };
     globals
         .store
         .set_constant_autoload(class_id, const_name, feature, feature_encoding);
@@ -1060,18 +1073,61 @@ pub(super) fn autoload_on(
     {
         globals.store[class_id].record_constant_location(const_name, location);
     }
-    if was_autoload {
-        let receiver = globals.store[class_id].get_module().into();
-        vm.invoke_method_inner(
-            globals,
-            IdentId::CONST_ADDED,
-            receiver,
-            &[Value::symbol(const_name)],
-            None,
-            None,
-        )?;
-    }
+    let receiver = globals.store[class_id].get_module().into();
+    vm.invoke_method_inner(
+        globals,
+        IdentId::CONST_ADDED,
+        receiver,
+        &[Value::symbol(const_name)],
+        None,
+        None,
+    )?;
     Ok(Value::nil())
+}
+
+///
+/// ### Module#__core_autoload
+///
+/// - __core_autoload(name, feature) -> nil
+///
+/// `autoload` for the constants CRuby has from the start and monoruby
+/// loads when they are first named (`builtins/startup.rb`). A program must
+/// not see the difference: `AutoloadEntry::core`.
+#[monoruby_builtin]
+fn core_autoload(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    pc: BytecodePtr,
+    name: Value,
+    feature: Value,
+) -> Result<Value> {
+    let target = lfp.self_val();
+    autoload_on(vm, globals, target, name, feature, pc)?;
+    let name = name.expect_symbol_or_string(globals)?;
+    globals.store.set_autoload_core(target.as_class_id(), name);
+    Ok(Value::nil())
+}
+
+///
+/// ### Module#__core_autoload?
+///
+/// - __core_autoload?(name) -> bool
+///
+/// Is the constant registered by `__core_autoload` and not loaded yet?
+#[monoruby_builtin]
+fn core_autoload_query(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    name: Value,
+) -> Result<Value> {
+    let name = name.expect_symbol_or_string(globals)?;
+    let module = lfp.self_val().as_class();
+    Ok(Value::bool(
+        pending_autoload(globals, module, name, false).is_some_and(|entry| entry.core),
+    ))
 }
 
 ///
@@ -1111,55 +1167,52 @@ pub(super) fn autoload_query_on(
     name: IdentId,
     inherit: bool,
 ) -> Result<Value> {
+    Ok(match pending_autoload(globals, module, name, inherit) {
+        Some(entry) if !entry.core => entry.feature_value(),
+        _ => Value::nil(),
+    })
+}
+
+/// The autoload that naming the constant would run now, if any.
+fn pending_autoload(
+    globals: &Globals,
+    module: Module,
+    name: IdentId,
+    inherit: bool,
+) -> Option<&AutoloadEntry> {
     let mut module = module;
     loop {
         if let Some(state) = globals.store.get_constant(module.id(), name) {
-            match &state.kind {
-                ConstStateKind::Autoload(entry) => match entry.state {
-                    // CRuby 3.0+: to the thread running the load,
-                    // `autoload?` is nil — that thread is past the point
-                    // where an autoload is pending, there being nothing
-                    // left for it to schedule. Every other thread still
-                    // has one pending and gets the path, exactly as it
-                    // would before the load started.
-                    AutoloadState::Loading { .. } if entry.loading_here() => {
-                        return Ok(Value::nil());
-                    }
-                    // The entry's file has already run while it was
-                    // registered, so there is nothing left to
-                    // schedule — unless the feature has since left
-                    // `$LOADED_FEATURES`, which makes it live again.
-                    AutoloadState::Consumed if !autoload_pending(globals, &entry.feature) => {
-                        return Ok(Value::nil());
-                    }
-                    // The file is running on this thread — for another
-                    // constant registered to it. CRuby finds the feature
-                    // provided (`check_autoload_required`), so nothing is
-                    // pending until the load is over (#2128).
-                    AutoloadState::Idle if autoload_running_here(globals, &entry.feature) => {
-                        return Ok(Value::nil());
-                    }
-                    AutoloadState::Idle
-                    | AutoloadState::Consumed
-                    | AutoloadState::Loading { .. } => {
-                        return Ok(entry.feature_value());
-                    }
-                },
-                // A loaded constant, and a `TOPLEVEL_BINDING` that
-                // has not been built yet, both have no autoload to
-                // report.
-                ConstStateKind::Loaded(_) | ConstStateKind::LazyToplevelBinding => {
-                    return Ok(Value::nil());
+            // A loaded constant, and a `TOPLEVEL_BINDING` that has not
+            // been built yet, both have no autoload to report.
+            let entry = state.autoload_entry()?;
+            return match entry.state {
+                // CRuby 3.0+: to the thread running the load,
+                // `autoload?` is nil — that thread is past the point
+                // where an autoload is pending, there being nothing
+                // left for it to schedule. Every other thread still
+                // has one pending and gets the path, exactly as it
+                // would before the load started.
+                AutoloadState::Loading { .. } if entry.loading_here() => None,
+                // The entry's file has already run while it was
+                // registered, so there is nothing left to
+                // schedule — unless the feature has since left
+                // `$LOADED_FEATURES`, which makes it live again.
+                AutoloadState::Consumed if !autoload_pending(globals, &entry.feature) => None,
+                // The file is running on this thread — for another
+                // constant registered to it. CRuby finds the feature
+                // provided (`check_autoload_required`), so nothing is
+                // pending until the load is over (#2128).
+                AutoloadState::Idle if autoload_running_here(globals, &entry.feature) => None,
+                AutoloadState::Idle | AutoloadState::Consumed | AutoloadState::Loading { .. } => {
+                    Some(entry)
                 }
-            }
+            };
         }
         if !inherit {
-            return Ok(Value::nil());
+            return None;
         }
-        match module.superclass() {
-            Some(superclass) => module = superclass,
-            None => return Ok(Value::nil()),
-        }
+        module = module.superclass()?;
     }
 }
 
@@ -2521,6 +2574,18 @@ fn remove_const(
     {
         let qualified = format!("{}::{}", module.get_name(&globals.store), name);
         crate::value::emit_deprecated_constant_warning(vm, globals, &qualified)?;
+    }
+    // What is removed is answered, so a constant of the core that is not
+    // loaded yet is loaded first. One whose file is missing just goes.
+    if globals
+        .store
+        .get_constant(module, name)
+        .and_then(|state| state.autoload_entry())
+        .is_some_and(|entry| entry.core)
+        && let Err(err) = vm.get_constant(globals, module, name)
+        && !matches!(err.kind(), MonorubyErrKind::Load(_))
+    {
+        return Err(err);
     }
     match globals.remove_constant(module, name) {
         Some(v) => Ok(v),

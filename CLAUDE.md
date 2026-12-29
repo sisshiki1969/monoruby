@@ -733,7 +733,10 @@ reproducible build. It performs two jobs:
      (#2620), so the classes few programs name are autoloads that
      `startup.rb` registers — `Enumerator::Lazy` (`lazy.rb`), `Ractor`,
      `Monitor` / `MonitorMixin` (`monitor.rb`), `Pathname`
-     (`pathname_builtins.rb`), next to `TracePoint`. A
+     (`pathname_builtins.rb`), next to `TracePoint`. They are registered
+     with `Module#__core_autoload`, not `autoload`: a program takes them
+     for defined, so its own `autoload` of the name does nothing and
+     `autoload?` is nil (#3257); the core asks `__core_autoload?`. A
      method that must exist before the class is named goes elsewhere
      (`Kernel#Pathname` is in `kernel.rb`), and native code that
      resolves a class by name must go through the autoload-aware

@@ -182,11 +182,11 @@ fn error_highlight_is_loaded_on_first_use() {
     let got = eval(
         &[],
         &format!(
-            r#"p [defined?(ErrorHighlight), Object.autoload?(:ErrorHighlight), {LOADED},
+            r#"p [defined?(ErrorHighlight), Object.__core_autoload?(:ErrorHighlight), {LOADED},
                   NameError.ancestors.first]"#
         ),
     );
-    assert_eq!(got, r#"["constant", "error_highlight", false, NameError]"#);
+    assert_eq!(got, r#"["constant", true, false, NameError]"#);
 
     // Messages that are never decorated do not load it: a rescued
     // error's `message`, and the detailed message of another class.
@@ -204,7 +204,7 @@ fn error_highlight_is_loaded_on_first_use() {
         &[],
         &format!(
             r#"begin; nil.foo; rescue => e; m = e.detailed_message(highlight: false); end
-               p [m, {LOADED}, Object.autoload?(:ErrorHighlight),
+               p [m, {LOADED}, Object.__core_autoload?(:ErrorHighlight),
                   NameError.ancestors.first(2), TypeError.ancestors.first,
                   ArgumentError.ancestors.first]"#
         ),
@@ -213,7 +213,7 @@ fn error_highlight_is_loaded_on_first_use() {
     // on top, as it does on CRuby where it is required second.
     assert_eq!(
         got,
-        "[\"undefined method 'foo' for nil (NoMethodError)\", true, nil, \
+        "[\"undefined method 'foo' for nil (NoMethodError)\", true, false, \
          [DidYouMean::Correctable, ErrorHighlight::CoreExt], ErrorHighlight::CoreExt, \
          ErrorHighlight::CoreExt]"
     );
@@ -229,9 +229,9 @@ fn error_highlight_is_loaded_on_first_use() {
     let got = eval(
         &[],
         r#"p [require("error_highlight"), ErrorHighlight.respond_to?(:spot),
-              Object.autoload?(:ErrorHighlight)]"#,
+              Object.__core_autoload?(:ErrorHighlight)]"#,
     );
-    assert_eq!(got, "[true, true, nil]");
+    assert_eq!(got, "[true, true, false]");
 }
 
 /// The message that triggers the load is itself decorated, also when it
@@ -271,9 +271,9 @@ fn a_module_prepended_before_the_load_goes_on_top() {
         r#"module Deco
   def detailed_message(**) = "<#{super}>"
 end
-before = Object.autoload?(:ErrorHighlight)
+before = Object.__core_autoload?(:ErrorHighlight)
 TypeError.prepend(Deco)
-p [before, Object.autoload?(:ErrorHighlight), TypeError.ancestors.take(3),
+p [before, Object.__core_autoload?(:ErrorHighlight), TypeError.ancestors.take(3),
    NameError.ancestors.take(2)]
 begin
   1 + nil
@@ -286,7 +286,7 @@ end
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         stdout(&out),
-        "[\"error_highlight\", nil, [Deco, ErrorHighlight::CoreExt, TypeError], \
+        "[true, false, [Deco, ErrorHighlight::CoreExt, TypeError], \
          [ErrorHighlight::CoreExt, NameError]]\n\
          <nil can't be coerced into Integer (TypeError)\n\
          \n\
