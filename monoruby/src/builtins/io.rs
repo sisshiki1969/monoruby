@@ -2252,9 +2252,7 @@ fn flush(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
     let mut self_ = lfp.self_val();
     if self_.as_io_inner_mut().owes_write() {
         // The descriptor may be full until another thread or fiber reads.
-        blocking_io_region(vm, globals, self_, libc::POLLOUT, |store| {
-            self_.as_io_inner_mut().flush(store)
-        })?;
+        flush_pending(vm, globals, self_)?;
     } else {
         self_.as_io_inner_mut().flush(&globals.store)?;
     }
@@ -2842,6 +2840,44 @@ pub(crate) fn scheduler_wait_fd(
     Err(MonorubyErr::new(MonorubyErrKind::Other(cid), "IO timeout".to_string()))
 }
 
+/// Write out what `io` still buffers, waiting for room when the descriptor
+/// is full (CRuby's `io_fflush`).
+fn flush_pending(vm: &mut Executor, globals: &mut Globals, mut io: Value) -> Result<()> {
+    blocking_io_region(vm, globals, io, libc::POLLOUT, |store| {
+        io.as_io_inner_mut().flush(store)
+    })
+}
+
+/// What every read does first (`rb_io_check_char_readable`): the peer may
+/// have to see what is still buffered for it before it has an answer to
+/// read. A stream that is not open for reading is left to the read itself,
+/// which refuses it.
+///
+/// [`blocking_io_region`] does this for a wait for input; the reads that
+/// can answer without one call it themselves.
+fn flush_before_read(vm: &mut Executor, globals: &mut Globals, mut io: Value) -> Result<()> {
+    if io.as_io_inner_mut().owes_write() && io.as_io_inner().is_readable() {
+        flush_pending(vm, globals, io)?;
+    }
+    Ok(())
+}
+
+/// [`flush_before_read`] for a read into `buffer`, a String that `to_str`
+/// can have made: it is kept alive while the flush parks the thread.
+fn flush_before_read_into(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    io: Value,
+    buffer: Option<Value>,
+) -> Result<()> {
+    vm.with_temp_scope(|vm| {
+        if let Some(b) = buffer {
+            vm.temp_push(b);
+        }
+        flush_before_read(vm, globals, io)
+    })
+}
+
 pub(crate) fn blocking_io_region<T>(
     vm: &mut Executor,
     globals: &mut Globals,
@@ -2849,6 +2885,9 @@ pub(crate) fn blocking_io_region<T>(
     events: i16,
     mut f: impl FnMut(&Store) -> Result<T>,
 ) -> Result<T> {
+    if events & libc::POLLIN != 0 {
+        flush_before_read(vm, globals, io)?;
+    }
     loop {
         // Entry parking (wait for readiness *before* attempting the
         // operation) is kept only for the std streams: their open file
@@ -3012,6 +3051,7 @@ pub(super) fn read_line(
         intl,
         wide,
     } = args;
+    flush_before_read(vm, globals, io)?;
     if let Some(intl) = reads_in_steps(ext, intl, io.as_io_inner().universal_newline()) {
         return read_line_in_steps(vm, globals, io, (ext, intl), args);
     }
@@ -3914,6 +3954,7 @@ fn read(
             // zero-length read must not consume (the net-http fixture calls
             // `client.read(0)` for `Content-Length: 0` requests).
             lfp.self_val().as_io_inner().ensure_readable()?;
+            flush_before_read(vm, globals, lfp.self_val())?;
             Ok(Vec::new())
         } else {
             blocking_io_region(vm, globals, lfp.self_val(), libc::POLLIN, |_store| {
@@ -6134,6 +6175,7 @@ fn io_eof_(
     _: BytecodePtr,
 ) -> Result<Value> {
     let mut self_ = lfp.self_val();
+    flush_before_read(vm, globals, self_)?;
     let io = self_.as_io_inner_mut();
     if io.has_buffered_data() {
         return Ok(Value::bool(false));
@@ -6267,6 +6309,7 @@ fn io_getc(
 
 /// The next character of `self_`, `nil` at its end.
 fn read_char(vm: &mut Executor, globals: &mut Globals, self_: Value) -> Result<Value> {
+    flush_before_read(vm, globals, self_)?;
     let mut io = self_;
     let (ext, intl) = io_encodings(globals, self_);
     // The encoding of what is read: the internal one when the reads
@@ -6801,7 +6844,7 @@ fn io_pread(
     // A positional read goes to the fd directly, so anything still sitting
     // in the write buffer has to land first or `pread` reads stale bytes
     // (CRuby flushes via `rb_io_check_char_readable`).
-    lfp.self_val().as_io_inner_mut().flush(&globals.store)?;
+    flush_before_read_into(vm, globals, lfp.self_val(), buffer)?;
 
     // maxlen == 0: return "" (or the buffer unchanged) without
     // touching the file — the offset is ignored even if out of range.
@@ -6998,6 +7041,7 @@ fn io_readpartial(
     }
     lfp.self_val().as_io_inner().check_byte_readable()?;
     if maxlen == 0 {
+        flush_before_read_into(vm, globals, lfp.self_val(), buffer)?;
         // CRuby's readpartial(0) clears and returns a supplied buffer.
         return Ok(match buffer {
             Some(mut v) => {
@@ -7103,6 +7147,7 @@ fn io_read_nonblock(
         return Err(lfp.self_val().as_io_inner().closed_error());
     }
     lfp.self_val().as_io_inner().check_byte_readable()?;
+    flush_before_read_into(vm, globals, lfp.self_val(), buffer)?;
     if maxlen == 0 {
         // CRuby clears the supplied buffer and hands it back.
         return Ok(match buffer {
@@ -8998,6 +9043,7 @@ fn io_wait_readable(
 ) -> Result<Value> {
     let self_val = lfp.self_val();
     self_val.as_io_inner().ensure_readable()?;
+    flush_before_read(vm, globals, self_val)?;
     if self_val.as_io_inner().has_buffered_data() {
         return Ok(Value::bool(true));
     }
@@ -9041,6 +9087,7 @@ fn io_wait_priority(
 ) -> Result<Value> {
     let self_val = lfp.self_val();
     self_val.as_io_inner().ensure_readable()?;
+    flush_before_read(vm, globals, self_val)?;
     if self_val.as_io_inner().has_buffered_data() {
         return Ok(Value::bool(true));
     }

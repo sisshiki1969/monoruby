@@ -10369,6 +10369,13 @@ rb_io_check_readable(rb_io_t *fptr)
     rb_io_check_closed(fptr);
     if (!(fptr->mode & FMODE_READABLE))
         rb_raise(rb_eIOError, "not opened for reading");
+    /* What is still buffered for the peer goes out ahead of the read, as
+     * in CRuby. A stream that has read ahead has nothing to write, and a
+     * flush would give those bytes back. */
+    if (fptr->tied_io_for_writing)
+        rb_io_flush(fptr->tied_io_for_writing);
+    else if ((fptr->mode & (FMODE_WRITABLE | FMODE_SYNC)) == FMODE_WRITABLE && fptr->rbuf.len == 0)
+        rb_io_flush(fptr->self);
 }
 
 void
