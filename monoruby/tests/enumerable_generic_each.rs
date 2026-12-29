@@ -39,6 +39,23 @@ const PRELUDE: &str = r#"
 "#;
 
 #[test]
+fn map_and_collect_append_internally() {
+    run_test_once(
+        r#"
+        class Walk < Range
+          def each
+            yield 1, 2
+          end
+        end
+        class Array
+          def <<(*) = raise("unexpected append")
+        end
+        [("a".."c").map { |x| x }, Walk.new(1, 3).collect { |a, b| a + b }]
+        "#,
+    );
+}
+
+#[test]
 fn map_calls_the_block_with_what_each_yields() {
     run_test_with_prelude(
         r#"

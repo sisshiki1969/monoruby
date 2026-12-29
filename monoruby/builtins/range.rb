@@ -168,24 +168,6 @@ class Range
     self
   end
   
-  # A counted loop and a direct yield let the JIT inline the caller's
-  # block. Enumerable handles other endpoints and any override of each,
-  # including one that yields several values at a time.
-  def map
-    return __sized_enum(__frame_this_func, :size) unless __block_given?
-    return super unless __builtin_each_q && __integer_endpoints?
-    i = __begin
-    e = __end
-    e -= 1 if __exclude_end?
-    res = []
-    while i <= e
-      res.__append(yield(i))
-      i += 1
-    end
-    res
-  end
-  __define_twin :collect, :map
-
   def flat_map(&block)
     return __sized_enum(__frame_this_func, :size) unless block
     res = __builtin_flat_map(&block) if __builtin_each_q

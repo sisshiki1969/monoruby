@@ -61,8 +61,8 @@ pub(super) fn init(globals: &mut Globals) {
         builtin_sig("__str_include_char_q", STR_INCLUDE_CHAR_Q_SIG),
     );
     globals.define_builtin(RANGE_CLASS, builtin_sig("===", TEQ_SIG));
-    // The counted loops in builtins/range.rb only stand for Range's
-    // original each. An override must be called through Enumerable.
+    // Counted loops in Range and Enumerable stand for Range's original
+    // each only. An override must be called through Enumerable.
     globals.define_builtin(
         RANGE_CLASS,
         builtin("__builtin_each_q", builtin_each_q, 0)
@@ -71,7 +71,7 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         RANGE_CLASS,
-        builtin("__integer_endpoints?", integer_endpoints, 0).private(),
+        builtin("__integer_range?", integer_endpoints, 0).private(),
     );
     globals.define_builtin_func(RANGE_CLASS, "__builtin_flat_map", flat_map, 0);
     globals.define_builtin(RANGE_CLASS, builtin("entries", toa, 0).aliases(&["to_a"]));
@@ -127,8 +127,6 @@ pub(crate) fn init_recv_escape_ruby(globals: &mut Globals) {
         ("==", RecvEscape::transparent()),
         ("eql?", RecvEscape::transparent()),
         ("hash", RecvEscape::transparent()),
-        ("map", RecvEscape::transparent()),
-        ("collect", RecvEscape::transparent()),
         ("flat_map", RecvEscape::transparent()),
         ("collect_concat", RecvEscape::transparent()),
         ("reject", RecvEscape::transparent()),

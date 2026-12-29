@@ -1021,6 +1021,47 @@ fn reject_include_and_max_of_a_walked_range() {
 }
 
 #[test]
+fn map_and_collect_are_inherited_from_enumerable() {
+    run_test_once(
+        r#"
+        r = (1..3)
+        [:map, :collect].map do |name|
+          m = r.method(name)
+          u = Range.instance_method(name)
+          [m.owner, u.owner, Range.instance_methods(false).include?(name),
+           m.super_method, m.original_name, m.arity, u.parameters, u.source_location.nil?]
+        end
+        "#,
+    );
+}
+
+// A warmed integer walk must still follow changes to both Range#each
+// and the two independent method entries in Enumerable (#3253).
+#[test]
+fn map_and_collect_follow_enumerable_lookup_after_warmup() {
+    run_test_once(
+        r#"
+        def mapping(r)
+          [r.map { |a, b| [a, b] }, r.collect { |a| a }]
+        end
+        r = (1..3)
+        160.times { mapping(r) }
+        class Range
+          def each(&block)
+            yield block.arity, 8
+          end
+        end
+        first = mapping(r)
+        module Enumerable
+          def map = :new_map
+          def collect = :new_collect
+        end
+        [first, mapping(r)]
+        "#,
+    );
+}
+
+#[test]
 fn map_does_not_call_public_append_or_query_the_endpoint_type() {
     run_test_once(
         r#"
