@@ -311,6 +311,17 @@ io_write_side(VALUE self, VALUE io)
 }
 
 /* write(2) to the descriptor of the write side. */
+/* What an extension does before it reads from the descriptor itself. */
+static VALUE
+io_check_readable(VALUE self, VALUE io)
+{
+    rb_io_t *fptr;
+    GetOpenFile(io, fptr);
+    rb_io_check_char_readable(fptr);
+    rb_io_check_byte_readable(fptr);
+    return Qnil;
+}
+
 static VALUE
 io_write_raw(VALUE self, VALUE io, VALUE str)
 {
@@ -673,6 +684,7 @@ Init_capi_procio(void)
     rb_define_module_function(m, "io_open_descriptor", io_open_descriptor, 1);
     rb_define_module_function(m, "io_write_side", io_write_side, 1);
     rb_define_module_function(m, "io_write_raw", io_write_raw, 2);
+    rb_define_module_function(m, "io_check_readable", io_check_readable, 1);
     rb_define_module_function(m, "io_access", io_access, 1);
     rb_define_module_function(m, "io_tied_after_close_write", io_tied_after_close_write, 1);
     rb_define_module_function(m, "io_close", io_close, 1);

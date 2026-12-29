@@ -240,3 +240,90 @@ fn sync_of_a_popen_that_is_only_read() {
     "##,
     );
 }
+
+/// Every read writes out first what is still buffered for the child
+/// (#3265), also one that does not wait for input.
+#[test]
+fn a_read_flushes_what_the_child_waits_for() {
+    assert_same_as_cruby(
+        r##"
+    def cat
+      io = IO.popen("cat", "r+")
+      io.sync = false
+      io.write("abc\n")
+      yield io
+    ensure
+      io.close
+    end
+    # Whether the child has been given the line, and so has answered.
+    def answered?(io) = io.wait(1, 5) == 1
+
+    reads = {
+      gets: [], readline: [], getc: [], readchar: [], getbyte: [], readbyte: [],
+      eof?: [], read: [2], readpartial: [10], sysread: [10],
+    }
+    reads.each { |name, args| cat { |io| p [name, io.__send__(name, *args)] } }
+    %i[each_line each_char each_codepoint].each do |name|
+      cat { |io| p [name, io.__send__(name) { |x| break x }] }
+    end
+
+    cat { |io| p io.wait_readable(5).equal?(io) }
+    cat { |io| p io.wait_priority(0), answered?(io) }
+    cat { |io| io.read_nonblock(1, exception: false); p answered?(io) }
+    cat { |io| p io.read_nonblock(0), answered?(io) }
+    cat { |io| p io.read(0), answered?(io) }
+    cat { |io| p io.readpartial(0), answered?(io) }
+    cat { |io| p io.gets(0), answered?(io) }
+    cat { |io| p attempt { io.pread(1, 0) }.first, answered?(io) }
+    cat { |io| io.ungetbyte(65); p io.eof?, io.getbyte, answered?(io) }
+    cat { |io| io.ungetbyte(65); p io.wait_readable(0), io.getbyte, answered?(io) }
+    cat { |io| io.ungetc("x"); p io.getc, answered?(io) }
+    cat { |io| io.set_encoding("UTF-8:UTF-16LE"); p io.gets.encoding, io.write("d"), io.getc.encoding }
+    cat do |io|
+      r, w = IO.pipe
+      p IO.copy_stream(io, w, 4), r.read(4)
+    end
+    cat { |io| d = io.dup; d.write("dup\n"); p d.gets; io.close_write; p d.close }
+
+    # Neither `select` nor `wait` flushes.
+    cat { |io| p IO.select([io], nil, nil, 0.1), io.wait(1, 0.1), io.gets }
+    "##,
+    );
+}
+
+/// The flush of a read waits for room when the child is not reading yet,
+/// and raises when it never will.
+#[test]
+fn a_read_flushes_into_a_full_or_broken_pipe() {
+    assert_same_as_cruby(
+        r##"
+    io = IO.popen("sleep 0.2; cat", "r+")
+    sent = 0
+    begin
+      loop { sent += io.write_nonblock("x" * 4096) }
+    rescue IO::WaitWritable
+    end
+    io.sync = false
+    io.write("tail\n")
+    ticks = 0
+    t = Thread.new { loop { ticks += 1; sleep 0.01 } }
+    p io.gets.size == sent + 5, ticks > 1
+    t.kill.join
+    io.close
+
+    io = IO.popen("exec 0<&-; echo ready; sleep 0.1; echo z", "r+")
+    p io.gets
+    io.sync = false
+    io.write("a")
+    p attempt { io.gets }, attempt { io.read(1) }, attempt { io.wait_readable }
+    attempt { io.close }
+
+    io = IO.popen("cat", "r+")
+    io.sync = false
+    io.write("a")
+    io.close_read
+    p attempt { io.gets }, attempt { io.wait_readable }
+    io.close
+    "##,
+    );
+}

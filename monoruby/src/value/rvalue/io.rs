@@ -1909,8 +1909,10 @@ impl IoInner {
     /// A `File` reads and writes through one descriptor, so a pending
     /// write has to reach the fd first — otherwise the read returns stale
     /// content and the file offset is wrong. CRuby does the same
-    /// (`io_fflush` ahead of `io_fillbuf` / `io_seek`). A `Popen` needs
-    /// nothing: the child's stdin and stdout are separate descriptors.
+    /// (`io_fflush` ahead of `io_fillbuf` / `io_seek`). The sides of a
+    /// `Popen` are separate descriptors: what its child has to see before
+    /// it answers goes out ahead of the wait for input
+    /// (`flush_before_read` in `builtins/io.rs`), as the pipe can be full.
     fn flush_wbuf_before_read(&self) -> Result<()> {
         match &self.kind {
             IoKind::File(file) => file.drain_wbuf().map_err(|e| match e {

@@ -114,6 +114,21 @@ side = P.io_write_side(io)[0]
 io.close_read
 p side.closed? ? true : side, P.io_write_side(io) == [io, nil], P.io_write_raw(io, "x")
 io.close
+# An extension's read flushes too (#3265).
+io = IO.popen("cat", "r+")
+io.sync = false
+io.write("abc\n")
+p P.io_check_readable(io), io.wait(1, 5), io.gets
+io.close
+p t { P.io_check_readable(io) }
+Dir.mktmpdir do |dir|
+  File.open(File.join(dir, "f"), "w+") do |f|
+    f.write("abc")
+    p P.io_check_readable(f), File.read(f.path)
+    f.rewind
+    p f.read(1), P.io_check_readable(f), f.read, f.pos
+  end
+end
 ["w", "r"].each do |mode|
   IO.popen("exit", mode) { |i| p P.io_write_side(i) == [i, nil], P.io_access(i) }
 end

@@ -2056,6 +2056,10 @@ Ruby 側は vendored の `cgi/escape.rb` で、CRuby と同じく
 - `fptr->mode` は CRuby と同じく、`popen` のストリームに `FMODE_DUPLEX` が立ち、
   双方向のものからは `FMODE_WRITABLE` が落ちる（`rb_io_check_writable` は
   `rb_io_get_write_io` の答えに対して呼ぶ）。`fptr->pid` は 0 のまま。
+- 読み込みの前には、書き込みバッファに残っているものを必ず送り出す（#3265）。
+  子プロセスはそれを待っていることがある。Ruby のメソッドでは
+  `flush_before_read`（`builtins/io.rs`）、C 拡張では
+  `rb_io_check_{,char_,byte_}readable` が CRuby と同じくこれを行う。
 - CRuby と違うのは、書き込み側の IO だけを閉じた後。CRuby はストリームの
   読み込みが "closed stream" を上げるが、ここでは読める。
 

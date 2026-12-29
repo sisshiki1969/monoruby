@@ -7,6 +7,10 @@ use std::path::Path;
 use std::process::Command;
 
 fn monoruby(script: &str, dir: Option<&Path>) -> String {
+    monoruby_with(&[], script, dir)
+}
+
+fn monoruby_with(options: &[&str], script: &str, dir: Option<&Path>) -> String {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_monoruby"));
     cmd.env_remove("RUBYOPT")
         .env_remove("RUBYLIB")
@@ -16,6 +20,7 @@ fn monoruby(script: &str, dir: Option<&Path>) -> String {
         cmd.arg("-I").arg(dir);
     }
     let out = cmd
+        .args(options)
         .args(["-e", script])
         .output()
         .expect("failed to spawn monoruby");
@@ -127,13 +132,15 @@ fn a_file_that_defines_the_class_gets_the_hook() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, body).unwrap();
     }
-    let out = monoruby(
+    // Without the vendored error_highlight, whose autoload would run for
+    // the first mention of the name and load the hook for itself.
+    let out = monoruby_with(
+        &["--disable-error_highlight"],
         r#"
         module DEBUGGER__
           class Session
           end
         end
-        Object.send(:remove_const, :ErrorHighlight)
         module ErrorHighlight
           class Spotter
           end
