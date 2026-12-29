@@ -512,13 +512,32 @@ fn real_q(_: &mut Executor, _: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<V
     Ok(Value::bool(false))
 }
 
-///
+// Exact parts are always finite, including those too large for an f64
+// (#3254). Only user-defined Numeric parts need a Ruby predicate call.
+fn always_finite(part: Value) -> bool {
+    part.is_fixnum() || matches!(part.ty(), Some(ObjTy::BIGNUM | ObjTy::RATIONAL))
+}
+
 /// ### Complex#finite?
-///
 #[monoruby_builtin]
-fn finite_q(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let c = lfp.self_val().as_complex().to_complex_f64();
-    Ok(Value::bool(c.re.is_finite() && c.im.is_finite()))
+fn finite_q(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let receiver = lfp.self_val();
+    let c = receiver.as_complex();
+    for part in [c.re().get(), c.im().get()] {
+        if always_finite(part) {
+            continue;
+        }
+        let finite = if let Some(f) = part.try_float() {
+            f.is_finite()
+        } else {
+            vm.invoke_method_inner(globals, IdentId::get_id("finite?"), part, &[], None, None)?
+                .as_bool()
+        };
+        if !finite {
+            return Ok(Value::bool(false));
+        }
+    }
+    Ok(Value::bool(true))
 }
 
 ///
@@ -526,13 +545,24 @@ fn finite_q(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Resu
 ///
 /// Returns 1 if either part is infinite, nil otherwise.
 #[monoruby_builtin]
-fn infinite_q(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let c = lfp.self_val().as_complex().to_complex_f64();
-    if c.re.is_infinite() || c.im.is_infinite() {
-        Ok(Value::integer(1))
-    } else {
-        Ok(Value::nil())
+fn infinite_q(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let receiver = lfp.self_val();
+    let c = receiver.as_complex();
+    for part in [c.re().get(), c.im().get()] {
+        if always_finite(part) {
+            continue;
+        }
+        let infinite = if let Some(f) = part.try_float() {
+            f.is_infinite()
+        } else {
+            vm.invoke_method_inner(globals, IdentId::get_id("infinite?"), part, &[], None, None)?
+                .as_bool()
+        };
+        if infinite {
+            return Ok(Value::integer(1));
+        }
     }
+    Ok(Value::nil())
 }
 
 ///
