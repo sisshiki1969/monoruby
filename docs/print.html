@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-7b6a3366.js";
+            window.path_to_searchindex_js = "searchindex-1bc65e43.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -7521,7 +7521,12 @@ raise すると、ブロックが raise していてもフックの例外が残�
 <li>IO の待ちも同じプロトコルに乗る(#3199)。non-blocking fiber でスケジューラがあれば、
 <code>blocking_io_region</code>(§7)は他スレッドがいなくても fd を <code>NonblockGuard</code> で non-blocking に
 し、would-block を <code>io_wait(io, events, nil)</code> で待つ。<code>IO#wait*</code> と C API の <code>rb_io_wait</code>
-(ソケットの <code>accept</code> / <code>recv</code> など)も <code>scheduler_io_wait</code> を通る。待っている間は
+(ソケットの <code>accept</code> / <code>recv</code> など)も <code>scheduler_io_wait</code> を通る。双方向の <code>popen</code> への
+書き込みで待つときに渡すのは、ストリーム自身ではなく書き込み側の IO(<code>write_side_io</code>、
+CRuby の <code>GetWriteIO</code>)で、その <code>#fileno</code> が監視すべき番号になる(#3206)。CRuby は両側を
+2 つの IO(<code>tied_io_for_writing</code>)で持つが、ここでは 1 つのストリームが両方の fd を持つので、
+最初に要るときに作って隠しインスタンス変数に置く。fd は借りるだけで、ストリームの書き込み側と
+一緒に閉じる。<code>IO#wait</code> 系は CRuby と同じく呼ばれた IO をそのまま渡す。待っている間は
 IO の隠しインスタンス変数 <code>@__fiber_waits</code> に 1 件載る(<code>IO.__fiber_wait</code>、CRuby の
 <code>rb_io::blocking_operations</code>)。<code>IO#close</code> / <code>close_read</code> / <code>close_write</code> と <code>IO.pipe</code> /
 <code>IO.popen</code> のブロックの終わりは、ストリームを閉じた状態にしてから、載っている fiber ごとに
