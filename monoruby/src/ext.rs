@@ -87,8 +87,10 @@ pub(crate) struct ExtState {
     handles: Vec<usize>,
     /// Set by `Executor::invoke_func` when it enters an extension method
     /// with keywords (from Rust: an Enumerator replaying `each_line(chomp:
-    /// true)`, `send`, an extension's `rb_funcallv_kw`), and taken by the
-    /// trampoline the invoker reaches next. No Ruby runs in between.
+    /// true)`, `send`, an extension's `rb_funcallv_kw`), and by the
+    /// argument binder for the keywords a `ruby2_keywords` method passes on
+    /// in a splat, which the call site does not show; taken by the
+    /// trampoline reached next. No Ruby runs in between.
     kw_pending: bool,
     /// The frames (local frame addresses) of the extension methods so
     /// entered and still running: their `rb_keyword_given_p` is yes.
