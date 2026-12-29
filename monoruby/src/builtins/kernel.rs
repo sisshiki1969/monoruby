@@ -1688,11 +1688,25 @@ fn caller_frames(
 ) -> Result<Value> {
     let level = arg0.num2long(vm, globals)?.max(0) as usize + 1;
     let raw = raw.is_some_and(|raw| raw.as_bool());
-    let mut cfp = vm.cfp();
+    let v = collect_frames(globals, vm.cfp(), level, raw, vm.hook_site().cloned(), 0);
+    Ok(Value::array_from_vec(v))
+}
+
+/// The rows of [`caller_frames`] for the frame chain from *cfp* outward.
+/// *suspended* is the pc *cfp* itself is stopped at when it is a Ruby frame
+/// with no callee to have saved it in (a fiber in a `Fiber.yield` compiled
+/// code ran in line), else 0.
+pub(crate) fn collect_frames(
+    globals: &mut Globals,
+    mut cfp: crate::executor::Cfp,
+    level: usize,
+    raw: bool,
+    // Consumed by the first frame whose pc the walk cannot recover.
+    mut hook_site: Option<crate::executor::HookSite>,
+    suspended: u64,
+) -> Vec<Value> {
     let mut v = Vec::new();
     let mut inner_cfp: Option<crate::executor::Cfp> = None;
-    // Consumed by the first frame whose pc the walk cannot recover.
-    let mut hook_site = vm.hook_site().cloned();
     // The frame walk mirrors `collect_backtrace` (including the
     // transparent-trampoline skip); see there for the pc-slot
     // mechanics.
@@ -1723,11 +1737,8 @@ fn caller_frames(
                 let info = &globals.store[iseq];
                 // The extent of the node the frame is suspended in,
                 // when its pc is known (`Location#__node_id`).
-                let site = inner_cfp.and_then(|inner| {
-                    let slot = inner.caller_pc_slot();
-                    if slot == 0 || slot % 8 != 0 {
-                        return None;
-                    }
+                let slot = inner_cfp.map_or(suspended, |inner| inner.caller_pc_slot());
+                let site = (slot != 0 && slot % 8 == 0).then_some(slot).and_then(|slot| {
                     // SAFETY: validated against the bytecode span.
                     let pc = unsafe { crate::bytecode::BytecodePtr::from_raw(slot as *mut _)? };
                     if !info.contains_pc(pc) {
@@ -1865,7 +1876,7 @@ fn caller_frames(
             break;
         }
     }
-    Ok(Value::array_from_vec(v))
+    v
 }
 
 /// The extent of the node a frame is suspended in, as the one Integer a

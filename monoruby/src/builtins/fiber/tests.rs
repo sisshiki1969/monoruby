@@ -1330,3 +1330,114 @@ fn fiber_initialize_arguments() {
         "##,
     );
 }
+
+/// Runs *code* as the file `bt.rb` from line 1, for the lines of its frames
+/// not to depend on what the harness puts around it.
+fn run_backtrace_test(code: &str) {
+    run_test_once(&format!(
+        "eval(<<'BT_SOURCE', TOPLEVEL_BINDING.dup, 'bt.rb', 1)\n{code}\nBT_SOURCE\n"
+    ));
+}
+
+/// `Fiber#backtrace` / `#backtrace_locations` of a fiber in each state
+/// (#2592).
+#[test]
+fn fiber_backtrace_states() {
+    run_backtrace_test(
+        r##"
+            def bt_err = (yield rescue "#{$!.class}: #{$!.message}")
+            def bt_inner(x)
+              y = x + 1
+              Fiber.yield(y)
+            end
+            def bt_outer(x)
+              [1].each do |i|
+                bt_inner(x)
+              end
+            end
+            a = []
+            f = Fiber.new { bt_outer(1) }
+            a << f.backtrace << f.backtrace_locations << f.backtrace(1)
+            f.resume
+            a << f.backtrace << f.backtrace_locations.map(&:to_s)
+            loc = f.backtrace_locations(0, 1)[0]
+            a << [loc.lineno, loc.label, loc.base_label, loc.path]
+            a << f.backtrace(1) << f.backtrace(0, 2) << f.backtrace(1..2) << f.backtrace(99)
+            a << bt_err { f.backtrace(-1) } << bt_err { f.backtrace(1, 2, 3) }
+            f.resume
+            a << f.backtrace << f.backtrace_locations << f.backtrace(1)
+            a << Fiber.new { Fiber.current.backtrace }.resume
+            a << Fiber.new { Fiber.current.backtrace_locations.map(&:to_s) }.resume
+            a << bt_err { Fiber.allocate.backtrace } << bt_err { Fiber.allocate.backtrace_locations }
+            main = Fiber.current
+            a << Fiber.new { main.backtrace(0, 1) }.resume
+            g = nil
+            f = Fiber.new { g.transfer }
+            g = Fiber.new { f.backtrace }
+            a << f.transfer
+            f = Fiber.new { eval("Fiber.yield", binding, "foo.rb", 77) }
+            f.resume
+            a << f.backtrace
+            a
+        "##,
+    );
+}
+
+/// A `Fiber.yield` compiled code runs in line pushes no frame, but is in
+/// the backtrace at its line, under the methods inlined around it (#2592).
+#[test]
+fn fiber_backtrace_compiled_yield() {
+    run_backtrace_test(
+        r##"
+            def bt_leaf(x) = Fiber.yield(x)
+            def bt_mid(x)
+              bt_leaf(x)
+            end
+            def bt_two(a)
+              z = a + 1
+              Fiber.yield a,
+                z
+            end
+            def bt_body(n)
+              i = 0
+              while i < n
+                bt_mid(i)
+                [1].each { |k|
+                  bt_two(k)
+                }
+                Fiber.yield
+                i += 1
+              end
+            end
+            f = Fiber.new { bt_body(1000) }
+            bts = 600.times.map do |i|
+              f.resume
+              GC.start if i % 200 == 0
+              f.backtrace
+            end
+            [bts.tally, bts.last(3)]
+        "##,
+    );
+}
+
+/// A fiber of another thread, the thread's root fiber included, while the
+/// thread lives and after it ended (#2592).
+#[test]
+fn fiber_backtrace_other_thread() {
+    run_backtrace_test(
+        r##"
+            root = sub = nil
+            t = Thread.new do
+              root = Fiber.current
+              sub = Fiber.new { Fiber.yield }
+              sub.resume
+              Thread.stop
+            end
+            Thread.pass until t.stop?
+            a = [root.backtrace, sub.backtrace]
+            t.kill
+            t.join
+            a << root.backtrace << sub.backtrace
+        "##,
+    );
+}

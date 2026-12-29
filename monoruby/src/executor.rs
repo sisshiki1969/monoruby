@@ -223,6 +223,9 @@ pub(crate) const EXECUTOR_DEFERRED_TOP: i64 = std::mem::offset_of!(Executor, def
 /// of the generic hooked-global runtime call — see `AsmInst::LoadErrinfo`.
 pub(crate) const EXECUTOR_ERRINFO: i64 = std::mem::offset_of!(Executor, errinfo) as _;
 pub(crate) const EXECUTOR_PARENT_FIBER: i64 = std::mem::offset_of!(Executor, parent_fiber) as _;
+/// The pc of the `Fiber.yield` compiled code ran in line — see the
+/// `yield_pc` field.
+pub(crate) const EXECUTOR_YIELD_PC: i64 = std::mem::offset_of!(Executor, yield_pc) as _;
 pub(crate) const EXECUTOR_STACK_LIMIT: i64 = std::mem::offset_of!(Executor, stack_limit) as _;
 /// The pc of the binary operator whose generic helper is being called —
 /// see the `site_pc` field.
@@ -659,6 +662,10 @@ pub struct Executor {
     /// This fiber is suspended in `Fiber.yield` (CRuby's `yielding` flag).
     /// A yielding fiber can be resumed but not transferred to.
     yielding: bool,
+    /// The pc of the last `Fiber.yield` compiled code ran in line, which
+    /// pushes no frame to keep it in. Describes this fiber only while it is
+    /// `yielding` with a Ruby frame innermost (`Fiber#__suspended_frames`).
+    yield_pc: u64,
     /// The `blocking:` flag of this fiber (`Fiber#blocking?`). Root
     /// executors (threads) are blocking; `Fiber.new` defaults to
     /// non-blocking, matching CRuby 3.x.
@@ -751,6 +758,7 @@ impl std::default::Default for Executor {
             resuming_fiber: None,
             return_to: None,
             yielding: false,
+            yield_pc: 0,
             fiber_blocking: true,
             killed: false,
             switch_value: Value::nil(),

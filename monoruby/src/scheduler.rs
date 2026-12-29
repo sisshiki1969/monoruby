@@ -314,6 +314,16 @@ pub(crate) fn suspended_executors() -> Vec<std::ptr::NonNull<Executor>> {
     })
 }
 
+/// Whether the thread *id* (0: main) is one that has not ended.
+pub(crate) fn is_thread_live(id: u64) -> bool {
+    SCHEDULER.with(|s| {
+        s.borrow()
+            .threads
+            .iter()
+            .any(|t| (id == 0 || t.id() == id) && !matches!(t.state(), ThreadState::Dead))
+    })
+}
+
 /// `$?` / `Process.last_status` of the current thread (CRuby keeps the
 /// last child status per thread).
 pub(crate) fn last_status(vm: &mut Executor) -> Option<Value> {

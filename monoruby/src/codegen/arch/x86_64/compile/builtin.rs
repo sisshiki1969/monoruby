@@ -1712,6 +1712,9 @@ impl Codegen {
     /// `traced` (`fiber_yield_traced`) runs the hooks with what the
     /// switch brought, the call site `pc` and the body `iseq` it is in.
     /// Compiled code is left as it is when the event is turned on.
+    ///
+    /// The yield pushes no frame, so its `pc` is left in
+    /// `Executor::yield_pc` for `Fiber#backtrace`.
     pub(crate) fn emit_fiber_yield_call(
         &mut self,
         yield_fiber: u64,
@@ -1728,6 +1731,8 @@ impl Codegen {
             movq rdi, rbx;
             cmpq [rdi + (EXECUTOR_PARENT_FIBER)], 0;
             jeq  none;
+            movq rax, (pc.as_ptr() as u64);
+            movq [rdi + (EXECUTOR_YIELD_PC)], rax;
             movq rax, (yield_fiber);
             call rax;
             testb [r12 + (GLOBALS_TRACE_EVENTS as i32 + 1)], 0x10;
