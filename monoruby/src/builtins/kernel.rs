@@ -7728,26 +7728,17 @@ fn block_arity(vm: &Executor, globals: &Globals, cfp: Cfp, bh: BlockHandler) -> 
     if let Some((fid, depth)) = bh.try_proxy() {
         match stand_in_kind(&globals.store, fid) {
             Some(StandIn::Unpacked) => -1,
-            Some(StandIn::GivenArity | StandIn::AsProc) => {
-                match given_block(vm, cfp, depth as usize) {
-                    Some((vm, cfp, given)) => block_arity(vm, globals, cfp, given),
-                    None => -1,
-                }
-            }
+            Some(StandIn::GivenArity | StandIn::AsProc) => given_block(vm, cfp, depth as usize)
+                .map_or(-1, |(vm, cfp, given)| block_arity(vm, globals, cfp, given)),
             None => globals.store[fid].arity(),
         }
     } else if let Some(proc) = bh.try_proc() {
         proc_block_arity(globals, &proc)
-    } else if bh.try_symbol().is_some() {
-        -2
-    } else if let Some(m) = bh.get().is_method() {
-        if m.method_missing_name().is_some() {
-            -1
-        } else {
-            globals.store[m.func_id()].arity()
-        }
     } else {
-        -1
+        // `&:sym`, a lambda of arity -2: a call site leaves no other
+        // kind of block (`runtime::block_code` makes a Proc of a Method
+        // and of any other object).
+        -2
     }
 }
 
@@ -7755,10 +7746,9 @@ fn block_arity(vm: &Executor, globals: &Globals, cfp: Cfp, bh: BlockHandler) -> 
 fn proc_block_arity(globals: &Globals, proc: &Proc) -> i64 {
     match stand_in_kind(&globals.store, proc.func_id()) {
         Some(StandIn::Unpacked) => -1,
-        Some(StandIn::AsProc) => match given_proc(proc) {
-            Some(given) => proc_block_arity(globals, &given),
-            None => -1,
-        },
+        Some(StandIn::AsProc) => {
+            given_proc(proc).map_or(-1, |given| proc_block_arity(globals, &given))
+        }
         // A Proc of `map`'s stand-in answers its method's block's arity
         // (`proc_arity_value`, #1556), as a Proc of a Method its
         // method's.
@@ -7790,9 +7780,11 @@ fn given_proc(proc: &Proc) -> Option<Proc> {
 /// A block the frame holds as a Proc was either passed as one, and is
 /// asked as a Proc ([`as_proc_yields_pair_as_values`]: an `each` that
 /// reads its block parameter and then hands it on passes a Proc in CRuby
-/// too), or was made one where it was held because the frame moved to
-/// the heap (`ProcInner::held_as_block`), which says nothing about how
-/// it was passed: that one is asked as the block it was.
+/// too, as does one whose frame a `proc { }` or a `binding` in it moved
+/// to the heap), or was made one where it was held because monoruby
+/// moved the frame to the heap for a reason of its own
+/// (`ProcInner::held_as_block`), which says nothing about how it was
+/// passed: that one is asked as the block it was.
 pub(crate) fn yields_pair_as_values(
     vm: &Executor,
     globals: &Globals,

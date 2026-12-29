@@ -55,9 +55,10 @@ pub struct ProcInner {
     /// rather than a method of that body made into a Proc: not a lambda.
     c_function: bool,
     /// Made of a block where a frame held it, as that frame moved to the
-    /// heap (`Executor::materialize_escaped_block_handlers`): the frame
-    /// was given a block, not this Proc, which is what a method that
-    /// asks how its block was passed has to go by
+    /// heap in a way CRuby's frames do not
+    /// (`Executor::materialize_escaped_block_handlers`): the frame was
+    /// given a block, not this Proc, which is what a method that asks
+    /// how its block was passed has to go by
     /// (`kernel::yields_pair_as_values`).
     held_as_block: bool,
     self_value: Value,

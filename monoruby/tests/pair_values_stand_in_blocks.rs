@@ -267,6 +267,54 @@ fn a_block_made_a_proc_on_the_way() {
     );
 }
 
+/// A frame that moves to the heap has its block made a Proc there, in
+/// CRuby too (`vm_make_env_each`), and `&b` passes that Proc from then
+/// on: `find(&->(k, v) { })` gets the pair and raises. That is a frame
+/// with a `proc { }`, a lambda or a `binding` in it, or a block that a
+/// method of the program made a Proc of. A block that only the core
+/// made a Proc of (`with_index`, `with_object`) moves the frame in
+/// monoruby alone, and the block stays what it was.
+#[test]
+fn an_each_whose_frame_moved_to_the_heap() {
+    run_test_with_prelude(
+        r#"
+        def keep(&blk) = blk
+        def pass = yield
+        class Mv; include Enumerable; end
+        class MvProc < Mv; def each(&b) = (pr = proc { 1 }; H.each(&b); pr); end
+        class MvLambda < Mv; def each(&b) = (l = -> { 1 }; H.each(&b); l); end
+        class MvBinding < Mv; def each(&b) = (binding; H.each(&b)); end
+        class MvInBlock < Mv; def each(&b) = ([1].each { @x = proc { 2 } }; H.each(&b)); end
+        class MvKept < Mv; def each(&b) = (keep { 1 }; H.each(&b)); end
+        class MvRead < Mv; def each(&b) = (pr = proc { 1 }; b.arity; H.each(&b); pr); end
+        class MvStruct < Mv; def each(&b) = (pr = proc { 1 }; ST.each_pair(&b); pr); end
+        class MvNew < Mv; def each(&b) = (Enumerator.new { |y| y << 1 }.first; H.each(&b)); end
+        class NoYield < Mv; def each(&b) = (pass { 1 }; H.each(&b)); end
+        class NoIndex < Mv; def each(&b) = ([1].each.with_index { |x, i| x }; H.each(&b)); end
+        class NoEachIndex < Mv; def each(&b) = ([1].each.each_with_index { |x, i| x }; H.each(&b)); end
+        class NoObject < Mv; def each(&b) = ([1].each.with_object([]) { |x, m| x }; H.each(&b)); end
+        class NoCore < Mv
+          def each(&b)
+            [1, 2].group_by { |x| x }; [1].each_slice(1) { |x| x }; [3].sort_by { |x| x }
+            [1].each_entry { |x| x }; [1].inject { |a, x| a }; [1].zip([2]) { |x| x }
+            {a: 1}.each_with_index { |x, i| x }; [1].each_with_object([]) { |x, m| m }; 3.times.map { |x| x }
+            H.each(&b)
+          end
+        end
+        ls = [->(k, v) { v > 1 }, ->(kv) { kv[1] > 1 }, ->(k, v = 9) { v == 2 }, ->(k, v, w) { [k, v, w] },
+              ->(*a) { a == [[:b, 2]] }, ->(k, v, *w) { [v, w] == [2, []] }]
+        Mv.subclasses.sort_by(&:name).map { |c|
+          o = c.new
+          [c.name, o.find { |k, v| v == 2 }, o.map { |k, v| v }, o.map { |kv| kv }] + ls.map { |l|
+            [err { o.find(&l) }, err { o.map(&l) }, err { o.to_enum.find(&l) }, err { o.each_entry.map(&l) },
+             err { o.find.find(&l) }, err { (o.to_enum + []).map(&l) }, err { o.lazy.map(&l).to_a }]
+          }
+        }
+        "#,
+        PRELUDE,
+    );
+}
+
 /// What a Symbol, a Method through `method_missing` and an object with
 /// `to_proc` require, where the stand-in of `map` is asked.
 #[test]
@@ -312,6 +360,25 @@ fn chain() {
         c.map { |k, v| r << [k, v] }
         c.find { |*a| r << a; false }
         [r, c.each { }.equal?(c), c.size, H.chain.each(&->(kv) { r << kv }).class]
+        "#,
+        PRELUDE,
+    );
+    // A block that is a Proc when the chain gets it, a member whose
+    // `each` hands the chain's block on, and one whose frame has moved
+    // to the heap by then.
+    run_test_with_prelude(
+        r#"
+        class Moved; include Enumerable; def each(&b) = (pr = proc { 1 }; H.each(&b); pr); end
+        r = []
+        c = H.each + Pass.new(H).to_enum
+        m = Moved.new.to_enum + Moved.new.to_enum
+        c.each(&proc { |k, v| r << [k, v] })
+        c.each(&proc { |kv| r << kv })
+        m.each { |k, v| r << [k, v] }
+        [r, c.find(&proc { |k, v| v == 2 }), c.map(&proc { |k, v| [k, v] }), c.map(&proc { |k, v, w| [k, v, w] }),
+         err { c.each(&method(:two)) }, err { c.each(&method(:any)).equal?(c) }, c.map(&method(:two)), c.map(&:first),
+         c.find(&:first), err { m.map(&->(k, v) { v }) }, err { m.find(&->(k, v) { v }) }, err { m.map(&->(k, v = 1) { v }) },
+         err { m.map(&->(k, v, *w) { w }) }, m.map { |k, v| v }, m.find { |k, v| v == 2 }, m.map(&method(:two))]
         "#,
         PRELUDE,
     );
