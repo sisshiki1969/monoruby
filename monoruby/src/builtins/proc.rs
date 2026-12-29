@@ -680,6 +680,20 @@ fn binding_(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
     if proc.func_id() == METHOD_TO_PROC_BODY_FUNCID
         && let Some(m) = proc.self_val().is_method()
     {
+        if globals.store.reflection_iseq(m.func_id()).is_none() {
+            // A native method has no Ruby locals to bind. A Ruby builtin
+            // with the same public signature must not leak its internals.
+            let fid = if let Some(fid) = globals.store.method_binding_fid {
+                fid
+            } else {
+                let parsed = crate::parser::parse_program("", "(binding)")?;
+                let fid = crate::bytecodegen::bytecode_compile_script(globals, parsed)?;
+                globals.store.method_binding_fid = Some(fid);
+                fid
+            };
+            let frame = Lfp::heap_frame(m.receiver(), globals[fid].meta());
+            return Ok(Binding::new(frame).as_val());
+        }
         let frame = Lfp::heap_frame(m.receiver(), globals[m.func_id()].meta());
         return Ok(Binding::from_outer(frame, proc.source()).as_val());
     }

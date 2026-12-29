@@ -330,6 +330,26 @@ fn parse_f64(s: &str) -> (f64, bool) {
     (f, err)
 }
 
+/// These Ruby bodies implement methods with native signatures in CRuby.
+/// Record the bodies once at bootstrap, so aliases and twins share the
+/// metadata while user overrides retain their own parameters and location.
+pub(crate) fn init_native_reflection(globals: &mut Globals) {
+    for (class, name) in [
+        (CLASS_CLASS, "new"),
+        (ARRAY_CLASS, "[]"),
+        (COMPLEX_CLASS, "numerator"),
+        (COMPLEX_CLASS, "denominator"),
+    ] {
+        let id = IdentId::get_id(name);
+        let fid = globals
+            .store
+            .check_method_for_class(class, id)
+            .and_then(|entry| entry.func_id())
+            .unwrap_or_else(|| panic!("missing Ruby builtin {name}"));
+        globals.store[fid].set_native_reflection();
+    }
+}
+
 ///
 /// Mark the builtins a frameless callee's body may call
 /// (`globals::LeafCall`). Each one listed was read for the three things a

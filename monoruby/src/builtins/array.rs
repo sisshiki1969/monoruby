@@ -330,7 +330,6 @@ pub(crate) fn init_recv_escape_ruby(globals: &mut Globals) {
         .check_method_for_class(ARRAY_CLASS, IdentId::_INDEX)
         .and_then(|entry| entry.func_id())
         .expect("Array#[] is not defined");
-    globals.store[index].set_native_reflection();
     globals
         .store
         .set_recv_escape(index, RecvEscape::transparent());

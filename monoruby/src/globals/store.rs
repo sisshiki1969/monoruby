@@ -289,6 +289,9 @@ pub struct Store {
     /// `TOPLEVEL_BINDING` gets when it is read while no main script
     /// frame is running (during a `-r` require, or from a thread).
     empty_toplevel_fid: Option<FuncId>,
+    /// Empty Ruby scope used by a native Method#to_proc binding. Only
+    /// bytecode is shared, never the receiver or the local variables.
+    pub(crate) method_binding_fid: Option<FuncId>,
     /// The encoding `#inspect` renders into when that is not UTF-8 —
     /// CRuby's `rb_str_inspect` `resenc`, which is
     /// `Encoding.default_internal` if one is set and `default_external`
@@ -629,6 +632,7 @@ impl Store {
             refinements: RefinementTable::new(),
             main_script_fid: None,
             empty_toplevel_fid: None,
+            method_binding_fid: None,
             inspect_escape: None,
         }
     }

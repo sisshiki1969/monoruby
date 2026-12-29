@@ -112,6 +112,45 @@ fn set() {
 }
 
 #[test]
+fn set_new_inherits_class_new_and_its_signature() {
+    run_test_once(
+        r#"
+        m = Set.method(:new)
+        info = [m, m.unbind, m.to_proc].map do |f|
+          [f.arity, f.parameters, f.source_location.nil?]
+        end
+        [m.owner, m.original_name, m.receiver, m.unbind == Class.instance_method(:new),
+         info, m.to_proc.call([1, 2]) { |n| n * 2 }.to_a]
+        "#,
+    );
+}
+
+#[test]
+fn set_new_forwards_keywords_and_block_without_calling_allocate() {
+    run_test_once(
+        r#"
+        class TaggedSet < Set::CoreSet
+          attr_reader :tag, :opts
+          def initialize(items, tag:, **opts)
+            @tag = tag
+            @opts = opts
+            super(items)
+            :ignored
+          end
+        end
+        def build_set
+          TaggedSet.new([1, 2], tag: :numbers, key: 3) { |n| n * 2 }
+        end
+        a = build_set
+        30.times { build_set }
+        def Set.allocate = raise("unexpected allocate")
+        b = build_set
+        [a.equal?(b), b.class, b.tag, b.opts, b.to_a, Set.new([3]).to_a]
+        "#,
+    );
+}
+
+#[test]
 fn set_subclass_with_a_wider_initialize() {
     // `Set.new` hands every argument to `initialize`, so a subclass may
     // widen the constructor (chunky_png's `Palette < Set` takes a second

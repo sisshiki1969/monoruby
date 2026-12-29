@@ -945,6 +945,7 @@ impl Executor {
             // Likewise, the `Range` methods range.rb defines exist only now.
             crate::builtins::range::init_recv_escape_ruby(globals);
             crate::builtins::array::init_recv_escape_ruby(globals);
+            crate::builtins::init_native_reflection(globals);
             crate::builtins::init_leaf_builtins(globals);
             // The block forms array.rb defines for native methods.
             globals.store.record_block_forms();

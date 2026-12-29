@@ -51,6 +51,42 @@ fn method_tables() {
     ]);
 }
 
+#[test]
+fn fraction_methods_keep_their_native_signatures() {
+    run_test_once(
+        r#"
+        c = Complex(Rational(1, 3), Rational(-1, 2))
+        [:numerator, :denominator].map do |name|
+          u = Complex.instance_method(name)
+          m = c.method(name)
+          f = m.to_proc
+          info = [u, m, f].map { |a| [a.arity, a.parameters, a.source_location.nil?] }
+          [info, u.owner, m.original_name, u.bind(c) == m, f.call]
+        end
+        "#,
+    );
+}
+
+#[test]
+fn fraction_aliases_read_the_parts_after_redefinition() {
+    run_test_once(
+        r#"
+        c = Complex(Rational(2**76 + 1, 3), Rational(-7, 4))
+        class Complex
+          alias saved_numerator numerator
+          alias saved_denominator denominator
+          def real = raise("called real")
+          def imaginary = raise("called imaginary")
+          def imag = raise("called imag")
+          def denominator(x = nil) = x
+        end
+        m = c.method(:denominator)
+        [c.saved_numerator, c.saved_denominator, c.method(:saved_denominator).original_name,
+         m.parameters, !m.source_location.nil?, m.call(42)]
+        "#,
+    );
+}
+
 /// The rest of Complex is as it was, and a Complex as the other
 /// operand.
 #[test]

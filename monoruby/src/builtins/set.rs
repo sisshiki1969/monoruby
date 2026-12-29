@@ -9,7 +9,7 @@ use super::*;
 pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_class_under_obj("Set", SET_CLASS, ObjTy::HASH);
     globals.define_builtin(SET_CLASS, builtin_sig("[]", SET_INDEX_SIG).class_method());
-    globals.define_builtin(SET_CLASS, builtin_sig("new", NEW_SIG).class_method());
+    // Inherit Class#new. Its JIT path respects the class-specific allocator.
     globals.store[SET_CLASS].set_alloc_func(set_alloc_func);
     // `initialize` is Ruby (builtins/set.rb); this is its first step,
     // the "once per object" mark that only native code can keep.
@@ -373,45 +373,6 @@ fn enum_to_vec(vm: &mut Executor, globals: &mut Globals, val: Value) -> Result<V
         vm.temp_push(*v);
     }
     Ok(elems)
-}
-
-///
-/// ### Set.new
-///
-/// - new(enum = nil) -> Set
-/// - new(enum) {|o| ... } -> Set
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Set/s/new.html]
-///
-/// Explicit class method so that `Set.new` goes through `Set.allocate`
-/// (producing a Hash-backed instance) and then calls the Ruby-level
-/// `initialize`. Without this override, the default `Class#new` inline
-/// fast path allocates a plain Object instead of a Hash-backed Set.
-///
-/// Takes any number of arguments and hands them all to `initialize`: a
-/// subclass may widen the constructor (chunky_png's `Palette < Set` has
-/// `initialize(enum, decoding_map = nil)`), and it is `initialize`, not
-/// this trampoline, that checks the arity.
-#[monoruby_builtin]
-fn new(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    lfp: Lfp,
-    _pc: BytecodePtr,
-    #[rest] rest: Array,
-) -> Result<Value> {
-    let obj =
-        vm.invoke_method_inner(globals, IdentId::ALLOCATE, lfp.self_val(), &[], None, None)?;
-    let args: Vec<Value> = rest.iter().copied().collect();
-    vm.invoke_method_inner(
-        globals,
-        IdentId::INITIALIZE,
-        obj,
-        &args,
-        lfp.block(),
-        None,
-    )?;
-    Ok(obj)
 }
 
 /// Allocator for `Set` and its subclasses. Set uses the same underlying hash
