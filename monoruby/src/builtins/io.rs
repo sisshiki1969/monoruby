@@ -2812,6 +2812,9 @@ fn errnoify(globals: &Globals, mut err: MonorubyErr) -> MonorubyErr {
 /// `Ok(true)`: the scheduler says the fd is ready, retry the operation;
 /// `Ok(false)`: no scheduler to ask, the caller waits itself; a falsy
 /// answer from the scheduler is `IO::TimeoutError`.
+///
+/// A wait for room is handed over with the IO of the write side
+/// ([`write_side_io`]).
 pub(crate) fn scheduler_wait_fd(
     vm: &mut Executor,
     globals: &mut Globals,
@@ -2828,7 +2831,7 @@ pub(crate) fn scheduler_wait_fd(
     if events & libc::POLLOUT as i16 != 0 {
         mask |= 4;
     }
-    let Some(res) = scheduler_io_wait(vm, globals, io, mask, None)? else {
+    let Some(res) = scheduler_io_wait(vm, globals, io, mask, None, mask & 4 != 0)? else {
         return Ok(false);
     };
     if res.as_bool() {
@@ -3563,6 +3566,9 @@ fn close_stream(vm: &mut Executor, globals: &mut Globals, mut io: Value) -> Resu
         return Ok(None);
     }
     let (child, kind) = io.as_io_inner_mut().close_detaching(&globals.store)?;
+    if let IoKind::Popen(_) = &kind {
+        close_write_side_io(globals, io);
+    }
     let interrupted = interrupt_fiber_waits(vm, globals, io, ANY_EVENT);
     drop(kind);
     interrupted?;
@@ -3641,6 +3647,7 @@ fn close_write(
         IoKind::Popen(_) => {
             let failed = flush_for_close(vm, globals, self_)?;
             let writer = self_.as_io_inner_mut().popen_close_write();
+            close_write_side_io(globals, self_);
             let interrupted = interrupt_fiber_waits(vm, globals, self_, 4);
             drop(writer);
             interrupted?;
@@ -5253,6 +5260,13 @@ fn io_initialize_copy(
     other: Value,
 ) -> Result<Value> {
     let mut self_ = lfp.self_val();
+    // What belongs to the original only: the waits on it, and the other
+    // side of a duplex pipe.
+    for name in [fiber_waits_id(), write_side_id()] {
+        if globals.store.get_ivar(self_, name).is_some() {
+            globals.store.set_ivar(self_, name, Value::nil())?;
+        }
+    }
     let fd = other.as_io_inner().fileno()?;
     // `rb_io_flush`: what the original has buffered was written before
     // anything the copy will write, and what it has read ahead is still
@@ -6624,9 +6638,8 @@ fn io_syswrite(
         s.into_bytes()
     };
     io.give_back_read_ahead();
-    io.fileno()?;
     let written = blocking_io_region(vm, globals, self_, libc::POLLOUT, |store| {
-        let fd = self_.as_io_inner().fileno()?;
+        let fd = self_.as_io_inner().wait_fd_for(libc::POLLOUT)?;
         loop {
             // SAFETY: fd is a valid file descriptor, bytes is a valid buffer.
             let written =
@@ -8621,17 +8634,26 @@ fn poll_events_of(events: i64) -> i16 {
 /// the scheduler's: `scheduler.io_wait(io, events, timeout)` (CRuby's
 /// rb_io_wait), with the timeout as the caller gave it. `None` when
 /// there is no scheduler to ask, or the fiber is blocking.
+///
+/// The wait belongs to `io`, which is what a `#close` looks at. With
+/// `write_side`, what the scheduler is given is the IO that is written to.
 fn scheduler_io_wait(
     vm: &mut Executor,
     globals: &mut Globals,
     io: Value,
     events: i64,
     timeout: Option<Value>,
+    write_side: bool,
 ) -> Result<Option<Value>> {
     let Some(scheduler) = current_scheduler(vm) else {
         return Ok(None);
     };
-    let waits = match globals.store.get_ivar(io, fiber_waits_id()) {
+    let waited = if write_side {
+        write_side_io(globals, io)?
+    } else {
+        io
+    };
+    let waits = match own_ivar(globals, io, fiber_waits_id()) {
         Some(waits) => waits,
         None => {
             let waits = Value::array_empty();
@@ -8644,7 +8666,7 @@ fn scheduler_io_wait(
     let args = [
         waits,
         scheduler,
-        io,
+        waited,
         Value::integer(events),
         timeout.unwrap_or_default(),
     ];
@@ -8672,7 +8694,7 @@ fn io_scheduler_wait(
     events: i64,
     timeout: Value,
 ) -> Result<Value> {
-    Ok(scheduler_io_wait(vm, globals, io, events, Some(timeout))?.unwrap_or_default())
+    Ok(scheduler_io_wait(vm, globals, io, events, Some(timeout), false)?.unwrap_or_default())
 }
 
 /// The fiber scheduler a wait of the current fiber goes to: the thread's,
@@ -8691,6 +8713,53 @@ fn fiber_waits_id() -> IdentId {
     IdentId::get_id("/__fiber_waits")
 }
 
+/// A hidden instance variable of `io` that its copies do not take over:
+/// [`io_initialize_copy`] leaves `nil` in them.
+fn own_ivar(globals: &Globals, io: Value, name: IdentId) -> Option<Value> {
+    globals.store.get_ivar(io, name).filter(|v| !v.is_nil())
+}
+
+/// The hidden instance variable of a duplex `popen` stream holding its
+/// [`write_side_io`], and of that one holding the stream.
+fn write_side_id() -> IdentId {
+    IdentId::get_id("/__write_side")
+}
+
+/// The IO that is written to when `io` is: another object, whose
+/// `#fileno` is the pipe to the child's stdin, for a duplex `popen`
+/// stream, and `io` itself for any other (CRuby's `GetWriteIO`).
+///
+/// CRuby keeps the two sides of such a stream as two IOs
+/// (`tied_io_for_writing`). Here the stream has both descriptors, so the
+/// second object is made when it is first asked for, and only borrows its
+/// descriptor: it keeps the stream alive, and is closed with it.
+fn write_side_io(globals: &mut Globals, io: Value) -> Result<Value> {
+    let Some(fd) = io.as_io_inner().tied_write_fd() else {
+        return Ok(io);
+    };
+    if let Some(side) = own_ivar(globals, io, write_side_id())
+        && !side.as_io_inner().is_closed()
+    {
+        return Ok(side);
+    }
+    let mut inner =
+        IoInner::from_raw_fd_autoclose(fd, format!("fd {fd}"), false, false, true, false);
+    inner.set_sync(io.as_io_inner().sync());
+    // A plain IO, whatever subclass `popen` was called on.
+    let side = Value::new_io_with_class(inner, IO_CLASS);
+    globals.store.set_ivar(io, write_side_id(), side)?;
+    globals.store.set_ivar(side, write_side_id(), io)?;
+    Ok(side)
+}
+
+/// Close the [`write_side_io`] of a duplex `popen` stream whose write side
+/// has been closed.
+fn close_write_side_io(globals: &Globals, io: Value) {
+    if let Some(mut side) = own_ivar(globals, io, write_side_id()) {
+        side.as_io_inner_mut().close_kind();
+    }
+}
+
 /// `IO::READABLE | IO::PRIORITY | IO::WRITABLE`.
 const ANY_EVENT: i64 = 7;
 
@@ -8706,7 +8775,7 @@ fn interrupt_fiber_waits(
     io: Value,
     events: i64,
 ) -> Result<()> {
-    let Some(waits) = globals.store.get_ivar(io, fiber_waits_id()) else {
+    let Some(waits) = own_ivar(globals, io, fiber_waits_id()) else {
         return Ok(());
     };
     if waits.as_array().is_empty() {
@@ -8739,7 +8808,7 @@ fn io_wait_event(
     timeout: Option<Value>,
     return_io: bool,
 ) -> Result<Value> {
-    if let Some(res) = scheduler_io_wait(vm, globals, io, events, timeout)? {
+    if let Some(res) = scheduler_io_wait(vm, globals, io, events, timeout, false)? {
         if !res.as_bool() {
             return Ok(Value::nil());
         }

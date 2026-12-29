@@ -1835,6 +1835,7 @@ impl IoInner {
     pub fn write_data_buffered(&self) -> bool {
         match &self.kind {
             IoKind::File(f) => f.wbuf.borrow().buffered_len() > 0,
+            IoKind::Popen(p) => p.writer.as_ref().is_some_and(|w| w.buffered_len() > 0),
             IoKind::Stdout => stdout_buf().buffered_len() > 0,
             IoKind::Stderr => stderr_buf().buffered_len() > 0,
             _ => false,
@@ -2395,9 +2396,8 @@ impl IoInner {
         Ok(out)
     }
 
-    /// Set `O_NONBLOCK` on the underlying fd (idempotent).
-    fn set_nonblock(&self) -> Result<()> {
-        let fd = self.fileno()?;
+    /// Set `O_NONBLOCK` on `fd`, one of this stream's (idempotent).
+    fn set_nonblock(fd: i32) -> Result<()> {
         // SAFETY: fd is a valid descriptor for the lifetime of this IO.
         unsafe {
             let flags = libc::fcntl(fd, libc::F_GETFL);
@@ -2480,7 +2480,7 @@ impl IoInner {
             let _ = reader.seek(SeekFrom::Current(0));
         }
         let fd = self.fileno()?;
-        self.set_nonblock()?;
+        Self::set_nonblock(fd)?;
         let mut buf = vec![0u8; maxlen];
         // SAFETY: fd is valid; buf has `maxlen` bytes of capacity.
         let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, maxlen) };
@@ -2513,8 +2513,8 @@ impl IoInner {
             self.flush(store)?;
         }
         self.give_back_read_ahead();
-        let fd = self.fileno()?;
-        self.set_nonblock()?;
+        let fd = self.wait_fd_for(libc::POLLOUT)?;
+        Self::set_nonblock(fd)?;
         // SAFETY: fd is valid; bytes is a valid buffer of `bytes.len()`.
         let n = unsafe {
             libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len())
