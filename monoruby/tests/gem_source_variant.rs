@@ -5,8 +5,8 @@
 //! variant that is not tied to CRuby's ABI (no upper bound on the Ruby
 //! version), or of a gem monoruby has a stand-in for, keeps rubygems'
 //! preference. See `stdlib/rubygems/defaults/operating_system.rb` and
-//! `stdlib/monoruby_hooks/{rubygems_resolver,bundler_definition}.rb`.
-//! Offline: the gems are fixtures
+//! `stdlib/monoruby_hooks/{rubygems_resolver,bundler_match_platform,
+//! bundler_definition}.rb`. Offline: the gems are fixtures
 //! (`tests/gem_source_variant/make_fixture.rb`) and the remote source of
 //! the resolver test is a stand-in.
 
@@ -82,17 +82,24 @@ fn gem_install_resolves_to_the_source_variant() {
     );
 }
 
-/// The order of a locked gem's variants, which Bundler takes the first
-/// usable one of, puts the source variant first; which variants go into a
-/// lockfile stays rubygems' own answer.
+/// The Bundler hook under either signature of the method it overrides:
+/// Bundler 4.1 passes `locked_platforms:`, 4.0 does not have it (#2687).
 #[test]
-fn the_order_changes_and_the_lockfile_does_not() {
-    let mut cmd = monoruby();
-    cmd.arg(scripts().join("best_match.rb"));
+fn the_bundler_hook_passes_on_the_keywords_of_its_bundler() {
+    let run = |version: &str| {
+        let mut cmd = monoruby();
+        cmd.arg(scripts().join("match_platform_keywords.rb"))
+            .arg(version);
+        stdout(cmd)
+    };
     assert_eq!(
-        stdout(cmd),
-        "[\"mrbvar\", [:source, :precompiled], [:precompiled], [:source, :precompiled]]\n\
-         [\"mrbbin\", [:precompiled, :source], [:precompiled], [:precompiled, :source]]"
+        run("4.0"),
+        "[:source, :precompiled]\n[:precompiled, :source]\n[[false], [true]]"
+    );
+    assert_eq!(
+        run("4.1"),
+        "[:source, :precompiled]\n[:precompiled, :source]\n\
+         [[false, [:locked]], [true, [:locked]]]"
     );
 }
 

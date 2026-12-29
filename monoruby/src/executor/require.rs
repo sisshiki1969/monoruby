@@ -361,11 +361,12 @@ impl Executor {
     /// through an `autoload` with an absolute path, which a same-named
     /// stub on `$LOAD_PATH` could not intercept. A program's own file can
     /// end the same way (`myapp/irb/ruby-lex.rb`), so the path alone does
-    /// not make it the library's: the hook runs only once the constant it
-    /// amends is there (#3190).
+    /// not make it the library's: the hook runs only when that file
+    /// defined what the hook amends (#3190, [`Self::defined_by`]).
     pub(super) fn run_load_hooks(&mut self, globals: &mut Globals, path: &std::path::Path) -> Result<()> {
-        /// (suffix of the loaded file's path, what the library defines in
-        /// it and the hook amends, stub feature to require next)
+        /// (suffix of the loaded file's path, the class or module the
+        /// library defines in it and the hook amends, stub feature to
+        /// require next)
         const LOAD_HOOKS: &[(&str, &[&str], &str)] = &[
             // Git-sourced gems a host `bundle install` checked out under
             // the host's gem home (`monoruby_hooks/bundler_source_git.rb`).
@@ -416,16 +417,22 @@ impl Executor {
                 &["IRB", "RubyLex"],
                 "monoruby_hooks/irb.rb",
             ),
-            // `gem install` takes a gem's source variant over the one
-            // precompiled for CRuby (`monoruby_hooks/rubygems_resolver.rb`),
-            // and `bundle install` counts a bundle that lacks it as
-            // incomplete (`monoruby_hooks/bundler_definition.rb`). The
-            // rest of that preference needs no hook: it is in
-            // `rubygems/defaults/operating_system.rb`.
+            // A gem's source variant goes before the one precompiled for
+            // CRuby: in `gem install`
+            // (`monoruby_hooks/rubygems_resolver.rb`), in Bundler's choice
+            // among the variants a lockfile holds
+            // (`monoruby_hooks/bundler_match_platform.rb`), and
+            // `bundle install` counts a bundle that lacks it as
+            // incomplete (`monoruby_hooks/bundler_definition.rb`).
             (
                 "/rubygems/resolver.rb",
-                &["Gem", "Resolver", "InstallerSet"],
+                &["Gem", "Resolver"],
                 "monoruby_hooks/rubygems_resolver.rb",
+            ),
+            (
+                "/bundler/match_platform.rb",
+                &["Bundler", "MatchPlatform"],
+                "monoruby_hooks/bundler_match_platform.rb",
             ),
             (
                 "/bundler/definition.rb",
@@ -435,7 +442,7 @@ impl Executor {
         ];
         for (suffix, constant, feature) in LOAD_HOOKS {
             if path.to_str().is_some_and(|p| p.ends_with(suffix))
-                && Self::constant_loaded_here(globals, constant)
+                && Self::defined_by(globals, constant, path)
             {
                 let hook = stub_dir().join(feature);
                 self.require(globals, &hook, false)?;
@@ -454,23 +461,55 @@ impl Executor {
         Ok(())
     }
 
-    /// Does the constant *names* spell from the top level hold a class or
-    /// module, as this thread sees it? No autoload is run to find out: one
-    /// that has not run yet did not come from the file just loaded.
-    fn constant_loaded_here(globals: &Globals, names: &[&str]) -> bool {
+    /// Did the file at *path* define the class or module *names* spell
+    /// from the top level? It did when the constant was first assigned
+    /// there, or, for a class another file of the library opened first,
+    /// when one of its methods was written there. That the constant exists
+    /// is not enough: a program may have defined an `IRB::RubyLex` of its
+    /// own before it loads a file of its own that only ends like irb's.
+    ///
+    /// The constants are read as this thread sees them, so a class the
+    /// autoload in flight on this thread still holds back counts, and no
+    /// autoload is run to find out: one that has not run yet did not come
+    /// from the file just loaded.
+    fn defined_by(globals: &Globals, names: &[&str], path: &std::path::Path) -> bool {
+        let store = &globals.store;
         let mut class_id = OBJECT_CLASS;
+        let mut assigned_here = false;
         for name in names {
-            let module = globals
-                .store
-                .get_constant(class_id, IdentId::get_id(name))
+            let name = IdentId::get_id(name);
+            let module = store
+                .get_constant(class_id, name)
                 .and_then(|state| state.value_here())
                 .and_then(|value| value.is_class_or_module());
-            match module {
-                Some(module) => class_id = module.id(),
-                None => return false,
-            }
+            let Some(module) = module else {
+                return false;
+            };
+            assigned_here = store[class_id]
+                .get_constant_location(name)
+                .is_some_and(|location| location.source.path == path);
+            class_id = module.id();
         }
-        true
+        if assigned_here {
+            return true;
+        }
+        let singleton = store
+            .has_singleton(store[class_id].get_module().as_val())
+            .map(|singleton| singleton.id());
+        [Some(class_id), singleton]
+            .into_iter()
+            .flatten()
+            .flat_map(|class_id| store[class_id].own_method_table())
+            .filter_map(|(_, entry)| entry.func_id())
+            .any(|func_id| {
+                // An attribute method has no iseq: the `attr_*` call that
+                // defined it stands in.
+                let source = match store.reflection_iseq(func_id) {
+                    Some(iseq) => Some(&store[iseq].sourceinfo),
+                    None => store[func_id].def_site().map(|(source, _)| source),
+                };
+                source.is_some_and(|source| source.path == path)
+            })
     }
 
     /// The library monoruby built from the sources of the host gem

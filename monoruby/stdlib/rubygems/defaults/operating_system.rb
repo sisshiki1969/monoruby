@@ -241,39 +241,6 @@ module Gem
     end
   end
 
-  ##
-  # Bundler's choice among the variants of a gem that a lockfile holds.
-  # `Bundler::MatchPlatform.select_best_local_platform_match` answers them
-  # in the order `sort_best_platform_match` puts them in, and the first
-  # that is not missing is the one installed (`bundle install`) or
-  # activated (`Bundler.setup`). With the source variant first it is that
-  # one, and where it is not installed (a bundle the host CRuby installed)
-  # the platform-specific variant still is.
-  #
-  # `sort_and_filter_best_platform_match` sorts with the same method, for
-  # another question: which variants the resolver takes, and so what goes
-  # into the lockfile. That stays rubygems' own answer, so that monoruby
-  # writes the lockfile CRuby writes.
-  module MonorubySourceFirst # :nodoc:
-    def sort_best_platform_match(matching, platform)
-      sorted = super
-      return sorted if Thread.current[:__monoruby_filtering_platforms]
-      monoruby_source_first(sorted)
-    end
-
-    def sort_and_filter_best_platform_match(matching, platform)
-      outer = Thread.current[:__monoruby_filtering_platforms]
-      Thread.current[:__monoruby_filtering_platforms] = true
-      super
-    ensure
-      Thread.current[:__monoruby_filtering_platforms] = outer
-    end
-  end
-  private_constant :MonorubySourceFirst
-  # A `prepend`, since Bundler defines the two methods again where the
-  # rubygems it runs on is too old to have them.
-  Platform.singleton_class.prepend MonorubySourceFirst
-
   class << Specification
     alias_method :__monoruby_rubygems_resort!, :_resort!
 
