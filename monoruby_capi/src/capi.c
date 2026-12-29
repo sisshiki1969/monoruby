@@ -7853,7 +7853,7 @@ rb_io_print(int argc, const VALUE *argv, VALUE out)
     VALUE ofs = rb_gv_get("$,");
     VALUE ors = rb_output_rs;
     if (argc > 1 && !NIL_P(ofs))
-        rb_warn("$, is set to non-nil value");
+        rb_category_warn(RB_WARN_CATEGORY_DEPRECATED, "$, is set to non-nil value");
     for (int i = 0; i < argc; i++) {
         if (!NIL_P(ofs) && i > 0)
             rb_io_write(out, ofs);

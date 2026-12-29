@@ -449,6 +449,7 @@ mod var_site_cache;
 mod variables;
 mod visibility_basic_op;
 mod void_warn_autoload_env_uninit_io;
+mod separator_warnings;
 mod warning_gating;
 mod watchdog;
 mod weakmap;

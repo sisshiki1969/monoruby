@@ -1970,14 +1970,10 @@ pub(crate) fn warn_unary_write(vm: &mut Executor, globals: &mut Globals, out: Va
     } else {
         (out.get_real_class_name(&globals.store), '#')
     };
-    let loc = vm
-        .nearest_caller_location(&globals.store)
-        .map(|l| format!("{l}: "))
-        .unwrap_or_default();
-    vm.warn_deprecated(
+    vm.warn_deprecated_caller(
         globals,
         &format!(
-            "{loc}warning: {name}{sep}write is outdated interface which accepts just one argument"
+            "warning: {name}{sep}write is outdated interface which accepts just one argument"
         ),
     )
 }
@@ -2188,6 +2184,9 @@ pub(crate) fn io_print(
     } else {
         args
     };
+    if args.len() > 1 && !globals.ofs().is_nil() {
+        vm.warn_deprecated_caller(globals, "warning: $, is set to non-nil value")?;
+    }
     for (i, v) in args.iter().cloned().enumerate() {
         let sep = globals.ofs();
         if i > 0 && !sep.is_nil() {

@@ -2854,7 +2854,7 @@ fn join(
     if would_use_global_sep && !globals.ofs().is_nil() {
         // `:deprecated`-category (silent unless `Warning[:deprecated]`),
         // matching CRuby — see the `$;` warning in `String#split`.
-        vm.warn_deprecated(globals, "warning: $, is set to non-nil value")?;
+        vm.warn_deprecated_caller(globals, "warning: $, is set to non-nil value")?;
     }
 
     // Empty array shortcut: CRuby returns `""` tagged US-ASCII
