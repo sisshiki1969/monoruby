@@ -476,17 +476,10 @@ fn write_direct(
 }
 
 /// A [`WriteBuf`] paired with the sink it owns — the standard
-/// descriptors and a child's stdin, which are write-only.
+/// streams, which are write-only.
 pub(crate) struct IoWriter<T> {
     inner: T,
     buf: WriteBuf,
-}
-
-impl<T> IoWriter<T> {
-    /// The bytes of the buffer.
-    pub(in crate::value) fn memsize(&self) -> usize {
-        self.buf.memsize()
-    }
 }
 
 impl<T: std::fmt::Debug> std::fmt::Debug for IoWriter<T> {

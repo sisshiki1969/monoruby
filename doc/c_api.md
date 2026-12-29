@@ -2039,6 +2039,26 @@ Ruby 側は vendored の `cgi/escape.rb` で、CRuby と同じく
 
 テスト: `tests/erb_escape.rs`、ruby/spec `library/cgi`（全通過）。
 
+### 3.39 双方向の `popen` の書き込み側: `rb_io_get_write_io`（#3249）
+
+`IO.popen(cmd, "r+")` のストリームを、CRuby は 2 つの IO で持つ。`fptr->fd` は
+読み込み側で、書き込み側は `tied_io_for_writing`（`rb_io_get_write_io` が返す）
+という別の IO になる。monoruby は 1 つのストリームが両方の fd を持つので、
+書き込み側の IO（`write_side_io`、`builtins/io.rs`）は最初に求められたときに作り、
+以後は同じものを返す。
+
+- fd と書き込みバッファはストリームと共有する（`FileDescriptor::write_side`、
+  `Rc<RefCell<WriteBuf>>`）。どちらに書いても順序が保たれ、`sync` も 1 つ。fd を
+  閉じるのはストリームだけで、`autoclose=` は答えが変わるだけ。
+- 書き込み側の IO を閉じると、ストリームの書き込み側が閉じる。ストリームの
+  `close` / `close_write` / `close_read` は書き込み側の IO も閉じる（`close_read` の
+  後はストリーム自身が書き込み側になる）。
+- `fptr->mode` は CRuby と同じく、`popen` のストリームに `FMODE_DUPLEX` が立ち、
+  双方向のものからは `FMODE_WRITABLE` が落ちる（`rb_io_check_writable` は
+  `rb_io_get_write_io` の答えに対して呼ぶ）。`fptr->pid` は 0 のまま。
+- CRuby と違うのは、書き込み側の IO だけを閉じた後。CRuby はストリームの
+  読み込みが "closed stream" を上げるが、ここでは読める。
+
 ## 4. ABI への追加（`MrApi`、末尾に追記、版は据え置き）
 
 | 項目 | 用途 |
@@ -2100,6 +2120,7 @@ Ruby 側は vendored の `cgi/escape.rb` で、CRuby と同じく
 | `iter_break` | C のメソッドの中の `rb_iter_break_value` |
 | `const_remove` / `fatal_class` / `class_new` | `rb_const_remove`、`rb_eFatal`、`rb_class_new` |
 | `frame_callee` | `rb_frame_callee`: 呼ばれた名前（`alias` なら別名の方。#3207） |
+| `io_write_io` | `rb_io_get_write_io` と `fptr->tied_io_for_writing`: 双方向の `popen` の書き込み側の IO（§3.39） |
 
 あわせて `ary_push` / `hash_set` が frozen なレシーバを拒むようにした
 （以前は素通りしていた）。

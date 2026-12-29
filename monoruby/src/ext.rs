@@ -1072,6 +1072,7 @@ pub(crate) static MR_API: MrApi = MrApi {
     fatal_class: mr_fatal_class,
     class_new: mr_class_new,
     frame_callee: mr_frame_callee,
+    io_write_io: mr_io_write_io,
 };
 
 // ---- regexp (ruby/re.h) ----------------------------------------------
@@ -4109,6 +4110,8 @@ const FMODE_WRITABLE: c_int = 0x2;
 const FMODE_BINMODE: c_int = 0x4;
 const FMODE_SYNC: c_int = 0x8;
 const FMODE_OWN: c_int = FMODE_READABLE | FMODE_WRITABLE | FMODE_BINMODE | FMODE_SYNC;
+// Set for a `popen` stream too; a socket's is set by its extension.
+const FMODE_DUPLEX: c_int = 0x20;
 
 fn io_arg(vm: &mut Executor, globals: &Globals, io: MrValue) -> Option<Value> {
     let v = Value::from_u64(io);
@@ -4140,8 +4143,13 @@ unsafe extern "C" fn mr_io_state(ctx: *mut MrContext, io: MrValue, out: *mut MrI
     if readable {
         mode |= FMODE_READABLE;
     }
-    if writable {
+    // What is written to a duplex `popen` goes to its write side
+    // (`io_write_io`): CRuby takes the bit off the stream itself.
+    if writable && !inner.is_duplex_pipe() {
         mode |= FMODE_WRITABLE;
+    }
+    if inner.is_popen() {
+        mode |= FMODE_DUPLEX;
     }
     if inner.binmode() {
         mode |= FMODE_BINMODE;
@@ -4162,6 +4170,23 @@ unsafe extern "C" fn mr_io_state(ctx: *mut MrContext, io: MrValue, out: *mut MrI
         };
     }
     0
+}
+
+/// See [`MrApi::io_write_io`].
+unsafe extern "C" fn mr_io_write_io(ctx: *mut MrContext, io: MrValue) -> MrValue {
+    // SAFETY: the table's contract.
+    let (vm, globals) = unsafe { parts(ctx) };
+    let v = Value::from_u64(io);
+    if v.try_rvalue().is_none_or(|rv| rv.ty() != ObjTy::IO) {
+        return io;
+    }
+    match crate::builtins::write_side_io(globals, v) {
+        Ok(v) => v.id(),
+        Err(err) => {
+            set_err(vm, err);
+            MR_UNDEF
+        }
+    }
 }
 
 unsafe extern "C" fn mr_io_update(ctx: *mut MrContext, io: MrValue, fd: c_int, mode: c_int, rbuf_consumed: usize) -> c_int {

@@ -5,7 +5,7 @@ use std::{
     cell::{Cell, RefCell},
     io::{BufRead, IsTerminal, Read, Seek, SeekFrom},
     mem::ManuallyDrop,
-    os::fd::{AsRawFd, FromRawFd, IntoRawFd},
+    os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd},
     rc::Rc,
     sync::{LazyLock, Mutex, MutexGuard},
 };
@@ -654,8 +654,13 @@ pub struct FileDescriptor {
     /// owns (a `"r+"` file is read and written through one fd). Held
     /// behind a `RefCell` because writes reach here through `&self` —
     /// `&std::fs::File` is itself a `Write`, so no unique borrow of the
-    /// descriptor is needed.
-    wbuf: RefCell<WriteBuf>,
+    /// descriptor is needed. The write side of a duplex `popen` stream
+    /// has the stream's own ([`IoInner::write_side`]).
+    wbuf: Rc<RefCell<WriteBuf>>,
+    /// Whether this is the write side of a duplex `popen` stream, whose
+    /// descriptor and buffer are the stream's: it never closes the one
+    /// nor has to write out the other.
+    write_side: bool,
 }
 
 impl FileDescriptor {
@@ -704,7 +709,7 @@ impl FileDescriptor {
     /// what is still buffered goes to the fd, a pending signal or not,
     /// and there is nobody to report a failure to.
     fn finalize_wbuf(&self) {
-        if !self.writable {
+        if !self.writable || self.write_side {
             return;
         }
         let mut wbuf = self.wbuf.borrow_mut();
@@ -724,7 +729,7 @@ impl Drop for FileDescriptor {
         // here, exactly once, in `Drop`. After this, `self.reader` must not
         // be accessed.
         let reader = unsafe { ManuallyDrop::take(&mut self.reader) };
-        if self.autoclose.get() && !fd_is_kept_open(fd) {
+        if self.autoclose.get() && !self.write_side && !fd_is_kept_open(fd) {
             // Normal case: dropping the `IoReader<File>` closes the fd via
             // `OwnedFd::drop`. This descriptor was the owner; release the
             // fd from the owned-fd set (before the number can be reused),
@@ -772,19 +777,108 @@ pub struct PopenDescriptor {
     /// empty.
     child: Option<u32>,
     pub(crate) reader: Option<IoReader<std::process::ChildStdout>>,
-    pub(crate) writer: Option<IoWriter<std::process::ChildStdin>>,
+    pub(crate) writer: Option<PopenWriter>,
+    /// `IO#sync` of a stream without a write side, which has no buffer
+    /// to ask.
+    sync: Cell<bool>,
+    /// `IO#autoclose?`: whether the descriptor `IO#fileno` names is
+    /// closed with the stream.
+    autoclose: Cell<bool>,
     /// See `FileDescriptor::pushback`.
     pushback: RefCell<Vec<u8>>,
     /// See `FileDescriptor::cbuf`.
     cbuf: RefCell<ReadChars>,
 }
 
+/// The pipe to a child's stdin and what is buffered for it, a buffer
+/// that the stream shares with its write side ([`IoInner::write_side`]).
+#[derive(Debug)]
+pub(crate) struct PopenWriter {
+    pipe: std::process::ChildStdin,
+    wbuf: Rc<RefCell<WriteBuf>>,
+}
+
+impl PopenWriter {
+    fn new(fd: std::os::fd::OwnedFd, sync: bool) -> Self {
+        Self {
+            pipe: std::process::ChildStdin::from(fd),
+            // Never a TTY.
+            wbuf: Rc::new(RefCell::new(WriteBuf::new(sync, false))),
+        }
+    }
+
+    fn as_raw_fd(&self) -> i32 {
+        self.pipe.as_raw_fd()
+    }
+
+    fn drain(
+        &mut self,
+        signal_pending: &dyn Fn() -> bool,
+    ) -> std::result::Result<(), DrainErr> {
+        self.wbuf
+            .borrow_mut()
+            .drain(&mut self.pipe, signal_pending)
+    }
+}
+
 impl PopenDescriptor {
+    /// A stream that owns the descriptors of both its sides.
+    fn new(
+        child: Option<u32>,
+        reader: Option<IoReader<std::process::ChildStdout>>,
+        writer: Option<PopenWriter>,
+        sync: bool,
+    ) -> Self {
+        let popen = Self {
+            child,
+            reader,
+            writer,
+            sync: Cell::new(sync),
+            autoclose: Cell::new(true),
+            pushback: RefCell::new(Vec::new()),
+            cbuf: RefCell::new(ReadChars::new()),
+        };
+        popen.side_fds().for_each(register_owned_fd);
+        popen
+    }
+
+    /// The descriptors of the sides that are open.
+    fn side_fds(&self) -> impl Iterator<Item = i32> {
+        let reader = self.reader.as_ref().map(|r| r.get_ref().as_raw_fd());
+        let writer = self.writer.as_ref().map(|w| w.as_raw_fd());
+        reader.into_iter().chain(writer)
+    }
+
+    /// Take the read side out, for it to be closed.
+    fn take_reader(&mut self) -> Option<IoReader<std::process::ChildStdout>> {
+        let reader = self.reader.take()?;
+        unregister_owned_fd(reader.get_ref().as_raw_fd());
+        Some(reader)
+    }
+
+    /// Take the write side out, for it to be closed.
+    fn take_writer(&mut self) -> Option<PopenWriter> {
+        let writer = self.writer.take()?;
+        unregister_owned_fd(writer.as_raw_fd());
+        Some(writer)
+    }
+
     /// See `FileDescriptor::finalize_wbuf`.
     fn finalize_writer(&mut self) {
         if let Some(writer) = &mut self.writer {
-            writer.write_buf().end_conversion();
+            writer.wbuf.borrow_mut().end_conversion();
             let _ = writer.drain(&|| false);
+        }
+    }
+
+    /// The descriptor `IO#fileno` answers: the read end, or the write end
+    /// of a stream that has only that one, as CRuby's (which keeps it in
+    /// `fptr->fd`).
+    fn fd(&self) -> Option<i32> {
+        match (&self.reader, &self.writer) {
+            (Some(reader), _) => Some(reader.get_ref().as_raw_fd()),
+            (None, Some(writer)) => Some(writer.as_raw_fd()),
+            (None, None) => None,
         }
     }
 }
@@ -792,6 +886,16 @@ impl PopenDescriptor {
 impl Drop for PopenDescriptor {
     fn drop(&mut self) {
         self.finalize_writer();
+        let (reader, writer) = (self.take_reader(), self.take_writer());
+        if !self.autoclose.get() {
+            // Let go of the descriptor [`Self::fd`] names without closing
+            // it.
+            if let Some(reader) = reader {
+                let _fd = reader.into_inner().into_raw_fd();
+            } else if let Some(writer) = writer {
+                let _fd = writer.pipe.into_raw_fd();
+            }
+        }
     }
 }
 
@@ -979,9 +1083,9 @@ impl std::clone::Clone for IoKind {
 impl IoKind {
     ///
     /// What `IO#inspect` prints after the class name: the path when the
-    /// stream has one, `fd N` otherwise (the name each kind was opened
-    /// with). CRuby's `rb_io_inspect` writes `#<CLASS:DESCRIPTOR>` with
-    /// the *receiver's* class, so this half carries no class of its own.
+    /// stream has one, `fd N` with its descriptor otherwise. CRuby's
+    /// `rb_io_inspect` writes `#<CLASS:DESCRIPTOR>` with the *receiver's*
+    /// class, so this half carries no class of its own.
     ///
     pub fn descriptor(&self) -> std::borrow::Cow<'_, str> {
         use std::borrow::Cow;
@@ -989,8 +1093,14 @@ impl IoKind {
             Self::Stdin => Cow::Borrowed("<STDIN>"),
             Self::Stdout => Cow::Borrowed("<STDOUT>"),
             Self::Stderr => Cow::Borrowed("<STDERR>"),
-            Self::File(file) => Cow::Borrowed(file.name.as_str()),
-            Self::Popen(_) => Cow::Borrowed("popen"),
+            Self::File(file) if file.has_path => Cow::Borrowed(file.name.as_str()),
+            Self::File(file) => {
+                Cow::Owned(format!("fd {}", file.reader.get_ref().as_raw_fd()))
+            }
+            Self::Popen(popen) => match popen.fd() {
+                Some(fd) => Cow::Owned(format!("fd {fd}")),
+                None => Cow::Borrowed("(closed)"),
+            },
             // A closed stream keeps the path it was opened with, which
             // CRuby still prints ahead of the `(closed)` marker.
             Self::Closed(Some(path)) => Cow::Owned(format!("{path} (closed)")),
@@ -1229,8 +1339,8 @@ impl IoInner {
             IoKind::Stderr => Some(f(stderr_buf().write_buf())),
             IoKind::File(file) => Some(f(&mut file.wbuf.borrow_mut())),
             IoKind::Popen(popen) => {
-                let writer = Rc::get_mut(popen).unwrap().writer.as_mut()?;
-                Some(f(writer.write_buf()))
+                let writer = popen.writer.as_ref()?;
+                Some(f(&mut writer.wbuf.borrow_mut()))
             }
             IoKind::Stdin | IoKind::Closed(..) | IoKind::Uninit => None,
         }
@@ -1261,7 +1371,10 @@ impl IoInner {
             IoKind::Stdout => stdout_buf().sync(),
             IoKind::Stderr => stderr_buf().sync(),
             IoKind::File(file) => file.wbuf.borrow().sync(),
-            IoKind::Popen(p) => p.writer.as_ref().map(|w| w.sync()).unwrap_or(false),
+            IoKind::Popen(p) => match &p.writer {
+                Some(w) => w.wbuf.borrow().sync(),
+                None => p.sync.get(),
+            },
             // A read-only stream has no write buffer to bypass; CRuby
             // reports false.
             IoKind::Stdin | IoKind::Closed(..) | IoKind::Uninit => false,
@@ -1275,11 +1388,10 @@ impl IoInner {
             IoKind::Stdout => stdout_buf().set_sync(sync),
             IoKind::Stderr => stderr_buf().set_sync(sync),
             IoKind::File(file) => file.wbuf.borrow_mut().set_sync(sync),
-            IoKind::Popen(p) => {
-                if let Some(w) = Rc::get_mut(p).unwrap().writer.as_mut() {
-                    w.set_sync(sync)
-                }
-            }
+            IoKind::Popen(p) => match &p.writer {
+                Some(w) => w.wbuf.borrow_mut().set_sync(sync),
+                None => p.sync.set(sync),
+            },
             IoKind::Stdin | IoKind::Closed(..) | IoKind::Uninit => {}
         }
     }
@@ -1480,12 +1592,12 @@ impl IoInner {
     ///
     /// The side dropped is handed back: its descriptor stays open until
     /// the caller drops it (see [`Self::close_detaching`]).
-    pub(crate) fn popen_close_write(&mut self) -> Option<IoWriter<std::process::ChildStdin>> {
+    pub(crate) fn popen_close_write(&mut self) -> Option<PopenWriter> {
         let mut writer = None;
         if let IoKind::Popen(popen) = &mut self.kind {
             let popen = Rc::get_mut(popen).unwrap();
             popen.finalize_writer();
-            writer = popen.writer.take();
+            writer = popen.take_writer();
             if popen.reader.is_none() {
                 self.close_kind();
             }
@@ -1499,7 +1611,7 @@ impl IoInner {
         let mut reader = None;
         if let IoKind::Popen(popen) = &mut self.kind {
             let popen = Rc::get_mut(popen).unwrap();
-            reader = popen.reader.take();
+            reader = popen.take_reader();
             if popen.writer.is_none() {
                 self.close_kind();
             }
@@ -1548,7 +1660,8 @@ impl IoInner {
             autoclose: Cell::new(true),
             pushback: RefCell::new(Vec::new()),
             cbuf: RefCell::new(ReadChars::new()),
-            wbuf: RefCell::new(WriteBuf::new(false, is_tty)),
+            wbuf: Rc::new(RefCell::new(WriteBuf::new(false, is_tty))),
+            write_side: false,
         })))
     }
 
@@ -1603,7 +1716,8 @@ impl IoInner {
             autoclose: Cell::new(true),
             pushback: RefCell::new(Vec::new()),
             cbuf: RefCell::new(ReadChars::new()),
-            wbuf: RefCell::new(WriteBuf::new(sync, is_tty)),
+            wbuf: Rc::new(RefCell::new(WriteBuf::new(sync, is_tty))),
+            write_side: false,
         }));
     }
 
@@ -1615,17 +1729,76 @@ impl IoInner {
         writer: Option<std::os::fd::OwnedFd>,
     ) -> Self {
         let reader = reader.map(|fd| IoReader::new(std::process::ChildStdout::from(fd)));
-        // Never a TTY; synchronized, as CRuby's `IO.popen` is — the child
-        // is waiting on the other end of this pipe.
-        let writer =
-            writer.map(|fd| IoWriter::new(std::process::ChildStdin::from(fd), true, false));
-        Self::with_kind(IoKind::Popen(Rc::new(PopenDescriptor {
-            child: Some(pid),
+        // Synchronized, as CRuby's `IO.popen` is — the child is waiting on
+        // the other end of this pipe.
+        let writer = writer.map(|fd| PopenWriter::new(fd, true));
+        Self::with_kind(IoKind::Popen(Rc::new(PopenDescriptor::new(
+            Some(pid),
             reader,
             writer,
-            pushback: RefCell::new(Vec::new()),
-            cbuf: RefCell::new(ReadChars::new()),
-        })))
+            true,
+        ))))
+    }
+
+    /// The `popen` stream that `IO#dup` makes of this one, over the same
+    /// child: each side it has gets a dup(2) of its descriptor. `None` for
+    /// a stream of another kind.
+    pub(crate) fn dup_popen(&self) -> Option<std::io::Result<Self>> {
+        let IoKind::Popen(popen) = &self.kind else {
+            return None;
+        };
+        let dup = || {
+            let reader = match &popen.reader {
+                Some(reader) => Some(reader.get_ref().as_fd().try_clone_to_owned()?),
+                None => None,
+            };
+            let writer = match &popen.writer {
+                Some(writer) => Some(PopenWriter::new(
+                    writer.pipe.as_fd().try_clone_to_owned()?,
+                    writer.wbuf.borrow().sync(),
+                )),
+                None => None,
+            };
+            Ok(Self::with_kind(IoKind::Popen(Rc::new(PopenDescriptor::new(
+                popen.child,
+                reader.map(|fd| IoReader::new(std::process::ChildStdout::from(fd))),
+                writer,
+                popen.sync.get(),
+            )))))
+        };
+        Some(dup())
+    }
+
+    /// The stream that is written to when this one, a duplex `popen`, is
+    /// (CRuby's `tied_io_for_writing`), for an IO object of its own: over
+    /// the same descriptor and the same buffer, both of which stay this
+    /// stream's. `None` for any other stream.
+    pub(crate) fn write_side(&self) -> Option<Self> {
+        let fd = self.tied_write_fd()?;
+        let IoKind::Popen(popen) = &self.kind else {
+            return None;
+        };
+        let mut side = Self::from_raw_fd_autoclose(fd, String::new(), false, false, true, false);
+        if let IoKind::File(file) = &mut side.kind {
+            let file = Rc::get_mut(file)?;
+            file.wbuf = popen.writer.as_ref()?.wbuf.clone();
+            file.autoclose.set(true);
+            file.write_side = true;
+        }
+        side.binmode = self.binmode;
+        // Never given the stream's encodings.
+        side.set_ext_enc(ExtEnc::Nil, None);
+        Some(side)
+    }
+
+    /// Whether this is what [`Self::write_side`] made.
+    pub(crate) fn is_write_side(&self) -> bool {
+        matches!(&self.kind, IoKind::File(file) if file.write_side)
+    }
+
+    /// Whether this is the stream of an `IO.popen`, or a side of one.
+    pub(crate) fn is_popen(&self) -> bool {
+        matches!(self.kind, IoKind::Popen(_)) || self.is_write_side()
     }
 
     pub(crate) fn pid(&self) -> Option<u32> {
@@ -1665,7 +1838,8 @@ impl IoInner {
             autoclose: Cell::new(autoclose),
             pushback: RefCell::new(Vec::new()),
             cbuf: RefCell::new(ReadChars::new()),
-            wbuf: RefCell::new(WriteBuf::new(false, is_tty)),
+            wbuf: Rc::new(RefCell::new(WriteBuf::new(false, is_tty))),
+            write_side: false,
         })))
     }
 
@@ -1714,7 +1888,10 @@ impl IoInner {
                 let popen = Rc::get_mut(popen).unwrap();
                 // `ensure_writable` guaranteed the writer is present.
                 let writer = popen.writer.as_mut().unwrap();
-                writer.write(data, progress, &signal_pending)
+                writer
+                    .wbuf
+                    .borrow_mut()
+                    .write(&mut writer.pipe, data, progress, &signal_pending)
             }
             // `ensure_writable` already rejected non-writable streams.
             IoKind::Stdin | IoKind::Closed(..) | IoKind::Uninit => unreachable!(),
@@ -1835,7 +2012,10 @@ impl IoInner {
     pub fn write_data_buffered(&self) -> bool {
         match &self.kind {
             IoKind::File(f) => f.wbuf.borrow().buffered_len() > 0,
-            IoKind::Popen(p) => p.writer.as_ref().is_some_and(|w| w.buffered_len() > 0),
+            IoKind::Popen(p) => p
+                .writer
+                .as_ref()
+                .is_some_and(|w| w.wbuf.borrow().buffered_len() > 0),
             IoKind::Stdout => stdout_buf().buffered_len() > 0,
             IoKind::Stderr => stderr_buf().buffered_len() > 0,
             _ => false,
@@ -3119,17 +3299,9 @@ impl IoInner {
             IoKind::Stdout => Ok(1),
             IoKind::Stderr => Ok(2),
             IoKind::File(file) => Ok(file.reader.get_ref().as_raw_fd()),
-            IoKind::Popen(popen) => {
-                // A write-only stream's descriptor is its write end, as
-                // CRuby's (which keeps only that one in `fptr->fd`).
-                if let Some(ref reader) = popen.reader {
-                    Ok(reader.get_ref().as_raw_fd())
-                } else if let Some(ref writer) = popen.writer {
-                    Ok(writer.get_ref().as_raw_fd())
-                } else {
-                    Err(MonorubyErr::ioerr("closed stream"))
-                }
-            }
+            IoKind::Popen(popen) => popen
+                .fd()
+                .ok_or_else(|| MonorubyErr::ioerr("closed stream")),
             IoKind::Closed(..) | IoKind::Uninit => Err(self.closed_error()),
         }
     }
@@ -3144,7 +3316,7 @@ impl IoInner {
             && popen.reader.is_some()
             && let Some(ref writer) = popen.writer
         {
-            Some(writer.get_ref().as_raw_fd())
+            Some(writer.as_raw_fd())
         } else {
             None
         }
@@ -3159,7 +3331,7 @@ impl IoInner {
             && let IoKind::Popen(popen) = &self.kind
         {
             if let Some(ref writer) = popen.writer {
-                return Ok(writer.get_ref().as_raw_fd());
+                return Ok(writer.as_raw_fd());
             }
         }
         self.fileno()
@@ -3375,12 +3547,26 @@ impl IoInner {
         Ok(())
     }
 
-    /// Set the autoclose flag for a File IO. No-op for stdio/pipe/popen/closed
-    /// because their fd lifetime is not owned by this `IoInner`. Keeps the
-    /// `OWNED_FDS` set in sync: enabling autoclose makes this descriptor the
-    /// fd's owner, disabling it relinquishes ownership.
+    /// Set the autoclose flag. No-op for the standard streams and a closed
+    /// one, because their fd lifetime is not owned by this `IoInner`. Keeps
+    /// the `OWNED_FDS` set in sync: enabling autoclose makes this descriptor
+    /// the fd's owner, disabling it relinquishes ownership.
     pub fn set_autoclose(&self, value: bool) {
+        if let IoKind::Popen(popen) = &self.kind {
+            popen.autoclose.set(value);
+            if let Some(fd) = popen.fd() {
+                if value {
+                    register_owned_fd(fd);
+                } else {
+                    unregister_owned_fd(fd);
+                }
+            }
+        }
         if let IoKind::File(file) = &self.kind {
+            if file.write_side {
+                file.autoclose.set(value);
+                return;
+            }
             let prev = file.autoclose.get();
             if prev != value {
                 file.autoclose.set(value);
@@ -3395,10 +3581,11 @@ impl IoInner {
     }
 
     /// Read the autoclose flag. Always `true` for variants whose fd is owned
-    /// elsewhere (stdio inherits the process fd, popen owns its own ends).
+    /// elsewhere (stdio inherits the process fd).
     pub fn is_autoclose(&self) -> bool {
         match &self.kind {
             IoKind::File(file) => file.autoclose.get(),
+            IoKind::Popen(popen) => popen.autoclose.get(),
             _ => true,
         }
     }
@@ -3422,7 +3609,11 @@ impl IoInner {
             IoKind::File(file) => {
                 std::mem::size_of::<FileDescriptor>()
                     + file.reader.memsize()
-                    + size(&file.wbuf, |buf| buf.memsize())
+                    + if file.write_side {
+                        0
+                    } else {
+                        size(&file.wbuf, |buf| buf.memsize())
+                    }
                     + file.name.capacity()
                     + file.path_raw.as_ref().map_or(0, |(path, _)| path.capacity())
                     + unread(&file.pushback, &file.cbuf)
@@ -3430,7 +3621,10 @@ impl IoInner {
             IoKind::Popen(popen) => {
                 std::mem::size_of::<PopenDescriptor>()
                     + popen.reader.as_ref().map_or(0, |r| r.memsize())
-                    + popen.writer.as_ref().map_or(0, |w| w.memsize())
+                    + popen
+                        .writer
+                        .as_ref()
+                        .map_or(0, |w| size(&w.wbuf, |buf| buf.memsize()))
                     + unread(&popen.pushback, &popen.cbuf)
             }
             IoKind::Closed(Some(name)) => std::mem::size_of::<String>() + name.capacity(),

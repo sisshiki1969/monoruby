@@ -311,6 +311,7 @@ mod paths_as_given;
 mod pattern_error_reasons;
 mod pattern_names_and_parens;
 mod pic_shared_target;
+mod popen_sides;
 mod predefined_gvar;
 mod prism_bridge;
 mod prism_parse_warnings;

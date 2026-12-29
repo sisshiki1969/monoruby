@@ -1245,6 +1245,7 @@ pub(crate) fn wait_popen_child(
     globals: &mut Globals,
     pid: u32,
 ) -> Result<Option<(i32, Value)>> {
+    crate::scheduler::clear_last_status(vm);
     if let Some(answer) = scheduler_process_wait(vm, globals, pid as i32, 0)? {
         return Ok(match hooked_waitpid(vm, globals, answer)? {
             Hooked::Nothing | Hooked::Failed(_) => None,
@@ -1263,8 +1264,7 @@ pub(crate) fn wait_popen_child(
         }
         if err.raw_os_error() != Some(libc::EINTR) {
             // Reaped by someone else: no status to report.
-            raw = 0;
-            break;
+            return Ok(None);
         }
         // A signal: the poll point converts it, inside the wait, as
         // `rb_waitpid` checks interrupts. One that raises leaves the
