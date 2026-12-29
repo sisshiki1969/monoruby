@@ -4885,9 +4885,7 @@ fn command(
             // on, unless it raised — the child is then left to itself,
             // as CRuby leaves it (`rb_f_backquote` has no `ensure`).
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                if crate::executor::execute_gc(vm, globals).is_none() {
-                    return Err(vm.take_error());
-                }
+                crate::scheduler::after_eintr(vm, globals)?;
             }
             res => break res.map(|()| std::mem::take(&mut bytes)),
         }

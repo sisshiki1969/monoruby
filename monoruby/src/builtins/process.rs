@@ -1269,9 +1269,7 @@ pub(crate) fn wait_popen_child(
         // A signal: the poll point converts it, inside the wait, as
         // `rb_waitpid` checks interrupts. One that raises leaves the
         // child unreaped, as there.
-        if crate::executor::execute_gc(vm, globals).is_none() {
-            return Err(vm.take_error());
-        }
+        crate::scheduler::after_eintr(vm, globals)?;
     }
     Ok(Some((raw, new_status(vm, globals, raw, pid as i32)?)))
 }
@@ -1315,9 +1313,7 @@ pub(super) fn waitpid_status(
         // point (raise the converted SignalException, or run the trap
         // handler) and retry the wait, matching CRuby.
         if err.raw_os_error() == Some(libc::EINTR) {
-            if crate::executor::execute_gc(vm, globals).is_none() {
-                return Err(vm.take_error());
-            }
+            crate::scheduler::after_eintr(vm, globals)?;
             continue;
         }
         // Map the OS errno to the proper `Errno::E*` (a SystemCallError),
@@ -1400,9 +1396,7 @@ fn process_status_wait(
         }
         match err.raw_os_error() {
             Some(libc::EINTR) => {
-                if crate::executor::execute_gc(vm, globals).is_none() {
-                    return Err(vm.take_error());
-                }
+                crate::scheduler::after_eintr(vm, globals)?;
             }
             // This method never raises for a `waitpid(2)` that failed
             // (CRuby's `rb_process_status_wait`): the errno travels in a
@@ -2115,9 +2109,7 @@ fn process_waitall(
                 match err.raw_os_error() {
                     Some(libc::ECHILD) => break,
                     Some(libc::EINTR) => {
-                        if crate::executor::execute_gc(vm, globals).is_none() {
-                            return Err(vm.take_error());
-                        }
+                        crate::scheduler::after_eintr(vm, globals)?;
                         continue;
                     }
                     _ => {

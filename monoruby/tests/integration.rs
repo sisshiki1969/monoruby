@@ -228,6 +228,7 @@ mod invoked_name;
 mod irb;
 mod io_console;
 mod io_read_conversion;
+mod io_reopen_ivars;
 mod io_sysopen;
 mod ivar_table_growth;
 mod ivar_ty;

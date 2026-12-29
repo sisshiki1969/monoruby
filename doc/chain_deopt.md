@@ -359,3 +359,9 @@ out of reach: it is in no chain the walk sees, and it polls nothing until
 resumed. Regression tests: `builtins::thread::tests::bop_redefinition_reaches_*`
 (parked, parked in a fiber, yielded through `Thread.pass`, preempted at a
 poll).
+
+`IO#reopen(io)` uses the same walk (`Codegen::chain_deopt_all`) when it
+gives the receiver another class: the instance variables move to the new
+class's slots, which compiled code that is running a method of the
+receiver, or has proved its class, does not know (#3261). No compiled body
+is stale after that, only the frames on the stacks.

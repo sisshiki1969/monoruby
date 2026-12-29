@@ -5349,7 +5349,7 @@ fn io_reopen(
         // raises TypeError. Objects with neither fall through to the
         // path form (#to_path / #to_str coercion).
         if is_io(arg0) {
-            return io_reopen_io(globals, lfp.self_val(), arg0);
+            return io_reopen_io(vm, globals, lfp.self_val(), arg0);
         }
         if let Some(conv) =
             crate::coerce::check_funcall(vm, globals, arg0, IdentId::get_id("to_io"))?
@@ -5365,7 +5365,7 @@ fn io_reopen(
                 ))
                 .quoting_both(&globals.store, arg0, conv));
             }
-            return io_reopen_io(globals, lfp.self_val(), conv);
+            return io_reopen_io(vm, globals, lfp.self_val(), conv);
         }
     }
     vm.with_temp_scope(|vm| io_reopen_path(vm, globals, lfp.self_val(), arg0, arg1, kw_rest))
@@ -5374,7 +5374,12 @@ fn io_reopen(
 /// `IO#reopen(other_io)`: `dup2(2)` the other stream's fd onto the
 /// receiver's fd number and adopt the other IO's mode, path, and
 /// class.
-fn io_reopen_io(globals: &mut Globals, self_: Value, other: Value) -> Result<Value> {
+fn io_reopen_io(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    self_: Value,
+    other: Value,
+) -> Result<Value> {
     let mut self_ = self_;
     let mut other = other;
     ensure_io_open(other)?;
@@ -5471,8 +5476,23 @@ fn io_reopen_io(globals: &mut Globals, self_: Value, other: Value) -> Result<Val
     // The receiver takes on the other IO's (real) class — CRuby's
     // RBASIC_SET_CLASS in io_reopen; `@io.reopen(file).should.instance_of?(File)`.
     let real = other.real_class(&globals.store).id();
-    if self_.class() != real {
+    let from = self_.class();
+    if from != real {
+        // An ivar's slot number belongs to the class: the values move to
+        // the slots the new class has for their names.
+        let ivars: Vec<(IdentId, Value)> = globals
+            .store
+            .ordered_ivars(self_.rvalue())
+            .into_iter()
+            .map(|(name, _, v)| (name, v))
+            .collect();
+        // Compiled code that is running a method of the receiver, or that
+        // has proved its class, would go on using the old slots.
+        CODEGEN.with(|codegen| codegen.borrow_mut().chain_deopt_all(vm.cfp()));
+        crate::ivar_ty::note_relayout();
         self_.change_class(real);
+        globals.store.relayout_ivars(self_, from);
+        globals.store.keep_ivar_order(self_, &ivars);
     }
     Ok(self_)
 }
