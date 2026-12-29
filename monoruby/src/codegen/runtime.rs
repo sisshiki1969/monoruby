@@ -900,19 +900,31 @@ pub(crate) fn entered_by(globals: &Globals, cfp: executor::Cfp) -> Option<(bool,
 /// A helper may call another method than the operator's (`coerce`, or `==`
 /// for a `!=`), so what the invoker noted goes before this
 /// (`Executor::invoked_func`).
-fn entered_by_operator(globals: &Globals, cfp: executor::Cfp) -> Option<CallSiteId> {
+fn entered_by_operator(store: &Store, cfp: executor::Cfp) -> Option<CallSiteId> {
     let slot = cfp.caller_pc_slot();
     if slot == 0 || slot % 8 != 0 {
         return None;
     }
-    let iseq = globals.store[cfp.prev()?.lfp().func_id()].is_iseq()?;
+    let iseq = store[cfp.prev()?.lfp().func_id()].is_iseq()?;
     // SAFETY: validated against the bytecode span below.
     let pc = unsafe { crate::bytecode::BytecodePtr::from_raw(slot as *mut _)? };
-    if !globals.store[iseq].contains_pc(pc) || pc.op()?.has_inline_cache() {
+    if !store[iseq].contains_pc(pc) || pc.op()?.has_inline_cache() {
         return None;
     }
-    let bc_pos = globals.store[iseq].get_pc_index(Some(pc));
-    globals.store.get_callsite_id(iseq, bc_pos)
+    let bc_pos = store[iseq].get_pc_index(Some(pc));
+    store.get_callsite_id(iseq, bc_pos)
+}
+
+/// CRuby's opt_aref on an Array proper has no method frame, even when
+/// an index conversion calls Ruby. The Ruby implementation still runs
+/// here, but caller and exception backtraces should skip that one frame.
+/// A subclass, an override, a send, slice and the two-argument form keep it.
+pub(crate) fn is_opt_aref_frame(store: &Store, cfp: executor::Cfp) -> bool {
+    let lfp = cfp.lfp();
+    lfp.meta().is_internal_builtin()
+        && lfp.self_val().class() == ARRAY_CLASS
+        && store.builtin_method(ARRAY_CLASS, IdentId::_INDEX) == Some(lfp.func_id())
+        && entered_by_operator(store, cfp).is_some_and(|id| store[id].name == Some(IdentId::_INDEX))
 }
 
 /// What the running method was dispatched through, as far as `super` in it
@@ -1064,7 +1076,7 @@ fn method_position_of(
         }
         Some((false, callid)) => called(callid).or_else(by_noted),
         None if noted.is_some_and(|n| n.from == cfp.prev()) => by_noted(),
-        None => match entered_by_operator(globals, cfp) {
+        None => match entered_by_operator(store, cfp) {
             Some(callid) => called(callid).or_else(by_noted),
             // An invoker that notes nothing called a `def`.
             None => by_noted().or_else(|| func(body)),
@@ -3908,19 +3920,17 @@ pub(super) extern "C" fn get_index(
     }
     match base_classid {
         ARRAY_CLASS => {
-            // A range accessor or to_int runs at the [] instruction.
-            return match vm.at_site(|vm| {
-                crate::builtins::array::read_index(vm, globals, base.as_array(), index, None)
-            }) {
-                Ok(val) => Some(val),
-                Err(err) => {
-                    vm.set_error(err);
-                    None
-                }
-            };
+            // Only a tagged integer bypasses the Ruby builtin. Bignums,
+            // ranges and coercions use the same body as Array#slice.
+            if let Some(start) = index.try_fixnum() {
+                return Some(crate::builtins::array::read_at(
+                    base.as_array(),
+                    crate::value::range_bounds::IndexArgs { start, len: None },
+                ));
+            }
         }
         HASH_CLASS => {
-            // So are the key's `hash` / `eql?`, and the default proc.
+            // Run the key's `hash` / `eql?` and the default proc at the [] site.
             return match vm.at_site(|vm| Hashmap::new(base).index(vm, globals, index)) {
                 Ok(val) => Some(val),
                 Err(err) => {

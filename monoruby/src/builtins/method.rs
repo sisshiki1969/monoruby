@@ -681,7 +681,7 @@ pub(crate) fn source_path_line(store: &Store, func_id: FuncId) -> Option<(String
 fn source_line(store: &Store, func_id: FuncId) -> Option<(&crate::ast::SourceInfoRef, i64)> {
     // An attribute method has no iseq; the `attr_*` call site it was
     // defined at stands in, as CRuby's does.
-    let (sourceinfo, loc) = match store.resolve_iseq(func_id) {
+    let (sourceinfo, loc) = match store.reflection_iseq(func_id) {
         Some(iseq) => {
             let info = &store[iseq];
             (&info.sourceinfo, info.loc)

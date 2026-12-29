@@ -303,7 +303,7 @@ fn handle_error_inner(
             let sourceinfo = info.sourceinfo.clone();
             let loc = info.sourcemap[pc.to_usize()];
             let fid = info.func_id();
-            vm.push_error_location(loc, sourceinfo, fid, lfp.self_val());
+            vm.push_error_location(&globals.store, loc, sourceinfo, fid, lfp.self_val());
             // `:raise`, on the first frame the exception reaches. The hook
             // runs Ruby: it can move this frame to the heap (`tp.binding`,
             // the debug inspector) and it can raise, which replaces the
@@ -313,7 +313,7 @@ fn handle_error_inner(
                 lfp = vm.cfp().lfp();
                 if replaced {
                     let sourceinfo = globals.store[iseq_id].sourceinfo.clone();
-                    vm.push_error_location(loc, sourceinfo, fid, lfp.self_val());
+                    vm.push_error_location(&globals.store, loc, sourceinfo, fid, lfp.self_val());
                 }
             }
             let info = &globals.store[iseq_id];

@@ -576,6 +576,132 @@ fn index() {
 }
 
 #[test]
+fn index_preserves_builtin_method_metadata() {
+    run_test_once(
+        r#"
+        class Indexed < Array
+          alias lookup []
+        end
+        a = Indexed[10, 20, 30]
+        index = Array.instance_method(:[])
+        slice = Array.instance_method(:slice)
+        bound = a.method(:[])
+        methods = [index, slice, bound, a.method(:slice), a.method(:lookup),
+                   Indexed.instance_method(:lookup)]
+        info = methods.map do |m|
+          [m.name, m.original_name, m.arity, m.parameters, m.source_location.nil?]
+        end
+        procs = [bound, a.method(:lookup)].map do |m|
+          f = m.to_proc
+          [f.arity, f.parameters, f.source_location.nil?, f.call(1)]
+        end
+        [info, procs, index == slice, bound == a.method(:slice),
+         (a[] rescue $!.message), (a.slice(1, 2, 3) rescue $!.message)]
+        "#,
+    );
+}
+
+#[test]
+fn index_ignores_private_helpers_on_a_subclass() {
+    run_test_once(
+        r#"
+        class Hooked < Array
+          private
+          def __aref(*) = :aref
+          def __range_slice(*) = :range
+          def __index_fixnum?(*) = raise("unexpected type check")
+          def __read(*) = :read
+          def __sequence?(*) = raise("unexpected sequence check")
+          def __slice_array(*) = :stride
+        end
+        a = Hooked[10, 20, 30]
+        o = Object.new
+        def o.to_int = -1
+        [a[0], a.slice(-1), a[1..2], a.slice(0...2), a[1, 1], a.slice(2, 3),
+         a[o], a.send(:[], o), a[(0..2).step(2)]]
+        "#,
+    );
+}
+
+#[test]
+fn index_recognizes_arithmetic_sequences_without_dispatch() {
+    run_test_once(
+        r#"
+        class Enumerator::ArithmeticSequence
+          def self.===(*) = raise("unexpected ===")
+          private
+          def __slice_array(*) = :intercepted
+        end
+        a = [10, 20, 30, 40]
+        step = (0..3).step(2)
+        seq = (1..3) % 2
+        [a[0..2], a[step], a.slice(seq), a.send(:[], seq)]
+        "#,
+    );
+}
+
+#[test]
+fn index_does_not_compare_the_slice_result_in_ruby() {
+    run_test_once(
+        r#"
+        class FalseClass
+          def equal?(other) = raise("unexpected comparison")
+        end
+        o = Object.new
+        def o.to_int = -1
+        a = [10, 20, 30]
+        [a[o], a.slice(o), a[0..1], a[5..], a[3..]]
+        "#,
+    );
+}
+
+#[test]
+fn index_operator_keeps_the_callers_frame_during_conversion() {
+    run_test_once(
+        r#"
+        class IndexProbe
+          def to_int
+            $frames << caller_locations(0, 2).map(&:base_label)
+            0
+          end
+        end
+        def read_element(a, i) = a[i]
+        def read_span(a, i) = a[i, 1]
+        def bad_index(a)
+          a[nil]
+        rescue TypeError => e
+          e.backtrace_locations.first.base_label
+        end
+        $frames = []
+        a = [1]
+        read_element(a, IndexProbe.new)
+        read_span(a, IndexProbe.new)
+        [$frames, bad_index(a)]
+        "#,
+    );
+}
+
+#[test]
+fn index_integer_fast_path_observes_type_changes_and_redefinition() {
+    run_test_once(
+        r#"
+        def read(a, i) = [a[i], a.slice(i)]
+        a = [10, 20, 30]
+        160.times { read(a, 1) }
+        o = Object.new
+        def o.to_int = 1
+        reads = [read(a, -1), read(a, o), read(a, 0..1), (read(a, 2**70) rescue $!.class)]
+        def integer_site(a, i) = [a[i], a.slice(i)]
+        160.times { integer_site(a, 1) }
+        class Array
+          def [](i) = [:mine, i]
+        end
+        [reads, integer_site(a, 0)]
+        "#,
+    );
+}
+
+#[test]
 fn index_uses_the_range_protocol_before_to_int() {
     run_test_once(
         r#"
@@ -1981,8 +2107,7 @@ fn uniq() {
         "#,
         // `Array#[]` and `Array#slice` accept an
         // `Enumerator::ArithmeticSequence` as a stride-aware index
-        // (`runtime::get_index` / `builtins::array::index` dispatch
-        // to `aseq.__slice_array` instead of `coerce_to_int_i64`).
+        // (the native sequence slice takes precedence over to_int).
         "[10, 20, 30, 40, 50][(0..).step(2)]",
         "[10, 20, 30, 40, 50][(0..-1).step(2)]",
         "[10, 20, 30, 40, 50][(1..3).step(1)]",

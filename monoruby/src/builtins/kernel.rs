@@ -2139,7 +2139,9 @@ fn is_unlocated_source(source: &crate::ast::SourceInfoRef) -> bool {
 /// [`is_hidden_builtin_helper`], or a frame below the outermost one of the
 /// sources the program named `<internal:...>`.
 fn is_hidden_frame(globals: &Globals, cfp: crate::executor::Cfp) -> bool {
-    is_hidden_builtin_helper(globals, cfp) || is_inside_internal_source(globals, cfp)
+    is_hidden_builtin_helper(globals, cfp)
+        || crate::codegen::runtime::is_opt_aref_frame(&globals.store, cfp)
+        || is_inside_internal_source(globals, cfp)
 }
 
 /// Whether the frame `cfp`, itself native or of an unlocated source, was

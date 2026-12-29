@@ -113,11 +113,21 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(ARRAY_CLASS, builtin_sig("eql?", EQL_SIG));
     let fid = globals.define_builtin(ARRAY_CLASS, builtin_sig("<=>", CMP_SIG));
     globals.store.set_walker(Walker::ArrayCmp, fid);
+    // array.rb installs [] and slice. Keep integer reads available to
+    // the startup code loaded before it.
+    globals.define_builtin(ARRAY_CLASS, builtin_sig("[]", AREF_SIG).aliases(&["slice"]));
+    let access = globals
+        .store
+        .define_module_with_identid(IdentId::get_id("IndexAccess"), ARRAY_CLASS)
+        .id();
+    globals.define_builtin(access, builtin_sig("__read", INDEX_READ_SIG).class_method());
     globals.define_builtin(
-        ARRAY_CLASS,
-        builtin_sig("[]", INDEX_SIG)
-            .aliases(&["slice"])
-            .inline(inline_gen2!(array_index)),
+        access,
+        builtin_sig("__sequence?", INDEX_SEQUENCE_SIG).class_method(),
+    );
+    globals.define_builtin(
+        access,
+        builtin_sig("__slice_array", INDEX_STRIDE_SIG).class_method(),
     );
     let aset_fid = globals.define_builtin(
         ARRAY_CLASS,
@@ -277,7 +287,6 @@ fn init_recv_escape(globals: &mut Globals) {
         ("max", RecvEscape::elements(ElementsOp::Max)),
         ("size", RecvEscape::elements(ElementsOp::Size)),
         ("empty?", RecvEscape::elements(ElementsOp::Empty)),
-        ("[]", RecvEscape::transparent()),
         ("include?", RecvEscape::transparent()),
         ("minmax", RecvEscape::transparent()),
         ("join", RecvEscape::transparent()),
@@ -313,7 +322,22 @@ fn init_recv_escape(globals: &mut Globals) {
 /// which only read it.
 ///
 pub(crate) fn init_recv_escape_ruby(globals: &mut Globals) {
-    use crate::executor::inline::{ElementsOp, RecvEscape};
+    use crate::executor::inline::{ElementsOp, InlineFuncInfo, RecvEscape};
+    // Attach the fast path to the actual Ruby body. Its twin shares its
+    // FuncId, but an override or a refinement gets neither property.
+    let index = globals
+        .store
+        .check_method_for_class(ARRAY_CLASS, IdentId::_INDEX)
+        .and_then(|entry| entry.func_id())
+        .expect("Array#[] is not defined");
+    globals.store[index].set_native_reflection();
+    globals
+        .store
+        .set_recv_escape(index, RecvEscape::transparent());
+    globals.store.inline_info.add_inline(
+        index,
+        InlineFuncInfo::new_inline_gen(inline_gen2!(array_index)),
+    );
     let table: &[(&str, RecvEscape)] = &[
         ("first", RecvEscape::elements(ElementsOp::First)),
         ("last", RecvEscape::elements(ElementsOp::Last)),
@@ -2009,47 +2033,49 @@ fn cmp_by_call(vm: &mut Executor, globals: &mut Globals, l: Value, r: Value) -> 
     vm.invoke_method_inner(globals, IdentId::_CMP, l, &[r], None, None)
 }
 
-///
-/// ### Array#[]
-///
-/// - self[nth] -> object | nil
-/// - self[range] -> Array | nil
-/// - self[start, length] -> Array | nil
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Array/i/=5b=5d.html]
+// A sequence can have a singleton class (Range#%). Neither its class's
+// === nor a method on the index participates in CRuby's type check.
 #[monoruby_builtin]
-fn index(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    lfp: Lfp,
+fn index_sequence(
+    _vm: &mut Executor,
+    _globals: &mut Globals,
+    _lfp: Lfp,
     _: BytecodePtr,
-    idx: Value,
-    length: Option<Value>,
+    index: Value,
 ) -> Result<Value> {
-    read_index(vm, globals, lfp.self_val().as_array(), idx, length)
+    Ok(Value::bool(index.ty() == Some(ObjTy::ARITHMETIC_SEQUENCE)))
 }
 
-/// The builtin, its slice alias and the VM's single-index instruction must
-/// recognize the same range-like objects before falling back to to_int.
-pub(crate) fn read_index(
+// IndexAccess is private and frozen, but its functions can still be
+// called directly via const_get. Check both payloads before reading them.
+#[monoruby_builtin]
+fn index_stride(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    _lfp: Lfp,
+    _: BytecodePtr,
+    array: Value,
+    index: Value,
+) -> Result<Value> {
+    let ary = array.expect_array_ty(&globals.store)?;
+    if index.ty() != Some(ObjTy::ARITHMETIC_SEQUENCE) {
+        return Err(MonorubyErr::typeerr("expected an ArithmeticSequence"));
+    }
+    super::arithmetic_sequence::slice_array(index, ary)
+}
+
+#[monoruby_builtin]
+fn index_read(
     vm: &mut Executor,
     globals: &mut Globals,
-    ary: Array,
-    idx: Value,
+    _lfp: Lfp,
+    _: BytecodePtr,
+    array: Value,
+    index: Value,
     length: Option<Value>,
 ) -> Result<Value> {
-    // A sequence carries its step even when Range#% gives it a singleton class.
-    if length.is_none() && idx.ty() == Some(ObjTy::ARITHMETIC_SEQUENCE) {
-        return vm.invoke_method_inner(
-            globals,
-            IdentId::get_id("__slice_array"),
-            idx,
-            &[ary.as_val()],
-            None,
-            None,
-        );
-    }
-    let Some(args) = idx.index_args(
+    let ary = array.expect_array_ty(&globals.store)?;
+    let Some(args) = index.index_args(
         vm,
         globals,
         length,
@@ -2065,7 +2091,7 @@ pub(crate) fn read_index(
 
 // The range probe used the original size. A callback can shrink the
 // receiver, so check the span against its current size before slicing.
-fn read_at(ary: Array, args: IndexArgs) -> Value {
+pub(crate) fn read_at(ary: Array, args: IndexArgs) -> Value {
     let Some(span) = args.read_span(ary.len()) else {
         return Value::nil();
     };

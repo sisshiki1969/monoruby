@@ -1,6 +1,22 @@
 class Array
   include Enumerable
 
+  # Use the same operations even when an Array subclass has its own
+  # __aref, or the index has a singleton class. None of those lookups
+  # should be visible to Ruby code.
+  IndexAccess.freeze
+  private_constant :IndexAccess
+
+  def [](index, length = (single = true; nil))
+    return IndexAccess.__read(self, index, length) unless single
+    if IndexAccess.__sequence?(index)
+      IndexAccess.__slice_array(self, index)
+    else
+      IndexAccess.__read(self, index)
+    end
+  end
+  __define_twin :slice, :[]
+
   # NOTE: no `def self.new` here. It used to be defined as
   # `o = allocate; o.__send__(:initialize, ...); o`, which predates the
   # Ruby-level `Class#new`. That override is now both slower and less

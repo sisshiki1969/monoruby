@@ -732,11 +732,15 @@ impl Executor {
 
     pub(crate) fn push_error_location(
         &mut self,
+        store: &Store,
         loc: Loc,
         sourceinfo: SourceInfoRef,
         fid: FuncId,
         frame_self: Value,
     ) {
+        if crate::codegen::runtime::is_opt_aref_frame(store, self.cfp()) {
+            return;
+        }
         match &mut self.exception {
             Some(err) => {
                 err.push_trace_with_self(loc, sourceinfo, fid, frame_self);
@@ -789,7 +793,9 @@ impl Executor {
         };
         loop {
             let func_id = cfp.lfp().func_id();
-            if let Some(iseq_id) = store[func_id].is_iseq() {
+            if let Some(iseq_id) = store[func_id].is_iseq()
+                && !crate::codegen::runtime::is_opt_aref_frame(store, cfp)
+            {
                 let info = &store[iseq_id];
                 // The caller's suspended line: the call-site pc it saved
                 // into its callee's cont-frame slot. Fall back to the

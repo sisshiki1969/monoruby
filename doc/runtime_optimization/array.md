@@ -138,9 +138,13 @@ VM スタブ `vm_index` / `vm_index_assign` は二項演算と同じ簿記をし
 `runtime::get_index` はまず `basic_op_redefined_for(base_class, :[])` を見る。
 ディスパッチテーブル型の演算子と違ってこのヘルパ自体が実装なので、
 `_no_opt` 版と差し替えるのではなくフラグを直接読む。再定義されていれば
-`invoke_method_at_site`。`ARRAY_CLASS` アームは組み込みの `[]` / `slice` と
-同じ `builtins::array::read_index` を使う。単独の添字が
-`Enumerator::ArithmeticSequence` なら `aseq.__slice_array(self)` に委ねる。
+`invoke_method_at_site`。`ARRAY_CLASS` アームが直接 `read_at` を呼ぶのは
+添字が Fixnum のときだけ。それ以外は呼び出し箇所の情報を保ったまま
+通常のメソッド探索に進み、`builtins/array.rb` の `[]` に到達する。
+組み込みの `Array` に単一の添字でアクセスした場合、CRuby の `opt_aref` は
+メソッドフレームを作らない。これに合わせて `is_opt_aref_frame` が
+`caller` や例外のバックトレースからこのフレームを除く。
+`slice`、引数が 2 個の呼び出し、再定義された `[]` は対象外。
 ほかに `HASH_CLASS` の専用経路があり、`Method#[]` は通常のメソッド探索に従う。
 
 このヘルパの `is_func_call` が VM のフラグ語ではなく `bool` なのは、型を
@@ -154,11 +158,18 @@ frozen 検査（`FrozenError`）の後 `Array::set_index` を呼び、メソッ�
 
 ### 2.3 添字計算
 
-`value/range_bounds.rs` の `Value::index_args` は `[]`、`slice`、`slice!`、
-`[]=` の引数を解釈する。添字が 1 個なら Fixnum、Range 相当のオブジェクト、
-`to_int` の順に判定し、開始位置と長さが指定されれば順に整数へ変換する。
-範囲の正規化には変換前の要素数を使い、読み取りと削除では変換後の要素数で
-`IndexArgs::read_span` が範囲を再確認する。
+`[]` と `slice` は Ruby の同じ本体で引数形式を選ぶ。開始位置と長さを
+両方指定した場合はこの順に整数へ変換する。長さの省略と明示的な `nil` は
+区別する。内部処理は非公開の凍結済みモジュール `Array::IndexAccess` に
+配列を明示的に渡すため、サブクラスに同名のメソッドがあっても影響しない。
+
+`[]` と `slice` の単独の添字が等差数列なら、内部型を確認して
+`arithmetic_sequence::slice_array` を呼ぶ。`===` や添字のメソッドは呼ばない。
+ほかの形式は `slice!` や `[]=` と同じ `Value::index_args` を使う。
+これは単独の Fixnum をそのまま受け取り、ほかの単独の添字については
+`Value::range_beg_len` が範囲でないと判断した場合だけ整数変換に進む。
+範囲の正規化には変換前の要素数を使い、読み取りと削除では
+`IndexArgs::read_span` が変換後の要素数で範囲を再確認する。
 
 `value/rvalue/array.rs` の操作は次のとおり。
 
@@ -187,7 +198,11 @@ frozen 検査（`FrozenError`）の後 `Array::set_index` を呼び、メソッ�
 
 ### 3.1 登録されているインライン生成器
 
-`builtins/array.rs::init` で `inline_gen2!`（中身は `Box::new`）により登録:
+ネイティブ関数の生成器は `builtins/array.rs::init` で登録する。
+`[]` と `slice` は Ruby の組み込みメソッドを読み込んでから
+`init_recv_escape_ruby` で共通の `FuncId` に生成器を登録する。
+この関数の `native_reflection` により、`Method` などは可変長の C メソッドと
+同じ引数情報とソース位置を返す。実行時の引数検査は Ruby の定義に従う。
 
 | メソッド | 生成器 | 出るもの |
 |---|---|---|
