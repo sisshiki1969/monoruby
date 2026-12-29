@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-61a477e2.js";
+            window.path_to_searchindex_js = "../searchindex-75da730f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -495,6 +495,11 @@ out of reach: it is in no chain the walk sees, and it polls nothing until
 resumed. Regression tests: <code>builtins::thread::tests::bop_redefinition_reaches_*</code>
 (parked, parked in a fiber, yielded through <code>Thread.pass</code>, preempted at a
 poll).</p>
+<p><code>IO#reopen(io)</code> uses the same walk (<code>Codegen::chain_deopt_all</code>) when it
+gives the receiver another class: the instance variables move to the new
+class’s slots, which compiled code that is running a method of the
+receiver, or has proved its class, does not know (#3261). No compiled body
+is stale after that, only the frames on the stacks.</p>
 
                     </main>
 

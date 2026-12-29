@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-61a477e2.js";
+            window.path_to_searchindex_js = "searchindex-75da730f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -4769,6 +4769,11 @@ out of reach: it is in no chain the walk sees, and it polls nothing until
 resumed. Regression tests: <code>builtins::thread::tests::bop_redefinition_reaches_*</code>
 (parked, parked in a fiber, yielded through <code>Thread.pass</code>, preempted at a
 poll).</p>
+<p><code>IO#reopen(io)</code> uses the same walk (<code>Codegen::chain_deopt_all</code>) when it
+gives the receiver another class: the instance variables move to the new
+class’s slots, which compiled code that is running a method of the
+receiver, or has proved its class, does not know (#3261). No compiled body
+is stale after that, only the frames on the stacks.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="reading-the-deopt-log---features-deopt"><a class="header" href="#reading-the-deopt-log---features-deopt">Reading the deopt log (<code>--features deopt</code>)</a></h1>
 <h2 id="what-a-record-looks-like"><a class="header" href="#what-a-record-looks-like">What a record looks like</a></h2>
@@ -7795,7 +7800,10 @@ macOS の <code>poll(2)</code> は FIFO の最後の書き手が閉じたこと�
 </li>
 <li><strong><code>EINTR</code></strong>: syscall はシグナル(main の trap、または割り込みの <code>SIGVTALRM</code>)で
 <code>EINTR</code> を返し、呼び出し側が GVL の下で poll point と <code>deliver_pending_now</code> を
-済ませてから再発行する(冪等な待ちなので)。FFI / 拡張は再発行しない(§12.7)。</li>
+済ませてから再発行する(冪等な待ちなので。両方をするのが <code>scheduler::after_eintr</code>)。
+FFI / 拡張は再発行しない(§12.7)。GVL なしの区間を出たときに割り込みがキューに残って
+いれば PREEMPT レーンを立てるので、待ちがふつうに終わった場合も次の poll point で届く。
+送り手のスレッドがもう終わっていて、ほかに生きたスレッドがなくても同じ(#3266)。</li>
 <li><strong>fork(2) とプロセスグローバルなロック</strong> —— 識別子テーブル
 (<code>id_table::ID</code>)、正規表現のコンパイルキャッシュ(<code>REGEX_CACHE</code> / <code>NATIVE_CACHE</code>)、
 標準ストリームのバッファ(<code>STDIN_BUF</code> / <code>STDOUT_BUF</code> / <code>STDERR_BUF</code>)、GVL の状態。
