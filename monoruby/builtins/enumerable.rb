@@ -363,11 +363,19 @@ module Enumerable
     end
     ifnone = args[0]
     return __sized_enum(__frame_this_func, nil, *args) unless __block_given?
-    asked = lam = false
+    # Several values are packed for the block (`enum_yield`), which binds
+    # them to a block's parameters as the values themselves would be
+    # bound. Two kinds of block are handed them spread instead
+    # (`__find_block_spreads?`, asked at the first yield of several): a
+    # lambda, as `rb_yield_force_blockarg` binds it (#2717), and a block
+    # of the core that takes key and value one by one, the stand-in of
+    # an outer `find` or `map`, which CRuby's `find_i_fast` gives the
+    # values as they came (`h.find.find(&->(k, v) { })`, #2836).
+    asked = spread = false
     each do |*x|
       n = x.__values_size
       x = x.__values_pack
-      if (n == 1 ? yield(x) : n == 0 ? yield : (asked ? lam : (asked = true; lam = __block_lambda?)) ? yield(*__lambda_args(x)) : yield(x))
+      if (n == 1 ? yield(x) : n == 0 ? yield : (asked ? spread : (asked = true; spread = __find_block_spreads?)) ? yield(*__lambda_args(x)) : yield(x))
         return x
       end
     end
@@ -377,6 +385,11 @@ module Enumerable
       ifnone.call
     end
   end
+  # `Hash#each`, `Struct#each_pair` and `ENV.each` hand the blocks above
+  # key and value as two values, whatever block `find` itself was given
+  # (CRuby's `rb_block_call2(.., RB_BLOCK_NO_USE_PACKED_ARGS)`), which is
+  # what lets `h.each.find(&->(k, v) { })` bind its lambda (#2836).
+  __unpacked_block_args :find
   __define_twin :detect, :find
 
   def find_index(*args)
@@ -1879,6 +1892,15 @@ class Enumerator
       end
       self
     end
+
+    # CRuby hands every member the block as a Proc (`rb_block_proc` in
+    # `enum_chain_each`), and a `Hash#each` among the members asks a Proc
+    # another question than a block: the stand-in of `map` over
+    # `->(k, v) { }` is handed two values, the one over
+    # `->(k, v, *r) { }` and the one of `find` the pair (#2836). The
+    # block above says that it is that Proc, and calls the block where a
+    # Proc of it would move the frame of the program's block to the heap.
+    __block_as_proc :each
 
     def size
       total = 0

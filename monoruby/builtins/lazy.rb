@@ -532,12 +532,13 @@ class Enumerator
     end
 
     # A plain (non-lazy) Enumerator over the same chain. Declaring it
-    # does not iterate anything.
+    # does not iterate anything. It is an Enumerator of this Lazy's
+    # `each` (CRuby's `lazy_eager`), not a generator that relays the
+    # values: the block reaches the source as it was given, which a
+    # `Hash#each` at the far end tells apart (#2836).
     def eager
       src = self
-      Enumerator.new(-> { src.size }) do |y, *args|
-        src.each(*args) { |*vals| y.yield(*vals) }
-      end
+      ::Enumerator.allocate.__send__(:__enum_init_method__, self, :each, [], -> { src.size })
     end
 
     alias force to_a

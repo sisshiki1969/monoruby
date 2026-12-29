@@ -309,6 +309,7 @@ mod own_block_handed_on;
 mod pack_bytes;
 mod pack_single_directive;
 mod pair_lambda_block;
+mod pair_values_stand_in_blocks;
 mod paths_as_given;
 mod pattern_error_reasons;
 mod pattern_names_and_parens;

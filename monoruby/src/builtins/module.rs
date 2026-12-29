@@ -55,6 +55,14 @@ pub(super) fn init(globals: &mut Globals) {
         MODULE_CLASS,
         builtin_sig("__block_arity", BLOCK_ARITY_SIG).private(),
     );
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin_sig("__unpacked_block_args", UNPACKED_BLOCK_ARGS_SIG).private(),
+    );
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin_sig("__block_as_proc", BLOCK_AS_PROC_SIG).private(),
+    );
     globals.define_builtin(MODULE_CLASS, builtin_sig("attr", ATTR_SIG));
     globals.define_builtin(
         MODULE_CLASS,
@@ -725,6 +733,69 @@ fn given_block_arity(
         .ok_or_else(|| MonorubyErr::method_name_error(&globals.store, name, class_id, None))?;
     globals.store[iseq].given_block_arity = true;
     Ok(Value::symbol(name))
+}
+
+/// The ISeq of the method *name* this module defines itself, for the
+/// directives that flag one (`__unpacked_block_args`, `__block_as_proc`).
+fn own_method_iseq(globals: &Globals, lfp: Lfp, name: Value) -> Result<ISeqId> {
+    let class_id = lfp.self_val().as_class_id();
+    let name = name.expect_symbol_or_string(&globals.store)?;
+    globals
+        .store
+        .own_method_entry(class_id, name)
+        .and_then(|entry| entry.func_id())
+        .and_then(|func_id| globals.store[func_id].is_iseq())
+        .ok_or_else(|| MonorubyErr::method_name_error(&globals.store, name, class_id, None))
+}
+
+///
+/// ### Module#__unpacked_block_args (internal)
+///
+/// - __unpacked_block_args(name) -> Symbol
+///
+/// Marks the method *name* of this module as one whose blocks are
+/// handed a pair's key and value as two values by the pair yielders
+/// (`Hash#each`, `Struct#each_pair`, `ENV.each`), as CRuby's
+/// `rb_block_call2(.., RB_BLOCK_NO_USE_PACKED_ARGS)` marks the C block
+/// of `Enumerable#find` (`kernel::StandIn::Unpacked`, #2836).
+///
+#[monoruby_builtin]
+fn unpacked_block_args(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let iseq = own_method_iseq(globals, lfp, arg0)?;
+    globals.store[iseq].unpacked_block_args = true;
+    Ok(arg0)
+}
+
+///
+/// ### Module#__block_as_proc (internal)
+///
+/// - __block_as_proc(name) -> Symbol
+///
+/// Marks the method *name* of this module as one whose blocks stand for
+/// the block the method was given, made a Proc: what
+/// `Enumerator::Chain#each` passes its members in CRuby
+/// (`rb_block_proc`), and what the pair yielders ask by the rule for a
+/// Proc (`kernel::StandIn::AsProc`, #2836). The method here calls its
+/// block from a block of its own instead, so that the frame of the
+/// program's block is not moved to the heap for it.
+///
+#[monoruby_builtin]
+fn block_as_proc(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let iseq = own_method_iseq(globals, lfp, arg0)?;
+    globals.store[iseq].block_as_proc = true;
+    Ok(arg0)
 }
 
 ///

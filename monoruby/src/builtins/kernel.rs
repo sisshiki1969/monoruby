@@ -326,7 +326,19 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     );
     globals.define_builtin(
         kernel_class,
+        builtin("__yield_pair_as_values?", kernel_yield_pair_as_values, 0)
+            .private()
+            .inline(inline_gen2!(kernel_yield_pair_as_values_gen)),
+    );
+    globals.define_builtin(
+        kernel_class,
         builtin("__lambda_args", kernel_lambda_args, 1).private(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("__find_block_spreads?", kernel_find_block_spreads, 0)
+            .private()
+            .inline(inline_gen2!(kernel_find_block_spreads_gen)),
     );
     globals.define_builtin(kernel_class, builtin("__undef", kernel_undef, 0).private());
     // `rb_equal` for the Ruby-level searches (`Array#rindex` / `assoc` /
@@ -7627,6 +7639,354 @@ pub(super) fn blockarg_args(globals: &Globals, func_id: FuncId, arg0: Value) -> 
     args
 }
 
+/// What a block written in a method of `builtins/*.rb` stands in for,
+/// where the method is C in CRuby and CRuby's pair yielders
+/// (`Hash#each`, `Hash#any?`, `Struct#each_pair`, `ENV.each`) treat its
+/// C block in a way of their own (`rb_block_pair_yield_optimizable`,
+/// #2836). Read off the method the block is written in
+/// ([`stand_in_kind`]).
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum StandIn {
+    /// `find`'s: it is handed key and value as two values, whatever its
+    /// method's own block looks like (`rb_block_call2` with
+    /// `RB_BLOCK_NO_USE_PACKED_ARGS`; `ISeqInfo::unpacked_block_args`).
+    Unpacked,
+    /// `map`'s: it has the parameters of the block its method was given
+    /// (`rb_lambda_call` with that block's min / max;
+    /// `ISeqInfo::given_block_arity`), so it is handed two values when
+    /// that block requires more than one.
+    GivenArity,
+    /// `Enumerator::Chain#each`'s: it *is* the block its method was
+    /// given, made a Proc (`rb_block_proc`; `ISeqInfo::block_as_proc`),
+    /// and a Proc is asked another question than a block
+    /// ([`as_proc_yields_pair_as_values`]).
+    AsProc,
+}
+
+/// What the block *fid* stands in for: `None` for a block of a program,
+/// a lambda, a native function, and for a block of the core that CRuby's
+/// pair yielders give the pair as one Array.
+pub(crate) fn stand_in_kind(store: &Store, fid: FuncId) -> Option<StandIn> {
+    let info = &store[fid];
+    let iseq = info.is_iseq()?;
+    if !info.is_block_style() {
+        return None;
+    }
+    let method = &store[store[iseq].mother().0];
+    if method.unpacked_block_args {
+        Some(StandIn::Unpacked)
+    } else if method.given_block_arity {
+        Some(StandIn::GivenArity)
+    } else if method.block_as_proc {
+        Some(StandIn::AsProc)
+    } else {
+        None
+    }
+}
+
+/// The number of required arguments an arity stands for.
+fn arity_min(arity: i64) -> i64 {
+    if arity >= 0 { arity } else { -arity - 1 }
+}
+
+/// The frame that holds the block of the method *cfp* runs in: *cfp*
+/// itself in a method body, the method's frame for a block written in
+/// it (`yield_home`). A proxy handler's depth counts from that frame,
+/// not from the block's. `None` when that frame has returned.
+fn home_frame(vm: &Executor, cfp: Cfp) -> Option<(&Executor, Cfp)> {
+    let home = cfp.lfp().yield_home();
+    let (mut vm, mut cfp) = (vm, cfp);
+    while cfp.lfp() != home {
+        (vm, cfp) = Executor::try_prev_cfp(vm, cfp)?;
+    }
+    Some((vm, cfp))
+}
+
+/// The block that the method was given in which the block of a proxy
+/// handler of depth *depth*, held by the frame *cfp*, is written, and
+/// the frame that holds it: what a stand-in stands for.
+fn given_block(
+    vm: &Executor,
+    cfp: Cfp,
+    depth: usize,
+) -> Option<(&Executor, Cfp, BlockHandler)> {
+    let (mut vm, mut cfp) = (vm, cfp);
+    for _ in 0..depth {
+        (vm, cfp) = Executor::try_prev_cfp(vm, cfp)?;
+    }
+    let (vm, cfp) = home_frame(vm, cfp)?;
+    Some((vm, cfp, cfp.lfp().block()?))
+}
+
+/// What `rb_block_min_max_arity` finds for the block handler *bh* held
+/// by the frame *cfp*, as the arity of a lambda with as many arguments:
+/// `n` for exactly n, `-n-1` for n or more.
+///
+/// A stand-in of `map` has its method's block's, as has the one of
+/// `Chain#each`, which is that block; one of `find` takes any number.
+fn block_arity(vm: &Executor, globals: &Globals, cfp: Cfp, bh: BlockHandler) -> i64 {
+    if let Some((fid, depth)) = bh.try_proxy() {
+        match stand_in_kind(&globals.store, fid) {
+            Some(StandIn::Unpacked) => -1,
+            Some(StandIn::GivenArity | StandIn::AsProc) => {
+                match given_block(vm, cfp, depth as usize) {
+                    Some((vm, cfp, given)) => block_arity(vm, globals, cfp, given),
+                    None => -1,
+                }
+            }
+            None => globals.store[fid].arity(),
+        }
+    } else if let Some(proc) = bh.try_proc() {
+        proc_block_arity(globals, &proc)
+    } else if bh.try_symbol().is_some() {
+        -2
+    } else if let Some(m) = bh.get().is_method() {
+        if m.method_missing_name().is_some() {
+            -1
+        } else {
+            globals.store[m.func_id()].arity()
+        }
+    } else {
+        -1
+    }
+}
+
+/// [`block_arity`] for a block that is a Proc.
+fn proc_block_arity(globals: &Globals, proc: &Proc) -> i64 {
+    match stand_in_kind(&globals.store, proc.func_id()) {
+        Some(StandIn::Unpacked) => -1,
+        Some(StandIn::AsProc) => match given_proc(proc) {
+            Some(given) => proc_block_arity(globals, &given),
+            None => -1,
+        },
+        // A Proc of `map`'s stand-in answers its method's block's arity
+        // (`proc_arity_value`, #1556), as a Proc of a Method its
+        // method's.
+        Some(StandIn::GivenArity) | None => super::proc::proc_arity_value(globals, proc),
+    }
+}
+
+/// The block that the method was given in which the block of *proc* is
+/// written, when it is a Proc. Making *proc* moved that method's frame
+/// to the heap, which made a Proc of a block held there.
+fn given_proc(proc: &Proc) -> Option<Proc> {
+    proc.outer_lfp()?.yield_home().block()?.try_proc()
+}
+
+/// Whether a pair yielder hands the block *bh*, held by the frame *cfp*,
+/// key and value as two values rather than as one `[key, value]`: CRuby's
+/// `rb_block_pair_yield_optimizable`, for the blocks where the answer
+/// can be seen.
+///
+/// A block written in Ruby binds a lone pair to its parameters as it
+/// binds two values (and a lambda refuses either), so the yielders
+/// written in Ruby yield the pair and this answers false for it. The
+/// blocks that tell the two apart are the stand-ins for CRuby's C
+/// blocks ([`StandIn`]): the one of `find` takes its values one by one
+/// and hands them on as it got them, and the one of `map` hands them to
+/// a block that may be a lambda or a Method of two parameters
+/// (`h.each.find(&->(k, v) { })`, `h.each.map(&method(:two))`).
+///
+/// A block the frame holds as a Proc was either passed as one, and is
+/// asked as a Proc ([`as_proc_yields_pair_as_values`]: an `each` that
+/// reads its block parameter and then hands it on passes a Proc in CRuby
+/// too), or was made one where it was held because the frame moved to
+/// the heap (`ProcInner::held_as_block`), which says nothing about how
+/// it was passed: that one is asked as the block it was.
+pub(crate) fn yields_pair_as_values(
+    vm: &Executor,
+    globals: &Globals,
+    cfp: Cfp,
+    bh: BlockHandler,
+) -> bool {
+    let Some((fid, depth)) = bh.try_proxy() else {
+        let Some(proc) = bh.try_proc() else {
+            return false;
+        };
+        if !proc.is_held_as_block() {
+            return proc_yields_pair_as_values(globals, &proc);
+        }
+        return match stand_in_kind(&globals.store, proc.func_id()) {
+            Some(StandIn::Unpacked) => true,
+            Some(StandIn::GivenArity) => arity_min(proc_block_arity(globals, &proc)) > 1,
+            Some(StandIn::AsProc) => given_proc(&proc)
+                .is_some_and(|given| proc_yields_pair_as_values(globals, &given)),
+            None => false,
+        };
+    };
+    match stand_in_kind(&globals.store, fid) {
+        Some(StandIn::Unpacked) => true,
+        Some(StandIn::GivenArity) => arity_min(block_arity(vm, globals, cfp, bh)) > 1,
+        Some(StandIn::AsProc) => given_block(vm, cfp, depth as usize)
+            .is_some_and(|(vm, cfp, given)| as_proc_yields_pair_as_values(vm, globals, cfp, given)),
+        None => false,
+    }
+}
+
+/// [`yields_pair_as_values`] for the block *bh* once it is made a Proc,
+/// which is what `Enumerator::Chain#each` passes its members: not a
+/// lambda, as many arguments required as allowed, and more than one. So
+/// `map`'s stand-in for `->(k, v) { }` is handed two values, and the
+/// pair for `->(k, v, *r) { }`, as is `find`'s, which allows any
+/// number.
+fn as_proc_yields_pair_as_values(
+    vm: &Executor,
+    globals: &Globals,
+    cfp: Cfp,
+    bh: BlockHandler,
+) -> bool {
+    let Some((fid, depth)) = bh.try_proxy() else {
+        return bh
+            .try_proc()
+            .is_some_and(|proc| proc_yields_pair_as_values(globals, &proc));
+    };
+    match stand_in_kind(&globals.store, fid) {
+        Some(StandIn::GivenArity) => block_arity(vm, globals, cfp, bh) > 1,
+        Some(StandIn::AsProc) => given_block(vm, cfp, depth as usize)
+            .is_some_and(|(vm, cfp, given)| as_proc_yields_pair_as_values(vm, globals, cfp, given)),
+        Some(StandIn::Unpacked) | None => false,
+    }
+}
+
+/// [`as_proc_yields_pair_as_values`] for a block the frame holds as a
+/// Proc.
+fn proc_yields_pair_as_values(globals: &Globals, proc: &Proc) -> bool {
+    match stand_in_kind(&globals.store, proc.func_id()) {
+        Some(StandIn::GivenArity) => proc_block_arity(globals, proc) > 1,
+        Some(StandIn::AsProc) => {
+            given_proc(proc).is_some_and(|given| proc_yields_pair_as_values(globals, &given))
+        }
+        Some(StandIn::Unpacked) | None => false,
+    }
+}
+
+/// The frame of the method the calling Ruby frame runs in and the block
+/// that method was given.
+fn caller_block(vm: &Executor) -> Option<(&Executor, Cfp, BlockHandler)> {
+    let (vm, cfp) = home_frame(vm, vm.cfp().prev()?)?;
+    Some((vm, cfp, cfp.lfp().block()?))
+}
+
+/// [`yields_pair_as_values`] for the block of the method the calling
+/// Ruby frame runs in.
+pub(crate) fn caller_yields_pair_as_values(vm: &Executor, globals: &Globals) -> bool {
+    caller_block(vm).is_some_and(|(vm, cfp, bh)| yields_pair_as_values(vm, globals, cfp, bh))
+}
+
+/// The number of values the block of the method the calling Ruby frame
+/// runs in requires, when that block is a stand-in ([`StandIn`]): what
+/// `Hash#map`, whose own block CRuby gives those parameters too, splits
+/// the pair by.
+pub(crate) fn caller_stand_in_min_args(vm: &Executor, globals: &Globals) -> Option<i64> {
+    let (vm, cfp, bh) = caller_block(vm)?;
+    let fid = match bh.try_proxy() {
+        Some((fid, _)) => fid,
+        None => bh.try_proc()?.func_id(),
+    };
+    stand_in_kind(&globals.store, fid)?;
+    Some(arity_min(block_arity(vm, globals, cfp, bh)))
+}
+
+/// `Kernel#__yield_pair_as_values?`: whether the calling method is to
+/// yield a pair to its block as two values ([`yields_pair_as_values`]).
+/// Asked once per call by the pair yielders written in Ruby
+/// (`Hash#each`, `Hash#any?`, `Struct#each_pair`).
+///
+/// The JIT answers false at compile time where the block is known and
+/// written by a program ([`kernel_yield_pair_as_values_gen`]), so an
+/// `each { |k, v| }` does not pay for the question.
+#[monoruby_builtin]
+fn kernel_yield_pair_as_values(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    Ok(Value::bool(caller_yields_pair_as_values(vm, globals)))
+}
+
+/// The inline form of `Kernel#__yield_pair_as_values?`: false, when the
+/// block of the frame being compiled is known (a specialized or inlined
+/// method) and is no stand-in ([`stand_in_kind`]) — or there is none.
+/// A stand-in's answer can depend on a frame further out, which only the
+/// call sees.
+fn kernel_yield_pair_as_values_gen(
+    state: &mut AbstractState,
+    _: &mut AsmIr,
+    jitctx: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    _: Option<CachedClass>,
+    _: Option<CachedClass>,
+) -> bool {
+    if !store[callid].is_simple() {
+        return false;
+    }
+    let Some(block) = jitctx.resolve_given_block() else {
+        return false;
+    };
+    if block.is_some_and(|info| stand_in_kind(store, info.block_fid).is_some()) {
+        return false;
+    }
+    if let Some(dst) = store[callid].dst {
+        state.def_C(dst, Immediate::bool(false));
+    }
+    true
+}
+
+/// `Kernel#__find_block_spreads?`: whether `Enumerable#find` is to
+/// spread the values it packed over its block's parameters itself
+/// (`yield(*__lambda_args(packed))`). That is a lambda written in Ruby
+/// ([`kernel_block_lambda`]), and a block of the core that a pair
+/// yielder hands two values ([`yields_pair_as_values`]), which CRuby's
+/// `find_i_fast` gives the values as they came
+/// (`h.find.find(&->(k, v) { })`, #2836).
+///
+/// The JIT answers at compile time where the block is known and no
+/// stand-in ([`kernel_find_block_spreads_gen`]).
+#[monoruby_builtin]
+fn kernel_find_block_spreads(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    Ok(Value::bool(
+        calling_lambda_block(vm, globals).is_some() || caller_yields_pair_as_values(vm, globals),
+    ))
+}
+
+/// The inline form of `Kernel#__find_block_spreads?` for a block the
+/// JIT knows: whether it is a lambda. A stand-in is left to the call.
+fn kernel_find_block_spreads_gen(
+    state: &mut AbstractState,
+    _: &mut AsmIr,
+    jitctx: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    _: Option<CachedClass>,
+    _: Option<CachedClass>,
+) -> bool {
+    if !store[callid].is_simple() {
+        return false;
+    }
+    let Some(block) = jitctx.resolve_given_block() else {
+        return false;
+    };
+    let fid = block.map(|info| info.block_fid);
+    if fid.is_some_and(|fid| stand_in_kind(store, fid).is_some()) {
+        return false;
+    }
+    let lambda = fid.is_some_and(|fid| {
+        let info = &store[fid];
+        info.is_iseq().is_some() && !info.is_block_style()
+    });
+    if let Some(dst) = store[callid].dst {
+        state.def_C(dst, Immediate::bool(lambda));
+    }
+    true
+}
+
 /// `Kernel#__block_lambda?`: whether the block of the calling method is
 /// a lambda written in Ruby ([`calling_lambda_block`]).
 ///
@@ -7650,7 +8010,9 @@ fn kernel_block_lambda(
 /// `Kernel#__lambda_args(ary)`: the arguments that bind the parameters of
 /// the calling method's lambda block ([`calling_lambda_block`]) the way a
 /// block of the same parameters binds the lone Array *ary*, as an Array to
-/// spread into the `yield` ([`blockarg_args`]).
+/// spread into the `yield` ([`blockarg_args`]). For the other block
+/// `Enumerable#find` spreads its values over
+/// (`Kernel#__find_block_spreads?`), *ary* itself.
 #[monoruby_builtin]
 fn kernel_lambda_args(
     vm: &mut Executor,
@@ -7660,6 +8022,11 @@ fn kernel_lambda_args(
     arg0: Value,
 ) -> Result<Value> {
     let Some(func_id) = calling_lambda_block(vm, globals) else {
+        // A block of the core that takes its values one by one
+        // (`Kernel#__find_block_spreads?`): the values as they are.
+        if arg0.is_array_ty() && caller_yields_pair_as_values(vm, globals) {
+            return Ok(arg0);
+        }
         return Ok(Value::array1(arg0));
     };
     Ok(Value::array_from_vec(blockarg_args(globals, func_id, arg0)))

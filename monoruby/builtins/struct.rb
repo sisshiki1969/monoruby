@@ -17,16 +17,23 @@ class Struct
   end
 
   # Yield [name, value] for each member.
-  def each_pair(&blk)
+  #
+  # CRuby yields `key, value` as two values when the block can take two
+  # (`rb_block_pair_yield_optimizable`: not a lambda, and more than one
+  # argument required), and the pair otherwise. A block written in Ruby
+  # that requires two binds the pair exactly as it binds the two values,
+  # so the pair is what it gets here; the blocks that can tell are the
+  # ones of the core that stand in for CRuby's C blocks
+  # (`__yield_pair_as_values?`): the one of `find`, and the one of `map`
+  # over a block that requires two, which may be a lambda or a Method
+  # that refuses the pair (`s.each_pair.map(&->(k, v) { })`, #2836).
+  #
+  # No `&blk` parameter, as in `Hash#map`: a Proc of the block is not
+  # needed for the question, and making one moves the caller's frame to
+  # the heap.
+  def each_pair
     return __sized_enum(:each_pair, :__size) unless __block_given?
-    # CRuby yields `key, value` as two values only when the block can
-    # actually take two (`rb_block_pair_yield_optimizable`: not a lambda,
-    # and min arity > 1); otherwise it yields a single `[key, value]`
-    # pair. That is what makes `s.each_pair { |k, v| }` and
-    # `s.each_pair.map { |pair| pair }` both behave correctly — the
-    # latter reaches here through Enumerable's internal `|*vs|` block —
-    # and what makes a lambda of two parameters refuse the pair.
-    if blk.arity > 1 && !blk.lambda?
+    if __yield_pair_as_values?
       __members.each_with_index { |m, i| yield m, __slot_get(i) }
     else
       __members.each_with_index { |m, i| yield [m, __slot_get(i)] }

@@ -524,6 +524,22 @@ pub struct ISeqInfo {
     ///
     pub(crate) given_block_arity: bool,
     ///
+    /// Set by `Module#__unpacked_block_args`: the blocks written in this
+    /// method are handed a pair's key and value as two values by
+    /// `Hash#each`, `Struct#each_pair` and `ENV.each`, as the C block
+    /// CRuby's `Enumerable#find` passes with `RB_BLOCK_NO_USE_PACKED_ARGS`
+    /// is (#2836). Set on the method's ISeq.
+    ///
+    pub(crate) unpacked_block_args: bool,
+    ///
+    /// Set by `Module#__block_as_proc`: the blocks written in this
+    /// method stand for the block the method was given, made a Proc
+    /// (`rb_block_proc` in `Enumerator::Chain#each`), which the pair
+    /// yielders ask another question than they ask a block (#2836). Set
+    /// on the method's ISeq.
+    ///
+    pub(crate) block_as_proc: bool,
+    ///
     /// Precomputed result of the lazy `(...)`-forwarding gate for this
     /// iseq (`Store::lazy_forwarding_rest`): the rest-parameter slot
     /// when this is a pure forwarding trampoline with no param-slot
@@ -735,6 +751,8 @@ impl ISeqInfo {
             forwarding_no_escape: false,
             rest_no_capture: false,
             given_block_arity: false,
+            unpacked_block_args: false,
+            block_as_proc: false,
             lazy_forwarding_rest: None,
             lazy: None,
             instance_eval_class: None,

@@ -391,7 +391,12 @@ impl Executor {
                 while let Some(c) = cfp {
                     if c.lfp() == f {
                         if let Ok(proc) = self.generate_proc_inner(globals, c, bh, pc) {
-                            f.set_block(Some(BlockHandler::new(proc.into())));
+                            // The frame was given a block, which a
+                            // method that asks how its block was passed
+                            // still has to see (`ProcInner::held_as_block`).
+                            let mut proc: Value = proc.into();
+                            proc.as_proc_inner_mut().set_held_as_block();
+                            f.set_block(Some(BlockHandler::new(proc)));
                         }
                         break;
                     }
