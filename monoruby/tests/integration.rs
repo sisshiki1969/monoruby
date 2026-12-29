@@ -250,6 +250,7 @@ mod lazy_flat_map_answer;
 mod lazy_fused_chain;
 mod literal;
 mod load_autoload_path_encodings;
+mod load_hooks;
 mod loop_analysis_outer_widen;
 mod loop_dead_float;
 mod loop_entry_types;

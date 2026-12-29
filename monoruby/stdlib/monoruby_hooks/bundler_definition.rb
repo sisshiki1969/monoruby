@@ -10,7 +10,7 @@
 # leave a gem it cannot load. Here the bundle is also incomplete while
 # such a variant stands in for a locked source variant that is not
 # installed: Bundler then turns to the remote source, and the source
-# variant, which `select_best_local_platform_match` puts first
+# variant, which comes first on monoruby
 # (`monoruby_hooks/bundler_match_platform.rb`), is installed into
 # monoruby's gem home and built there.
 #
@@ -27,7 +27,13 @@ module Bundler
       private
 
       def monoruby_source_variant_missing?
+        # Bundler before 2.7 chooses among the variants where monoruby
+        # does not put the source variant first
+        # (`monoruby_hooks/bundler_match_platform.rb`), so it would not be
+        # the one installed.
+        return false unless MatchPlatform.respond_to?(:select_best_local_platform_match)
         locked = resolve
+        return false unless locked.respond_to?(:partially_missing_specs)
         locked.partially_missing_specs.any? do |missing|
           platform = missing.platform
           next false unless platform.nil? || platform == Gem::Platform::RUBY

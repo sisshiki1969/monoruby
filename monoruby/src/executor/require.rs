@@ -355,32 +355,44 @@ impl Executor {
 
     /// After a library monoruby amends has loaded, load the amendment: a
     /// file under `<install root>/stub/` (source: `monoruby/stdlib/`) that
-    /// reopens what the library just defined. Keyed on the end of the
-    /// loaded file's path, so it applies whichever host Ruby or gem the
-    /// library came from — and works for a file reached through an
-    /// `autoload` with an absolute path, which a same-named stub on
-    /// `$LOAD_PATH` could not intercept.
+    /// reopens what the library just defined. The end of the loaded file's
+    /// path says which files to look at, so a hook applies whichever host
+    /// Ruby or gem the library came from — and works for a file reached
+    /// through an `autoload` with an absolute path, which a same-named
+    /// stub on `$LOAD_PATH` could not intercept. A program's own file can
+    /// end the same way (`myapp/irb/ruby-lex.rb`), so the path alone does
+    /// not make it the library's: the hook runs only when that file
+    /// defined what the hook amends (#3190, [`Self::defined_by`]).
     pub(super) fn run_load_hooks(&mut self, globals: &mut Globals, path: &std::path::Path) -> Result<()> {
-        /// (suffix of the loaded file's path, stub feature to require next)
-        const LOAD_HOOKS: &[(&str, &str)] = &[
+        /// (suffix of the loaded file's path, the class or module the
+        /// library defines in it and the hook amends, stub feature to
+        /// require next)
+        const LOAD_HOOKS: &[(&str, &[&str], &str)] = &[
             // Git-sourced gems a host `bundle install` checked out under
             // the host's gem home (`monoruby_hooks/bundler_source_git.rb`).
             (
                 "/bundler/source/git.rb",
+                &["Bundler", "Source", "Git"],
                 "monoruby_hooks/bundler_source_git.rb",
             ),
             // `Bundler.setup` ends `require`'s installed-gem fallback.
-            ("/bundler/runtime.rb", "monoruby_hooks/bundler_runtime.rb"),
+            (
+                "/bundler/runtime.rb",
+                &["Bundler", "Runtime"],
+                "monoruby_hooks/bundler_runtime.rb",
+            ),
             // `Bundler.setup` keeps the host's standard library out of
             // the children's `RUBYLIB`.
             (
                 "/bundler/shared_helpers.rb",
+                &["Bundler", "SharedHelpers"],
                 "monoruby_hooks/bundler_shared_helpers.rb",
             ),
             // error_highlight's `RubyVM::AbstractSyntaxTree`
             // (`monoruby_hooks/error_highlight.rb`).
             (
                 "/error_highlight/base.rb",
+                &["ErrorHighlight", "Spotter"],
                 "monoruby_hooks/error_highlight.rb",
             ),
             // The stand-ins for `DidYouMean::Correctable`'s methods go
@@ -388,34 +400,50 @@ impl Executor {
             // prepends it (`monoruby_hooks/did_you_mean.rb`).
             (
                 "/did_you_mean/core_ext/name_error.rb",
+                &["DidYouMean", "Correctable"],
                 "monoruby_hooks/did_you_mean.rb",
             ),
             // The debug gem's instruction sequences, which its debug.so
             // provides only on CRuby (`monoruby_hooks/debug_session.rb`).
-            ("/debug/session.rb", "monoruby_hooks/debug_session.rb"),
+            (
+                "/debug/session.rb",
+                &["DEBUGGER__", "Session"],
+                "monoruby_hooks/debug_session.rb",
+            ),
             // irb's `RubyVM::InstructionSequence`
             // (`monoruby_hooks/irb.rb`).
-            ("/irb/ruby-lex.rb", "monoruby_hooks/irb.rb"),
-            // `gem install` takes a gem's source variant over the one
-            // precompiled for CRuby (`monoruby_hooks/rubygems_resolver.rb`),
-            // and so does Bundler among the variants a lockfile holds
-            // (`monoruby_hooks/bundler_match_platform.rb`,
-            // `monoruby_hooks/bundler_definition.rb`).
+            (
+                "/irb/ruby-lex.rb",
+                &["IRB", "RubyLex"],
+                "monoruby_hooks/irb.rb",
+            ),
+            // A gem's source variant goes before the one precompiled for
+            // CRuby: in `gem install`
+            // (`monoruby_hooks/rubygems_resolver.rb`), in Bundler's choice
+            // among the variants a lockfile holds
+            // (`monoruby_hooks/bundler_match_platform.rb`), and
+            // `bundle install` counts a bundle that lacks it as
+            // incomplete (`monoruby_hooks/bundler_definition.rb`).
             (
                 "/rubygems/resolver.rb",
+                &["Gem", "Resolver"],
                 "monoruby_hooks/rubygems_resolver.rb",
             ),
             (
                 "/bundler/match_platform.rb",
+                &["Bundler", "MatchPlatform"],
                 "monoruby_hooks/bundler_match_platform.rb",
             ),
             (
                 "/bundler/definition.rb",
+                &["Bundler", "Definition"],
                 "monoruby_hooks/bundler_definition.rb",
             ),
         ];
-        for (suffix, feature) in LOAD_HOOKS {
-            if path.to_str().is_some_and(|p| p.ends_with(suffix)) {
+        for (suffix, constant, feature) in LOAD_HOOKS {
+            if path.to_str().is_some_and(|p| p.ends_with(suffix))
+                && Self::defined_by(globals, constant, path)
+            {
                 let hook = stub_dir().join(feature);
                 self.require(globals, &hook, false)?;
             }
@@ -431,6 +459,57 @@ impl Executor {
             self.require(globals, &hook, false)?;
         }
         Ok(())
+    }
+
+    /// Did the file at *path* define the class or module *names* spell
+    /// from the top level? It did when the constant was first assigned
+    /// there, or, for a class another file of the library opened first,
+    /// when one of its methods was written there. That the constant exists
+    /// is not enough: a program may have defined an `IRB::RubyLex` of its
+    /// own before it loads a file of its own that only ends like irb's.
+    ///
+    /// The constants are read as this thread sees them, so a class the
+    /// autoload in flight on this thread still holds back counts, and no
+    /// autoload is run to find out: one that has not run yet did not come
+    /// from the file just loaded.
+    fn defined_by(globals: &Globals, names: &[&str], path: &std::path::Path) -> bool {
+        let store = &globals.store;
+        let mut class_id = OBJECT_CLASS;
+        let mut assigned_here = false;
+        for name in names {
+            let name = IdentId::get_id(name);
+            let module = store
+                .get_constant(class_id, name)
+                .and_then(|state| state.value_here())
+                .and_then(|value| value.is_class_or_module());
+            let Some(module) = module else {
+                return false;
+            };
+            assigned_here = store[class_id]
+                .get_constant_location(name)
+                .is_some_and(|location| location.source.path == path);
+            class_id = module.id();
+        }
+        if assigned_here {
+            return true;
+        }
+        let singleton = store
+            .has_singleton(store[class_id].get_module().as_val())
+            .map(|singleton| singleton.id());
+        [Some(class_id), singleton]
+            .into_iter()
+            .flatten()
+            .flat_map(|class_id| store[class_id].own_method_table())
+            .filter_map(|(_, entry)| entry.func_id())
+            .any(|func_id| {
+                // An attribute method has no iseq: the `attr_*` call that
+                // defined it stands in.
+                let source = match store.reflection_iseq(func_id) {
+                    Some(iseq) => Some(&store[iseq].sourceinfo),
+                    None => store[func_id].def_site().map(|(source, _)| source),
+                };
+                source.is_some_and(|source| source.path == path)
+            })
     }
 
     /// The library monoruby built from the sources of the host gem

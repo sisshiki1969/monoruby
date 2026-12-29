@@ -230,6 +230,17 @@ impl ConstState {
         }
     }
 
+    /// The value as the calling thread sees it, without running an
+    /// autoload: also the one an autoload in flight on this thread has
+    /// assigned and still holds back from the others.
+    pub(crate) fn value_here(&self) -> Option<Value> {
+        match &self.kind {
+            ConstStateKind::Loaded(v) => Some(*v),
+            ConstStateKind::Autoload(entry) if entry.loading_here() => entry.value,
+            ConstStateKind::Autoload(_) | ConstStateKind::LazyToplevelBinding => None,
+        }
+    }
+
     pub(crate) fn is_autoload(&self) -> bool {
         matches!(self.kind, ConstStateKind::Autoload(_))
     }

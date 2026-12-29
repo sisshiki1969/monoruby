@@ -27,6 +27,8 @@ module Bundler
         Gem::Platform.monoruby_source_first(matching)
       end
     end
-    singleton_class.prepend MonorubySourceFirst
+    # Bundler before 2.7 makes this choice elsewhere (`GemHelpers`), and
+    # is left to make it as it does.
+    singleton_class.prepend MonorubySourceFirst if respond_to?(:select_best_local_platform_match)
   end
 end
