@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-75da730f.js";
+            window.path_to_searchindex_js = "../searchindex-e422cd65.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -447,8 +447,9 @@ raise すると、ブロックが raise していてもフックの例外が残�
 書き込みで待つときに渡すのは、ストリーム自身ではなく書き込み側の IO(<code>write_side_io</code>、
 CRuby の <code>GetWriteIO</code>)で、その <code>#fileno</code> が監視すべき番号になる(#3206)。CRuby は両側を
 2 つの IO(<code>tied_io_for_writing</code>)で持つが、ここでは 1 つのストリームが両方の fd を持つので、
-最初に要るときに作って隠しインスタンス変数に置く。fd は借りるだけで、ストリームの書き込み側と
-一緒に閉じる。<code>IO#wait</code> 系は CRuby と同じく呼ばれた IO をそのまま渡す。待っている間は
+最初に要るときに作って隠しインスタンス変数に置く。fd と書き込みバッファはストリームと共有し、
+ストリームの書き込み側と一緒に閉じる(この IO を閉じればストリームの書き込み側も閉じる。
+C API の <code>rb_io_get_write_io</code> も同じものを返す。<code>doc/c_api.md</code> §3.39)。<code>IO#wait</code> 系は CRuby と同じく呼ばれた IO をそのまま渡す。待っている間は
 IO の隠しインスタンス変数 <code>@__fiber_waits</code> に 1 件載る(<code>IO.__fiber_wait</code>、CRuby の
 <code>rb_io::blocking_operations</code>)。<code>IO#close</code> / <code>close_read</code> / <code>close_write</code> と <code>IO.pipe</code> /
 <code>IO.popen</code> のブロックの終わりは、ストリームを閉じた状態にしてから、載っている fiber ごとに

@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-75da730f.js";
+            window.path_to_searchindex_js = "searchindex-e422cd65.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -7530,8 +7530,9 @@ raise すると、ブロックが raise していてもフックの例外が残�
 書き込みで待つときに渡すのは、ストリーム自身ではなく書き込み側の IO(<code>write_side_io</code>、
 CRuby の <code>GetWriteIO</code>)で、その <code>#fileno</code> が監視すべき番号になる(#3206)。CRuby は両側を
 2 つの IO(<code>tied_io_for_writing</code>)で持つが、ここでは 1 つのストリームが両方の fd を持つので、
-最初に要るときに作って隠しインスタンス変数に置く。fd は借りるだけで、ストリームの書き込み側と
-一緒に閉じる。<code>IO#wait</code> 系は CRuby と同じく呼ばれた IO をそのまま渡す。待っている間は
+最初に要るときに作って隠しインスタンス変数に置く。fd と書き込みバッファはストリームと共有し、
+ストリームの書き込み側と一緒に閉じる(この IO を閉じればストリームの書き込み側も閉じる。
+C API の <code>rb_io_get_write_io</code> も同じものを返す。<code>doc/c_api.md</code> §3.39)。<code>IO#wait</code> 系は CRuby と同じく呼ばれた IO をそのまま渡す。待っている間は
 IO の隠しインスタンス変数 <code>@__fiber_waits</code> に 1 件載る(<code>IO.__fiber_wait</code>、CRuby の
 <code>rb_io::blocking_operations</code>)。<code>IO#close</code> / <code>close_read</code> / <code>close_write</code> と <code>IO.pipe</code> /
 <code>IO.popen</code> のブロックの終わりは、ストリームを閉じた状態にしてから、載っている fiber ごとに
@@ -17165,6 +17166,25 @@ Ruby 側は vendored の <code>cgi/escape.rb</code> で、CRuby と同じく
 106 ns）。テンプレートが使う <code>ERB::Escape.html_escape</code> は別で、
 <code>stdlib/erb/escape.rb</code> のまま。</p>
 <p>テスト: <code>tests/erb_escape.rs</code>、ruby/spec <code>library/cgi</code>（全通過）。</p>
+<h3 id="339-双方向の-popen-の書き込み側-rb_io_get_write_io3249"><a class="header" href="#339-双方向の-popen-の書き込み側-rb_io_get_write_io3249">3.39 双方向の <code>popen</code> の書き込み側: <code>rb_io_get_write_io</code>（#3249）</a></h3>
+<p><code>IO.popen(cmd, "r+")</code> のストリームを、CRuby は 2 つの IO で持つ。<code>fptr-&gt;fd</code> は
+読み込み側で、書き込み側は <code>tied_io_for_writing</code>（<code>rb_io_get_write_io</code> が返す）
+という別の IO になる。monoruby は 1 つのストリームが両方の fd を持つので、
+書き込み側の IO（<code>write_side_io</code>、<code>builtins/io.rs</code>）は最初に求められたときに作り、
+以後は同じものを返す。</p>
+<ul>
+<li>fd と書き込みバッファはストリームと共有する（<code>FileDescriptor::write_side</code>、
+<code>Rc&lt;RefCell&lt;WriteBuf&gt;&gt;</code>）。どちらに書いても順序が保たれ、<code>sync</code> も 1 つ。fd を
+閉じるのはストリームだけで、<code>autoclose=</code> は答えが変わるだけ。</li>
+<li>書き込み側の IO を閉じると、ストリームの書き込み側が閉じる。ストリームの
+<code>close</code> / <code>close_write</code> / <code>close_read</code> は書き込み側の IO も閉じる（<code>close_read</code> の
+後はストリーム自身が書き込み側になる）。</li>
+<li><code>fptr-&gt;mode</code> は CRuby と同じく、<code>popen</code> のストリームに <code>FMODE_DUPLEX</code> が立ち、
+双方向のものからは <code>FMODE_WRITABLE</code> が落ちる（<code>rb_io_check_writable</code> は
+<code>rb_io_get_write_io</code> の答えに対して呼ぶ）。<code>fptr-&gt;pid</code> は 0 のまま。</li>
+<li>CRuby と違うのは、書き込み側の IO だけを閉じた後。CRuby はストリームの
+読み込みが “closed stream” を上げるが、ここでは読める。</li>
+</ul>
 <h2 id="4-abi-への追加mrapi末尾に追記版は据え置き"><a class="header" href="#4-abi-への追加mrapi末尾に追記版は据え置き">4. ABI への追加（<code>MrApi</code>、末尾に追記、版は据え置き）</a></h2>
 <div class="table-wrapper">
 <table>
@@ -17230,7 +17250,8 @@ Ruby 側は vendored の <code>cgi/escape.rb</code> で、CRuby と同じく
 | <code>block_lambda</code> / <code>proc_no_lambda</code> | <code>rb_block_lambda</code>、<code>rb_proc_new</code> の Proc の <code>lambda?</code> |
 | <code>iter_break</code> | C のメソッドの中の <code>rb_iter_break_value</code> |
 | <code>const_remove</code> / <code>fatal_class</code> / <code>class_new</code> | <code>rb_const_remove</code>、<code>rb_eFatal</code>、<code>rb_class_new</code> |
-| <code>frame_callee</code> | <code>rb_frame_callee</code>: 呼ばれた名前（<code>alias</code> なら別名の方。#3207） |</p>
+| <code>frame_callee</code> | <code>rb_frame_callee</code>: 呼ばれた名前（<code>alias</code> なら別名の方。#3207） |
+| <code>io_write_io</code> | <code>rb_io_get_write_io</code> と <code>fptr-&gt;tied_io_for_writing</code>: 双方向の <code>popen</code> の書き込み側の IO（§3.39） |</p>
 <p>あわせて <code>ary_push</code> / <code>hash_set</code> が frozen なレシーバを拒むようにした
 （以前は素通りしていた）。</p>
 <p><strong>CRuby が呼び出しなしで処理する関数は組み込みを直接起動する。</strong> 以前の
