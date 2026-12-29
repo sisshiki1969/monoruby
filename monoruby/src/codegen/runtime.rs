@@ -3860,58 +3860,6 @@ pub(super) extern "C" fn jit_handle_arguments_no_block_for_send_splat(
     }
 }
 
-/// Cached `ClassId` of `Enumerator::ArithmeticSequence`. The
-/// class is defined in Ruby (`monoruby/builtins/enumerable.rb`)
-/// so its `ClassId` isn't known at compile time, but it's
-/// stable across the lifetime of a `Globals` once the startup
-/// files have loaded. We pay one constant lookup the first
-/// time, then a plain `ClassId` compare from there.
-use crate::vm::AS_CLASS_ID_CACHE;
-
-/// Fast check: is `v` an instance of `Enumerator::ArithmeticSequence`?
-/// Mirrors the way Array's `[]` dispatch needs to recognise an AS
-/// index — without the per-call cost of walking the class chain and
-/// joining names into a string.
-///
-/// Uses `real_class` rather than `Value::class` so a singleton class
-/// attached to the AS (e.g. `Range#%` calls `define_singleton_method`
-/// to swap in a custom `inspect`) doesn't make the cached `ClassId`
-/// compare miss. Without this, `arr[(0..-1).%(2)]` fell through to
-/// the `to_int` path and raised `TypeError`.
-pub(crate) fn is_arithmetic_sequence(globals: &Globals, v: Value) -> bool {
-    let v_class = v.real_class(&globals.store).id();
-    AS_CLASS_ID_CACHE.with(|cell| {
-        if let Some(cached) = cell.get() {
-            return v_class == cached;
-        }
-        // First-time lookup: resolve `Enumerator::ArithmeticSequence`
-        // via the constant table. Cache the resulting `ClassId` so
-        // subsequent calls bypass the lookup entirely.
-        let Some(enum_const) = globals
-            .store
-            .get_constant(OBJECT_CLASS, IdentId::get_id("Enumerator"))
-        else {
-            return false;
-        };
-        let enum_class_id = match enum_const.loaded_value() {
-            Some(val) if val.is_class_or_module().is_some() => val.as_class_id(),
-            _ => return false,
-        };
-        let Some(as_const) = globals
-            .store
-            .get_constant(enum_class_id, IdentId::get_id("ArithmeticSequence"))
-        else {
-            return false;
-        };
-        let as_class_id = match as_const.loaded_value() {
-            Some(val) if val.is_class_or_module().is_some() => val.as_class_id(),
-            _ => return false,
-        };
-        cell.set(Some(as_class_id));
-        v_class == as_class_id
-    })
-}
-
 ///
 /// Generic index operation.
 ///
@@ -3960,44 +3908,10 @@ pub(super) extern "C" fn get_index(
     }
     match base_classid {
         ARRAY_CLASS => {
-            // Non-fixnum, non-range index: ask the index to slice
-            // the array itself. `Enumerator::ArithmeticSequence`
-            // defines `#__slice_array` for this — the
-            // slicing logic lives on the AS, not parasitically in
-            // Array's `[]` path. Other types fall through to the
-            // existing `to_int` coercion. Mirrors `builtins/
-            // array.rs::index`, but `vm_index` / the JIT inline
-            // path land here, so both need the dispatch.
-            let idx = if index.try_fixnum().is_none() && index.is_range().is_none() {
-                if is_arithmetic_sequence(globals, index) {
-                    return match vm.invoke_method_inner(
-                        globals,
-                        IdentId::get_id("__slice_array"),
-                        index,
-                        &[base],
-                        None,
-                        None,
-                    ) {
-                        Ok(val) => Some(val),
-                        Err(err) => {
-                            vm.set_error(err);
-                            None
-                        }
-                    };
-                }
-                // `to_int` is called at the `[]`, under `Array#[]` in
-                // CRuby (`Executor::at_site`).
-                match vm.at_site(|vm| index.num2long(vm, globals)) {
-                    Ok(i) => Value::integer(i),
-                    Err(err) => {
-                        vm.set_error(err);
-                        return None;
-                    }
-                }
-            } else {
-                index
-            };
-            return match base.as_array().get_elem1(vm, globals, idx) {
+            // A range accessor or to_int runs at the [] instruction.
+            return match vm.at_site(|vm| {
+                crate::builtins::array::read_index(vm, globals, base.as_array(), index, None)
+            }) {
                 Ok(val) => Some(val),
                 Err(err) => {
                     vm.set_error(err);

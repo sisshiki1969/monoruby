@@ -1,5 +1,5 @@
 use super::*;
-use crate::value::range_bounds::{RangeMode, RangeResolution};
+use crate::value::range_bounds::{IndexArgs, IndexOrder, RangeMode, RangeResolution};
 #[cfg(target_arch = "x86_64")]
 use jitgen::JitContext;
 #[cfg(target_arch = "aarch64")]
@@ -2024,58 +2024,56 @@ fn index(
     lfp: Lfp,
     _: BytecodePtr,
     idx: Value,
-    arg1_: Option<Value>,
+    length: Option<Value>,
 ) -> Result<Value> {
-    let ary = lfp.self_val().as_array();
-    if let Some(arg1) = arg1_ {
-        subseq(vm, globals, ary, idx, arg1)
-    } else {
-        // Non-fixnum, non-range index: delegate. The
-        // `Enumerator::ArithmeticSequence` case is handed off to
-        // `aseq.__slice_array(self)` — slicing logic lives in
-        // `builtins/arithmetic_sequence.rs`.
-        // We dispatch via ObjTy so singleton-classed AS values
-        // (e.g. those returned by `Range#%`, which patches `inspect`)
-        // also hit the fast path. Anything else falls through to the
-        // existing `to_int` coercion path.
-        if idx.try_fixnum().is_none() && idx.is_range().is_none() {
-            if idx.ty() == Some(ObjTy::ARITHMETIC_SEQUENCE) {
-                return vm.invoke_method_inner(
-                    globals,
-                    IdentId::get_id("__slice_array"),
-                    idx,
-                    &[lfp.self_val()],
-                    None,
-                    None,
-                );
-            }
-            let i = idx.num2long(vm, globals)?;
-            return ary.get_elem1(vm, globals, Value::integer(i));
-        }
-        ary.get_elem1(vm, globals, idx)
-    }
+    read_index(vm, globals, lfp.self_val().as_array(), idx, length)
 }
 
-/// `ary[start, len]`, both converted with `to_int` when they are not
-/// Fixnums.
-fn subseq(
+/// The builtin, its slice alias and the VM's single-index instruction must
+/// recognize the same range-like objects before falling back to to_int.
+pub(crate) fn read_index(
     vm: &mut Executor,
     globals: &mut Globals,
     ary: Array,
-    start: Value,
-    len: Value,
+    idx: Value,
+    length: Option<Value>,
 ) -> Result<Value> {
-    let start = if start.try_fixnum().is_none() {
-        Value::integer(start.num2long(vm, globals)?)
-    } else {
-        start
+    // A sequence carries its step even when Range#% gives it a singleton class.
+    if length.is_none() && idx.ty() == Some(ObjTy::ARITHMETIC_SEQUENCE) {
+        return vm.invoke_method_inner(
+            globals,
+            IdentId::get_id("__slice_array"),
+            idx,
+            &[ary.as_val()],
+            None,
+            None,
+        );
+    }
+    let Some(args) = idx.index_args(
+        vm,
+        globals,
+        length,
+        IndexOrder::StartFirst,
+        || ary.len(),
+        RangeMode::Read,
+    )?
+    else {
+        return Ok(Value::nil());
     };
-    let len = if len.try_fixnum().is_none() {
-        Value::integer(len.num2long(vm, globals)?)
-    } else {
-        len
+    Ok(read_at(ary, args))
+}
+
+// The range probe used the original size. A callback can shrink the
+// receiver, so check the span against its current size before slicing.
+fn read_at(ary: Array, args: IndexArgs) -> Value {
+    let Some(span) = args.read_span(ary.len()) else {
+        return Value::nil();
     };
-    ary.get_elem2(vm, globals, start, len)
+    if args.len.is_some() {
+        ary.slice_value(span.start, span.end)
+    } else {
+        ary[span.start]
+    }
 }
 
 ///
@@ -2098,11 +2096,9 @@ fn aref(
     arg0: Value,
     arg1: Option<Value>,
 ) -> Result<Value> {
-    if let Some(len) = arg1 {
-        return subseq(vm, globals, lfp.self_val().as_array(), arg0, len);
-    }
-    let idx = Value::integer(arg0.num2long(vm, globals)?);
-    lfp.self_val().as_array().get_elem1(vm, globals, idx)
+    let start = arg0.num2long(vm, globals)?;
+    let len = arg1.map(|len| len.num2long(vm, globals)).transpose()?;
+    Ok(read_at(lfp.self_val().as_array(), IndexArgs { start, len }))
 }
 
 ///
@@ -2165,6 +2161,8 @@ fn array_index(
 /// ### Array#[]=
 ///
 /// - self[nth] = val
+/// - self[range] = val
+/// - self[start, length] = val
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Array/i/=5b=5d=3d.html]
 #[monoruby_builtin]
@@ -2194,74 +2192,42 @@ fn index_assign(
         return Array::store(&globals.store, self_val, idx, arg1);
     }
     let mut ary = self_val.as_array_mut(&globals.store)?;
-    if arg2.is_none() {
-        let i = arg0;
-        let val = arg1;
-        if let Some(idx) = i.try_fixnum() {
-            ary.set_index(idx, val)
-        } else if let Some(range) = i.is_range() {
-            // Resolve the start. A negative start that is still out of bounds
-            // after wrapping raises RangeError (unlike a bare negative Integer
-            // index, which raises IndexError).
-            let start = if range.start().is_nil() {
-                0
-            } else {
-                let s = range.start().num2long(vm, globals)?;
-                let s = if s < 0 { s + ary.len() as i64 } else { s };
-                if s < 0 {
-                    return Err(MonorubyErr::rangeerr(format!(
-                        "{} out of range",
-                        i.to_s(&globals.store)
-                    )));
-                }
-                s as usize
-            };
-            // Resolve the length. Unlike the start, a negative end that is out
-            // of bounds is not an error: it simply yields a zero-length
-            // (insertion) replacement at `start`.
-            let len = if range.end().is_nil() {
-                // endless range: length is from start to end of array
-                ary.len().checked_sub(start)
-            } else {
-                let e = range.end().num2long(vm, globals)?;
-                let e = if e < 0 { e + ary.len() as i64 } else { e };
-                let e = if range.exclude_end() { e } else { e + 1 };
-                usize::try_from(e - start as i64).ok()
-            };
-            if let Some(len) = len {
-                ary.set_index2(start, len, val)
-            } else {
-                // end < start: treat as zero-length replacement at start
-                ary.set_index2(start, 0, val)
-            }
-        } else {
-            let idx = i.num2long(vm, globals)?;
-            ary.set_index(idx, val)
-        }
-    } else {
-        let start = arg0.num2long(vm, globals)?;
-        let l = arg1.num2long(vm, globals)?;
-        if l < 0 {
-            return Err(MonorubyErr::indexerr(format!("negative length ({})", l)));
-        }
-        let mut i = start;
-        if i < 0 {
-            i += ary.len() as i64;
-            if i < 0 {
-                return Err(MonorubyErr::index_too_small(start, -(ary.len() as i64)));
-            }
-        }
-        let val = arg2.unwrap();
-        // Try #to_ary conversion for multi-element assignment.
-        let val = if val.try_array_ty().is_some() {
-            val
-        } else if let Some(a) = val.check_array_type(vm, globals)? {
-            a.peel()
-        } else {
-            val
-        };
-        ary.set_index2(i as usize, l as usize, val)
+    let (length, value) = match arg2 {
+        Some(value) => (Some(arg1), value),
+        None => (None, arg1),
+    };
+    let args = arg0
+        .index_args(
+            vm,
+            globals,
+            length,
+            IndexOrder::StartFirst,
+            || ary.len(),
+            RangeMode::ArrayWrite,
+        )?
+        .expect("an out-of-bounds range raises on assignment");
+    let Some(len) = args.len else {
+        return Array::store(&globals.store, self_val, args.start, value);
+    };
+
+    // rb_ary_to_ary precedes rb_ary_splice's length and index checks.
+    // It may resize or freeze the receiver. A range is already absolute,
+    // but a negative integer start counts from the length after to_ary.
+    let replacement = value
+        .check_array_type(vm, globals)?
+        .map_or(value, |array| array.as_val());
+    if len < 0 {
+        return Err(MonorubyErr::indexerr(format!("negative length ({len})")));
     }
+    let Some(start) = ary.get_array_index(args.start) else {
+        return Err(MonorubyErr::index_too_small(
+            args.start,
+            -(ary.len() as i64),
+        ));
+    };
+    self_val.ensure_not_frozen(&globals.store)?;
+    ary.set_index2(start, len as usize, replacement)?;
+    Ok(value)
 }
 
 fn array_index_assign(
@@ -2274,23 +2240,17 @@ fn array_index_assign(
     idx_class: Option<CachedClass>,
 ) -> bool {
     let callsite = &store[callid];
-    if !callsite.is_simple() {
+    // Both inline stores produce no result. A method call that needs the
+    // original RHS (including send(:[]=, ...)) takes the ordinary path.
+    if !callsite.is_simple() || callsite.dst.is_some() {
         return false;
     }
     match callsite.pos_num {
         2 => {
-            let CallSiteInfo {
-                recv, args, dst, ..
-            } = *callsite;
-            // An `IndexAssign` site hands over the index class its cache
-            // observed and has no result register. A method call
-            // (`__aset(i, v)` in builtins/array.rb) hands over neither:
-            // the index has to be one the state has proven, and a call
-            // whose value is used takes the ordinary path.
-            if dst.is_some()
-                || (idx_class != Some(CachedClass::INTEGER)
-                    && state.class(args) != Some(INTEGER_CLASS))
-            {
+            let CallSiteInfo { recv, args, .. } = *callsite;
+            // An IndexAssign site hands over the index class its cache
+            // observed. At a method call the state must prove it instead.
+            if idx_class != Some(CachedClass::INTEGER) && state.class(args) != Some(INTEGER_CLASS) {
                 return false;
             }
             // `Array#[]=` called as a method (`send(:[]=, i, v)`, `__aset`)
@@ -2311,7 +2271,7 @@ fn array_index_assign(
 /// JIT-inline the *slice* form `ary[start, len] = other`.
 ///
 /// The generic `index_assign` path costs two `coerce_to_int_i64`s, a
-/// `#to_ary` probe and `ArrayInner::set_index2`'s full resize/`copy_within`
+/// `#to_ary` probe and `ArrayInner::splice`'s full resize/`copy_within`
 /// dance. But the overwhelmingly common shape — the one emulator inner loops
 /// write, e.g. `@bg_pixels[@scroll_xfine, 8] = @bg_pattern_lut[…]` — replaces
 /// a run with an equally long one *inside* the array, which is a plain copy:
@@ -2338,10 +2298,7 @@ fn array_slice_assign(
     /// Beyond this the unrolled copy stops paying for the call it replaces.
     const MAX_INLINE_SLICE: i64 = 8;
     let callsite = &store[callid];
-    let CallSiteInfo {
-        recv, args, dst, ..
-    } = *callsite;
-    assert!(dst.is_none());
+    let CallSiteInfo { recv, args, .. } = *callsite;
     if state.pc().impure_helper() {
         return false;
     }
@@ -4900,34 +4857,30 @@ fn slice_(
     arg1: Option<Value>,
 ) -> Result<Value> {
     let mut ary = lfp.self_val().as_array_mut(&globals.store)?;
-    let Some(args) = arg0.index_args(vm, globals, arg1, || ary.len(), RangeMode::Read)? else {
+    let Some(args) = arg0.index_args(
+        vm,
+        globals,
+        arg1,
+        IndexOrder::StartFirst,
+        || ary.len(),
+        RangeMode::Read,
+    )?
+    else {
         return Ok(Value::nil());
     };
-    let Some(start) = ary.get_array_index(args.start) else {
+    let Some(span) = args.read_span(ary.len()) else {
         return Ok(Value::nil());
     };
-    match args.len {
-        Some(len) if len < 0 => Ok(Value::nil()),
-        Some(len) => slice_inner(globals, ary, start, len as usize),
-        None if start < ary.len() => {
-            ary.as_val().ensure_not_frozen(&globals.store)?;
-            Ok(ary.remove(start))
-        }
-        None => Ok(Value::nil()),
-    }
-}
-
-fn slice_inner(globals: &Globals, mut ary: Array, start: usize, len: usize) -> Result<Value> {
-    if start > ary.len() {
-        return Ok(Value::nil());
-    }
-    let len = len.min(ary.len() - start);
-    if len == 0 {
+    if span.is_empty() {
         return Ok(Value::array_empty());
     }
     // A range accessor or to_int can freeze the array after the entry check.
     ary.as_val().ensure_not_frozen(&globals.store)?;
-    Ok(Value::array_from_iter(ary.drain(start..start + len)))
+    if args.len.is_some() {
+        Ok(Value::array_from_iter(ary.drain(span)))
+    } else {
+        Ok(ary.remove(span.start))
+    }
 }
 
 ///

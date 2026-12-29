@@ -576,6 +576,111 @@ fn index() {
 }
 
 #[test]
+fn index_uses_the_range_protocol_before_to_int() {
+    run_test_once(
+        r#"
+        class Bounds
+          def begin = 1
+          def end = 3
+          def exclude_end? = true
+          def to_int = 0
+        end
+        def read(a, i) = [a[i], a.slice(i), a.send(:[], i)]
+        a = [0, 1, 2, 3]
+        i = Bounds.new
+        160.times { read(a, i) }
+        result = [read(a, i), a[i, 1], a.slice(i, 1), read(a, (0..3).step(2)),
+                  read(a, (0..3) % 2)]
+        a[i] = [:x]
+        b = [0, 1, 2, 3]
+        b[i, 1] = [:x]
+        [result, a, b]
+        "#,
+    );
+}
+
+#[test]
+fn index_rechecks_bounds_after_conversion() {
+    run_test_once(
+        r#"
+        class Bound
+          def initialize(n) = @n = n
+          def to_int = ($log << @n; @n)
+        end
+        class Shrink
+          def initialize(a, i) = (@a, @i = a, i)
+          def begin = Bound.new(@i)
+          def end = (@a.pop; GC.start; Bound.new(5))
+          def exclude_end? = (GC.start; false)
+          def to_int = raise("unexpected fallback")
+        end
+        $log = []
+        reads = [1, 2, 3, 4, -1, -4].map do |i|
+          a = [0, 1, 2]
+          b = a.dup
+          [a[Shrink.new(a, i)], b.slice(Shrink.new(b, i))]
+        end
+        [reads, $log]
+        "#,
+    );
+}
+
+#[test]
+fn index_assign_converts_the_replacement_and_returns_the_original() {
+    run_test_once(
+        r#"
+        class ArrayReplacement
+          def initialize(value) = @value = value
+          def to_ary = (GC.start; @value)
+        end
+        [[1..1], [1, 1]].map do |args|
+          [[], [nil], [[7]], [7, 8], nil, :bad, :self].map do |value|
+            a = [1, 2, 3]
+            x = ArrayReplacement.new(value == :self ? a : value)
+            result = (a.send(:[]=, *args, x).equal?(x) rescue $!.class)
+            [result, a.map { |v| v.equal?(x) ? :original : v }]
+          end
+        end
+        "#,
+    );
+}
+
+#[test]
+fn index_assign_observes_conversion_order_and_receiver_mutation() {
+    run_test_once(
+        r#"
+        [[-1, 1], [-1..-1], [-4, 1], [-4..1], [-9, -1], [1, 0], [1]].map do |args|
+          a = [1, 2, 3]
+          x = Object.new
+          x.define_singleton_method(:to_ary) { a << 4; [:x] }
+          result = (a.send(:[]=, *args, x).equal?(x) rescue $!.class)
+          b = [1, 2, 3]
+          x.define_singleton_method(:to_ary) { b.freeze; [:x] }
+          frozen = (b.send(:[]=, *args, x).equal?(x) rescue $!.class)
+          [result, a.map { |v| v.equal?(x) ? :original : v },
+           frozen, b.frozen?, b.map { |v| v.equal?(x) ? :original : v }]
+        end
+        "#,
+    );
+}
+
+#[test]
+fn index_assign_slice_used_result() {
+    // The inline store has no result register. Explicit calls can use
+    // the result even when the length is an inlineable literal.
+    run_test_once(
+        r#"
+        def direct(a, x) = a.[]=(0, 1, x)
+        def indirect(a, x) = a.send(:[]=, 0, 1, x)
+        a = [0]
+        x = [9]
+        200.times { direct(a, x); indirect(a, x) }
+        [direct(a, x).equal?(x), indirect(a, x).equal?(x), a]
+        "#,
+    );
+}
+
+#[test]
 fn index_nil_range() {
     run_tests(&[
         // Array#[] with beginless range (nil..n)

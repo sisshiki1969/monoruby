@@ -20,12 +20,39 @@ pub(crate) enum RangeResolution {
     Span { start: usize, len: usize },
 }
 
-/// The index, start/length and range forms shared by slice! and String#[]=.
+/// The order of implicit conversions for an explicit start/length pair.
+/// Ruby has already evaluated the argument expressions at the call site.
+pub(crate) enum IndexOrder {
+    StartFirst,
+    LengthFirst,
+}
+
+/// The index, start/length and range forms shared by Array and String.
 /// A missing length selects one element. A negative length is left for the
 /// caller, since a read returns nil and a string assignment raises IndexError.
+#[derive(Clone, Copy)]
 pub(crate) struct IndexArgs {
     pub start: i64,
     pub len: Option<i64>,
+}
+
+impl IndexArgs {
+    /// Check against the length *after* conversion. A span may start at
+    /// the end of the receiver, but a single index must name an element.
+    pub(crate) fn read_span(self, size: usize) -> Option<std::ops::Range<usize>> {
+        let start = if self.start < 0 {
+            size.checked_sub(self.start.unsigned_abs() as usize)?
+        } else {
+            self.start as usize
+        };
+        let available = size.checked_sub(start)?;
+        let len = match self.len {
+            Some(len) => usize::try_from(len).ok()?.min(available),
+            None if available == 0 => return None,
+            None => 1,
+        };
+        Some(start..start + len)
+    }
 }
 
 /// Endpoints after coercion, before negative indices are resolved.
@@ -96,14 +123,21 @@ impl Value {
         vm: &mut Executor,
         globals: &mut Globals,
         length: Option<Value>,
+        order: IndexOrder,
         size: impl FnOnce() -> usize,
         mode: RangeMode,
     ) -> Result<Option<IndexArgs>> {
         let (start, len) = if let Some(length) = length {
-            (
-                self.num2long(vm, globals)?,
-                Some(length.num2long(vm, globals)?),
-            )
+            let (start, len) = match order {
+                IndexOrder::StartFirst => {
+                    (self.num2long(vm, globals)?, length.num2long(vm, globals)?)
+                }
+                IndexOrder::LengthFirst => {
+                    let len = length.num2long(vm, globals)?;
+                    (self.num2long(vm, globals)?, len)
+                }
+            };
+            (start, Some(len))
         } else if let Some(idx) = self.try_fixnum() {
             (idx, None)
         } else {

@@ -134,9 +134,22 @@ impl Array {
     }
 
     pub(crate) fn set_index2(&mut self, index: usize, length: usize, val: Value) -> Result<Value> {
-        let r = self.0.as_array_inner_mut().set_index2(index, length, val)?;
+        // A replacement (including the result of to_ary) can be the
+        // receiver itself. Snapshot it before borrowing the destination.
+        let snapshot;
+        let replacement: &[Value] = if self.id() == val.id() {
+            snapshot = self.to_vec();
+            &snapshot
+        } else if val.ty() == Some(ObjTy::ARRAY) {
+            val.as_array_inner()
+        } else {
+            std::slice::from_ref(&val)
+        };
+        self.0
+            .as_array_inner_mut()
+            .splice(index, length, replacement)?;
         self.0.write_barrier(val);
-        Ok(r)
+        Ok(val)
     }
 }
 
@@ -597,65 +610,27 @@ impl ArrayInner {
         Ok(src)
     }
 
-    pub(crate) fn set_index2(&mut self, index: usize, length: usize, val: Value) -> Result<Value> {
+    fn splice(&mut self, index: usize, length: usize, replacement: &[Value]) -> Result<()> {
         let len = self.len();
-        match val.try_array_ty() {
-            Some(ary) => {
-                let is_self = std::ptr::eq((*ary).as_ptr(), self.as_ptr());
-                // `a[i, n] = b` with `b.size == n` inside the array
-                // (`q[0..-1] = p`): the elements are overwritten in
-                // place, nothing moves and nothing is resized.
-                if !is_self && ary.len() == length && index + length <= len {
-                    self[index..index + length].copy_from_slice(&ary[..]);
-                    return Ok(val);
-                }
-                let ary_data = if is_self {
-                    ary.to_vec()
-                } else {
-                    Vec::new()
-                };
-                let ary_slice: &[Value] = if is_self {
-                    &ary_data
-                } else {
-                    &ary[..]
-                };
-                let ary_len = ary_slice.len();
-                if index >= len || index + length > len {
-                    if index > ARY_CAPA_PROBE {
-                        check_array_growth(index, index + ary_len)?;
-                    }
-                    self.resize(index + ary_len, Value::nil());
-                } else if ary_len > length {
-                    self.resize(len + ary_len - length, Value::nil());
-                    self.copy_within(index + length..len, index + ary_len);
-                } else {
-                    self.copy_within(index + length..len, index + ary_len);
-                    self.resize(len + ary_len - length, Value::nil());
-                }
-                self[index..index + ary_len].copy_from_slice(&ary_slice[0..ary_len]);
+        let end = index + replacement.len();
+        if index >= len {
+            if index > ARY_CAPA_PROBE {
+                check_array_growth(index, end)?;
             }
-            None => {
-                if index >= len {
-                    if index > ARY_CAPA_PROBE {
-                        check_array_growth(index, index + 1)?;
-                    }
-                    self.resize(index + 1, Value::nil());
-                } else if length == 0 {
-                    self.push(Value::nil());
-                    self.copy_within(index..len, index + 1);
-                } else {
-                    let end = index + length;
-                    if end < len {
-                        self.copy_within(end..len, index + 1);
-                        self.truncate(len + 1 - length);
-                    } else {
-                        self.truncate(index + 1);
-                    }
-                }
-                self[index] = val;
+            self.resize(end, Value::nil());
+        } else {
+            let tail = index + length.min(len - index);
+            let new_len = end + (len - tail);
+            if end > tail {
+                self.resize(new_len, Value::nil());
+                self.copy_within(tail..len, end);
+            } else if end < tail {
+                self.copy_within(tail..len, end);
+                self.truncate(new_len);
             }
-        };
-        Ok(val)
+        }
+        self[index..end].copy_from_slice(replacement);
+        Ok(())
     }
 
     /// Calculate array index.
@@ -673,41 +648,11 @@ impl ArrayInner {
             Some(index as usize)
         }
     }
-
-
 }
-
 
 /// Indexing that may answer with a *view* needs the receiver `Value`, not
 /// just its payload: see `slice_value`.
 impl Array {
-    pub(crate) fn get_elem2(
-        &self,
-        vm: &mut Executor,
-        globals: &mut Globals,
-        arg0: Value,
-        arg1: Value,
-    ) -> Result<Value> {
-        let index = arg0.num2long(vm, globals)?;
-        let self_len = self.len();
-        let index = match self.get_array_index(index) {
-            Some(i) => i,
-            None => return Ok(Value::nil()), // negative index beyond array size
-        };
-        let len = arg1.num2long(vm, globals)?;
-        let val = if len < 0 || index > self_len {
-            Value::nil()
-        } else if index == self_len {
-            Value::array_empty()
-        } else {
-            let len = len as usize;
-            let start = index;
-            let end = std::cmp::min(self_len, start + len);
-            self.slice_value(start, end)
-        };
-        Ok(val)
-    }
-
     /// `self[start..end]` as a new Array. A long slice of a heap-buffered
     /// array is a view of a shared root — the parent's buffer is moved into
     /// a hidden frozen root the first time, and both the parent and the
@@ -726,61 +671,6 @@ impl Array {
             Value::array(ArrayInner::from_shared(root, ptr, len))
         } else {
             Value::array_from_slice(&self[start..end])
-        }
-    }
-
-    pub(crate) fn get_elem1(
-        &self,
-        vm: &mut Executor,
-        globals: &mut Globals,
-        idx: Value,
-    ) -> Result<Value> {
-        if let Some(range) = idx.is_range() {
-            let len = self.len() as i64;
-            // nil begin means 0 (beginless range)
-            let i_start = if range.start().is_nil() {
-                0
-            } else {
-                match range.start().num2long(vm, globals)? {
-                    i if i < 0 => len + i,
-                    i => i,
-                }
-            };
-            if i_start < 0 {
-                return Ok(Value::nil());
-            }
-            let start = match len {
-                i if i == i_start => return Ok(Value::array_empty()),
-                i if i < i_start => return Ok(Value::nil()),
-                _ => i_start as usize,
-            };
-
-            // nil end means array length (endless range)
-            let end = if range.end().is_nil() {
-                self.len()
-            } else {
-                let i_end = range.end().num2long(vm, globals)?;
-                if i_end >= 0 {
-                    let end = i_end as usize + if range.exclude_end() { 0 } else { 1 };
-                    if self.len() < end { self.len() } else { end }
-                } else {
-                    let e = len + i_end + if range.exclude_end() { 0 } else { 1 };
-                    if e < 0 {
-                        return Ok(Value::array_empty());
-                    }
-                    e as usize
-                }
-            };
-            if start >= end {
-                return Ok(Value::array_empty());
-            }
-            Ok(self.slice_value(start, end))
-        } else {
-            let index = idx.num2long(vm, globals)?;
-            let self_len = self.len();
-            let index = self.get_array_index(index).unwrap_or(self_len);
-            let val = self.get(index).cloned().unwrap_or_default();
-            Ok(val)
         }
     }
 }

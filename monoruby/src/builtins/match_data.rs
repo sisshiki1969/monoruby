@@ -226,7 +226,7 @@ fn allocate_undefined(
 /// group names are compared against. A String is read as it is: it used to
 /// be interned into a symbol first, which for a name the regexp does not
 /// have meant one more symbol for every wrong name ever asked about.
-fn group_name_of(arg: Value) -> Option<Vec<u8>> {
+pub(super) fn group_name_of(arg: Value) -> Option<Vec<u8>> {
     if let Some(sym) = arg.try_symbol() {
         return Some(sym.with_ident_name(|name, _| name.as_bytes().to_vec()));
     }
@@ -235,7 +235,7 @@ fn group_name_of(arg: Value) -> Option<Vec<u8>> {
 }
 
 /// `IndexError` for a group name the pattern does not have.
-fn undefined_group_name(name: &[u8]) -> MonorubyErr {
+pub(super) fn undefined_group_name(name: &[u8]) -> MonorubyErr {
     MonorubyErr::indexerr(format!(
         "undefined group name reference: {}",
         String::from_utf8_lossy(name)
