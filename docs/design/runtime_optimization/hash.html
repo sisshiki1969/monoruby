@@ -35,7 +35,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-e0a86a7c.js";
+            window.path_to_searchindex_js = "../../searchindex-7b6a3366.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2dc4913e.js"></script>
@@ -398,6 +398,7 @@ Rust の builtin が要素ごとにブロックを起動すると 1 要素ごと
 <tr><td><code>__live_at(i)</code></td><td>位置 i が生きているか</td></tr>
 <tr><td><code>__key_at(i)</code> / <code>__value_at(i)</code></td><td>O(1) の位置参照。範囲外・tombstone は nil（エラー経路が無いので <code>while</code> ループに境界機構が要らない）</td></tr>
 <tr><td><code>__set_value_at(i, v)</code></td><td>位置指定の値上書き。ダイジェストもプローブも走らない</td></tr>
+<tr><td><code>Table.__copy(h)</code> / <code>Table.__retain(h, keep)</code></td><td>テーブルを複製し、位置ごとの真偽値を使って一括で詰める</td></tr>
 <tr><td><code>__iter_begin</code> / <code>__iter_end(g)</code></td><td>反復参照の取得・返却（inline の深度は飽和するので戻り値を必ず返す）</td></tr>
 <tr><td><code>__dup_table</code></td><td>エントリと identity モードだけを複製。デフォルトは持たず、常に素の <code>Hash</code>（CRuby の <code>hash_dup_with_compare_by_id</code>）</td></tr>
 <tr><td><code>__new_hash_with_capacity(n)</code></td><td>容量指定の空 Hash</td></tr>
@@ -411,6 +412,10 @@ Rust の builtin が要素ごとにブロックを起動すると 1 要素ごと
 <ul>
 <li><code>each</code> / <code>each_pair</code> / <code>each_key</code> / <code>each_value</code> は
 <code>guard = __iter_begin; ... while i &lt; __entry_count ... if __live_at(i) ... ensure __iter_end(guard)</code> の形。</li>
+<li><code>select</code> / <code>filter</code> は <code>Table.__copy</code> で生きているペアだけを詰めたコピーを
+作る。元の Hash がブロック内で変更されても、渡すペアは変わらない。
+ブロックの戻り値を真偽値で記録し、<code>Table.__retain</code> で一度に詰める。
+各キーの <code>hash</code> や <code>eql?</code> を呼び直す必要がない。</li>
 <li><code>transform_values</code> は <code>__dup_table</code> + <code>__set_value_at</code> で、<strong>キーは変わらない
 ので一度も再ハッシュもプローブもしない</strong>。切り離したコピーを歩くので
 ガードも不要で、全位置が生きている。<code>transform_values!</code> は同じ位置上書きを

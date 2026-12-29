@@ -35,7 +35,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-e0a86a7c.js";
+            window.path_to_searchindex_js = "../../searchindex-7b6a3366.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2dc4913e.js"></script>
@@ -747,13 +747,16 @@ inline（≤ 3 ペア）Hash のキーとして許され、リテラルキーも
 <code>&lt;</code> / <code>&lt;=</code> / <code>&gt;</code> / <code>&gt;=</code> は遅い <code>&lt;=&gt;</code> 経由に落ちない。</li>
 <li><code>String.new</code>（<code>Class#new</code> と同じ本体で、<code>String.method(:new)</code> が <code>String</code> の
 メソッドになる）、<code>to_s</code> / <code>to_str</code>、<code>insert</code>、<code>clear</code>（<code>bytesplice</code> 経由）、
-<code>upto</code>。これら以外は Rust の builtin で、<code>concat</code>、<code>prepend</code>、<code>chop</code>、
+<code>upto</code>、<code>each_byte</code>、<code>bytes</code>。Rust の builtin には <code>concat</code>、<code>prepend</code>、<code>chop</code>、
 <code>delete_suffix</code>、<code>partition</code> / <code>rpartition</code>、<code>codepoints</code> なども
 <code>builtins/string.rs</code> にある。</li>
 <li><code>each_byte</code> は<strong>明示的に性能上の選択</strong>で、<code>bytes.each(&amp;block)</code> でなく素の
 <code>while</code> ループ。前者は bytesize 個の Array と Proc を呼び出しごとに作って
 いた。ここでは JIT が <code>bytesize</code> / <code>getbyte</code> / <code>yield</code> をインライン化し、
 「バイトあたり約 3 倍速い」。</li>
+<li>ブロック付きの <code>bytes</code> も直接 <code>yield</code> し、各回で長さと次のバイトを読み直す。
+ブロック内の文字列の変更が次の反復に反映される。ブロック無しでは
+Rust の <code>__byte_array</code> で一括して配列を作る。</li>
 <li><code>upto</code> は CRuby の 2 つの特例（全桁数字の端点は整数として、1 文字 ASCII の
 端点はバイトで反復）を再現する。</li>
 </ul>
