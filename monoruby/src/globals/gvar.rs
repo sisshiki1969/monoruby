@@ -217,6 +217,13 @@ pub struct GvarTable {
     index: HashMap<IdentId, GvarId>,
     /// Entries. Position is stable: entries are never reordered or removed.
     entries: Vec<GvarEntry>,
+    /// Beside each entry, the special global it was made for (`$,`,
+    /// `$VERBOSE`, … — [`IdentId::is_special_gvar`]): the check an
+    /// assignment runs belongs to the variable, so a write through an
+    /// alias (`$OFS`, `$-F`) finds it here, after resolution.
+    special: Vec<Option<IdentId>>,
+    /// The entry of `$=`, whose reads and writes warn.
+    ignorecase: Option<GvarId>,
     /// Moves whenever a name may start resolving to another entry (an
     /// alias, or a hook installed over one). A `LoadGvar` / `StoreGvar`
     /// site caches the entry its name resolved to, tagged with this
@@ -260,8 +267,13 @@ impl GvarTable {
         if let Some(&id) = self.index.get(&name) {
             return id;
         }
+        self.push_entry(name, GvarEntry::Simple(Value::nil()))
+    }
+
+    fn push_entry(&mut self, name: IdentId, entry: GvarEntry) -> GvarId {
         let id = GvarId::from_index(self.entries.len());
-        self.entries.push(GvarEntry::Simple(Value::nil()));
+        self.entries.push(entry);
+        self.special.push(name.is_special_gvar().then_some(name));
         self.index.insert(name, id);
         id
     }
@@ -320,6 +332,13 @@ impl GvarTable {
         name: IdentId,
         site: Option<BytecodePtr>,
     ) -> Value {
+        if let Some(&id) = globals.gvars.index.get(&name)
+            && globals.gvars.ignorecase == Some(globals.gvars.resolve(id))
+        {
+            // Here, not in the getter, which `defined?` runs too. A read
+            // cannot raise what an override of `Warning.warn` does.
+            let _ = warn_deprecated(vm, globals, site, "variable $= is no longer effective");
+        }
         match Self::lookup(vm, globals, name) {
             Some(v) => v,
             None => {
@@ -339,10 +358,8 @@ impl GvarTable {
                     {
                         // `rb_gvar_undef_getter`'s `rb_warning`: at the
                         // reading line, through `Warning.warn` (#2160).
-                        let loc = site
-                            .and_then(|pc| globals.store.location_of_pc(vm.cfp(), pc))
-                            .or_else(|| vm.nearest_caller_location(&globals.store));
-                        let prefix = loc.map_or(String::new(), |loc| format!("{loc}: "));
+                        let prefix = site_location(vm, globals, site)
+                            .map_or(String::new(), |loc| format!("{loc}: "));
                         vm.write_warning(
                             globals,
                             format!("{prefix}warning: global variable '{n}' not initialized\n"),
@@ -372,19 +389,20 @@ impl GvarTable {
                     *cache = gvars.cache_word(id);
                     id
                 }
-                None => return Self::get_at(vm, globals, name, Self::load_site(cache)),
+                None => return Self::get_at(vm, globals, name, Self::cache_site(cache)),
             },
         };
         match gvars.entries[id.index()] {
             GvarEntry::Simple(v) => v,
-            _ => Self::get_at(vm, globals, name, Self::load_site(cache)),
+            _ => Self::get_at(vm, globals, name, Self::cache_site(cache)),
         }
     }
 
-    /// The `LoadGvar` instruction whose cache word is `cache`: it starts
-    /// one word before.
-    fn load_site(cache: &mut u64) -> Option<BytecodePtr> {
-        // SAFETY: `cache` is the second word of a `LoadGvar`.
+    /// The `LoadGvar` / `StoreGvar` instruction whose cache word is
+    /// `cache`: it starts one word before.
+    fn cache_site(cache: &mut u64) -> Option<BytecodePtr> {
+        // SAFETY: `cache` is the second word of a `LoadGvar` or a
+        // `StoreGvar`.
         unsafe { BytecodePtr::from_raw((cache as *mut u64).sub(1) as *mut Bytecode) }
     }
 
@@ -452,12 +470,11 @@ impl GvarTable {
         name: IdentId,
         val: Value,
     ) -> Result<()> {
-        let val = write_special_check(vm, globals, name, val)?;
         // Intern the entry first so we can assign to plain globals without
         // going through the hook path.
         let id = globals.gvars.entry_id(name);
         let id = globals.gvars.resolve(id);
-        Self::store(vm, globals, name, id, val)
+        Self::store(vm, globals, name, id, val, None)
     }
 
     /// [`Self::set`] for a `StoreGvar` site, through the site's cache word
@@ -469,9 +486,6 @@ impl GvarTable {
         val: Value,
         cache: &mut u64,
     ) -> Result<()> {
-        // First, as in `set`: the check can run Ruby code (a deprecation
-        // warning), which could alias the name.
-        let val = write_special_check(vm, globals, name, val)?;
         let id = match globals.gvars.cached_entry(*cache) {
             Some(id) => id,
             None => {
@@ -481,18 +495,35 @@ impl GvarTable {
                 id
             }
         };
-        Self::store(vm, globals, name, id, val)
+        Self::store(vm, globals, name, id, val, Self::cache_site(cache))
     }
 
     /// Store `val` into the resolved entry `id` of `name`, then run the
-    /// `trace_var` hooks.
+    /// `trace_var` hooks. `site` is the `StoreGvar` that assigns, when
+    /// there is one: a deprecation warning names its line.
     fn store(
         vm: &mut Executor,
         globals: &mut Globals,
         name: IdentId,
         id: GvarId,
         val: Value,
+        site: Option<BytecodePtr>,
     ) -> Result<()> {
+        // The check can run Ruby code (a deprecation warning). Should
+        // that alias the name, the assignment still goes to the variable
+        // it began with, as CRuby's does.
+        let val = match globals.gvars.special[id.index()] {
+            None => val,
+            Some(special) => write_special_check(vm, globals, name, special, val, site)?,
+        };
+        if globals.gvars.ignorecase == Some(id) {
+            warn_deprecated(
+                vm,
+                globals,
+                site,
+                "variable $= is no longer effective; ignored",
+            )?;
+        }
         match &mut globals.gvars.entries[id.index()] {
             GvarEntry::Simple(slot) => {
                 *slot = val;
@@ -558,12 +589,13 @@ impl GvarTable {
         if self.index.contains_key(&name) {
             return;
         }
-        let id = GvarId::from_index(self.entries.len());
-        self.entries.push(GvarEntry::Hooked {
-            getter: undef_getter,
-            setter: Some(undef_setter),
-        });
-        self.index.insert(name, id);
+        self.push_entry(
+            name,
+            GvarEntry::Hooked {
+                getter: undef_getter,
+                setter: Some(undef_setter),
+            },
+        );
     }
 
     /// Whether `name` has no entry, or one [`Self::declare`] made and
@@ -688,35 +720,58 @@ fn verbose_mode(globals: &mut Globals) -> bool {
 
 /// Deprecation warning for the record/field separator globals (nil
 /// assignments are fine).
-fn warn_deprecated_separator(vm: &mut Executor, globals: &mut Globals, name: &str, val: Value) {
-    if !val.is_nil() {
-        warn_deprecated(vm, globals, &format!("warning: non-nil '{name}' is deprecated"));
+fn warn_deprecated_separator(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    site: Option<BytecodePtr>,
+    name: &str,
+    val: Value,
+) -> Result<()> {
+    if val.is_nil() {
+        return Ok(());
     }
+    warn_deprecated(vm, globals, site, &format!("non-nil '{name}' is deprecated"))
 }
 
-/// Emit a deprecation warning through `Kernel#__warn_deprecated` so
-/// CRuby's gating applies: silent unless `Warning[:deprecated]` is
-/// enabled, and a user-overridden Warning.warn takes effect. The helper lives in startup.rb, so warnings during
-/// bootstrap (before it exists) stay silent, and a failing warning
-/// never turns the triggering operation into an error.
-fn warn_deprecated(vm: &mut Executor, globals: &mut Globals, msg: &str) {
-    let main = globals.main_object;
-    if globals
-        .store
-        .check_method(main, IdentId::get_id("__warn_deprecated"))
-        .is_none()
-    {
-        return;
+/// Where a global variable is being accessed: at the line of `site`, the
+/// `LoadGvar` / `StoreGvar` the running Ruby frame is at. A C extension's
+/// `rb_gv_set` has no site and is attributed to the Ruby code that called
+/// into the extension.
+fn site_location(
+    vm: &Executor,
+    globals: &Globals,
+    site: Option<BytecodePtr>,
+) -> Option<String> {
+    site.and_then(|pc| globals.store.location_of_pc(vm.cfp(), pc))
+        .or_else(|| vm.nearest_caller_location(&globals.store))
+}
+
+/// A `:deprecated`-category warning about a global variable, prefixed
+/// with [`site_location`]. An exception an override of `Warning.warn`
+/// raises is the assignment's.
+fn warn_deprecated(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    site: Option<BytecodePtr>,
+    msg: &str,
+) -> Result<()> {
+    if !globals.warning_category_enabled(WarningCategory::Deprecated) {
+        return Ok(());
     }
-    let msg = Value::string(msg.to_string());
-    let _ = vm.invoke_method_inner(
-        globals,
-        IdentId::get_id("__warn_deprecated"),
-        main,
-        &[msg],
-        None,
-        None,
-    );
+    let prefix =
+        site_location(vm, globals, site).map_or(String::new(), |loc| format!("{loc}: "));
+    vm.warn_deprecated(globals, &format!("{prefix}warning: {msg}"))
+}
+
+/// `$=` (the pre-1.9 case-insensitivity toggle) is a defunct special: it
+/// reads as false and assignments are ignored, with a deprecation warning
+/// on both ([`GvarTable::get_at`], [`GvarTable::store`]).
+fn get_ignorecase(_: &mut Executor, _: &mut Globals, _: IdentId) -> Option<Value> {
+    Some(Value::bool(false))
+}
+
+fn set_ignorecase(_: &mut Executor, _: &mut Globals, _: IdentId, _: Value) -> Result<()> {
+    Ok(())
 }
 
 /// CRuby installs setter hooks on a number of special globals that
@@ -724,13 +779,19 @@ fn warn_deprecated(vm: &mut Executor, globals: &mut Globals, msg: &str) {
 /// monoruby keeps most of them as plain [`GvarEntry::Simple`] storage
 /// because Rust-side writers update them through `set_simple` (which
 /// must stay hook-free), so the Ruby-level assignment path applies the
-/// equivalent checks by name here instead. Returns the (possibly
-/// coerced) value to store.
+/// equivalent checks here instead. Returns the (possibly coerced) value
+/// to store.
+///
+/// `special` is the variable assigned; `name` is what the program wrote,
+/// which may be an alias of it and is what the messages say, as CRuby's
+/// do (`value of $OFS must be String`).
 fn write_special_check(
     vm: &mut Executor,
     globals: &mut Globals,
     name: IdentId,
+    special: IdentId,
     val: Value,
+    site: Option<BytecodePtr>,
 ) -> Result<Value> {
     /// `$/`-style setter (Ruby 4.0 semantics, `deprecated_rs_setter`):
     /// the value must be a String or nil. A String equal to the default
@@ -759,22 +820,16 @@ fn write_special_check(
         Ok(v)
     }
 
-    // Every global-variable write funnels through here, and materializing
-    // the name (`get_name` clones the interned String) showed up at ~0.6%
-    // of the activerecord benchmark. The specials sit in one consecutive
-    // preset-id block (`IdentId::GVAR_*`), so an ordinary global — the
-    // overwhelming majority — is dismissed by a single range check, and
-    // only an actual special write pays for its name (the arms want it for
-    // their messages).
-    if !name.is_special_gvar() {
-        return Ok(val);
-    }
-
-    // Each arm knows exactly which names it matches, so the display name
-    // comes from the preset table as a &'static str — no String is built
-    // even on the special path.
-    let n = name.special_gvar_name();
-    match name {
+    // Only an assignment to a special global gets here, so the name can be
+    // materialized; its display name comes from the preset table as a
+    // &'static str unless it is a program's own alias.
+    let n: std::borrow::Cow<'static, str> = if name.is_special_gvar() {
+        name.special_gvar_name().into()
+    } else {
+        name.get_name().into()
+    };
+    let n = n.as_ref();
+    match special {
         // Read-only variables backed by plain storage: `$?` is updated
         // from Rust via `set_simple` (which bypasses this check), the
         // others have no writer at all. `$!` is read-only in CRuby
@@ -784,10 +839,7 @@ fn write_special_check(
             "{n} is a read-only variable"
         ))),
         // The input record separator: String or nil, stored as a
-        // frozen plain-String copy. `$-0` is an alias of `$/`
-        // (registered in `init_builtin_gvars`), but the alias name
-        // still reaches this check, so match it too for the error
-        // message's sake.
+        // frozen plain-String copy.
         IdentId::GVAR_IRS | IdentId::GVAR_IRS_ALIAS => {
             // Type-check, then warn, then copy — in that order:
             // `__warn_deprecated` runs Ruby, and the fresh frozen copy
@@ -797,14 +849,21 @@ fn write_special_check(
             if !val.is_nil() && val.is_rstring_inner().is_none() {
                 return Err(MonorubyErr::typeerr(format!("value of {n} must be String")));
             }
-            warn_deprecated_separator(vm, globals, n, val);
+            warn_deprecated_separator(vm, globals, site, n, val)?;
             frozen_string_or_nil(globals, n, val)
         }
         // Output record / field separators: String or nil, stored
-        // as-is (CRuby does not copy these).
+        // as-is (CRuby does not copy these), and before the warning:
+        // when an override of `Warning.warn` raises, these two are
+        // assigned all the same (`deprecated_str_setter`).
         IdentId::GVAR_ORS | IdentId::GVAR_OFS => {
             if val.is_nil() || val.is_rstring().is_some() {
-                warn_deprecated_separator(vm, globals, n, val);
+                if special == IdentId::GVAR_OFS {
+                    globals.set_ofs(val);
+                } else {
+                    globals.set_ors(val);
+                }
+                warn_deprecated_separator(vm, globals, site, n, val)?;
                 Ok(val)
             } else {
                 Err(MonorubyErr::typeerr(format!(
@@ -815,7 +874,7 @@ fn write_special_check(
         // The input field separator additionally accepts a Regexp.
         IdentId::GVAR_FS => {
             if val.is_nil() || val.is_rstring().is_some() || val.is_regex().is_some() {
-                warn_deprecated_separator(vm, globals, n, val);
+                warn_deprecated_separator(vm, globals, site, n, val)?;
                 Ok(val)
             } else {
                 Err(MonorubyErr::typeerr(format!(
@@ -1285,38 +1344,12 @@ pub fn init_builtin_gvars(globals: &mut Globals) {
         Some(set_errinfo_backtrace),
     );
 
-
-    // `$=` (the pre-1.9 case-insensitivity toggle) is a defunct
-    // special: it reads as false and assignments are ignored, with a
-    // verbose-mode warning on both, matching CRuby.
-    fn get_ignorecase(
-        vm: &mut Executor,
-        globals: &mut Globals,
-        _name: IdentId,
-    ) -> Option<Value> {
-        warn_deprecated(vm, globals, "warning: variable $= is no longer effective");
-        Some(Value::bool(false))
-    }
-
-    fn set_ignorecase(
-        vm: &mut Executor,
-        globals: &mut Globals,
-        _name: IdentId,
-        _val: Value,
-    ) -> Result<()> {
-        warn_deprecated(
-            vm,
-            globals,
-            "warning: variable $= is no longer effective; ignored",
-        );
-        Ok(())
-    }
-
     globals.define_hooked_variable(
         IdentId::get_id("$="),
         get_ignorecase,
         Some(set_ignorecase),
     );
+    globals.gvars.ignorecase = globals.gvars.index.get(&IdentId::get_id("$=")).copied();
 
     // --- Command-line flag mirrors -------------------------------------------
 
