@@ -85,6 +85,19 @@ fn finiteness_short_circuits_user_numeric_predicates() {
 }
 
 #[test]
+fn fractions_ignore_integer_lcm_override() {
+    run_test_once(
+        r#"
+        z = Complex(Rational(1, 3), Rational(1, 4))
+        class Integer
+          def lcm(*) = raise("unexpected lcm")
+        end
+        [z.denominator, z.numerator]
+        "#,
+    );
+}
+
+#[test]
 fn fraction_methods_keep_their_native_signatures() {
     run_test_once(
         r#"

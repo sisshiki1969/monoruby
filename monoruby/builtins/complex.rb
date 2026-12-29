@@ -1,26 +1,40 @@
 class Complex
-  # Keep the component reads independent of redefinitions of real,
-  # imaginary and denominator. The arithmetic still dispatches normally.
+  # The component denominators are positive integers. CRuby computes
+  # their least common multiple internally, bypassing Integer#lcm (#3263).
+  def Parts.__gcd(a, b)
+    while b != 0
+      a, b = b, a % b
+    end
+    a
+  end
   Parts.freeze
   private_constant :Parts
 
+  # Read the component fractions directly even when their public
+  # numerator or denominator methods have changed (#3255).
   def denominator
-    Parts.__real(self).denominator.lcm(Parts.__imag(self).denominator)
+    rd = Parts.__denominator(Parts.__real(self))
+    id = Parts.__denominator(Parts.__imag(self))
+    return id if rd == 1
+    return rd if id == 1 || rd == id
+    rd / Parts.__gcd(rd, id) * id
   end
 
   def numerator
     r = Parts.__real(self)
     i = Parts.__imag(self)
-    d = r.denominator.lcm(i.denominator)
-    # Keep the order of the component methods, then both divisions,
-    # then the multiplications. A Numeric may implement any of them.
-    rn = r.numerator
-    rd = r.denominator
-    inum = i.numerator
-    id = i.denominator
-    x = d / rd
-    y = d / id
-    Parts.__build(rn * x, inum * y)
+    rd = Parts.__denominator(r)
+    id = Parts.__denominator(i)
+    # Cancel the gcd before scaling to avoid forming a large common
+    # denominator only to divide it by each component denominator.
+    real_scale = id
+    imag_scale = rd
+    if rd != 1 && id != 1
+      gcd = Parts.__gcd(rd, id)
+      real_scale = id / gcd
+      imag_scale = rd / gcd
+    end
+    Parts.__build(Parts.__numerator(r) * real_scale, Parts.__numerator(i) * imag_scale)
   end
 
   # marshal_dump is a private instance method per CRuby.
