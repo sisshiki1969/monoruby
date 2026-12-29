@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-a0071c19.js";
+            window.path_to_searchindex_js = "searchindex-e0a86a7c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -3755,7 +3755,7 @@ four live in <code>Codegen</code> / <code>JitModule</code> (<code>codegen.rs</co
 <tr><td><code>Store::insert_method</code> (<code>globals/store/class.rs</code>)</td><td><code>def</code>, <code>define_method</code>, <code>attr_*</code>, <code>alias_method</code></td><td>units that resolved that name</td></tr>
 <tr><td><code>Store::remove_method</code></td><td><code>remove_method</code>, <code>undef_method</code></td><td>units that resolved that name</td></tr>
 <tr><td>visibility update (same file)</td><td><code>public</code> / <code>private</code> / <code>protected</code> on an existing entry</td><td>units that resolved that name</td></tr>
-<tr><td><code>include_or_prepend_module</code> (<code>value/rvalue/module.rs</code>), <code>propagate_include_to_includers</code> (<code>globals/store/class.rs</code>)</td><td><code>include</code>, <code>prepend</code></td><td>everything</td></tr>
+<tr><td><code>include_or_prepend_module</code> (<code>value/rvalue/module.rs</code>), <code>Store::include_module</code> / <code>Store::prepend_module</code> (<code>globals/store/class.rs</code>)</td><td><code>include</code>, <code>prepend</code></td><td>everything</td></tr>
 <tr><td><code>import_methods</code> (<code>builtins/module.rs</code>), <code>Executor::activate_refinements</code> (<code>executor/definition.rs</code>)</td><td>refinement import, <code>using</code> — see <a href="#refinements--the-design-and-why-it-is-shaped-this-way"><code>refinements.md</code></a> §6.1</td><td>everything</td></tr>
 </tbody>
 </table>
@@ -11931,7 +11931,7 @@ Enumerator、<code>Binding#eval</code> では、<code>super</code> の時点で�
 (<code>generate_proc_inner</code> / <code>generate_lambda</code> / <code>generate_binding</code>)に、まだ
 スタックにあるうちにエントリを求め、メソッドのフレームに記録する
 (<code>runtime::record_super_position</code>)。記録先は <code>LFP_SVAR</code> のコンテナの 4 番目
-(<code>[$~, $_, ScopeWord, [名前, モジュール, refinement]]</code>、
+(<code>[$~, $_, ScopeWord, [名前, モジュール, refinement], 呼ばれた名前]</code>、
 <code>Lfp::super_entry</code>)で、フレームの配置は変わらない。<code>method_position</code> は記録が
 あればそれを答える。</p>
 <p>記録するのは、本体とレシーバからエントリが一つに決まらないときだけである
@@ -11948,6 +11948,10 @@ Enumerator、<code>Binding#eval</code> では、<code>super</code> の時点で�
 <li>一つの Proc が複数の名前のメソッドになっているとき
 (<code>FuncInfo::has_several_proc_methods</code>)は、必ず記録する。</li>
 </ul>
+<p><code>__callee__</code> が答えるのはエントリの名前ではなく<strong>呼ばれた名前</strong>なので、別に記録する
+(#3218)。呼ばれた名前がメソッド自身の名前と違うときだけ、コンテナの 5 番目に置く
+(<code>runtime::record_callee_name</code>、<code>Lfp::callee_name</code>)。調べるのは、自分の名前と違う名前で
+メソッド表に登録されたことのある本体だけである(<code>ISeqInfo::has_other_name</code>)。</p>
 <p>ブロックに <code>super</code> や <code>__method__</code> が書かれているかどうかは見ない。<code>Proc#binding</code>、
 <code>instance_eval</code>、別名の <code>eval</code> や <code>binding</code> で、後から持ち込めるからである
 (#3184)。呼び出しの名前からは判定できない。</p>
@@ -12363,7 +12367,12 @@ outside can.</p>
 <p>CRuby’s instructions carry the id of the node they were compiled from.
 monoruby’s carry that node’s <em>extent</em> in the source (<code>Loc</code>, a first and
 a last byte, in <code>ISeqInfo::sourcemap</code>), which is what backtrace line
-numbers come from. So:</p>
+numbers come from. (The line is the one the extent begins on, except
+for a call whose method name is on a later line, <code>recv\n  .name</code>: such a
+call runs on the line of the name, as in CRuby. The parser notes where
+the name is, by the extent of the call, in
+<code>SourceInfo::message_positions</code>, and <code>SourceInfo::get_line</code> looks there;
+the extent itself stays the whole node’s.) So:</p>
 <ul>
 <li>A <code>Thread::Backtrace::Location</code> keeps the extent of the node its frame
 was executing, packed in one Integer (<code>kernel::node_extent_value</code>),

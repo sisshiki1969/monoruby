@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-a0071c19.js";
+            window.path_to_searchindex_js = "../searchindex-e0a86a7c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -322,7 +322,12 @@ outside can.</p>
 <p>CRuby’s instructions carry the id of the node they were compiled from.
 monoruby’s carry that node’s <em>extent</em> in the source (<code>Loc</code>, a first and
 a last byte, in <code>ISeqInfo::sourcemap</code>), which is what backtrace line
-numbers come from. So:</p>
+numbers come from. (The line is the one the extent begins on, except
+for a call whose method name is on a later line, <code>recv\n  .name</code>: such a
+call runs on the line of the name, as in CRuby. The parser notes where
+the name is, by the extent of the call, in
+<code>SourceInfo::message_positions</code>, and <code>SourceInfo::get_line</code> looks there;
+the extent itself stays the whole node’s.) So:</p>
 <ul>
 <li>A <code>Thread::Backtrace::Location</code> keeps the extent of the node its frame
 was executing, packed in one Integer (<code>kernel::node_extent_value</code>),

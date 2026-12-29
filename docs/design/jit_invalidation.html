@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-a0071c19.js";
+            window.path_to_searchindex_js = "../searchindex-e0a86a7c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -219,7 +219,7 @@ four live in <code>Codegen</code> / <code>JitModule</code> (<code>codegen.rs</co
 <tr><td><code>Store::insert_method</code> (<code>globals/store/class.rs</code>)</td><td><code>def</code>, <code>define_method</code>, <code>attr_*</code>, <code>alias_method</code></td><td>units that resolved that name</td></tr>
 <tr><td><code>Store::remove_method</code></td><td><code>remove_method</code>, <code>undef_method</code></td><td>units that resolved that name</td></tr>
 <tr><td>visibility update (same file)</td><td><code>public</code> / <code>private</code> / <code>protected</code> on an existing entry</td><td>units that resolved that name</td></tr>
-<tr><td><code>include_or_prepend_module</code> (<code>value/rvalue/module.rs</code>), <code>propagate_include_to_includers</code> (<code>globals/store/class.rs</code>)</td><td><code>include</code>, <code>prepend</code></td><td>everything</td></tr>
+<tr><td><code>include_or_prepend_module</code> (<code>value/rvalue/module.rs</code>), <code>Store::include_module</code> / <code>Store::prepend_module</code> (<code>globals/store/class.rs</code>)</td><td><code>include</code>, <code>prepend</code></td><td>everything</td></tr>
 <tr><td><code>import_methods</code> (<code>builtins/module.rs</code>), <code>Executor::activate_refinements</code> (<code>executor/definition.rs</code>)</td><td>refinement import, <code>using</code> — see <a href="refinements.html"><code>refinements.md</code></a> §6.1</td><td>everything</td></tr>
 </tbody>
 </table>
