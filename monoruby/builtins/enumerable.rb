@@ -290,6 +290,12 @@ module Enumerable
     obj
   end
 
+  # Only Range can use the integer loop. The JIT can fold this guard
+  # away for other receivers and when Range#each has been overridden.
+  private def __range_each?
+    false
+  end
+
   def map
     # `__frame_this_func` so `#collect` records itself rather than `#map` —
     # CRuby names the Enumerator with `rb_frame_this_func()`, the original
@@ -297,6 +303,20 @@ module Enumerable
     # records `map`). Same for every aliased method below.
     return __sized_enum(__frame_this_func, :__enum_size) unless __block_given?
     res = []
+    # Keep the integer loop here so Range inherits both method entries
+    # and the JIT can still inline the caller's block. An overridden each
+    # must see the original block arity and may yield multiple values.
+    if __range_each? && __integer_range?
+      i = __begin
+      e = __end
+      e -= 1 if __exclude_end?
+      while i <= e
+        res.__append(yield(i))
+        i += 1
+      end
+      return res
+    end
+
     # The user block is called with the *original* values `each`
     # yields (arity-adaptive), not the packed element: for
     # `yield 1, 2` a `{ |e| }` block sees `1`, a `{ |a, b| }` block
@@ -320,7 +340,7 @@ module Enumerable
       v = vs.__values_first
       w = vs.__values_last
       vs = vs.__values_many
-      res << (n == 1 ? yield(v) : n == 2 ? yield(v, w) : yield(*vs))
+      res.__append(n == 1 ? yield(v) : n == 2 ? yield(v, w) : yield(*vs))
       nil
     end
     res

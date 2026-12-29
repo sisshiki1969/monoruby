@@ -334,6 +334,11 @@ fn parse_f64(s: &str) -> (f64, bool) {
 /// Record the bodies once at bootstrap, so aliases and twins share the
 /// metadata while user overrides retain their own parameters and location.
 pub(crate) fn init_native_reflection(globals: &mut Globals) {
+    let enumerable = globals
+        .store
+        .get_constant_noautoload(OBJECT_CLASS, IdentId::get_id("Enumerable"))
+        .expect("missing Enumerable")
+        .as_class_id();
     for (class, name) in [
         (CLASS_CLASS, "new"),
         (ARRAY_CLASS, "[]"),
@@ -341,7 +346,7 @@ pub(crate) fn init_native_reflection(globals: &mut Globals) {
         (COMPLEX_CLASS, "denominator"),
         (NUMERIC_CLASS, "nonzero?"),
         (STRING_CLASS, "bytes"),
-        (RANGE_CLASS, "map"),
+        (enumerable, "map"),
         (HASH_CLASS, "select"),
     ] {
         let id = IdentId::get_id(name);

@@ -70,6 +70,14 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     globals.define_builtin(parts, builtin_sig("__imag", PART_IMAG_SIG).class_method());
     globals.define_builtin(
         parts,
+        builtin_sig("__numerator", PART_NUMERATOR_SIG).class_method(),
+    );
+    globals.define_builtin(
+        parts,
+        builtin_sig("__denominator", PART_DENOMINATOR_SIG).class_method(),
+    );
+    globals.define_builtin(
+        parts,
         builtin_sig("__build", BUILD_PARTS_SIG).class_method(),
     );
     globals.define_builtin_func(COMPLEX_CLASS, "hash", hash, 0);
@@ -512,13 +520,32 @@ fn real_q(_: &mut Executor, _: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<V
     Ok(Value::bool(false))
 }
 
-///
+// Exact parts are always finite, including those too large for an f64
+// (#3254). Only user-defined Numeric parts need a Ruby predicate call.
+fn always_finite(part: Value) -> bool {
+    part.is_fixnum() || matches!(part.ty(), Some(ObjTy::BIGNUM | ObjTy::RATIONAL))
+}
+
 /// ### Complex#finite?
-///
 #[monoruby_builtin]
-fn finite_q(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let c = lfp.self_val().as_complex().to_complex_f64();
-    Ok(Value::bool(c.re.is_finite() && c.im.is_finite()))
+fn finite_q(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let receiver = lfp.self_val();
+    let c = receiver.as_complex();
+    for part in [c.re().get(), c.im().get()] {
+        if always_finite(part) {
+            continue;
+        }
+        let finite = if let Some(f) = part.try_float() {
+            f.is_finite()
+        } else {
+            vm.invoke_method_inner(globals, IdentId::get_id("finite?"), part, &[], None, None)?
+                .as_bool()
+        };
+        if !finite {
+            return Ok(Value::bool(false));
+        }
+    }
+    Ok(Value::bool(true))
 }
 
 ///
@@ -526,13 +553,24 @@ fn finite_q(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Resu
 ///
 /// Returns 1 if either part is infinite, nil otherwise.
 #[monoruby_builtin]
-fn infinite_q(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let c = lfp.self_val().as_complex().to_complex_f64();
-    if c.re.is_infinite() || c.im.is_infinite() {
-        Ok(Value::integer(1))
-    } else {
-        Ok(Value::nil())
+fn infinite_q(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let receiver = lfp.self_val();
+    let c = receiver.as_complex();
+    for part in [c.re().get(), c.im().get()] {
+        if always_finite(part) {
+            continue;
+        }
+        let infinite = if let Some(f) = part.try_float() {
+            f.is_infinite()
+        } else {
+            vm.invoke_method_inner(globals, IdentId::get_id("infinite?"), part, &[], None, None)?
+                .as_bool()
+        };
+        if infinite {
+            return Ok(Value::integer(1));
+        }
     }
+    Ok(Value::nil())
 }
 
 ///
@@ -623,6 +661,45 @@ fn part_imag(
         .try_complex()
         .ok_or_else(|| MonorubyErr::typeerr("expected a Complex"))?;
     Ok(c.im().get())
+}
+
+// CRuby's f_numerator and f_denominator read Rational fields directly.
+// A finite Float has an exact binary fraction. Every other component
+// (including infinity, NaN and user-defined numerics) stands over one.
+fn fraction_part(value: Value, read: fn(&RationalInner) -> Value, fallback: Value) -> Value {
+    if let Some(r) = value.try_rational() {
+        read(r)
+    } else if let Some(f) = value.try_float().filter(|f| f.is_finite()) {
+        read(&RationalInner::from_f64(f))
+    } else {
+        fallback
+    }
+}
+
+#[monoruby_builtin]
+fn part_numerator(
+    _: &mut Executor,
+    _: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    value: Value,
+) -> Result<Value> {
+    Ok(fraction_part(value, RationalInner::num_as_value, value))
+}
+
+#[monoruby_builtin]
+fn part_denominator(
+    _: &mut Executor,
+    _: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    value: Value,
+) -> Result<Value> {
+    Ok(fraction_part(
+        value,
+        RationalInner::den_as_value,
+        Value::integer(1),
+    ))
 }
 
 #[monoruby_builtin]
@@ -1960,10 +2037,7 @@ mod tests {
     #[test]
     fn complex_numerator_denominator() {
         // `numerator` scales both components onto the common denominator
-        // (`denominator` = lcm of the parts'), dispatching `numerator` /
-        // `denominator` / `/` / `*` on each part. Every intermediate can be
-        // a heap numeric (Rational/Bignum) that only a Rust local holds
-        // across the next dispatch, which is what the rooting guards.
+        // (`denominator` = lcm of the parts' denominators).
         run_tests(&[
             // Integer components: denominator 1, numerator == self.
             "Complex(1, 2).numerator.to_s",
@@ -1983,6 +2057,54 @@ mod tests {
             "Complex(Rational(10**30, 7), Rational(1, 3)).numerator.to_s",
             "Complex(Rational(10**30, 7), Rational(1, 3)).denominator",
         ]);
+    }
+
+    // #3255: CRuby uses an Integer component itself over 1, even after
+    // its public fraction methods have been redefined or made private.
+    #[test]
+    fn complex_fractions_ignore_integer_overrides_after_warmup() {
+        run_test_once(
+            r#"
+            def fractions(z) = [z.denominator, z.numerator]
+            z = Complex(3, 4)
+            big = 2**80 + 1
+            mixed = Complex(Rational(1, 3), -big)
+            160.times { fractions(z) }
+            class Integer
+              def denominator = self
+            end
+            values = [fractions(z), fractions(mixed)]
+            class Integer
+              private :denominator
+            end
+            values << fractions(z) << fractions(mixed)
+            class Integer
+              def numerator = raise("unexpected Integer#numerator")
+            end
+            values << fractions(z) << fractions(Complex(big, 0.25))
+            "#,
+        );
+    }
+
+    #[test]
+    fn complex_fractions_read_float_and_rational_parts_directly() {
+        run_test_once(
+            r#"
+            z = Complex(Rational(1, 3), 0.25)
+            special = Complex(Float::INFINITY, Float::NAN)
+            class Float
+              def numerator = raise("unexpected Float#numerator")
+              def denominator = raise("unexpected Float#denominator")
+            end
+            class Rational
+              def numerator = raise("unexpected Rational#numerator")
+              def denominator = raise("unexpected Rational#denominator")
+            end
+            n = special.numerator
+            [z.denominator, z.numerator, special.denominator,
+             n.real.infinite?, n.imaginary.nan?]
+            "#,
+        );
     }
 
     /// `Complex.rect` and `Complex.polar` copy a Bignum or heap-Float

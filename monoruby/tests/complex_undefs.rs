@@ -51,6 +51,52 @@ fn method_tables() {
     ]);
 }
 
+// #3254: a Float conversion can overflow even when a component is finite.
+#[test]
+fn finiteness_of_exact_and_float_components() {
+    run_test_once(
+        r#"
+        n = 10**400
+        r = Rational(n, 3)
+        inf = Float::INFINITY
+        nan = Float::NAN
+        [Complex(n, 0), Complex(0, -n), Complex(r, -r),
+         Complex(inf, n), Complex(r, -inf), Complex(nan, n),
+         Complex(0, nan), Complex(nan, inf)].map { |z| [z.finite?, z.infinite?] }
+        "#,
+    );
+}
+
+#[test]
+fn finiteness_short_circuits_user_numeric_predicates() {
+    run_test_once(
+        r#"
+        class FiniteProbe < Numeric
+          def finite? = ($calls << :finite; :yes)
+          def infinite? = ($calls << :infinite; -1)
+        end
+        p = FiniteProbe.new
+        $calls = []
+        values = [Complex(p, 0), Complex(0, p), Complex(Float::INFINITY, p),
+                  Complex(Float::NAN, p)].map { |z| [z.finite?, z.infinite?] }
+        [values, $calls]
+        "#,
+    );
+}
+
+#[test]
+fn fractions_ignore_integer_lcm_override() {
+    run_test_once(
+        r#"
+        z = Complex(Rational(1, 3), Rational(1, 4))
+        class Integer
+          def lcm(*) = raise("unexpected lcm")
+        end
+        [z.denominator, z.numerator]
+        "#,
+    );
+}
+
 #[test]
 fn fraction_methods_keep_their_native_signatures() {
     run_test_once(
