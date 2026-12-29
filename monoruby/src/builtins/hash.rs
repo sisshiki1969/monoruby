@@ -1698,7 +1698,13 @@ fn block_splits_pair(
     let Some(bh) = caller.lfp().yield_home().block() else {
         return Ok(Value::bool(false));
     };
-    let split = lambda_block_arity(vm, globals, bh)?.is_some_and(|ar| ar >= 2 || ar <= -3);
+    let split = lambda_block_arity(vm, globals, bh)?.is_some_and(|ar| ar >= 2 || ar <= -3)
+        // A block of the core that stands for a block which requires
+        // two values, as the one of an outer `map` does
+        // (`h.map.map(&->(k, v) { })`): it hands on what it is given, to
+        // a block that refuses the pair. `find`'s stand-in requires
+        // none, and takes the pair (#2836).
+        || super::kernel::caller_stand_in_min_args(vm, globals).is_some_and(|min| min > 1);
     Ok(Value::bool(split))
 }
 
@@ -1784,6 +1790,11 @@ fn hash_block_splits_pair(
     let Some(block) = literal_block(jitctx) else {
         return false;
     };
+    // A stand-in's answer is its own method's block's, which is the
+    // call's to find.
+    if block.is_some_and(|fid| super::kernel::stand_in_kind(store, fid).is_some()) {
+        return false;
+    }
     let b = block.is_some_and(|fid| {
         let info = &store[fid];
         !info.is_block_style() && {
@@ -1810,6 +1821,11 @@ fn hash_block_splits_pair(
 ///   call as `rb_yield_force_blockarg` does (`Kernel#__lambda_args`).
 /// - `3`: any other block — one parameter, a lone rest, a Symbol, a
 ///   Method — which is given the pair.
+/// - `4`: a block of the core that stands in for a C block of CRuby's
+///   which `Hash#each` hands key and value as two values
+///   (`kernel::yields_pair_as_values`: `h.find.find(&->(k, v) { })`).
+///   `Hash#find` does the same (CRuby's `find_i_fast`); the other
+///   callers give it the pair, as they give `3`.
 /// - `0`: `each` is not `Hash#each` any more (a subclass's or a
 ///   singleton's, which may yield anything): the caller leaves the walk to
 ///   Enumerable's method.
@@ -1835,6 +1851,9 @@ fn pair_block(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
             None
         }
     })();
+    if kind.is_none() && super::kernel::caller_yields_pair_as_values(vm, globals) {
+        return Ok(Value::integer(4));
+    }
     Ok(Value::integer(kind.unwrap_or(3)))
 }
 
@@ -4512,11 +4531,20 @@ fn env_each_pair(
     let Some(bh) = lfp.block() else {
         return env_to_sized_enum(vm, globals, "each_pair", lfp.self_val(), pc);
     };
+    // `rb_block_pair_yield_optimizable`: the stand-in of a `find` or of
+    // a `map` over a block of two parameters takes key and value as two
+    // values (`ENV.each.find(&->(k, v) { })`, #2836).
+    let two = super::kernel::yields_pair_as_values(vm, globals, vm.cfp(), bh);
     let data = vm.get_block_data(globals, bh)?;
     // The snapshot is the copied-out bytes: a pair's Strings are made
     // as the block is about to see them.
     let env = EnvReader::new(globals);
     for i in 0..env.len() {
+        if two {
+            let (k, v) = (env.name(globals, i), env.value(globals, i));
+            vm.invoke_block(globals, &data, &[k, v])?;
+            continue;
+        }
         let pair = Value::array2(env.name(globals, i), env.value(globals, i));
         vm.invoke_block(globals, &data, &[pair])?;
     }

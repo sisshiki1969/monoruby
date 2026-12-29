@@ -22,10 +22,23 @@ class Hash
   # nothing. An iteration reference is held across the yields, which is
   # what makes *adding* a key during iteration raise; a single
   # `[key, value]` array is yielded, so an arity-1 block receives the
-  # pair (CRuby's `rb_yield(rb_assoc_new(k, v))`).
+  # pair (CRuby's `rb_yield(rb_assoc_new(k, v))`). The exception is a
+  # block of the core that takes key and value as two values (`two`
+  # below, CRuby's `rb_yield_values(2, k, v)`).
   def each
     # `__frame_this_func` so `#each_pair` records itself rather than `#each`.
     return __sized_enum(__frame_this_func, :__size) unless __block_given?
+    # Whether the block is one of the core's that CRuby's `Hash#each`
+    # hands key and value as two values (`rb_block_pair_yield_optimizable`):
+    # the stand-in of `find`, or of `map` over a block that requires two,
+    # which may be a lambda or a Method the pair would not do for
+    # (`h.each.find(&->(k, v) { })`, #2836). A block written by a program
+    # binds the pair as it binds two values, so it is not asked for: the
+    # JIT answers false at compile time where it knows the block, and
+    # the branch in the walk goes with it. (Writing the walk twice, one
+    # loop per answer, measured slower: +24 instructions a call against
+    # +7 to +18.)
+    two = __yield_pair_as_values?
     guard = __iter_begin
     begin
       # Walk the live entry vector by position. A delete during the loop
@@ -49,7 +62,13 @@ class Hash
       bound = __entry_count
       while i < bound
         while i < bound
-          yield [__key_at(i), __value_at(i)] if __live_at(i)
+          if __live_at(i)
+            if two
+              yield __key_at(i), __value_at(i)
+            else
+              yield [__key_at(i), __value_at(i)]
+            end
+          end
           i += 1
         end
         bound = __walk_bound(bound) if __entry_count != bound
@@ -461,7 +480,14 @@ class Hash
       pat = pattern[0]
       __each { |k, v| return true if pat === [k, v] }
     elsif __block_given?
-      __each { |k, v| return true if yield([k, v]) }
+      # `rb_hash_any_p` asks its block as `each` does (`any_p_i_fast`):
+      # a block of the core that takes key and value as two values is
+      # handed them (`h.to_enum(:any?).find(&->(k, v) { })`, #2836).
+      if __yield_pair_as_values?
+        __each { |k, v| return true if yield(k, v) }
+      else
+        __each { |k, v| return true if yield([k, v]) }
+      end
     else
       return __size != 0
     end
@@ -510,47 +536,39 @@ class Hash
   # needed for, its shape, `__block_splits_pair?` answers off the frame.
   def map
     return __sized_enum(__frame_this_func, :size) unless __block_given?
+    # An overridden `each` may yield anything, and may hand its block on
+    # to this Hash's own `each` (`def each(&b) = super(&b)`), which then
+    # has to see the block of Enumerable's `map`, the one that stands in
+    # for CRuby's (#2836).
+    return super unless __each_basic?
     result = []
-    if __each_basic?
-      # Own `each` — not overridden by a subclass or a singleton method —
-      # so every element is exactly one [k, v] pair, and the block shape can
-      # be decided once out here, leaving a plain block in the loop. That
-      # matters for speed: a `|*vs|` rest parameter disqualifies a block
-      # from the specialized-yield fast path (simple parameter lists are
-      # bound in line by the JIT; rest params take the generic runtime
-      # binding on every element).
-      #
-      # Only a *lambda* needs the pair split in two. It binds strictly, so
-      # one that requires at least two positional arguments (`->(a, b, *c)`)
-      # would raise on the whole pair, while one that does not (`->(a, *b)`,
-      # a Symbol proc) must receive it whole. A proc always takes the pair
-      # whole and auto-splats it across its own parameters when it has more
-      # than one — which reproduces CRuby's split for `{ |a, b| }` /
-      # `{ |a, *b| }` and its non-split for `{ |k| }` / `{ |*a| }` alike. So
-      # the arity half of CRuby's rule (rb_block_pair_yield_optimizable) buys
-      # nothing here: that auto-splat is what the JIT inlines
-      # (`AsmInst::YieldArrayExpand`), and splitting up front only moves the
-      # same work from the caller's block to ours.
-      if __block_splits_pair?
-        each { |k, v| result << yield(k, v) }
-      else
-        each { |pair| result << yield(pair) }
-      end
+    # Own `each` — not overridden by a subclass or a singleton method —
+    # so every element is exactly one [k, v] pair, and the block shape can
+    # be decided once out here, leaving a plain block in the loop. That
+    # matters for speed: a `|*vs|` rest parameter disqualifies a block
+    # from the specialized-yield fast path (simple parameter lists are
+    # bound in line by the JIT; rest params take the generic runtime
+    # binding on every element).
+    #
+    # Only a *lambda* needs the pair split in two. It binds strictly, so
+    # one that requires at least two positional arguments (`->(a, b, *c)`)
+    # would raise on the whole pair, while one that does not (`->(a, *b)`,
+    # a Symbol proc) must receive it whole. A proc always takes the pair
+    # whole and auto-splats it across its own parameters when it has more
+    # than one — which reproduces CRuby's split for `{ |a, b| }` /
+    # `{ |a, *b| }` and its non-split for `{ |k| }` / `{ |*a| }` alike. So
+    # the arity half of CRuby's rule (rb_block_pair_yield_optimizable) buys
+    # nothing here: that auto-splat is what the JIT inlines
+    # (`AsmInst::YieldArrayExpand`), and splitting up front only moves the
+    # same work from the caller's block to ours.
+    #
+    # The other block that needs it is the stand-in of an outer `map` for
+    # a block that requires two values (`h.map.map(&->(k, v) { })`): it
+    # hands on what it is given.
+    if __block_splits_pair?
+      each { |k, v| result << yield(k, v) }
     else
-      # Overridden `each`: pass whatever it yields straight through —
-      # CRuby's Enumerable#map does no repacking. A proc auto-splats a
-      # single-array yield across its parameters as any proc call would;
-      # a lambda receives it as one argument and may raise. (The previous
-      # arity-based normalization here re-split the element for every
-      # non-arity-1 block, which wrongly let `->(k, v)` accept a
-      # single-array yield and handed `{ |*a| }` the pair pre-splatted.)
-      each do |*vs|
-        n = vs.__values_size
-        v = vs.__values_first
-        w = vs.__values_last
-        vs = vs.__values_many
-        result << (n == 1 ? yield(v) : n == 2 ? yield(v, w) : yield(*vs))
-      end
+      each { |pair| result << yield(pair) }
     end
     result
   end
@@ -568,9 +586,16 @@ class Hash
   # lambda has the pair bound to its parameters the way a block's are:
   # `->(k, v) { }` takes key and value here, and refuses the pair
   # everywhere else.
+  #
+  # A block of the core that stands in for a C block which takes key and
+  # value as two values (`__pair_block` answers 4: the block of an outer
+  # `find`, or of an outer `map` over a block that requires two) is
+  # handed them by `find` as they are, as by CRuby's `find_i_fast`
+  # (`h.find.find(&->(k, v) { })`, #2836); to the other methods it is a
+  # block like any other.
   def find(ifnone = (no_ifnone = true; nil))
     kind = __block_given? ? __pair_block : 0
-    if kind == 1
+    if kind == 1 || kind == 4
       each { |k, v| return [k, v] if yield(k, v) }
     elsif kind == 2
       each { |pair| return pair if yield(*__lambda_args(pair)) }

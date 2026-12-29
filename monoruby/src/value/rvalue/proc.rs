@@ -54,6 +54,13 @@ pub struct ProcInner {
     /// A C function given as a block (`rb_proc_new`, `rb_block_call`)
     /// rather than a method of that body made into a Proc: not a lambda.
     c_function: bool,
+    /// Made of a block where a frame held it, as that frame moved to the
+    /// heap in a way CRuby's frames do not
+    /// (`Executor::materialize_escaped_block_handlers`): the frame was
+    /// given a block, not this Proc, which is what a method that asks
+    /// how its block was passed has to go by
+    /// (`kernel::yields_pair_as_values`).
+    held_as_block: bool,
     self_value: Value,
     pc: BytecodePtr,
 }
@@ -82,9 +89,19 @@ impl ProcInner {
             isolated: false,
             shareable: false,
             c_function: false,
+            held_as_block: false,
             self_value,
             pc,
         }
+    }
+
+    /// See `held_as_block`.
+    pub(crate) fn set_held_as_block(&mut self) {
+        self.held_as_block = true;
+    }
+
+    pub(crate) fn is_held_as_block(&self) -> bool {
+        self.held_as_block
     }
 
     /// See `c_function`.
@@ -103,6 +120,7 @@ impl ProcInner {
             isolated: outer_lfp.is_some(),
             shareable: true,
             c_function: self.c_function,
+            held_as_block: false,
             outer_lfp: outer_lfp.or(self.outer_lfp),
             func_id: self.func_id,
             self_value,

@@ -118,6 +118,34 @@ impl Executor {
         self.generate_proc_inner(globals, self.cfp(), bh, pc)
     }
 
+    /// [`Self::generate_proc`] for a function of the core that makes a
+    /// Proc of its block where its C original calls the block as it is
+    /// (`Enumerator#with_index`): to the frames this moves to the heap,
+    /// nothing happened ([`Self::materialize_escaped_block_handlers`]).
+    pub(crate) fn generate_proc_for_core(
+        &mut self,
+        globals: &mut Globals,
+        bh: BlockHandler,
+        pc: BytecodePtr,
+    ) -> Result<Proc> {
+        self.generate_proc_by(globals, self.cfp(), bh, pc, true)
+    }
+
+    /// Whether the Proc the running frame is making is one CRuby does not
+    /// make: the frame is a method of the core written in Ruby, C in
+    /// CRuby, which reads its block parameter where the C function calls
+    /// the block. `Enumerator::Chain#each` is the exception, a method
+    /// whose C original makes that Proc too (`ISeqInfo::block_as_proc`).
+    fn makes_proc_for_core(&self, globals: &Globals) -> bool {
+        let lfp = self.cfp().lfp();
+        let meta = lfp.meta();
+        let store = &globals.store;
+        meta.is_internal_builtin()
+            && !store[meta.func_id()]
+                .is_iseq()
+                .is_some_and(|iseq| store[store[iseq].mother().0].block_as_proc)
+    }
+
     /// Build a long-lived `Proc` from a BlockHandler. The resulting
     /// Proc may outlive the current frame, so any on-stack outer lfp
     /// is moved to the heap here.
@@ -139,6 +167,20 @@ impl Executor {
         bh: BlockHandler,
         pc: BytecodePtr,
     ) -> Result<Proc> {
+        let for_core = self.makes_proc_for_core(globals);
+        self.generate_proc_by(globals, cfp, bh, pc, for_core)
+    }
+
+    /// [`Self::generate_proc_inner`], with *for_core* saying whether the
+    /// Proc is one CRuby does not make ([`Self::makes_proc_for_core`]).
+    fn generate_proc_by(
+        &mut self,
+        globals: &mut Globals,
+        cfp: Cfp,
+        bh: BlockHandler,
+        pc: BytecodePtr,
+        for_core: bool,
+    ) -> Result<Proc> {
         // Already-materialized Proc: keep the identity (Ruby-visible
         // object) rather than reconstructing.
         if let Some(proc) = bh.try_proc() {
@@ -152,7 +194,7 @@ impl Executor {
             let outer = outer.move_frame_to_heap();
             self.rekey_promoted_deferrals();
             crate::codegen::runtime::record_super_position(self, globals, outer);
-            self.materialize_escaped_block_handlers(globals, outer, pc);
+            self.materialize_block_handlers(globals, outer, pc, for_core);
             return Ok(Proc::from_outer(outer, fid, pc));
         }
         // `to_proc` fallback (Method#to_proc, user classes with #to_proc,
@@ -374,11 +416,34 @@ impl Executor {
     /// calls are still on the stack. Best-effort: a handler whose call
     /// frame is already gone (or whose coercion fails) is left as-is,
     /// preserving the previous behavior.
+    ///
+    /// CRuby does the same to a frame that moves to the heap
+    /// (`vm_make_env_each`), and a method that hands such a block on
+    /// with `&b` passes a Proc from then on, which `Hash#each` asks
+    /// another question than a block
+    /// (`kernel::yields_pair_as_values`). But monoruby moves frames
+    /// CRuby does not have or does not move: a frame of the core
+    /// written in Ruby, and the frames of a block that a method of the
+    /// core made a Proc of for its own use
+    /// ([`Self::makes_proc_for_core`]). The Proc put into one of those
+    /// says so (`ProcInner::held_as_block`), and is asked as the block
+    /// it was.
     pub(crate) fn materialize_escaped_block_handlers(
         &mut self,
         globals: &mut Globals,
         outer: Lfp,
         pc: BytecodePtr,
+    ) {
+        let for_core = self.makes_proc_for_core(globals);
+        self.materialize_block_handlers(globals, outer, pc, for_core)
+    }
+
+    fn materialize_block_handlers(
+        &mut self,
+        globals: &mut Globals,
+        outer: Lfp,
+        pc: BytecodePtr,
+        for_core: bool,
     ) {
         let mut frame = Some(outer);
         while let Some(f) = frame {
@@ -390,8 +455,12 @@ impl Executor {
                 let mut cfp = Some(self.cfp());
                 while let Some(c) = cfp {
                     if c.lfp() == f {
-                        if let Ok(proc) = self.generate_proc_inner(globals, c, bh, pc) {
-                            f.set_block(Some(BlockHandler::new(proc.into())));
+                        if let Ok(proc) = self.generate_proc_by(globals, c, bh, pc, for_core) {
+                            let mut proc: Value = proc.into();
+                            if for_core || f.meta().is_internal_builtin() {
+                                proc.as_proc_inner_mut().set_held_as_block();
+                            }
+                            f.set_block(Some(BlockHandler::new(proc)));
                         }
                         break;
                     }

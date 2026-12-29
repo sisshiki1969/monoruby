@@ -247,12 +247,33 @@ Rust の builtin が要素ごとにブロックを起動すると 1 要素ごと
 | `__get_or_key(k)` | `key?(k) ? self[k] : k` を 1 プローブで（CRuby の `rb_hash_lookup2(map, k, k)`）。デフォルトは見ない |
 | `__pairs` | `[[k, v], ...]` のスナップショット |
 | `__block_splits_pair?` | 呼び出し元ブロックの形（`|k, v|` か `|pair|` か）を Proc を作らずフレームから読む |
+| `__yield_pair_as_values?`（Kernel） | 呼び出し元ブロックが、キーと値を 2 値で受け取る「代役ブロック」かどうか（下記） |
 
 この上に乗っている走査の要点:
 
 - `each` / `each_pair` / `each_key` / `each_value` は
   `guard = __iter_begin; ... while i < __entry_count ... if __live_at(i) ...
   ensure __iter_end(guard)` の形。
+- `each` は基本的に `[k, v]` を 1 つ yield する（`{ |k, v| }` のリテラル
+  ブロックには JIT がペアを作らずに渡す）。CRuby の `Hash#each` は
+  `rb_block_pair_yield_optimizable` でブロックに問い合わせ、2 値で yield
+  することがある。Ruby で書かれたブロックはペアと 2 値を同じように束縛する
+  ので区別が付かないが、CRuby では C で書かれている `Enumerable#find` と
+  `#map` の内部ブロックは区別が付く。これらは受け取った値を lambda や
+  Method に渡すことがあるからである（`h.each.find(&->(k, v) { })`、
+  `h.each.map(&method(:two))`、#2836）。monoruby ではその内部ブロックも Ruby
+  で書かれているので、メソッドに印を付けて「代役ブロック」として扱う
+  （`kernel::StandIn`）。`find` のもの（`__unpacked_block_args :find`）は常に
+  2 値、`map` のもの（`__given_block_arity :map`）は `map` が受け取った
+  ブロックの必須引数が 2 つ以上のとき 2 値、`Enumerator::Chain#each` のもの
+  （`__block_as_proc :each`）は CRuby が Proc にして渡すブロックなので Proc
+  の規則（lambda でなく、必須数と最大数が等しく 2 以上）で決まる。
+  `each` は呼び出しごとに 1 回 `__yield_pair_as_values?` で問い合わせ、
+  結果をループの中で分岐に使う。ブロックが静的に分かっていて代役で
+  なければ JIT がコンパイル時に false に畳むので、`each { |k, v| }` に
+  実行時の問い合わせは残らない（1 呼び出しあたり +7〜18 命令）。ループを
+  2 本に分ける形は計測で遅かった（+24 命令）。`Hash#any?`、`Struct#each_pair`、`ENV.each` も同じ問い合わせを
+  する。
 - `select` / `filter` は `Table.__copy` で生きているペアだけを詰めたコピーを
   作る。元の Hash がブロック内で変更されても、渡すペアは変わらない。
   ブロックの戻り値を真偽値で記録し、`Table.__retain` で一度に詰める。
@@ -265,9 +286,13 @@ Rust の builtin が要素ごとにブロックを起動すると 1 要素ごと
   判定が乗らないよう 3 本のループに分け、`__get_or_key` を使う。
 - `to_h` にブロックが付いたときは `each` を経由せず位置を直接歩き、
   `[k, v]` 配列を作らない。結果は `__new_hash_with_capacity` で事前確保。
-- `map` / `collect` は `method(:each).owner == ::Hash` を確認したうえで
-  `__block_splits_pair?` をループの外で 1 回だけ判定する（`|*vs|` の rest
-  引数は specialized-yield の対象外になるため）。
+- `map` / `collect` は `each` が `Hash#each` のままであること
+  （`__each_basic?`）を確認したうえで `__block_splits_pair?` をループの外で
+  1 回だけ判定する（`|*vs|` の rest 引数は specialized-yield の対象外に
+  なるため）。`each` が上書きされていれば `Enumerable#map` に任せる
+  （`super`）。上書きした `each` がブロックをそのまま `Hash#each` に渡す
+  とき、`Hash#each` から見えるのが `Enumerable#map` の代役ブロックで
+  なければならないからである。
 - `dig` を Rust に移した実験は計測で退行したので Ruby に戻してある
   （`hash.rb` のコメントに記録）。
 

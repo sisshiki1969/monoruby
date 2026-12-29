@@ -919,7 +919,7 @@ fn enum_adapter_call(
     // the adapter self-contained, so it still works when it outlives
     // this call — `enum.chunk.with_index { … }` hands the adapter to a
     // method that only stores it and iterates later.
-    let block: Value = vm.generate_proc(globals, bh, pc)?.into();
+    let block: Value = vm.generate_proc_for_core(globals, bh, pc)?.into();
     let state = Value::array2(state, block);
     vm.temp_push(state);
     let outer = Lfp::dummy_heap_frame_with_self(state);
