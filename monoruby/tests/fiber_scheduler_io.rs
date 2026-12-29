@@ -551,3 +551,144 @@ fn a_hook_that_raises_in_a_close() {
         "[[RuntimeError, \"broken\"], [IOError, \"stream closed in another thread\"]]\n[true, true]\n"
     );
 }
+
+/// What waits for room in the pipe to the child of a duplex `popen` stream
+/// gives the scheduler an IO of that side, the same one each time, whose
+/// `#fileno` is the descriptor to watch; what waits on the stream itself
+/// gives the stream (#3206).
+#[test]
+fn a_write_to_a_duplex_popen_waits_on_its_write_side() {
+    compare(
+        r##"
+        class Watch < Loop
+          attr_accessor :stream
+          attr_reader :given
+          def io_wait(io, events, timeout)
+            seen = [io.equal?(stream), io.class, io.fileno == stream.fileno, io.closed?, io.sync, io.pid.nil?,
+                    io.equal?(stream) || io.inspect == "#<IO:fd #{io.fileno}>", attempt { io.read_nonblock(1) } == [IOError, "not opened for reading"]]
+            (@given ||= []) << [io, seen, events, timeout]
+            super
+          end
+        end
+        big = "x" * 300_000
+        file = "/tmp/monoruby_popen_side_#{$$}"
+        File.write(file, big)
+        ops = {
+          write: ->(io) { io.write(big) },
+          shl: ->(io) { io << big; nil },
+          syswrite: ->(io) { io.syswrite("x" * 30_000) while io.pid && ($count += 1) < 10 },
+          flush: ->(io) { io.sync = false; 40.times { io.write("x" * 5000); io.flush }; nil },
+          copy_stream: ->(io) { IO.copy_stream(file, io) },
+        }
+        res = ops.map do |name, op|
+          $count = 0
+          loop = Watch.new
+          log = sched(loop) do |log|
+            io = loop.stream = Class.new(IO).popen("sleep 0.1; cat >/dev/null", "r+")
+            Fiber.schedule do
+              log << op.(io)
+              io.close_write
+              log << io.read << io.close
+            end
+          end
+          writes = loop.given.select { |_, _, events,| events == 4 }
+          reads = loop.given - writes
+          [name, log, writes.map { |g| g.drop(1) }.uniq, writes.map { |g| g[0].object_id }.uniq.size,
+           writes.map { |g| g[0].closed? }.uniq, reads.all? { |g| g[1][0] }]
+        end
+        # A wait asked for by the program is for the stream it names.
+        loop = Watch.new
+        sched(loop) do
+          io = loop.stream = IO.popen("sleep 0.1", "r+")
+          Fiber.schedule { io.wait(0.01); io.close }
+        end
+        File.delete(file)
+        res << loop.given.map { |g| g.drop(1) }.uniq
+        "##,
+    );
+}
+
+/// `IO#syswrite` and `#write_nonblock` write to the child, not to the pipe
+/// that is read from.
+#[test]
+fn a_duplex_popen_is_written_to_unbuffered() {
+    run_test_once(
+        r##"
+        IO.popen("cat", "r+") do |io|
+          n = [io.write("a"), io.syswrite("bc"), io.write_nonblock("def")]
+          io.sync = false
+          io.write("g")
+          n << io.write_nonblock("hi")
+          io.write("j")
+          io.syswrite("k") # a warning, and ahead of the buffer
+          io.close_write
+          n << io.read
+        end
+        "##,
+    );
+    run_test_once(
+        r##"
+        IO.popen("sleep 0.1", "r+") do |io|
+          n = 0
+          loop { n += io.write_nonblock("x" * 4096) }
+        rescue IO::WaitWritable => e
+          [n > 0, e.class]
+        end
+        "##,
+    );
+}
+
+/// The write side is closed with the stream, in either way, and a wait
+/// that a close ends is one of the stream's own.
+#[test]
+fn the_write_side_of_a_popen_is_closed_with_it() {
+    let out = monoruby(&format!(
+        r##"{SCHEDULER}
+        class Watch < Loop
+          attr_reader :given
+          def io_wait(io, events, timeout) = ((@given ||= []) << [io, io.fileno]; super)
+        end
+        %i[close close_write].each do |name|
+          loop = Watch.new
+          p(sched(loop) do |log|
+            io = IO.popen("sleep 0.2", "r+")
+            log << io.fileno
+            Fiber.schedule {{ log << attempt {{ io.write("x" * 300_000) }} }}
+            Fiber.schedule {{ log << io.__send__(name) << io.closed?; io.close }}
+            log[0] = log[0] != loop.given[0][1]
+          end)
+          side = loop.given[0][0]
+          p loop.given.size, side.closed?, attempt {{ side.fileno }}, side.close
+        end
+        # With the read side closed, the stream is its write side.
+        loop = Watch.new
+        p(sched(loop) do |log|
+          io = IO.popen("sleep 0.1; cat >/dev/null", "r+")
+          Fiber.schedule do
+            io.close_read
+            log << io.write("x" * 300_000) << loop.given.map {{ |i, fd| i.equal?(io) && fd == io.fileno }}.uniq
+            io.close
+          end
+        end)
+        # Closing a copy of the stream lets go of no wait on the stream.
+        loop = Watch.new
+        p(sched(loop) do |log|
+          io = IO.popen("sleep 0.1; cat >/dev/null", "r+")
+          Fiber.schedule {{ log << io.write("x" * 300_000) << loop.given[0][0].closed?; io.close }}
+          Fiber.schedule {{ io.dup.close; log << loop.given[0][0].closed? }}
+        end)
+        "##
+    ));
+    let closed = r#"[IOError, "stream closed in another thread"]"#;
+    let after = r#"1
+true
+[IOError, "closed stream"]
+nil"#;
+    assert_eq!(
+        out,
+        format!(
+            "[true, {closed}, nil, true]\n{after}\n[true, {closed}, nil, false]\n{after}\n\
+             [300000, [true]]\n[false, 300000, false]\n"
+        )
+    );
+}
