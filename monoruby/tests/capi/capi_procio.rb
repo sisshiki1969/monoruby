@@ -1,4 +1,5 @@
 require "capi_procio"
+require "objspace"
 P = CapiProcio
 def t = (yield) rescue [$!.class, $!.message]
 
@@ -92,6 +93,7 @@ p P.io_write_raw(io, "hi"), io.read(2), t { P.io_write_raw($stdin.dup, "") }
 p side.write("abc"), io.read(3), side.autoclose?, side.external_encoding
 io.sync = false
 p side.sync, io.write("1"), side.write("2"), io.write("3")
+p ObjectSpace.memsize_of(side) > 0
 side.flush
 p io.read(3)
 side.autoclose = false

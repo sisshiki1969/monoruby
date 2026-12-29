@@ -217,3 +217,26 @@ fn an_io_over_the_descriptor_of_a_popen() {
     let out = run(&mut Command::new(env!("CARGO_BIN_EXE_monoruby")), script);
     assert_eq!(out, "\"a\\n\"\n[true, true]\n".repeat(2));
 }
+
+/// `sync=` on a stream without a write side is kept all the same.
+#[test]
+fn sync_of_a_popen_that_is_only_read() {
+    assert_same_as_cruby(
+        r##"
+    io = IO.popen("echo a")
+    p io.sync
+    io.sync = false
+    p io.sync, io.dup.sync
+    io.sync = true
+    p io.sync, io.read
+    io.close
+    io = IO.popen("cat", "r+")
+    io.close_write
+    io.sync = false
+    p io.sync
+    io.sync = true
+    p io.sync
+    io.close
+    "##,
+    );
+}
