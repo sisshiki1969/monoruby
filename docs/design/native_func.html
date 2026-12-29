@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-37f9e262.js";
+            window.path_to_searchindex_js = "../searchindex-83f2591e.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -301,6 +301,7 @@ no program defines:</p>
 <tr><td><code>__aref</code> / <code>__aset</code>, <code>__key?</code>, <code>__delete</code>, <code>__each</code>, <code>__to_a</code> (Hash)</td><td><code>[]</code> / <code>[]=</code>, ..</td><td><code>rb_hash_aref</code>, <code>rb_hash_foreach</code>, ..</td></tr>
 <tr><td><code>__begin</code>, <code>__end</code>, <code>__exclude_end?</code> (Range)</td><td><code>begin</code>, ..</td><td><code>RANGE_BEG</code>, ..</td></tr>
 <tr><td><code>__sized_enum(name, nil)</code></td><td><code>to_enum(name)</code></td><td><code>rb_enumeratorize</code></td></tr>
+<tr><td><code>__sized_enum_with(name, size, args)</code> (<code>args</code> of a <code>ruby2_keywords</code> method)</td><td><code>to_enum(name, *args)</code></td><td><code>rb_enumeratorize_with_size_kw</code></td></tr>
 </tbody>
 </table>
 </div>

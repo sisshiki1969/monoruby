@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-37f9e262.js";
+            window.path_to_searchindex_js = "searchindex-83f2591e.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -10340,6 +10340,7 @@ no program defines:</p>
 <tr><td><code>__aref</code> / <code>__aset</code>, <code>__key?</code>, <code>__delete</code>, <code>__each</code>, <code>__to_a</code> (Hash)</td><td><code>[]</code> / <code>[]=</code>, ..</td><td><code>rb_hash_aref</code>, <code>rb_hash_foreach</code>, ..</td></tr>
 <tr><td><code>__begin</code>, <code>__end</code>, <code>__exclude_end?</code> (Range)</td><td><code>begin</code>, ..</td><td><code>RANGE_BEG</code>, ..</td></tr>
 <tr><td><code>__sized_enum(name, nil)</code></td><td><code>to_enum(name)</code></td><td><code>rb_enumeratorize</code></td></tr>
+<tr><td><code>__sized_enum_with(name, size, args)</code> (<code>args</code> of a <code>ruby2_keywords</code> method)</td><td><code>to_enum(name, *args)</code></td><td><code>rb_enumeratorize_with_size_kw</code></td></tr>
 </tbody>
 </table>
 </div>
@@ -15700,7 +15701,9 @@ strptime の <code>ruby_time.c</code> は <code>HAVE_RB_TIMESPEC_NOW</code> に�
 として Hash を受け取っているとき 1。<code>send</code> / <code>public_send</code> / <code>Method#call</code>
 のように引数をそのまま渡す組み込み越しの呼び出しは、その組み込みを呼んだ
 call site まで遡って見るので同じ答え（CRuby でもキーワードフラグは引数と
-一緒に運ばれる）。<code>super(a: 1)</code> も call site を持つので同じ。C からの
+一緒に運ばれる）。<code>super(a: 1)</code> も call site を持つので同じ。
+<code>ruby2_keywords</code> のメソッドが splat で渡すキーワード（<code>Enumerable#to_a(chomp: true)</code> から <code>each(*args)</code>）は call site に現れないので、引数を束縛する側が
+<code>ExtState::note_kw_entry</code> で知らせる。C からの
 <code>rb_funcall</code> や <code>Init_</code> の中は 0。<code>f({a: 1})</code> と <code>f(a: 1)</code> はこれで区別
 できる（§6 の制約は消えた）。残る曖昧さは <code>f(h, **empty)</code> だけ: call site
 に <code>**</code> があり末尾に Hash が来ているので 1 になる（CRuby は空の <code>**</code> を
