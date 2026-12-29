@@ -415,44 +415,70 @@ module Kernel
     ch
   end
 
-  # Kernel#test(cmd, file1[, file2]) — minimal subset of CRuby's file-test
-  # operator. `cmd` accepts either a single-character string or its integer
-  # code-point.
-  def test(cmd, file1, file2 = nil)
-    c = cmd.is_a?(Integer) ? cmd : cmd.to_s.ord
-    case c
-    when ?e.ord then File.exist?(file1)
-    when ?f.ord then File.file?(file1)
-    when ?d.ord then File.directory?(file1)
-    when ?r.ord then File.readable?(file1)
-    when ?R.ord then File.readable_real?(file1)
-    when ?w.ord then File.writable?(file1)
-    when ?W.ord then File.writable_real?(file1)
-    when ?x.ord then File.executable?(file1)
-    when ?X.ord then File.executable_real?(file1)
-    when ?l.ord then File.symlink?(file1)
-    when ?p.ord then File.pipe?(file1)
-    when ?S.ord then File.socket?(file1)
-    when ?b.ord then File.blockdev?(file1)
-    when ?c.ord then File.chardev?(file1)
-    when ?u.ord then File.setuid?(file1)
-    when ?g.ord then File.setgid?(file1)
-    when ?k.ord then File.sticky?(file1)
-    when ?o.ord then File.owned?(file1)
-    when ?G.ord then File.grpowned?(file1)
-    when ?s.ord
-      sz = File.size?(file1)
-      sz && sz > 0 ? sz : nil
-    when ?z.ord then File.zero?(file1)
-    when ?M.ord then File.mtime(file1)
-    when ?A.ord then File.atime(file1)
-    when ?C.ord then File.ctime(file1)
-    when ?-.ord then File.identical?(file1, file2)
-    when ?=.ord then File.mtime(file1) == File.mtime(file2)
-    when ?<.ord then File.mtime(file1) < File.mtime(file2)
-    when ?>.ord then File.mtime(file1) > File.mtime(file2)
+  # Kernel#test(cmd, file1[, file2]): CRuby's `rb_f_test`. `cmd` is the
+  # first byte of a String or the low byte of an Integer (NUM2CHR), and
+  # the number of files is checked once the command is known.
+  def test(*args)
+    argc = args.size
+    raise ArgumentError, "wrong number of arguments (given 0, expected 2..3)" if argc == 0
+    cmd = args[0]
+    if String === cmd && cmd.bytesize >= 1
+      c = cmd.getbyte(0)
+    elsif nil.equal?(cmd)
+      raise TypeError, "no implicit conversion from nil to integer"
     else
-      raise ArgumentError, "unknown command '#{cmd.is_a?(Integer) ? cmd.chr : cmd}'"
+      c = __to_int(cmd) & 0xff
+    end
+    files = case c
+            when 0x2d, 0x3d, 0x3c, 0x3e then 2 # - = < >
+            when 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x47, 0x6b, 0x6c, 0x6f, 0x4f, 0x70, 0x72,
+                 0x52, 0x73, 0x53, 0x75, 0x77, 0x57, 0x78, 0x58, 0x7a, 0x4d, 0x41, 0x43
+              1 # bcdefgGkloOprRsSuwWxXz MAC
+            end
+    unless files
+      if c >= 0x20 && c < 0x7f
+        raise ArgumentError, "unknown command '#{'\\' if c == 0x27 || c == 0x5c}#{c.chr}'"
+      end
+      raise ArgumentError, format('unknown command "\\x%02X"', c)
+    end
+    if argc != files + 1
+      raise ArgumentError, "wrong number of arguments (given #{argc}, expected #{files + 1})"
+    end
+    file1 = args[1]
+    case c
+    when 0x65 then File.exist?(file1)          # e
+    when 0x66 then File.file?(file1)           # f
+    when 0x64 then File.directory?(file1)      # d
+    when 0x72 then File.readable?(file1)       # r
+    when 0x52 then File.readable_real?(file1)  # R
+    when 0x77 then File.writable?(file1)       # w
+    when 0x57 then File.writable_real?(file1)  # W
+    when 0x78 then File.executable?(file1)     # x
+    when 0x58 then File.executable_real?(file1) # X
+    when 0x6c then File.symlink?(file1)        # l
+    when 0x70 then File.pipe?(file1)           # p
+    when 0x53 then File.socket?(file1)         # S
+    when 0x62 then File.blockdev?(file1)       # b
+    when 0x63 then File.chardev?(file1)        # c
+    when 0x75 then File.setuid?(file1)         # u
+    when 0x67 then File.setgid?(file1)         # g
+    when 0x6b then File.sticky?(file1)         # k
+    when 0x6f then File.owned?(file1)          # o
+    when 0x4f then File.__rowned?(file1)       # O
+    when 0x47 then File.grpowned?(file1)       # G
+    when 0x73 then File.size?(file1)           # s
+    when 0x7a then File.zero?(file1)           # z
+    when 0x4d, 0x41, 0x43 then File.__test_time(file1, c) # M A C
+    when 0x2d then File.identical?(file1, args[2]) # -
+    else
+      # = < >: the modification times; false when either file is missing.
+      begin
+        t1 = File.mtime(file1)
+        t2 = File.mtime(args[2])
+      rescue SystemCallError
+        return false
+      end
+      c == 0x3d ? t1 == t2 : c == 0x3c ? t1 < t2 : t1 > t2
     end
   end
 end

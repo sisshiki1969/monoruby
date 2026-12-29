@@ -201,6 +201,13 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(file, builtin_sig("ftype", FTYPE_SIG).class_method());
 
     globals.define_builtin(file, builtin_sig("owned?", OWNED__SIG).class_method());
+    // `Kernel#test`'s `O`, and its `M` / `A` / `C`, which name `test` as
+    // the failing function.
+    globals.define_builtin(file, builtin_sig("__rowned?", ROWNED__SIG).class_method());
+    globals.define_builtin(
+        file,
+        builtin_sig("__test_time", TEST_TIME_SIG).class_method(),
+    );
     globals.define_builtin(
         file_test,
         builtin_sig("owned?", OWNED__SIG).module_function(),
@@ -210,6 +217,11 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(
         file_test,
         builtin_sig("grpowned?", GRPOWNED__SIG).module_function(),
+    );
+
+    globals.define_builtin(
+        file,
+        builtin_sig("__group_member?", GROUP_MEMBER__SIG).class_method(),
     );
 
     globals.define_builtin(file, builtin_sig("setuid?", SETUID__SIG).class_method());
@@ -2548,12 +2560,55 @@ fn owned_(
     Ok(Value::bool(b))
 }
 
+/// `test(?O, file)`: the file's owner is the *real* uid of the process
+/// (CRuby's `rb_file_rowned_p`, which no method of `File` reaches).
+#[monoruby_builtin]
+fn rowned_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: getuid cannot fail and touches no memory.
+    let uid = unsafe { libc::getuid() };
+    let b = stat_or(vm, globals, arg0, false, |m| m.uid() == uid)?;
+    Ok(Value::bool(b))
+}
+
+/// `test(?M, file)`, `test(?A, file)` and `test(?C, file)`: the time
+/// `File.mtime` / `atime` / `ctime` answer, but an error names
+/// `rb_f_test`, as CRuby's does.
+#[monoruby_builtin]
+fn test_time(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    file: Value,
+    which: i64,
+) -> Result<Value> {
+    use std::os::unix::fs::MetadataExt;
+    let path = to_raw_path(vm, globals, file)?;
+    let m = std::fs::metadata(&path)
+        .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "rb_f_test", &path))?;
+    let (secs, nsec) = match which as u8 {
+        b'M' => (m.mtime(), m.mtime_nsec()),
+        b'A' => (m.atime(), m.atime_nsec()),
+        _ => (m.ctime(), m.ctime_nsec()),
+    };
+    let t =
+        std::time::UNIX_EPOCH + std::time::Duration::new(secs.max(0) as u64, nsec.max(0) as u32);
+    system_time_to_value(t)
+}
+
 ///
 /// ### File.grpowned?
 /// - grpowned?(path) -> bool
 ///
-/// Returns `true` if the file's owner gid matches the effective gid of
-/// the calling process.
+/// Returns `true` if the file's group is one of the calling process's:
+/// its real or effective group, or one of its supplementary groups.
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/grpowned=3f.html]
 #[monoruby_builtin]
@@ -2565,10 +2620,40 @@ fn grpowned_(
     arg0: Value,
 ) -> Result<Value> {
     use std::os::unix::fs::MetadataExt;
-    // SAFETY: getegid is a POSIX system call that is safe to call.
-    let egid = unsafe { libc::getegid() };
-    let b = stat_or(vm, globals, arg0, false, |m| m.gid() == egid)?;
+    let b = stat_or(vm, globals, arg0, false, |m| group_member(m.gid()))?;
     Ok(Value::bool(b))
+}
+
+/// Whether the process is a member of the group `gid`: its real group,
+/// its effective group, or one of the supplementary groups of
+/// getgroups(2). CRuby's `rb_group_member`.
+fn group_member(gid: libc::gid_t) -> bool {
+    // SAFETY: getgid / getegid never fail and touch no memory.
+    if unsafe { libc::getgid() == gid || libc::getegid() == gid } {
+        return true;
+    }
+    // SAFETY: with a size of 0 getgroups(2) only answers the count.
+    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if count <= 0 {
+        return false;
+    }
+    let mut groups: Vec<libc::gid_t> = vec![0; count as usize];
+    // SAFETY: `groups` has room for the `count` entries asked for.
+    let n = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+    n > 0 && groups[..n as usize].contains(&gid)
+}
+
+/// `File.__group_member?(gid)`: [`group_member`] for `File::Stat`'s
+/// predicates (`builtins/file_stat.rb`), which have a gid and no path.
+#[monoruby_builtin]
+fn group_member_(
+    _: &mut Executor,
+    _: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    gid: i64,
+) -> Result<Value> {
+    Ok(Value::bool(group_member(gid as libc::gid_t)))
 }
 
 const S_ISUID: u32 = 0o4000;

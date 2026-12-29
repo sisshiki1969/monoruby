@@ -72,3 +72,115 @@ fn translate_clk_id(linux_id: i32) -> i32 {
 fn translate_clk_id(linux_id: i32) -> i32 {
     linux_id
 }
+
+/// The clocks `Process.clock_gettime` emulates with other functions,
+/// named by a Symbol (CRuby's `rb_clock_gettime`). `None`: not one of
+/// them on this platform, `Errno::EINVAL` there.
+pub(super) fn emulated(name: &str) -> Option<TimeSpec> {
+    fn ticks(n: i64) -> TimeSpec {
+        // SAFETY: sysconf touches no memory.
+        let hz = match unsafe { libc::sysconf(libc::_SC_CLK_TCK) } {
+            hz if hz > 0 => hz,
+            _ => 100,
+        };
+        TimeSpec {
+            tv_sec: n / hz,
+            tv_nsec: (n % hz) * 1_000_000_000 / hz,
+        }
+    }
+    fn since_epoch() -> std::time::Duration {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+    }
+    Some(match name {
+        // gettimeofday(2): microseconds.
+        "GETTIMEOFDAY_BASED_CLOCK_REALTIME" => {
+            let now = since_epoch();
+            TimeSpec {
+                tv_sec: now.as_secs() as i64,
+                tv_nsec: now.subsec_micros() as i64 * 1_000,
+            }
+        }
+        // time(2): seconds.
+        "TIME_BASED_CLOCK_REALTIME" => TimeSpec {
+            tv_sec: since_epoch().as_secs() as i64,
+            tv_nsec: 0,
+        },
+        // times(2): what it returns, the ticks since a point in the past.
+        "TIMES_BASED_CLOCK_MONOTONIC" => {
+            // SAFETY: a zeroed `tms` is a valid one for times(2) to fill.
+            let mut buf: libc::tms = unsafe { std::mem::zeroed() };
+            // SAFETY: `buf` is valid for writes.
+            ticks(unsafe { libc::times(&mut buf) } as i64)
+        }
+        // getrusage(2): user and system time of the process.
+        "GETRUSAGE_BASED_CLOCK_PROCESS_CPUTIME_ID" => {
+            let mut usage = super::rusage::Rusage::default();
+            super::rusage::getrusage(super::rusage::RusageWho::Self_, &mut usage);
+            let usec = usage.ru_utime.usec + usage.ru_stime.usec;
+            TimeSpec {
+                tv_sec: usage.ru_utime.sec + usage.ru_stime.sec + usec / 1_000_000,
+                tv_nsec: usec % 1_000_000 * 1_000,
+            }
+        }
+        // times(2): user and system time of the process, in ticks.
+        "TIMES_BASED_CLOCK_PROCESS_CPUTIME_ID" => {
+            // SAFETY: as above.
+            let mut buf: libc::tms = unsafe { std::mem::zeroed() };
+            // SAFETY: as above.
+            unsafe { libc::times(&mut buf) };
+            ticks(buf.tms_utime as i64 + buf.tms_stime as i64)
+        }
+        // clock(3): CLOCKS_PER_SEC is 1,000,000 wherever POSIX's XSI is.
+        "CLOCK_BASED_CLOCK_PROCESS_CPUTIME_ID" => {
+            unsafe extern "C" {
+                fn clock() -> libc::clock_t;
+            }
+            // SAFETY: clock(3) takes no arguments and touches no memory.
+            let usec = unsafe { clock() } as i64;
+            TimeSpec {
+                tv_sec: usec / 1_000_000,
+                tv_nsec: usec % 1_000_000 * 1_000,
+            }
+        }
+        // mach_absolute_time(): the clock behind CLOCK_UPTIME_RAW.
+        #[cfg(target_os = "macos")]
+        "MACH_ABSOLUTE_TIME_BASED_CLOCK_MONOTONIC" => {
+            let mut tp = TimeSpec::default();
+            // SAFETY: `TimeSpec` has the layout of `timespec`, as in
+            // `clock_gettime` above.
+            unsafe {
+                libc::clock_gettime(
+                    libc::CLOCK_UPTIME_RAW,
+                    &mut tp as *mut _ as *mut libc::timespec,
+                )
+            };
+            tp
+        }
+        _ => return None,
+    })
+}
+
+/// `mach_timebase_info`: one tick of `mach_absolute_time()` is
+/// `numer / denom` nanoseconds.
+#[cfg(target_os = "macos")]
+pub(super) fn mach_timebase() -> (f64, f64) {
+    #[repr(C)]
+    struct Info {
+        numer: u32,
+        denom: u32,
+    }
+    unsafe extern "C" {
+        fn mach_timebase_info(info: *mut Info) -> libc::c_int;
+    }
+    let mut info = Info { numer: 1, denom: 1 };
+    // SAFETY: `info` is valid for writes and has the layout of
+    // `mach_timebase_info_data_t`.
+    unsafe { mach_timebase_info(&mut info) };
+    if info.denom == 0 {
+        (1.0, 1.0)
+    } else {
+        (info.numer as f64, info.denom as f64)
+    }
+}

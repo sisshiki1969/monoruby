@@ -73,24 +73,33 @@ class File
     def size?     ; (@__size || __uninitialized) == 0 ? nil : (@__size || __uninitialized) ; end
 
     def owned?    ; (@__uid || __uninitialized) == Process.euid ; end
-    def grpowned? ; (@__gid || __uninitialized) == Process.egid ; end
+    def grpowned? ; File.__group_member?(@__gid || __uninitialized) ; end
 
-    def readable?       ; _access_ok?(Process.euid, Process.egid, 4) ; end
-    def readable_real?  ; _access_ok?(Process.uid, Process.gid, 4) ; end
-    def writable?       ; _access_ok?(Process.euid, Process.egid, 2) ; end
-    def writable_real?  ; _access_ok?(Process.uid, Process.gid, 2) ; end
-    def executable?     ; _access_ok?(Process.euid, Process.egid, 1) ; end
-    def executable_real? ; _access_ok?(Process.uid, Process.gid, 1) ; end
+    def readable?       ; _access_ok?(Process.euid, 4) ; end
+    def readable_real?  ; _access_ok?(Process.uid, 4) ; end
+    def writable?       ; _access_ok?(Process.euid, 2) ; end
+    def writable_real?  ; _access_ok?(Process.uid, 2) ; end
+    def executable?     ; _access_ok?(Process.euid, 1) ; end
+    def executable_real? ; _access_ok?(Process.uid, 1) ; end
 
     # access(2)-style permission check against this stat's mode bits.
     # The superuser reads/writes anything and executes whenever any x
-    # bit is set (CRuby's eaccess semantics).
-    private def _access_ok?(uid, gid, bit)
+    # bit is set (CRuby's eaccess semantics). The group bits are those of
+    # a member of the file's group, by the real, the effective or a
+    # supplementary group (CRuby's `rb_group_member`, for the `_real?`
+    # predicates as well).
+    private def _access_ok?(uid, bit)
       __uninitialized if @__mode.nil?
       if uid == 0
         return bit != 1 || ((@__mode || __uninitialized) & 0o111) != 0
       end
-      shift = (@__uid || __uninitialized) == uid ? 6 : ((@__gid || __uninitialized) == gid ? 3 : 0)
+      shift = if (@__uid || __uninitialized) == uid
+        6
+      elsif File.__group_member?(@__gid || __uninitialized)
+        3
+      else
+        0
+      end
       (((@__mode || __uninitialized) >> shift) & bit) != 0
     end
 

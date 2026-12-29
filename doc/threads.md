@@ -666,8 +666,13 @@ drain してから次の park に入るため、古い byte で空振りする�
 fd 待ちには起床経路がもう 1 つ要る: 別スレッドがその fd を `close` したとき、
 `poll(2)` 中のカーネルスレッドは(カーネルが元のファイルを見続けるので)起きない。`FileDescriptor::drop` →
 `scheduler::fd_closing(fd)` が、その fd を `park_fds` に持つ `IoWaiting` スレッドを
-unpark し、起きた側は stream が閉じているのを見て `IOError`(CRuby の
-`rb_thread_fd_close` 相当)。
+unpark し、理由(`ThreadInner::park_fd_closed`)を残す。1 つの fd を待っていた側
+(`scheduler::wait_fd`)はそれを `IOError` "stream closed in another thread" にする
+(CRuby の `rb_thread_io_close_interrupt` 相当。待ち始めたときには開いていたので、
+先に閉じてあった stream への操作の "closed stream" とは別のメッセージになる)。flush が
+パイプの空きを待っている `IO#close` を別スレッドの `close` が起こした場合も同じ。
+`IO.select`(`wait_fds`)は理由を捨てて stream を見直すだけで、CRuby のように待ち続けは
+しない。
 
 ### 12.4 デッドロック検出と停止
 

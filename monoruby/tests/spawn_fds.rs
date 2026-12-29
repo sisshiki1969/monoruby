@@ -227,3 +227,42 @@ fn program_along_the_path() {
         "##,
     );
 }
+
+/// A descriptor that becomes the child's fd 0, 1 or 2 is handed over
+/// blocking: a program that is not Ruby does not expect `EAGAIN` from its
+/// standard streams (CRuby's `stdfd_clear_nonblock`). Any other fd keeps
+/// its flag, and so does `exec`'s. The child is the host CRuby on both
+/// sides, since it is the child that tells.
+#[test]
+fn spawn_hands_over_blocking_standard_streams() {
+    let script = r##"
+    require "socket"; require "io/nonblock"
+    ruby = [ENV.fetch("HOST_RUBY"), "--disable=gems", "-rio/nonblock", "-e"]
+    a, b = UNIXSocket.pair
+    b.nonblock = true
+    pid = spawn(*ruby, "STDOUT.write [STDIN.nonblock?, STDOUT.nonblock?].inspect", in: b, out: b)
+    b.close
+    puts a.read
+    Process.wait(pid)
+    r, w = IO.pipe; w.nonblock = true
+    pid = spawn(*ruby, "STDERR.write STDERR.nonblock?.inspect", err: w); w.close
+    puts r.read; Process.wait(pid)
+    r, w = IO.pipe; w.nonblock = true
+    pid = fork { r.close; exec(*ruby, "STDOUT.write STDOUT.nonblock?.inspect", out: w) }
+    w.close; puts r.read; Process.wait(pid)
+    r, w = IO.pipe; w.nonblock = true
+    r2, w2 = IO.pipe
+    pid = spawn(*ruby, "print IO.for_fd(7, autoclose: false).nonblock?.inspect", 7 => w, out: w2)
+    w2.close
+    puts r2.read; Process.wait(pid)
+    puts w.nonblock?
+    "##;
+    let host = monoruby::tests::ruby_path();
+    let expected = run(Command::new(&host).env("HOST_RUBY", &host), script);
+    let actual = run(
+        Command::new(env!("CARGO_BIN_EXE_monoruby")).env("HOST_RUBY", &host),
+        script,
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "[false, false]\nfalse\nfalse\ntrue\ntrue\n");
+}

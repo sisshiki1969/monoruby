@@ -141,6 +141,10 @@ pub struct ThreadInner {
     /// The fds the current `IoWaiting` park polls, so that
     /// closing one of them can wake the thread (`native::fd_closing`).
     pub(crate) park_fds: Vec<i32>,
+    /// One of `park_fds` was closed while the thread was parked on it
+    /// (`native::fd_closing`): what the wait reports as "stream closed
+    /// in another thread".
+    pub(crate) park_fd_closed: bool,
     /// The kernel thread this thread is running on while it
     /// is inside a GVL-less region (`scheduler::without_gvl`: a syscall
     /// or foreign call that blocks in the kernel). `Some` only for the
@@ -296,6 +300,7 @@ impl ThreadInner {
             parker: None,
             park_indefinite: false,
             park_fds: vec![],
+            park_fd_closed: false,
             blocking_tid: None,
             blocking_ubf: None,
             native_tid: None,
@@ -343,6 +348,7 @@ impl ThreadInner {
             parker: None,
             park_indefinite: false,
             park_fds: vec![],
+            park_fd_closed: false,
             blocking_tid: None,
             blocking_ubf: None,
             native_tid: Some(crate::scheduler::current_kernel_tid()),
@@ -382,6 +388,7 @@ impl ThreadInner {
             parker: None,
             park_indefinite: false,
             park_fds: vec![],
+            park_fd_closed: false,
             blocking_tid: None,
             blocking_ubf: None,
             native_tid: None,
