@@ -35,7 +35,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-30c1f874.js";
+            window.path_to_searchindex_js = "../../searchindex-6b92c400.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2dc4913e.js"></script>
@@ -405,6 +405,7 @@ Rust の builtin が要素ごとにブロックを起動すると 1 要素ごと
 <tr><td><code>__get_or_key(k)</code></td><td><code>key?(k) ? self[k] : k</code> を 1 プローブで（CRuby の <code>rb_hash_lookup2(map, k, k)</code>）。デフォルトは見ない</td></tr>
 <tr><td><code>__pairs</code></td><td><code>[[k, v], ...]</code> のスナップショット</td></tr>
 <tr><td><code>__block_splits_pair?</code></td><td>呼び出し元ブロックの形（`</td></tr>
+<tr><td><code>__yield_pair_as_values?</code>（Kernel）</td><td>呼び出し元ブロックが、キーと値を 2 値で受け取る「代役ブロック」かどうか（下記）</td></tr>
 </tbody>
 </table>
 </div>
@@ -412,6 +413,26 @@ Rust の builtin が要素ごとにブロックを起動すると 1 要素ごと
 <ul>
 <li><code>each</code> / <code>each_pair</code> / <code>each_key</code> / <code>each_value</code> は
 <code>guard = __iter_begin; ... while i &lt; __entry_count ... if __live_at(i) ... ensure __iter_end(guard)</code> の形。</li>
+<li><code>each</code> は基本的に <code>[k, v]</code> を 1 つ yield する（<code>{ |k, v| }</code> のリテラル
+ブロックには JIT がペアを作らずに渡す）。CRuby の <code>Hash#each</code> は
+<code>rb_block_pair_yield_optimizable</code> でブロックに問い合わせ、2 値で yield
+することがある。Ruby で書かれたブロックはペアと 2 値を同じように束縛する
+ので区別が付かないが、CRuby では C で書かれている <code>Enumerable#find</code> と
+<code>#map</code> の内部ブロックは区別が付く。これらは受け取った値を lambda や
+Method に渡すことがあるからである（<code>h.each.find(&amp;-&gt;(k, v) { })</code>、
+<code>h.each.map(&amp;method(:two))</code>、#2836）。monoruby ではその内部ブロックも Ruby
+で書かれているので、メソッドに印を付けて「代役ブロック」として扱う
+（<code>kernel::StandIn</code>）。<code>find</code> のもの（<code>__unpacked_block_args :find</code>）は常に
+2 値、<code>map</code> のもの（<code>__given_block_arity :map</code>）は <code>map</code> が受け取った
+ブロックの必須引数が 2 つ以上のとき 2 値、<code>Enumerator::Chain#each</code> のもの
+（<code>__block_as_proc :each</code>）は CRuby が Proc にして渡すブロックなので Proc
+の規則（lambda でなく、必須数と最大数が等しく 2 以上）で決まる。
+<code>each</code> は呼び出しごとに 1 回 <code>__yield_pair_as_values?</code> で問い合わせ、
+結果をループの中で分岐に使う。ブロックが静的に分かっていて代役で
+なければ JIT がコンパイル時に false に畳むので、<code>each { |k, v| }</code> に
+実行時の問い合わせは残らない（1 呼び出しあたり +7〜18 命令）。ループを
+2 本に分ける形は計測で遅かった（+24 命令）。<code>Hash#any?</code>、<code>Struct#each_pair</code>、<code>ENV.each</code> も同じ問い合わせを
+する。</li>
 <li><code>select</code> / <code>filter</code> は <code>Table.__copy</code> で生きているペアだけを詰めたコピーを
 作る。元の Hash がブロック内で変更されても、渡すペアは変わらない。
 ブロックの戻り値を真偽値で記録し、<code>Table.__retain</code> で一度に詰める。
@@ -424,9 +445,13 @@ Rust の builtin が要素ごとにブロックを起動すると 1 要素ごと
 判定が乗らないよう 3 本のループに分け、<code>__get_or_key</code> を使う。</li>
 <li><code>to_h</code> にブロックが付いたときは <code>each</code> を経由せず位置を直接歩き、
 <code>[k, v]</code> 配列を作らない。結果は <code>__new_hash_with_capacity</code> で事前確保。</li>
-<li><code>map</code> / <code>collect</code> は <code>method(:each).owner == ::Hash</code> を確認したうえで
-<code>__block_splits_pair?</code> をループの外で 1 回だけ判定する（<code>|*vs|</code> の rest
-引数は specialized-yield の対象外になるため）。</li>
+<li><code>map</code> / <code>collect</code> は <code>each</code> が <code>Hash#each</code> のままであること
+（<code>__each_basic?</code>）を確認したうえで <code>__block_splits_pair?</code> をループの外で
+1 回だけ判定する（<code>|*vs|</code> の rest 引数は specialized-yield の対象外に
+なるため）。<code>each</code> が上書きされていれば <code>Enumerable#map</code> に任せる
+（<code>super</code>）。上書きした <code>each</code> がブロックをそのまま <code>Hash#each</code> に渡す
+とき、<code>Hash#each</code> から見えるのが <code>Enumerable#map</code> の代役ブロックで
+なければならないからである。</li>
 <li><code>dig</code> を Rust に移した実験は計測で退行したので Ruby に戻してある
 （<code>hash.rb</code> のコメントに記録）。</li>
 </ul>
