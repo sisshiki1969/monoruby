@@ -361,8 +361,12 @@ vendored の `rbconfig.rb` → `stub/monoruby_hooks/rbconfig_rebase.rb`
   - **Bundler**: リゾルバには手を入れない。lockfile は CRuby が作るものと
     同じで、`ruby` プラットフォームを含んでいれば全ての変種が載る。その
     中からの選択（`MatchPlatform.select_best_local_platform_match`、先頭の
-    「missing でないもの」がインストール / activate される）でソース版を
-    前に出す（`monoruby_hooks/bundler_match_platform.rb`）。ホストの
+    「missing でないもの」がインストール / activate される）は
+    `Gem::Platform.sort_best_platform_match` の順に並ぶので、
+    `operating_system.rb` でその順を変えてソース版を前に出す
+    （Bundler 2.7 以降。それより前の Bundler は自分で並べる）。同じ
+    メソッドを `sort_and_filter_best_platform_match`（リゾルバが lockfile
+    に載せる変種を決める）も使うが、そこからの呼び出しでは変えない。ホストの
     `bundle install` が入れた束はビルド済みだけが入っているので
     `Bundler.setup` は従来どおりそれを使う。一方 monoruby の
     `bundle install` は、ビルド済みがソース版の代わりに入っている束を

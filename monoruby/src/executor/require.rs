@@ -355,32 +355,43 @@ impl Executor {
 
     /// After a library monoruby amends has loaded, load the amendment: a
     /// file under `<install root>/stub/` (source: `monoruby/stdlib/`) that
-    /// reopens what the library just defined. Keyed on the end of the
-    /// loaded file's path, so it applies whichever host Ruby or gem the
-    /// library came from — and works for a file reached through an
-    /// `autoload` with an absolute path, which a same-named stub on
-    /// `$LOAD_PATH` could not intercept.
+    /// reopens what the library just defined. The end of the loaded file's
+    /// path says which files to look at, so a hook applies whichever host
+    /// Ruby or gem the library came from — and works for a file reached
+    /// through an `autoload` with an absolute path, which a same-named
+    /// stub on `$LOAD_PATH` could not intercept. A program's own file can
+    /// end the same way (`myapp/irb/ruby-lex.rb`), so the path alone does
+    /// not make it the library's: the hook runs only once the constant it
+    /// amends is there (#3190).
     pub(super) fn run_load_hooks(&mut self, globals: &mut Globals, path: &std::path::Path) -> Result<()> {
-        /// (suffix of the loaded file's path, stub feature to require next)
-        const LOAD_HOOKS: &[(&str, &str)] = &[
+        /// (suffix of the loaded file's path, what the library defines in
+        /// it and the hook amends, stub feature to require next)
+        const LOAD_HOOKS: &[(&str, &[&str], &str)] = &[
             // Git-sourced gems a host `bundle install` checked out under
             // the host's gem home (`monoruby_hooks/bundler_source_git.rb`).
             (
                 "/bundler/source/git.rb",
+                &["Bundler", "Source", "Git"],
                 "monoruby_hooks/bundler_source_git.rb",
             ),
             // `Bundler.setup` ends `require`'s installed-gem fallback.
-            ("/bundler/runtime.rb", "monoruby_hooks/bundler_runtime.rb"),
+            (
+                "/bundler/runtime.rb",
+                &["Bundler", "Runtime"],
+                "monoruby_hooks/bundler_runtime.rb",
+            ),
             // `Bundler.setup` keeps the host's standard library out of
             // the children's `RUBYLIB`.
             (
                 "/bundler/shared_helpers.rb",
+                &["Bundler", "SharedHelpers"],
                 "monoruby_hooks/bundler_shared_helpers.rb",
             ),
             // error_highlight's `RubyVM::AbstractSyntaxTree`
             // (`monoruby_hooks/error_highlight.rb`).
             (
                 "/error_highlight/base.rb",
+                &["ErrorHighlight", "Spotter"],
                 "monoruby_hooks/error_highlight.rb",
             ),
             // The stand-ins for `DidYouMean::Correctable`'s methods go
@@ -388,34 +399,44 @@ impl Executor {
             // prepends it (`monoruby_hooks/did_you_mean.rb`).
             (
                 "/did_you_mean/core_ext/name_error.rb",
+                &["DidYouMean", "Correctable"],
                 "monoruby_hooks/did_you_mean.rb",
             ),
             // The debug gem's instruction sequences, which its debug.so
             // provides only on CRuby (`monoruby_hooks/debug_session.rb`).
-            ("/debug/session.rb", "monoruby_hooks/debug_session.rb"),
+            (
+                "/debug/session.rb",
+                &["DEBUGGER__", "Session"],
+                "monoruby_hooks/debug_session.rb",
+            ),
             // irb's `RubyVM::InstructionSequence`
             // (`monoruby_hooks/irb.rb`).
-            ("/irb/ruby-lex.rb", "monoruby_hooks/irb.rb"),
+            (
+                "/irb/ruby-lex.rb",
+                &["IRB", "RubyLex"],
+                "monoruby_hooks/irb.rb",
+            ),
             // `gem install` takes a gem's source variant over the one
             // precompiled for CRuby (`monoruby_hooks/rubygems_resolver.rb`),
-            // and so does Bundler among the variants a lockfile holds
-            // (`monoruby_hooks/bundler_match_platform.rb`,
-            // `monoruby_hooks/bundler_definition.rb`).
+            // and `bundle install` counts a bundle that lacks it as
+            // incomplete (`monoruby_hooks/bundler_definition.rb`). The
+            // rest of that preference needs no hook: it is in
+            // `rubygems/defaults/operating_system.rb`.
             (
                 "/rubygems/resolver.rb",
+                &["Gem", "Resolver", "InstallerSet"],
                 "monoruby_hooks/rubygems_resolver.rb",
             ),
             (
-                "/bundler/match_platform.rb",
-                "monoruby_hooks/bundler_match_platform.rb",
-            ),
-            (
                 "/bundler/definition.rb",
+                &["Bundler", "Definition"],
                 "monoruby_hooks/bundler_definition.rb",
             ),
         ];
-        for (suffix, feature) in LOAD_HOOKS {
-            if path.to_str().is_some_and(|p| p.ends_with(suffix)) {
+        for (suffix, constant, feature) in LOAD_HOOKS {
+            if path.to_str().is_some_and(|p| p.ends_with(suffix))
+                && Self::constant_loaded_here(globals, constant)
+            {
                 let hook = stub_dir().join(feature);
                 self.require(globals, &hook, false)?;
             }
@@ -431,6 +452,25 @@ impl Executor {
             self.require(globals, &hook, false)?;
         }
         Ok(())
+    }
+
+    /// Does the constant *names* spell from the top level hold a class or
+    /// module, as this thread sees it? No autoload is run to find out: one
+    /// that has not run yet did not come from the file just loaded.
+    fn constant_loaded_here(globals: &Globals, names: &[&str]) -> bool {
+        let mut class_id = OBJECT_CLASS;
+        for name in names {
+            let module = globals
+                .store
+                .get_constant(class_id, IdentId::get_id(name))
+                .and_then(|state| state.value_here())
+                .and_then(|value| value.is_class_or_module());
+            match module {
+                Some(module) => class_id = module.id(),
+                None => return false,
+            }
+        }
+        true
     }
 
     /// The library monoruby built from the sources of the host gem
