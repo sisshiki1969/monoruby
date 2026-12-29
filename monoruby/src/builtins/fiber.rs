@@ -70,6 +70,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(FIBER_CLASS, "storage", storage_get, 0);
     globals.define_builtin(FIBER_CLASS, builtin_sig("storage=", STORAGE_SET_SIG));
     globals.define_builtin_func(FIBER_CLASS, "to_s", inspect, 0);
+    globals.define_builtin_func(FIBER_CLASS, "__suspended_frames", suspended_frames, 0);
     globals.define_builtin_alias(FIBER_CLASS, "inspect", "to_s");
 }
 
@@ -549,6 +550,46 @@ fn alive_p(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Resul
     // it reads as alive.
     let alive = fiber.is_root() || !fiber.is_terminated();
     Ok(Value::bool(alive))
+}
+
+///
+/// ### Fiber#__suspended_frames (monoruby intrinsic)
+///
+/// The frames of a fiber that is not running, as `Kernel.__caller_frames`
+/// has them: `[yielded_in_line, rows]`. *yielded_in_line* says that the
+/// fiber is in a `Fiber.yield` that compiled code ran with no frame, which
+/// the rows then lack. nil for the current fiber.
+///
+#[monoruby_builtin]
+fn suspended_frames(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    let mut fiber = initialized_fiber(lfp.self_val())?;
+    if fiber.executor_ptr() == (vm as *mut Executor) {
+        return Ok(Value::nil());
+    }
+    // A root fiber's executor is its thread's, gone with the thread.
+    let gone = fiber.is_root() && !crate::scheduler::is_thread_live(fiber.owner_thread());
+    let (in_line, rows) = if gone || fiber.is_terminated() {
+        (false, vec![])
+    } else if let Some(cfp) = fiber.executor().try_cfp() {
+        // SAFETY (of the walk): a fiber that is not the current one is
+        // quiescent while this thread holds the GVL.
+        let in_line = fiber.executor().is_yielding()
+            && globals.store[cfp.lfp().func_id()].is_iseq().is_some();
+        let pc = if in_line { fiber.executor().yield_pc() } else { 0 };
+        (
+            in_line,
+            super::kernel::collect_frames(globals, cfp, 0, false, None, pc),
+        )
+    } else {
+        (false, vec![])
+    };
+    let rows = Value::array_from_vec(rows);
+    Ok(Value::array_from_vec(vec![Value::bool(in_line), rows]))
 }
 
 ///

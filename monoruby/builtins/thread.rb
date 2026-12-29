@@ -1156,3 +1156,33 @@ end
 
 ConditionVariable = Thread::ConditionVariable
 Mutex = Thread::Mutex
+
+# Fiber#backtrace / #backtrace_locations. Here rather than in a file of its
+# own, for `Thread::Backtrace` and because a start reads every file.
+class Fiber
+  def backtrace(*args)
+    if (frames = __frames)
+      frames.map!(&:first)
+    else
+      frames = Kernel.__caller_frames(0).map!(&:first)
+    end
+    return frames if frames.empty?
+    Thread::Backtrace.__slice(frames, args)
+  end
+
+  def backtrace_locations(*args)
+    frames = __frames || Kernel.__caller_frames(0)
+    return frames if frames.empty?
+    Thread::Backtrace.__slice(frames, args)&.map { |f| Thread::Backtrace::Location.new(f) }
+  end
+
+  # The frames of a fiber that is not the running one (nil).
+  private def __frames
+    in_line, frames = __suspended_frames
+    if in_line && (site = frames[0])
+      line = "#{site[1]}:#{site[3]}:in 'Fiber.yield'".force_encoding(site[1].encoding)
+      frames.unshift([line, site[1], site[2], site[3], "Fiber.yield".b, site[5]])
+    end
+    frames
+  end
+end

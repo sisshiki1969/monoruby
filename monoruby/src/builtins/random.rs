@@ -9,7 +9,20 @@ use num::{Signed, Zero};
 //
 
 pub(super) fn init(globals: &mut Globals) {
-    let klass = globals.define_class_under_obj("Random").id();
+    // CRuby's `Random::Base`: the generator methods, with no allocator (an
+    // extension's generator class gives its own).
+    //
+    // It is made with no name: it is `Random`'s superclass and a constant
+    // of `Random` at once.
+    let object = globals.object_class();
+    let base = globals.store.define_unnamed_class(Some(object));
+    let klass = globals.define_class("Random", base, OBJECT_CLASS).id();
+    let base = base.id();
+    globals.store[base].set_name("Base".to_string());
+    globals.store[base].set_parent(klass);
+    globals.set_constant_by_str(klass, "Base", globals.store[base].get_module().as_val());
+    globals.store[base].clear_alloc_func();
+    globals.store[klass].set_alloc_func(crate::default_alloc_func);
     globals.define_builtin(klass, builtin_sig("srand", RANDOM_SRAND_SIG).class_method());
     globals.define_builtin(klass, builtin_sig("rand", RANDOM_RAND_SIG).class_method());
     globals.define_builtin(
@@ -21,22 +34,22 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_class_func(klass, "new_seed", new_seed, 0);
     globals.define_builtin_class_func(klass, "seed", random_seed, 0);
     globals.define_builtin(
-        klass,
+        base,
         builtin_sig("initialize", RANDOM_INIT_M_SIG).private(),
     );
     globals.define_builtin(
         klass,
         builtin_sig("initialize_copy", RANDOM_INIT_COPY_SIG).private(),
     );
-    globals.define_builtin(klass, builtin_sig("rand", RAND_SIG));
+    globals.define_builtin(base, builtin_sig("rand", RAND_SIG));
     // CRuby defines `Random::Formatter#random_number` in C (random.c) and the
     // stdlib `random/formatter` builds its helpers on it; binding it here on
     // the instance side (the class side is bound above) keeps the vendored
     // formatter working for `Random.new.alphanumeric` etc. The Formatter
     // module wiring itself lives in `builtins/random.rb`.
     globals.define_builtin(klass, builtin_sig("random_number", RAND_SIG));
-    globals.define_builtin(klass, builtin_sig("bytes", INSTANCE_BYTES_SIG));
-    globals.define_builtin_func(klass, "seed", inst_seed, 0);
+    globals.define_builtin(base, builtin_sig("bytes", INSTANCE_BYTES_SIG));
+    globals.define_builtin_func(base, "seed", inst_seed, 0);
     globals.define_builtin(klass, builtin("state", inst_state, 0).private());
     globals.define_builtin(klass, builtin_sig("==", INST_EQ_SIG));
     // CRuby keeps both halves of the Marshal protocol private on Random.
@@ -858,6 +871,26 @@ fn random_bytes_inner(vm: &mut Executor, globals: &mut Globals, size_arg: Value)
 #[cfg(test)]
 mod tests {
     use crate::tests::*;
+
+    /// `Random::Base`: `Random`'s superclass, with the generator methods
+    /// and no allocator (#2592).
+    #[test]
+    fn random_base() {
+        run_test(
+            r##"
+            def e = (yield rescue "#{$!.class}: #{$!.message}")
+            b = Random::Base
+            sub = Class.new(Random) { def rand(*) = [:sub, super] }
+            [b.name, b.superclass, Random.superclass, Random.ancestors.take(4), b.ancestors.take(3),
+             b.instance_methods(false).sort, b.private_instance_methods(false),
+             %i[rand bytes seed initialize].map { |m| Random.instance_method(m).owner },
+             e { b.new }, e { b.allocate }, e { Class.new(b).new }.sub(/0x\h+/, ""),
+             Random.new(5).rand(100), Random.new(5).bytes(3), Random.new(5).seed, sub.new(5).rand(100),
+             Marshal.load(Marshal.dump(Random.new(3))) == Random.new(3), Random.new(3).dup.rand(1000),
+             [1, 2, 3, 4].shuffle(random: Random.new(7))]
+            "##,
+        );
+    }
 
     #[test]
     fn rand_fixnum_limit_stream() {

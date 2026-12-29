@@ -1,13 +1,14 @@
 # Random::Formatter wiring.
 #
 # CRuby wires the (initially method-less) `Random::Formatter` module into
-# `Random` at boot (random.c): both instances and the class itself dispatch
-# through it, and requiring `random/formatter` (directly, or via
-# `securerandom`) fills the module in with the formatting helpers —
-# `hex`, `base64`, `alphanumeric`, `uuid`, … The primitives those helpers
-# build on (`rand` / `random_number`) are native (`src/builtins/random.rs`),
-# defined directly on Random, so they win over the module for Random itself
-# while still backing SecureRandom, which only extends the module.
+# `Random::Base` and `Random`'s singleton class at boot (random.c): both
+# instances and the class itself dispatch through it, and requiring
+# `random/formatter` (directly, or via `securerandom`) fills the module in
+# with the formatting helpers — `hex`, `base64`, `alphanumeric`, `uuid`, …
+# The primitives those helpers build on (`rand` / `random_number`) are native
+# (`src/builtins/random.rs`), defined directly on Random and its superclass,
+# so they win over the module for Random itself while still backing
+# SecureRandom, which only extends the module.
 class Random
   module Formatter
     # CRuby implements these two in C (random.c) for any receiver that
@@ -137,7 +138,7 @@ class Random
     end
   end
 
-  include Formatter
+  Base.include Formatter
   class << self
     include Random::Formatter
   end

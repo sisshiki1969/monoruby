@@ -43,6 +43,11 @@ impl Executor {
         self.yielding
     }
 
+    /// See the `yield_pc` field.
+    pub(crate) fn yield_pc(&self) -> u64 {
+        self.yield_pc
+    }
+
     pub(crate) fn set_yielding(&mut self, b: bool) {
         self.yielding = b;
     }
