@@ -1,8 +1,28 @@
-# Complex class is now implemented in Rust (builtins/numeric/complex.rs).
-# This file adds Ruby-side helpers and visibility tweaks that are
-# easier to express in Ruby.
-
 class Complex
+  # Keep the component reads independent of redefinitions of real,
+  # imaginary and denominator. The arithmetic still dispatches normally.
+  Parts.freeze
+  private_constant :Parts
+
+  def denominator
+    Parts.__real(self).denominator.lcm(Parts.__imag(self).denominator)
+  end
+
+  def numerator
+    r = Parts.__real(self)
+    i = Parts.__imag(self)
+    d = r.denominator.lcm(i.denominator)
+    # Keep the order of the component methods, then both divisions,
+    # then the multiplications. A Numeric may implement any of them.
+    rn = r.numerator
+    rd = r.denominator
+    inum = i.numerator
+    id = i.denominator
+    x = d / rd
+    y = d / id
+    Parts.__build(rn * x, inum * y)
+  end
+
   # marshal_dump is a private instance method per CRuby.
   private :marshal_dump
 

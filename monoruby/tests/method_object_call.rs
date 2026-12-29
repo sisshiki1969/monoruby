@@ -315,3 +315,22 @@ fn a_wrong_number_of_arguments_through_send() {
         "#,
     );
 }
+
+#[test]
+fn native_method_proc_bindings_hide_builtin_locals() {
+    run_test_once(
+        r#"
+        c = Complex(2, 5)
+        [Set.method(:new), c.method(:numerator), c.method(:denominator),
+         "ab".method(:bytes), (1..3).method(:collect), 1.method(:nonzero?),
+         {a: 1}.method(:select), [].method(:size)].map do |m|
+          f = m.to_proc
+          b = f.binding
+          info = [m.name, f.arity, f.parameters, f.source_location.nil?,
+                  b.receiver.equal?(m.receiver), b.local_variables, b.source_location]
+          b.local_variable_set(:temp, 42)
+          [info, f.binding.local_variables]
+        end
+        "#,
+    );
+}

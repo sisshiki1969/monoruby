@@ -107,6 +107,8 @@ pub(super) fn init(globals: &mut Globals) {
         builtin_sig("push", PUSH_SIG).inline(inline_gen2!(array_push)),
     );
     globals.define_builtin_alias(ARRAY_CLASS, "append", "push");
+    // Range#map appends to a fresh Array even when a program replaces <<.
+    globals.define_builtin_alias(ARRAY_CLASS, "__append", "<<");
     globals.define_builtin(ARRAY_CLASS, builtin_sig("pop", POP_SIG));
     let fid = globals.define_builtin(ARRAY_CLASS, builtin_sig("==", EQ_SIG));
     globals.store.set_walker(Walker::ArrayEq, fid);
@@ -330,7 +332,6 @@ pub(crate) fn init_recv_escape_ruby(globals: &mut Globals) {
         .check_method_for_class(ARRAY_CLASS, IdentId::_INDEX)
         .and_then(|entry| entry.func_id())
         .expect("Array#[] is not defined");
-    globals.store[index].set_native_reflection();
     globals
         .store
         .set_recv_escape(index, RecvEscape::transparent());

@@ -153,7 +153,6 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
         INTEGER_CLASS,
         builtin("odd?", odd_, 0).inline(inline_gen2!(integer_pred(IntegerPred::Odd))),
     );
-    globals.define_builtin_func(INTEGER_CLASS, "nonzero?", nonzero_, 0);
     globals.define_builtin(
         INTEGER_CLASS,
         builtin("zero?", zero_, 0).inline(inline_gen2!(integer_pred(IntegerPred::Zero))),
@@ -1666,25 +1665,6 @@ fn odd_(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
         _ => unreachable!(),
     };
     Ok(Value::bool(b))
-}
-
-///
-/// ### Numeric#nonzero?
-///
-/// - nonzero? -> self | nil
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Numeric/i/nonzero=3f.html]
-#[monoruby_builtin]
-fn nonzero_(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    if match lfp.self_val().unpack() {
-        RV::Fixnum(i) => i == 0,
-        RV::BigInt(b) => b.is_zero(),
-        _ => unreachable!(),
-    } {
-        Ok(Value::nil())
-    } else {
-        Ok(lfp.self_val())
-    }
 }
 
 ///

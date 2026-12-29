@@ -255,6 +255,23 @@ fn succ() {
 }
 
 #[test]
+fn nonzero_uses_numeric_and_observes_override_after_warmup() {
+    run_test_once(
+        r#"
+        def nz(i) = i.nonzero?
+        160.times { |i| nz(i % 3) }
+        values = [nz(0), nz(-1), nz(2**76), nz(-(2**76))]
+        m = 0.method(:nonzero?)
+        class Integer
+          def zero? = self == 9
+        end
+        [values, m.owner, m.arity, m.parameters, m.source_location.nil?,
+         nz(9), nz(0), nz(2**76), m.call]
+        "#,
+    );
+}
+
+#[test]
 fn to_f() {
     run_tests(&[
         "253.to_f",

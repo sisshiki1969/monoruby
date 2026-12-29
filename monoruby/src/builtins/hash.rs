@@ -145,6 +145,17 @@ pub(super) fn init(globals: &mut Globals) {
     // `Hash#transform_keys!` (builtins/hash.rb) builds its result in a fresh
     // hash and adopts that table here, copying no entry.
     globals.define_builtin(HASH_CLASS, builtin_sig("__take_table", TAKE_TABLE_SIG));
+    // A subclass override of __dup_table must not make select modify
+    // its receiver. Route both operations through a private module.
+    let table = globals
+        .store
+        .define_module_with_identid(IdentId::get_id("Table"), HASH_CLASS)
+        .id();
+    globals.define_builtin(table, builtin_sig("__copy", COPY_TABLE_SIG).class_method());
+    globals.define_builtin(
+        table,
+        builtin_sig("__retain", RETAIN_TABLE_SIG).class_method(),
+    );
     // The table copy + positional value store behind `Hash#transform_values(!)`
     // (builtins/hash.rb): the keys never change, so the result is a dup of the
     // table whose value slots are overwritten in place — no per-pair digest,
@@ -189,10 +200,6 @@ pub(super) fn init(globals: &mut Globals) {
     // each_key / each_value: implemented in Ruby (builtins/hash.rb) on the
     // live positional walk, so a hot call site can inline both the method
     // and the block (same reasoning as `each`).
-    globals.define_builtin(
-        HASH_CLASS,
-        builtin("select", select, 0).aliases(&["filter"]),
-    );
     globals.define_builtin(
         HASH_CLASS,
         builtin("select!", select_, 0).aliases(&["filter!"]),
@@ -391,8 +398,6 @@ pub(crate) extern "C" fn hash_alloc_func(class_id: ClassId, _: &mut Globals) -> 
 }
 
 /// Build an Enumerator whose `size` returns the receiver hash's current size.
-/// Used by methods like `each`, `select`, `transform_values` etc. when called
-/// without a block.
 fn hash_to_sized_enum(
     vm: &mut Executor,
     globals: &Globals,
@@ -401,7 +406,7 @@ fn hash_to_sized_enum(
     pc: BytecodePtr,
 ) -> Result<Value> {
     // The Enumerator records the name the *call site* used, so
-    // `{a: 1}.filter` reads `…:filter` rather than `…:select` (CRuby's
+    // `{a: 1}.filter!` reads `…:filter!` rather than `…:select!` (CRuby's
     // `rb_frame_this_func()`); `method` is the definition name, and the
     // fallback wherever the call site cannot be trusted to name it.
     let method = super::kernel::invoked_name(vm, globals, self_val, method);
@@ -2037,12 +2042,11 @@ fn get_or_key(
 ///
 /// ### Hash#__dup_table (internal)
 ///
-/// The table copy behind `Hash#transform_values`: the entries and the
-/// compare_by_identity mode are duplicated, but — matching CRuby's
+/// The table copy behind `Hash#transform_values` and `Hash#select`.
+/// The entries and compare_by_identity mode are duplicated, but — matching CRuby's
 /// `hash_dup_with_compare_by_id` — the default value/proc is not, and the
-/// copy is a plain `Hash` regardless of the receiver's class. The caller
-/// then overwrites the value slots in place via `__set_value_at`, so no
-/// key is ever re-hashed.
+/// copy is a plain `Hash` regardless of the receiver's class. Callers
+/// operate on the copy by position, so no key is ever re-hashed.
 ///
 #[monoruby_builtin]
 fn dup_table(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
@@ -2058,6 +2062,41 @@ fn table_copy(vm: &mut Executor, globals: &mut Globals, val: Value) -> Result<Va
         .as_mut()
         .set_defalut_value(Value::nil(), vm, globals)?;
     Ok(Value::hash_from_inner(inner))
+}
+
+#[monoruby_builtin]
+fn copy_table(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    src: Value,
+) -> Result<Value> {
+    if src.try_hash_ty().is_none() {
+        return Err(MonorubyErr::typeerr("expected a Hash"));
+    }
+    table_copy(vm, globals, src)
+}
+
+#[monoruby_builtin]
+fn retain_table(
+    _: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    value: Value,
+    flags: Value,
+) -> Result<Value> {
+    let mut h = value
+        .try_hash_ty()
+        .ok_or_else(|| MonorubyErr::typeerr("expected a Hash"))?;
+    let keep = flags
+        .try_array_ty()
+        .ok_or_else(|| MonorubyErr::typeerr("expected an Array"))?;
+    value.ensure_not_frozen(&globals.store)?;
+    h.check_iter()?;
+    h.retain_positions(&keep);
+    Ok(value)
 }
 
 ///
@@ -2742,52 +2781,7 @@ fn each(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> 
 }
 
 ///
-/// ### Hash#select
-///
-/// - select -> Enumerator
-/// - select {|key, value| ... } -> Hash
-/// - filter -> Enumerator
-/// - filter {|key, value| ... } -> Hash
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Hash/i/filter.html]
-#[monoruby_builtin]
-fn select(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
-    let bh = match lfp.block() {
-        None => {
-            let id = IdentId::get_id("select");
-            return hash_to_sized_enum(vm, globals, id, lfp.self_val(), pc);
-        }
-        Some(block) => block,
-    };
-    let src = lfp.self_val().as_hash();
-    let mut inner = HashmapInner::default();
-    if src.is_compare_by_identity() {
-        inner.compare_by_identity(vm, globals)?;
-    }
-    // CRuby walks a copy of the receiver (`hash_dup_with_compare_by_id`),
-    // so what the block does to the receiver changes neither what is
-    // yielded nor the walk itself. The copy here is the receiver's pairs,
-    // taken up front and kept on the temp stack: once the block replaces or
-    // deletes the receiver's entry, they are referenced from nowhere else,
-    // and a collection in a later block call would free them. The result
-    // can stay a bare `HashmapInner` until the walk ends: `insert` stores
-    // the pairs as they are, so all it holds is on the temp stack already.
-    vm.with_temp_scope(|vm| {
-        let data = vm.get_block_data(globals, bh)?;
-        let base = vm.temp_len();
-        let n = vm.temp_push_pairs(src);
-        for i in 0..n {
-            let (k, v) = vm.temp_pair(base, i);
-            if vm.invoke_block(globals, &data, &[k, v])?.as_bool() {
-                inner.insert(k, v, vm, globals)?;
-            }
-        }
-        Ok(Value::hash_from_inner(inner))
-    })
-}
-
-///
-/// ### Hash#select
+/// ### Hash#select!
 ///
 /// select! -> Enumerator
 /// select! {|key, value| ... } -> self | nil
@@ -3003,8 +2997,7 @@ fn reject(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -
     if lfp.self_val().as_hash().is_compare_by_identity() {
         inner.compare_by_identity(vm, globals)?;
     }
-    // A rooted copy of the pairs is walked into a bare `HashmapInner`, as
-    // in `select`.
+    // Walk a rooted copy of the pairs into a bare `HashmapInner`.
     vm.with_temp_scope(|vm| {
         let p = vm.get_block_data(globals, bh)?;
         let base = vm.temp_len();

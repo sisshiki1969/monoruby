@@ -112,6 +112,25 @@ class Hash
     self
   end
 
+  # The block may change the original hash. Walk a detached copy and
+  # apply the decisions in one pass, without hashing or comparing keys.
+  Table.freeze
+  private_constant :Table
+
+  def select
+    return __sized_enum(__frame_this_func, :__size) unless __block_given?
+    h = Table.__copy(self)
+    keep = []
+    i = 0
+    n = h.__entry_count
+    while i < n
+      keep.__append(yield(h.__key_at(i), h.__value_at(i)) ? true : false)
+      i += 1
+    end
+    Table.__retain(h, keep)
+  end
+  __define_twin :filter, :select
+
   # Hash#to_h
   # to_h -> self
   # to_h {|key, value| block } -> Hash

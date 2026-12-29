@@ -163,7 +163,10 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(STRING_CLASS, builtin_sig("ljust", LJUST_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("rjust", RJUST_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("lines", LINES_SIG));
-    globals.define_builtin_func(STRING_CLASS, "bytes", bytes, 0);
+    globals.define_builtin(
+        STRING_CLASS,
+        builtin("__byte_array", byte_array, 0).private(),
+    );
     let getbyte_fid = globals.define_builtin(
         STRING_CLASS,
         builtin_sig("getbyte", GETBYTE_SIG).inline(inline_gen2!(string_getbyte)),
@@ -8555,27 +8558,15 @@ fn lines(
     }
 }
 
-///
-/// ### String#bytes
-///
-/// - bytes -> [Integer]
-/// - bytes {|byte| ... } -> self
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/String/i/bytes.html]
+/// Bulk conversion for the no-block form of String#bytes.
 #[monoruby_builtin]
-fn bytes(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let receiver = lfp.self_val();
-    if let Some(bh) = lfp.block() {
-        yield_live_bytes(vm, globals, receiver, bh)?;
-        Ok(receiver)
-    } else {
-        Ok(Value::array_from_iter(
-            receiver
-                .as_rstring_inner()
-                .iter()
-                .map(|b| Value::integer(*b as i64)),
-        ))
-    }
+fn byte_array(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(Value::array_from_iter(
+        lfp.self_val()
+            .as_rstring_inner()
+            .iter()
+            .map(|b| Value::integer(*b as i64)),
+    ))
 }
 
 /// The block may change the receiver, so each byte is read from it as

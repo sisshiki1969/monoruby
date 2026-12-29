@@ -204,8 +204,10 @@ frozen 検査（`FrozenError`）の後 `Array::set_index` を呼び、メソッ�
 ネイティブ関数の生成器は `builtins/array.rs::init` で登録する。
 `[]` と `slice` は Ruby の組み込みメソッドを読み込んでから
 `init_recv_escape_ruby` で共通の `FuncId` に生成器を登録する。
-この関数の `native_reflection` により、`Method` などは可変長の C メソッドと
-同じ引数情報とソース位置を返す。実行時の引数検査は Ruby の定義に従う。
+`builtins::init_native_reflection` でこの `FuncId` に印を付けるので、
+`Method` などは可変長の C メソッドと同じ引数情報とソース位置を返す。
+実行時の引数検査は Ruby の定義に従う。ユーザーが同じ名前で再定義した
+メソッドにはこの印は付かない。
 
 | メソッド | 生成器 | 出るもの |
 |---|---|---|

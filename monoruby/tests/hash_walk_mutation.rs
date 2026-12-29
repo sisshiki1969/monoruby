@@ -103,6 +103,79 @@ fn hash_walk_enumerable() {
     );
 }
 
+#[test]
+fn select_filters_a_copy_without_hashing_the_keys_again() {
+    run_test_once(
+        r#"
+        class SelectKey
+          def initialize(i) = @i = i
+          def hash = ($probes += 1; @i)
+        end
+        $probes = 0
+        h = Hash.new(:missing)
+        16.times { |i| h[SelectKey.new(i)] = i }
+        $probes = 0
+        seen = []
+        r = h.select do |k, v|
+          h.clear if v == 0
+          seen << v
+          v % 3 == 2
+        end
+        [seen, r.values, r.default, h.empty?, $probes]
+        "#,
+    );
+}
+
+#[test]
+fn filter_keeps_identity_and_uses_the_hash_size_and_method_name() {
+    run_test_once(
+        r#"
+        class FilterHash < Hash
+          def size = raise("unexpected size")
+          def each = raise("unexpected each")
+          def compare_by_identity? = raise("unexpected compare_by_identity?")
+        end
+        h = FilterHash.new { :missing }.compare_by_identity
+        a = "a".dup
+        b = "a".dup
+        h[a] = 1
+        h[b] = 2
+        e = h.filter
+        before = e.size
+        h[:skip] = 3
+        r = e.each { |k, v| v < 3 }
+        m = h.method(:filter)
+        [before, e.size, {a: 1}.filter.inspect, m == h.method(:select), m.original_name,
+         m.arity, m.parameters, m.source_location.nil?, r.class, r.compare_by_identity?,
+         r.default_proc, r.size, r[a], r[b]]
+        "#,
+    );
+}
+
+#[test]
+fn select_preserves_order_across_table_sizes_and_overridden_copy() {
+    run_test_once(
+        r#"
+        class SelectSource < Hash
+          def __dup_table = self
+        end
+        def last_three(h)
+          n = h.size
+          h.filter { |k, v| v >= n - 3 ? :keep : nil }
+        end
+        160.times { last_three({1 => 0, 2 => 1, 3 => 2}) }
+        [0, 1, 3, 4, 8, 9, 256].map do |n|
+          h = SelectSource.new
+          n.times { |i| h[i] = i }
+          r = last_three(h)
+          before = [r.to_a, r[0], r[n - 1], r.shift]
+          r[:more] = n
+          [h.size, before, r.to_a, h.select { false }, h.select { true } == h]
+        end
+        "#,
+    );
+}
+
 // `delete_if` / `keep_if` / `select!` / `reject!` delete each pair as it is
 // reached, so the block sees the Hash shrink, a freeze in the block
 // raises at the next deletion, and `select!` / `reject!` answer `self`

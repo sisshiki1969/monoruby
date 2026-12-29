@@ -168,19 +168,21 @@ class Range
     self
   end
   
-  # `Enumerable#map` / `#flat_map` with an Integer fast path in front.
-  # `__builtin_map` runs the two-Fixnum case as a counted loop, with no
-  # `<=>` / `succ` dispatch per element, and answers `nil` for every other
-  # shape — a String or Symbol range, an endless one, a Bignum endpoint, a
-  # type that only has `succ` — which then walks `Range#each` by way of
-  # `Enumerable`. `map` always builds an Array, so `nil` is unambiguous.
-  # The counted loop stands for `each` only while that is the builtin one
-  # (`__builtin_each_q`, which compiled code knows the answer of): a
-  # program's own `Range#each`, or a subclass's, is what CRuby walks.
-  def map(&block)
-    return __sized_enum(__frame_this_func, :size) unless block
-    res = __builtin_map(&block) if __builtin_each_q
-    res.nil? ? super : res
+  # A counted loop and a direct yield let the JIT inline the caller's
+  # block. Enumerable handles other endpoints and any override of each,
+  # including one that yields several values at a time.
+  def map
+    return __sized_enum(__frame_this_func, :size) unless __block_given?
+    return super unless __builtin_each_q && __integer_endpoints?
+    i = __begin
+    e = __end
+    e -= 1 if __exclude_end?
+    res = []
+    while i <= e
+      res.__append(yield(i))
+      i += 1
+    end
+    res
   end
   __define_twin :collect, :map
 
@@ -652,7 +654,7 @@ class Range
     end
   end
 
-  private :__builtin_map, :__builtin_flat_map
+  private :__builtin_flat_map
 
   private
 

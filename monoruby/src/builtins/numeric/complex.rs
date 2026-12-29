@@ -60,8 +60,18 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     globals.define_builtin_func(COMPLEX_CLASS, "infinite?", infinite_q, 0);
     globals.define_builtin(COMPLEX_CLASS, builtin_sig("fdiv", FDIV_SIG));
     globals.define_builtin(COMPLEX_CLASS, builtin_sig("**", POW_SIG));
-    globals.define_builtin_func(COMPLEX_CLASS, "numerator", numerator, 0);
-    globals.define_builtin_func(COMPLEX_CLASS, "denominator", denominator, 0);
+    // Read and build raw components without dispatching to overridable
+    // Complex accessors or to the public Complex() conversion.
+    let parts = globals
+        .store
+        .define_module_with_identid(IdentId::get_id("Parts"), COMPLEX_CLASS)
+        .id();
+    globals.define_builtin(parts, builtin_sig("__real", PART_REAL_SIG).class_method());
+    globals.define_builtin(parts, builtin_sig("__imag", PART_IMAG_SIG).class_method());
+    globals.define_builtin(
+        parts,
+        builtin_sig("__build", BUILD_PARTS_SIG).class_method(),
+    );
     globals.define_builtin_func(COMPLEX_CLASS, "hash", hash, 0);
     globals.define_builtin_func(COMPLEX_CLASS, "marshal_dump", marshal_dump, 0);
     globals.define_builtin_func(COMPLEX_CLASS, "to_f", to_f, 0);
@@ -585,70 +595,48 @@ fn fdiv(
     )
 }
 
-///
-/// ### Complex#numerator
-///
+// These primitives remain reachable through const_get. Validate the
+// payload before reading it, even though complex.rb only passes self.
 #[monoruby_builtin]
-fn numerator(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let self_val = lfp.self_val();
-    let c = self_val.as_complex();
-    // Every intermediate can be a heap numeric (Bignum/Rational) that
-    // only these Rust locals reference across the following dispatches —
-    // keep each rooted for the duration.
-    vm.with_temp_scope(|vm| {
-        let d = complex_denominator(vm, globals, c)?;
-        vm.temp_push(d);
-        let num_id = IdentId::get_id("numerator");
-        let div_id = IdentId::_DIV;
-        let mul_id = IdentId::_MUL;
-        let den_id = IdentId::get_id("denominator");
-        let re_num = vm.invoke_method_inner(globals, num_id, c.re().get(), &[], None, None)?;
-        vm.temp_push(re_num);
-        let re_den = vm.invoke_method_inner(globals, den_id, c.re().get(), &[], None, None)?;
-        vm.temp_push(re_den);
-        let im_num = vm.invoke_method_inner(globals, num_id, c.im().get(), &[], None, None)?;
-        vm.temp_push(im_num);
-        let im_den = vm.invoke_method_inner(globals, den_id, c.im().get(), &[], None, None)?;
-        vm.temp_push(im_den);
-        let re_scale = vm.invoke_method_inner(globals, div_id, d, &[re_den], None, None)?;
-        vm.temp_push(re_scale);
-        let im_scale = vm.invoke_method_inner(globals, div_id, d, &[im_den], None, None)?;
-        vm.temp_push(im_scale);
-        let re = vm.invoke_method_inner(globals, mul_id, re_num, &[re_scale], None, None)?;
-        vm.temp_push(re);
-        let im = vm.invoke_method_inner(globals, mul_id, im_num, &[im_scale], None, None)?;
-        let re_r = Real::try_from(globals, re)?;
-        let im_r = Real::try_from(globals, im)?;
-        Ok(Value::complex(re_r, im_r))
-    })
-}
-
-///
-/// ### Complex#denominator
-///
-#[monoruby_builtin]
-fn denominator(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let self_val = lfp.self_val();
-    let c = self_val.as_complex();
-    complex_denominator(vm, globals, c)
-}
-
-fn complex_denominator(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    c: &ComplexInner,
+fn part_real(
+    _: &mut Executor,
+    _: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    value: Value,
 ) -> Result<Value> {
-    let den_id = IdentId::get_id("denominator");
-    vm.with_temp_scope(|vm| {
-        let re_den = vm.invoke_method_inner(globals, den_id, c.re().get(), &[], None, None)?;
-        // A fresh Integer (a Bignum one for a Rational part) that only
-        // this local holds while the imaginary part's `#denominator`
-        // runs, and that can collect.
-        vm.temp_push(re_den);
-        let im_den = vm.invoke_method_inner(globals, den_id, c.im().get(), &[], None, None)?;
-        let lcm_id = IdentId::get_id("lcm");
-        vm.invoke_method_inner(globals, lcm_id, re_den, &[im_den], None, None)
-    })
+    let c = value
+        .try_complex()
+        .ok_or_else(|| MonorubyErr::typeerr("expected a Complex"))?;
+    Ok(c.re().get())
+}
+
+#[monoruby_builtin]
+fn part_imag(
+    _: &mut Executor,
+    _: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    value: Value,
+) -> Result<Value> {
+    let c = value
+        .try_complex()
+        .ok_or_else(|| MonorubyErr::typeerr("expected a Complex"))?;
+    Ok(c.im().get())
+}
+
+#[monoruby_builtin]
+fn build_parts(
+    _: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    real: Value,
+    imag: Value,
+) -> Result<Value> {
+    let real = Real::try_from(globals, real)?;
+    let imag = Real::try_from(globals, imag)?;
+    Ok(Value::complex(real, imag))
 }
 
 ///

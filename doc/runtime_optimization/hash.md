@@ -240,6 +240,7 @@ Rust の builtin が要素ごとにブロックを起動すると 1 要素ごと
 | `__live_at(i)` | 位置 i が生きているか |
 | `__key_at(i)` / `__value_at(i)` | O(1) の位置参照。範囲外・tombstone は nil（エラー経路が無いので `while` ループに境界機構が要らない） |
 | `__set_value_at(i, v)` | 位置指定の値上書き。ダイジェストもプローブも走らない |
+| `Table.__copy(h)` / `Table.__retain(h, keep)` | テーブルを複製し、位置ごとの真偽値を使って一括で詰める |
 | `__iter_begin` / `__iter_end(g)` | 反復参照の取得・返却（inline の深度は飽和するので戻り値を必ず返す） |
 | `__dup_table` | エントリと identity モードだけを複製。デフォルトは持たず、常に素の `Hash`（CRuby の `hash_dup_with_compare_by_id`） |
 | `__new_hash_with_capacity(n)` | 容量指定の空 Hash |
@@ -252,6 +253,10 @@ Rust の builtin が要素ごとにブロックを起動すると 1 要素ごと
 - `each` / `each_pair` / `each_key` / `each_value` は
   `guard = __iter_begin; ... while i < __entry_count ... if __live_at(i) ...
   ensure __iter_end(guard)` の形。
+- `select` / `filter` は `Table.__copy` で生きているペアだけを詰めたコピーを
+  作る。元の Hash がブロック内で変更されても、渡すペアは変わらない。
+  ブロックの戻り値を真偽値で記録し、`Table.__retain` で一度に詰める。
+  各キーの `hash` や `eql?` を呼び直す必要がない。
 - `transform_values` は `__dup_table` + `__set_value_at` で、**キーは変わらない
   ので一度も再ハッシュもプローブもしない**。切り離したコピーを歩くので
   ガードも不要で、全位置が生きている。`transform_values!` は同じ位置上書きを

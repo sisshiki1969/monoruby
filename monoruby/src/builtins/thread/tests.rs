@@ -1644,41 +1644,43 @@ fn mutex_synchronize_release_is_uninterruptible() {
     // against itself. Shaped after
     // `core/mutex/lock_spec.rb`'s "does not raise deadlock if a
     // fiber's attempt to lock was interrupted".
+    // The sender must be able to interrupt synchronize and its ensure,
+    // but not the driver (e.g. Integer#times between two fibers). Keep
+    // at most one interrupt queued while delivery is masked.
     run_test_once(
         r#"
             lock = Mutex.new
             errs = []
-            t2 = nil
-            t1 = Thread.new do
-              loop do
-                sleep 0.001
-                t2.raise if t2
-              end
-            end
-            t2 = Thread.new do
-              10.times do
-                Fiber.new do
-                  begin
-                    loop { lock.synchronize {} }
-                  rescue RuntimeError
+            interrupt = Class.new(RuntimeError)
+            Thread.new do
+              Thread.handle_interrupt(interrupt => :never) do
+                target = Thread.current
+                sender = Thread.new do
+                  loop do
+                    sleep 0.001
+                    target.raise interrupt unless target.pending_interrupt?(interrupt)
+                  end
+                end
+                10.times do
+                  Fiber.new do
+                    Thread.handle_interrupt(interrupt => :immediate) do
+                      loop { lock.synchronize {} }
+                    end
+                  rescue interrupt
                   rescue ThreadError => e
                     errs << e.message
-                  end
-                end.resume
-                Fiber.new do
-                  begin
+                  end.resume
+                  Fiber.new do
                     lock.synchronize {}
                   rescue ThreadError => e
                     errs << e.message
-                  end
-                end.resume
-              rescue RuntimeError
-                retry
+                  end.resume
+                end
+                sender.kill.join
               end
-            end
-            t2.join
-            t1.kill
-            t1.join
+            rescue interrupt
+              # One last interrupt may be delivered when the mask is removed.
+            end.join
             errs
             "#,
     );
