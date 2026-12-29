@@ -168,6 +168,9 @@ class Range
     self
   end
   
+  # Use the same guard for the integer loop in Enumerable#map.
+  alias __range_each? __builtin_each_q
+
   def flat_map(&block)
     return __sized_enum(__frame_this_func, :size) unless block
     res = __builtin_flat_map(&block) if __builtin_each_q

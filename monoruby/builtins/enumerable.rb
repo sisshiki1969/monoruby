@@ -290,9 +290,9 @@ module Enumerable
     obj
   end
 
-  # Range supplies the native endpoint check. Other Enumerables can
-  # fold this guard to false without asking either endpoint its type.
-  private def __integer_range?
+  # Only Range can use the integer loop. The JIT can fold this guard
+  # away for other receivers and when Range#each has been overridden.
+  private def __range_each?
     false
   end
 
@@ -306,7 +306,7 @@ module Enumerable
     # Keep the integer loop here so Range inherits both method entries
     # and the JIT can still inline the caller's block. An overridden each
     # must see the original block arity and may yield multiple values.
-    if __integer_range? && __builtin_each_q
+    if __range_each? && __integer_range?
       i = __begin
       e = __end
       e -= 1 if __exclude_end?
