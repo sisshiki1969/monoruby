@@ -40,10 +40,10 @@ fn a_program_that_never_touches_gem_never_loads_rubygems() {
         &[],
         &format!(
             r#"p [{RUBYGEMS_LOADED}, defined?(Gem), Object.const_defined?(:Gem),
-                  Object.constants.include?(:Gem), Object.autoload?(:Gem)]"#
+                  Object.constants.include?(:Gem), Object.__core_autoload?(:Gem)]"#
         ),
     );
-    assert_eq!(got, r#"[false, "constant", true, true, "rubygems"]"#);
+    assert_eq!(got, r#"[false, "constant", true, true, true]"#);
 }
 
 #[test]
@@ -53,10 +53,10 @@ fn the_first_reference_to_gem_boots_rubygems() {
         &format!(
             r#"before = {RUBYGEMS_LOADED}
                v = Gem::VERSION
-               p [before, v.class, {RUBYGEMS_LOADED}, Object.autoload?(:Gem), Gem.respond_to?(:loaded_specs)]"#
+               p [before, v.class, {RUBYGEMS_LOADED}, Object.__core_autoload?(:Gem), Gem.respond_to?(:loaded_specs)]"#
         ),
     );
-    assert_eq!(got, "[false, String, true, nil, true]");
+    assert_eq!(got, "[false, String, true, false, true]");
 }
 
 #[test]

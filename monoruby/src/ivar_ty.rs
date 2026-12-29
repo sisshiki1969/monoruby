@@ -486,6 +486,13 @@ pub(crate) fn note_class_escape(class: ClassId) {
     }
 }
 
+/// An object has moved to a class with another ivar layout
+/// (`IO#reopen`): a compiled frame that another thread left at a safepoint
+/// poll knows the object's slots by its old class, and is to deopt there.
+pub(crate) fn note_relayout() {
+    IVAR_TYS.with_borrow_mut(|t| t.epoch += 1);
+}
+
 /// May a load typed by state *ty* rely on its class? `false` once an
 /// instance of the class has changed class.
 pub(crate) fn class_reliable(ty: IvarTy) -> bool {

@@ -539,7 +539,10 @@ GVL を持ったまま実行すると、その間ほかの全スレッドが止�
   - 拡張の `call_blocking`(C API 層の `rb_thread_call_without_gvl`)。
 - **`EINTR`**: syscall はシグナル(main の trap、または割り込みの `SIGVTALRM`)で
   `EINTR` を返し、呼び出し側が GVL の下で poll point と `deliver_pending_now` を
-  済ませてから再発行する(冪等な待ちなので)。FFI / 拡張は再発行しない(§12.7)。
+  済ませてから再発行する(冪等な待ちなので。両方をするのが `scheduler::after_eintr`)。
+  FFI / 拡張は再発行しない(§12.7)。GVL なしの区間を出たときに割り込みがキューに残って
+  いれば PREEMPT レーンを立てるので、待ちがふつうに終わった場合も次の poll point で届く。
+  送り手のスレッドがもう終わっていて、ほかに生きたスレッドがなくても同じ(#3266)。
 - **fork(2) とプロセスグローバルなロック** —— 識別子テーブル
   (`id_table::ID`)、正規表現のコンパイルキャッシュ(`REGEX_CACHE` / `NATIVE_CACHE`)、
   標準ストリームのバッファ(`STDIN_BUF` / `STDOUT_BUF` / `STDERR_BUF`)、GVL の状態。

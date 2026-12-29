@@ -248,16 +248,16 @@ class Exception
   # while it is all ASCII, whatever the message's encoding (#2090).
   def detailed_message(highlight: (default_highlight = true; false), **opts)
     if (::NameError === self || ::KeyError === self || ::LoadError === self ||
-        ::NoMatchingPatternKeyError === self) && ::Object.autoload?(:DidYouMean)
+        ::NoMatchingPatternKeyError === self) && ::Object.__core_autoload?(:DidYouMean)
       m = __did_you_mean_message(default_highlight, highlight, opts)
       return m if m
     end
     if (::NameError === self || ::TypeError === self || ::ArgumentError === self) &&
-       ::Object.autoload?(:ErrorHighlight)
+       ::Object.__core_autoload?(:ErrorHighlight)
       m = __error_highlight_message(highlight, opts)
       return m if m
     end
-    if ::SyntaxError === self && ::Object.autoload?(:SyntaxSuggest)
+    if ::SyntaxError === self && ::Object.__core_autoload?(:SyntaxSuggest)
       m = __syntax_suggest_message(default_highlight, highlight, opts)
       return m if m
     end
@@ -293,12 +293,12 @@ class Exception
   # ends up underneath the others, where a library loaded at boot has
   # it.
   def self.__load_syntax_suggest
-    return false unless ::Object.autoload?(:SyntaxSuggest)
+    return false unless ::Object.__core_autoload?(:SyntaxSuggest)
     begin
       ::SyntaxSuggest
     rescue ::LoadError
       # CRuby's gem_prelude says so once and goes on without it.
-      ::Object.__send__(:remove_const, :SyntaxSuggest) if ::Object.autoload?(:SyntaxSuggest)
+      ::Object.__send__(:remove_const, :SyntaxSuggest) if ::Object.__core_autoload?(:SyntaxSuggest)
       warn "`syntax_suggest' was not loaded."
       return false
     end
@@ -330,12 +330,12 @@ class Exception
   # the classes it prepends its module to, so that the module ends up
   # underneath the others, where a library loaded at boot has it.
   def self.__load_did_you_mean(exc = nil)
-    if ::Object.autoload?(:DidYouMean)
+    if ::Object.__core_autoload?(:DidYouMean)
       begin
         ::DidYouMean
       rescue ::LoadError
         # CRuby's gem_prelude says so once and goes on without it.
-        ::Object.__send__(:remove_const, :DidYouMean) if ::Object.autoload?(:DidYouMean)
+        ::Object.__send__(:remove_const, :DidYouMean) if ::Object.__core_autoload?(:DidYouMean)
         warn "`did_you_mean' was not loaded."
         return false
       end
@@ -363,12 +363,12 @@ class Exception
   # it prepends its module to, so that the module ends up underneath the
   # others, where a library loaded at boot has it.
   def self.__load_error_highlight
-    return false unless ::Object.autoload?(:ErrorHighlight)
+    return false unless ::Object.__core_autoload?(:ErrorHighlight)
     begin
       ::ErrorHighlight
     rescue ::LoadError
       # CRuby's gem_prelude says so once and goes on without it.
-      ::Object.__send__(:remove_const, :ErrorHighlight) if ::Object.autoload?(:ErrorHighlight)
+      ::Object.__send__(:remove_const, :ErrorHighlight) if ::Object.__core_autoload?(:ErrorHighlight)
       warn "`error_highlight' was not loaded."
       return false
     end

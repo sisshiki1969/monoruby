@@ -160,6 +160,13 @@ pub(crate) fn signal_delivery_ok() -> bool {
     })
 }
 
+/// Whether an interrupt is queued for the running thread. Asked by the
+/// poll point when no other thread is left: the one that queued it can
+/// have ended since.
+pub(crate) fn current_has_pending() -> bool {
+    SCHEDULER.with(|s| s.borrow().current.is_some_and(|t| !t.pending.is_empty()))
+}
+
 /// Whether a timeslice switch is worth injecting at the current poll
 /// point: only when another live thread could actually use the slice.
 pub(crate) fn preempt_ok() -> bool {
@@ -984,6 +991,18 @@ fn kill_unwind_error() -> MonorubyErr {
 /// delivered.
 pub(crate) fn without_gvl<R>(vm: &mut Executor, f: impl FnOnce() -> R) -> R {
     native::without_gvl(vm, f)
+}
+
+/// The syscall of a [`without_gvl`] region returned `EINTR`: run the poll
+/// point, which converts a signal, and deliver an interrupt that is
+/// queued for the thread (`Thread#raise` / `#kill`). The caller issues
+/// the syscall again when neither raised.
+pub(crate) fn after_eintr(vm: &mut Executor, globals: &mut Globals) -> Result<()> {
+    if crate::executor::execute_gc(vm, globals).is_none() {
+        return Err(vm.take_error());
+    }
+    let cur = current_thread(vm);
+    deliver_pending_now(vm, globals, cur, true)
 }
 
 /// Empty the calling thread's signal mask — in a forked child before

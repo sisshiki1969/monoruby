@@ -336,6 +336,11 @@ impl GvlLess {
         inner.state = ThreadState::Runnable;
         inner.blocking_tid = None;
         inner.resume_exec = None;
+        if !inner.pending.is_empty() {
+            // Queued while the thread was blocked, so no poll was asked
+            // for, and the sender may be gone before the next tick.
+            crate::poll_flag::set_preempt();
+        }
     }
 }
 
@@ -361,10 +366,6 @@ pub(crate) fn with_gvl_again<R>(f: impl FnOnce() -> R) -> Option<R> {
     region.take_gvl();
     let mut cur = region.cur;
     let ubf = cur.blocking_ubf.take();
-    if !cur.pending.is_empty() {
-        // Queued while the thread was blocked, so no poll was asked for.
-        crate::poll_flag::set_preempt();
-    }
     let r = f();
     cur.blocking_ubf = ubf;
     region.leave_gvl();
@@ -389,10 +390,7 @@ pub(crate) fn run_blocking(
     loop {
         let (ret, errno) = without_gvl(vm, || run_op(&op));
         if errno == libc::EINTR {
-            if crate::executor::execute_gc(vm, globals).is_none() {
-                return Err(vm.take_error());
-            }
-            deliver_pending_now(vm, globals, cur, true)?;
+            super::after_eintr(vm, globals)?;
             continue;
         }
         // An interrupt that arrived meanwhile is delivered before the

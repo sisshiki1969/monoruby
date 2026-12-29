@@ -482,26 +482,26 @@ fn loaded_by_the_first_message() {
     let dir = Fixtures::new("lazy");
     let code = r##"
 loaded = -> { $LOADED_FEATURES.grep(/syntax_suggest/).map { |f| f[/syntax_suggest.*/] } }
-p Object.autoload?(:SyntaxSuggest), loaded.()
+p Object.__core_autoload?(:SyntaxSuggest), loaded.()
 e = begin; eval("x = )"); rescue SyntaxError => err; err; end
 p e.class, e.message.empty?, e.path.class
-p Object.autoload?(:SyntaxSuggest), loaded.(), SyntaxError.ancestors[0]
+p Object.__core_autoload?(:SyntaxSuggest), loaded.(), SyntaxError.ancestors[0]
 # Another exception's message does not load it.
 RuntimeError.new("x").detailed_message
-p Object.autoload?(:SyntaxSuggest)
+p Object.__core_autoload?(:SyntaxSuggest)
 e.detailed_message
-p Object.autoload?(:SyntaxSuggest), loaded.().include?("syntax_suggest/core_ext.rb")
+p Object.__core_autoload?(:SyntaxSuggest), loaded.().include?("syntax_suggest/core_ext.rb")
 p SyntaxError.ancestors[0].class, defined?(SyntaxSuggest::DEFAULT_VALUE)
 "##;
     let out = run(monoruby(&["-e", code]), &dir.0, b"");
     assert_eq!(
         out,
         "exit: Some(0)\n\
-         \"syntax_suggest/core_ext\"\n[]\n\
+         true\n[]\n\
          SyntaxError\nfalse\nString\n\
-         \"syntax_suggest/core_ext\"\n[]\nSyntaxError\n\
-         \"syntax_suggest/core_ext\"\n\
-         nil\ntrue\n\
+         true\n[]\nSyntaxError\n\
+         true\n\
+         false\ntrue\n\
          Module\n\"constant\"\n\
          --- stderr ---\n"
     );
@@ -509,10 +509,10 @@ p SyntaxError.ancestors[0].class, defined?(SyntaxSuggest::DEFAULT_VALUE)
     let out = run(
         monoruby(&[
             "-e",
-            "SyntaxSuggest; p Object.autoload?(:SyntaxSuggest), SyntaxError.ancestors[0].class",
+            "SyntaxSuggest; p Object.__core_autoload?(:SyntaxSuggest), SyntaxError.ancestors[0].class",
         ]),
         &dir.0,
         b"",
     );
-    assert_eq!(out, "exit: Some(0)\nnil\nModule\n--- stderr ---\n");
+    assert_eq!(out, "exit: Some(0)\nfalse\nModule\n--- stderr ---\n");
 }

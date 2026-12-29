@@ -941,9 +941,7 @@ fn open_in_parent(
         match res {
             Ok(fd) => return Ok(fd),
             Err(libc::EINTR) => {
-                if crate::executor::execute_gc(vm, globals).is_none() {
-                    return Err(vm.take_error());
-                }
+                crate::scheduler::after_eintr(vm, globals)?;
             }
             Err(e) => {
                 let err = std::io::Error::from_raw_os_error(e);

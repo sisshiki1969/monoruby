@@ -74,6 +74,12 @@ pub(crate) struct AutoloadEntry {
     /// `autoload` call site stays in `constant_locations` meanwhile,
     /// which is what the other threads go on reading.
     pub location: Option<ConstLoc>,
+    /// Registered by the core for a constant that CRuby has from the
+    /// start (`Module#__core_autoload` in `builtins/startup.rb`). That it
+    /// is not loaded yet is monoruby's own business: to a program the
+    /// constant is defined, so its `autoload` of the name does nothing
+    /// and `autoload?` answers nil.
+    pub core: bool,
     /// Every other spelling of `feature` that a loaded path may match:
     /// its `realpath`, and for an extension-less feature the `.rb` /
     /// `.so` forms and *their* `realpath`s.
@@ -140,6 +146,7 @@ impl AutoloadEntry {
             state: AutoloadState::Idle,
             value: None,
             location: None,
+            core: false,
             canon: std::cell::OnceCell::new(),
         }
     }
@@ -225,6 +232,16 @@ impl ConstState {
 
     pub(crate) fn is_autoload(&self) -> bool {
         matches!(self.kind, ConstStateKind::Autoload(_))
+    }
+
+    /// Is this a constant for `autoload` to leave alone? One that has its
+    /// value, or that a program must take for one (`AutoloadEntry::core`),
+    /// unless the core's file turned out not to define it.
+    pub(crate) fn is_defined_for_autoload(&self) -> bool {
+        match &self.kind {
+            ConstStateKind::Loaded(_) | ConstStateKind::LazyToplevelBinding => true,
+            ConstStateKind::Autoload(entry) => entry.core && entry.state != AutoloadState::Consumed,
+        }
     }
 
     pub(crate) fn autoload_entry(&self) -> Option<&AutoloadEntry> {
@@ -392,6 +409,15 @@ impl ClassInfoTable {
         {
             entry.value = None;
             entry.location = None;
+        }
+    }
+
+    /// Mark an autoload as the core's own ([`AutoloadEntry::core`]).
+    pub(crate) fn set_autoload_core(&mut self, class_id: ClassId, name: IdentId) {
+        if let Some(slot) = self[class_id].constants.get_mut(&name)
+            && let ConstStateKind::Autoload(entry) = &mut slot.kind
+        {
+            entry.core = true;
         }
     }
 

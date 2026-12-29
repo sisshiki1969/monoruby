@@ -21,8 +21,10 @@ require_relative 'process'
 require_relative 'file'
 require_relative 'thread'
 # Loaded when first referenced, as TracePoint is (below): a program that
-# starts no Ractor never reads the file (#2620).
-autoload :Ractor, "#{__dir__}/ractor.rb"
+# starts no Ractor never reads the file (#2620). `__core_autoload` is an
+# `autoload` a program does not see: to it the constant is defined, so its
+# own `autoload :Pathname, "pathname"` does nothing (#3257).
+Object.__core_autoload :Ractor, "#{__dir__}/ractor.rb"
 require_relative 'boolean'
 require_relative 'marshal'
 require_relative 'gc'
@@ -59,11 +61,11 @@ require_relative 'error'
 require_relative 'set'
 require_relative 'struct'
 # Likewise. `require "monitor"` (stub/monitor.rb) loads them too.
-autoload :Monitor, "#{__dir__}/monitor.rb"
-autoload :MonitorMixin, "#{__dir__}/monitor.rb"
+Object.__core_autoload :Monitor, "#{__dir__}/monitor.rb"
+Object.__core_autoload :MonitorMixin, "#{__dir__}/monitor.rb"
 require_relative 'enumerator'
 # Likewise: `Enumerable#lazy` / `Enumerator#lazy` name the class.
-Enumerator.autoload(:Lazy, "#{__dir__}/lazy.rb")
+Enumerator.__core_autoload(:Lazy, "#{__dir__}/lazy.rb")
 require_relative 'hash'
 require_relative 'file_stat'
 require_relative 'proc'
@@ -75,7 +77,7 @@ require_relative 'filetest'
 require_relative 'env'
 # Likewise. `Kernel#Pathname` is in kernel.rb, so that calling it loads
 # the class.
-autoload :Pathname, "#{__dir__}/pathname_builtins.rb"
+Object.__core_autoload :Pathname, "#{__dir__}/pathname_builtins.rb"
 
 # RbConfig is loaded when it is first referenced, as TracePoint is below:
 # reading the vendored rbconfig.rb, expanding its ~350 values and rebasing
@@ -85,8 +87,8 @@ autoload :Pathname, "#{__dir__}/pathname_builtins.rb"
 # `stub/monoruby_hooks/rbconfig_rebase.rb` (`Executor::run_load_hooks`),
 # which holds what this file used to do to `RbConfig::CONFIG` at start-up.
 # `CROSS_COMPILING` is the other constant rbconfig.rb defines.
-autoload :RbConfig, 'rbconfig'
-autoload :CROSS_COMPILING, 'rbconfig'
+Object.__core_autoload :RbConfig, 'rbconfig'
+Object.__core_autoload :CROSS_COMPILING, 'rbconfig'
 
 # CRuby's default $LOAD_PATH ends with the "gem prelude" tail — the
 # site_ruby / vendor_ruby / rubylib directories of RbConfig, each entry
@@ -174,7 +176,7 @@ end
 # TracePoint is loaded when it is first referenced (builtins/tracepoint.rb):
 # `defined?` and `Object.constants` report it, and a program that traces
 # nothing never reads the file.
-autoload :TracePoint, "#{__dir__}/tracepoint.rb"
+Object.__core_autoload :TracePoint, "#{__dir__}/tracepoint.rb"
 
 # ARGF is implemented in Rust (builtins/argf.rs); only the
 # Enumerable mix-in has to wait until the module exists.

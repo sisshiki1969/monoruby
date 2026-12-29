@@ -1874,7 +1874,7 @@ impl Codegen {
 
     /// Convert the suspended compiled frames below *cfp* and those of every
     /// other thread to interpreter frames.
-    fn chain_deopt_all(&mut self, cfp: Cfp) {
+    pub(crate) fn chain_deopt_all(&mut self, cfp: Cfp) {
         self.chain_deopt_into(cfp, None);
         for exec in crate::scheduler::suspended_executors() {
             // SAFETY: `suspended_executors` returns live, quiescent

@@ -485,7 +485,7 @@ fn did_you_mean_is_loaded_lazily() {
             m.args([
                 "-e",
                 &format!(
-                    "p {loaded}; p Object.autoload?(:DidYouMean); \
+                    "p {loaded}; p Object.__core_autoload?(:DidYouMean); \
                      begin; raise NameError, 'x'; rescue NameError => e; e.message; end; \
                      begin; {{}}.fetch(:a); rescue KeyError => e; e.message; end; p {loaded}; \
                      p NameError.new('x').corrections; p {loaded}; \
@@ -500,7 +500,7 @@ fn did_you_mean_is_loaded_lazily() {
     );
     assert_eq!(
         out,
-        "exit: Some(0)\nfalse\n\"did_you_mean\"\nfalse\n[]\ntrue\ntrue\nDidYouMean::Correctable\n\
+        "exit: Some(0)\nfalse\ntrue\nfalse\n[]\ntrue\ntrue\nDidYouMean::Correctable\n\
          --- stderr ---\n"
     );
     // Naming the constant loads it, as does prepending to one of the

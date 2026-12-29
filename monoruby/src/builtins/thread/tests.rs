@@ -2145,6 +2145,70 @@ fn interrupt_a_thread_blocked_in_a_kernel_wait() {
     );
 }
 
+#[test]
+fn a_raise_whose_sender_has_ended_reaches_a_kernel_wait() {
+    // #3266: once the sending thread was gone, no other thread was left
+    // to switch to, and the poll point did not look at the queue.
+    let waits = [
+        "Process.wait(pid)",
+        "Process.detach(pid).join",
+        "Process::Status.wait(pid)",
+        "Process.waitall",
+        "io.close",
+        "system('exec sleep 5')",
+        "`exec sleep 5`",
+        "File.open(fifo) { }",
+        "Thread.handle_interrupt(RuntimeError => :on_blocking) { Process.wait(pid) }",
+    ];
+    for wait in waits {
+        run_test_once(&format!(
+            r#"
+            require 'tmpdir'
+            fifo = File.join(Dir.tmpdir, "mrb_raise_wait_#{{Process.pid}}_#{{rand(1 << 40)}}")
+            File.mkfifo(fifo)
+            io = IO.popen("exec sleep 5")
+            pid = io.pid
+            main = Thread.current
+            t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            Thread.new {{ sleep 0.1; main.raise("woken") }}
+            r = begin
+              {wait}
+              :not_raised
+            rescue => e
+              [e.class, e.message]
+            end
+            quick = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 < 4
+            Process.kill(:KILL, pid)
+            File.delete(fifo)
+            [r, quick]
+            "#
+        ));
+    }
+}
+
+#[test]
+fn a_raise_queued_during_a_kernel_wait_comes_after_it() {
+    // The wait is masked and ends by itself; the interrupt is there still.
+    run_test_once(
+        r#"
+            main = Thread.current
+            r = []
+            begin
+              Thread.handle_interrupt(RuntimeError => :never) do
+                pid = spawn("exec sleep 0.3")
+                Thread.new { sleep 0.05; main.raise("late") }
+                Process.wait(pid)
+                r << $?.success? << Thread.pending_interrupt?
+              end
+              r << :not_raised
+            rescue => e
+              r << e.message
+            end
+            r
+            "#,
+    );
+}
+
 /// A basic-op redefinition converts the compiled frames of the
 /// *other* threads too (`Codegen::check_bop_redefine` over
 /// `scheduler::suspended_executors`): `m` is compiled with `+`

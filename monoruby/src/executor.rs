@@ -1887,8 +1887,9 @@ pub(crate) extern "C" fn execute_gc(
     // `Thread.pass` at this safepoint. Skipped while the scheduler's own
     // machinery is on the stack (`preempt_ok`). An `Err` is a pending
     // interrupt delivered to this thread (kill / raise) — surface it
-    // exactly like the signal path above.
-    if preempt && crate::scheduler::preempt_ok() {
+    // exactly like the signal path above. One can be queued with no other
+    // thread left to switch to: its sender has ended.
+    if preempt && (crate::scheduler::preempt_ok() || crate::scheduler::current_has_pending()) {
         // SAFETY: `current_exec` is the triggering executor passed into
         // this call; the root-walk above only reborrowed its parents.
         let vm = unsafe { &mut *current_exec };

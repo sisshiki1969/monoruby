@@ -16,7 +16,7 @@
 # in its place.
 #
 # Skipped entirely under `--disable-gems`, so `Gem` is then undefined.
-autoload :Gem, "rubygems"
+Object.__core_autoload :Gem, "rubygems"
 
 module Kernel
   private
@@ -44,7 +44,7 @@ end
 #
 # `--disable-error_highlight` (and `--disable-gems`, as in CRuby) leaves
 # the constant undefined.
-autoload :ErrorHighlight, "error_highlight"
+Object.__core_autoload :ErrorHighlight, "error_highlight"
 
 # syntax_suggest, deferred as well.
 #
@@ -65,4 +65,4 @@ autoload :ErrorHighlight, "error_highlight"
 #
 # `--disable-syntax_suggest` (and `--disable-gems`, as in CRuby) leaves
 # the constant undefined.
-autoload :SyntaxSuggest, "syntax_suggest/core_ext"
+Object.__core_autoload :SyntaxSuggest, "syntax_suggest/core_ext"

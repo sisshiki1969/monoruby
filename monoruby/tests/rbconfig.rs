@@ -183,10 +183,10 @@ fn spawn(code: &str) -> String {
 fn rbconfig_is_loaded_by_its_first_reference() {
     let got = spawn(
         r##"loaded = -> { $LOADED_FEATURES.count { |f| f.end_with?("/rbconfig.rb") } }
-        before = [loaded.(), Object.autoload?(:RbConfig), defined?(RbConfig),
+        before = [loaded.(), Object.__core_autoload?(:RbConfig), defined?(RbConfig),
                   Object.const_defined?(:RbConfig), Object.constants.include?(:RbConfig)]
         c = RbConfig::CONFIG
-        after = [loaded.(), Object.autoload?(:RbConfig), require("rbconfig"),
+        after = [loaded.(), Object.__core_autoload?(:RbConfig), require("rbconfig"),
                  c["bindir"] == File.dirname(RbConfig.ruby),
                  c["arch"] == RUBY_PLATFORM,
                  RbConfig::TOPDIR == c["prefix"],
@@ -196,7 +196,7 @@ fn rbconfig_is_loaded_by_its_first_reference() {
     );
     assert_eq!(
         got,
-        r#"[[0, "rbconfig", "constant", true, true], [1, nil, false, true, true, true, true, nil]]"#
+        r#"[[0, true, "constant", true, true], [1, false, false, true, true, true, true, nil]]"#
     );
 }
 
@@ -265,10 +265,10 @@ fn rbconfig_hook_is_for_the_vendored_file_only() {
     std::fs::write(dir.join("rbconfig.rb"), "$mine = 1\n").unwrap();
     let got = spawn(&format!(
         r##"require {:?}
-        print [$mine, Object.autoload?(:RbConfig),
+        print [$mine, Object.__core_autoload?(:RbConfig),
                $LOADED_FEATURES.count {{ |f| f.end_with?("/rbconfig_rebase.rb") }}].inspect"##,
         dir.join("rbconfig.rb").to_str().unwrap()
     ));
     std::fs::remove_dir_all(&dir).unwrap();
-    assert_eq!(got, r#"[1, "rbconfig", 0]"#);
+    assert_eq!(got, r#"[1, true, 0]"#);
 }
