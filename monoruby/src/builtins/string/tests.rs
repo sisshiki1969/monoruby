@@ -7183,6 +7183,70 @@ fn sub_with_a_block_that_mutates_the_receiver() {
 }
 
 #[test]
+fn byteslice_and_bytesplice_share_range_resolution() {
+    run_test_once(
+        r#"
+        class ByteRange
+          def begin = 1
+          def end = nil
+          def exclude_end? = true
+          def to_int = 0
+        end
+        r = ByteRange.new
+        s = +"abc"
+        [
+          s.byteslice(r), s.byteslice(r, 1), s.byteslice(3), s.byteslice(3..),
+          s.dup.bytesplice(1.., "XYZ", ..1),
+          s.dup.bytesplice(..1, "XYZ", 1..),
+          s.dup.bytesplice(r, "XYZ", r),
+          s.bytesplice(0..1, s, 1..)
+        ]
+        "#,
+    );
+}
+
+#[test]
+fn bytesplice_coerces_both_spans_before_checking_offsets() {
+    run_test_once(
+        r#"
+        log = []
+        number = ->(n) {
+          obj = Object.new
+          obj.define_singleton_method(:to_int) { log << n; GC.start; n }
+          obj
+        }
+        str = Object.new
+        str.define_singleton_method(:to_str) { log << :str; "xyz".dup }
+        s = +"abc"
+        a = (s.bytesplice(7, number.call(-1), str, number.call(2), number.call(0)) rescue $!.message)
+        b = s.bytesplice(1, 1, str, number.call(1), number.call(2))
+        c = ("é".dup.bytesplice(1, 0, str, 0, -1) rescue $!.message)
+        [a, b, c, log]
+        "#,
+    );
+}
+
+#[test]
+fn bytesplice_rereads_mutated_strings_and_uses_the_full_source_encoding() {
+    run_test_once(
+        r#"
+        target = +"abc"
+        source = +"xyz"
+        str = Object.new
+        str.define_singleton_method(:to_str) { target.clear; source }
+        offset = Object.new
+        offset.define_singleton_method(:to_int) { source.replace("new"); GC.start; 1 }
+        [
+          (target.bytesplice(2, 1, str) rescue $!.message),
+          target.bytesplice(0, 0, source, offset, 2),
+          "a".b.bytesplice(0, 0, "éx", 2, 0).encoding.name,
+          ("é".dup.bytesplice(0, 0, "éx".b, 2, 1) rescue $!.class)
+        ]
+        "#,
+    );
+}
+
+#[test]
 fn bytesplice_checks_the_sources_boundaries_even_when_empty() {
     // An empty source span still has a position, and CRuby checks
     // *that* against the source's character boundaries.

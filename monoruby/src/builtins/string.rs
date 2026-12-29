@@ -3,7 +3,7 @@ use smallvec::SmallVec;
 
 use super::*;
 use crate::codegen::jitgen::deopt_log::DeoptCause;
-use crate::value::range_bounds::{IndexOrder, RangeMode};
+use crate::value::range_bounds::{IndexOrder, RangeMode, RangeResolution};
 use crate::value::rvalue::{
     CodepointErr, MbcPiece, char_width_at, is_utf8_char_head, mbc_walker, utf8_char_count,
     utf8_nth_char_offset, walk_mbc,
@@ -170,7 +170,7 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(STRING_CLASS, builtin_sig("byteslice", BYTESLICE_SIG));
     let bytesplice_fid =
-        globals.define_builtin(STRING_CLASS, builtin("bytesplice", bytesplice, 2).max(5));
+        globals.define_builtin(STRING_CLASS, builtin_sig("bytesplice", BYTESPLICE_SIG));
     globals.define_builtin(
         STRING_CLASS,
         builtin_sig("setbyte", SETBYTE_SIG).inline(inline_gen2!(string_setbyte)),
@@ -8744,144 +8744,74 @@ fn byteslice(
     arg1_: Option<Value>,
 ) -> Result<Value> {
     let self_ = lfp.self_val();
-    // Every index is converted before the receiver is read: a `to_int`
-    // may change it, and a length read before that would cut past the
-    // end of what is left.
-    let range = arg0.is_range();
-    let (start_arg, end_arg, len_arg) = if let Some(range) = range {
-        // `byteslice(range, length)` is rejected — range form takes
-        // exactly one argument.
-        if arg1_.is_some() {
-            return Err(MonorubyErr::no_implicit_conversion(
-                globals,
-                arg0,
-                INTEGER_CLASS,
-            ));
-        }
-        let start = if range.start().is_nil() {
-            0
-        } else {
-            range.start().num2long(vm, globals)?
-        };
-        let end = if range.end().is_nil() {
-            None
-        } else {
-            Some(range.end().num2long(vm, globals)?)
-        };
-        (start, end, None)
-    } else {
-        let i = arg0.num2long(vm, globals)?;
-        let len = match arg1_ {
-            Some(arg1) => Some(arg1.num2long(vm, globals)?),
-            None => None,
-        };
-        (i, None, len)
+    let Some(args) = arg0.index_args(
+        vm,
+        globals,
+        arg1_,
+        IndexOrder::StartFirst,
+        || self_.as_rstring_inner().len(),
+        RangeMode::Read,
+    )?
+    else {
+        return Ok(Value::nil());
     };
-    let s = self_.as_rstring_inner();
-    let byte_len = s.len();
-    let enc = s.encoding();
-
-    let conv_byte_index = |i: i64| -> Option<usize> {
-        if i >= 0 {
-            if (i as usize) < byte_len {
-                Some(i as usize)
-            } else {
-                None
-            }
-        } else {
-            let idx = byte_len as i64 + i;
-            if idx < 0 { None } else { Some(idx as usize) }
-        }
+    // An endpoint's to_int may have changed the receiver.
+    let Some(span) = args.read_span(self_.as_rstring_inner().len()) else {
+        return Ok(Value::nil());
     };
+    Ok(string_substring(self_, span.start, span.end))
+}
 
-    if let Some(range) = range {
-        let start = start_arg;
-        // For endless ranges, treat the end as `byte_len` so the slice
-        // extends to the end of the string. Apply the inclusive/
-        // exclusive bookkeeping uniformly below.
-        let endless = end_arg.is_none();
-        let end = end_arg.unwrap_or(byte_len as i64);
-        let start = match {
-            if start >= 0 {
-                if (start as usize) <= byte_len {
-                    Some(start as usize)
-                } else {
-                    None
-                }
-            } else {
-                let idx = byte_len as i64 + start;
-                if idx < 0 { None } else { Some(idx as usize) }
+/// The same forms describe both sides of a bytesplice. Resolve ranges at
+/// conversion time, but keep signed offsets until both sides are converted.
+enum SpliceArg {
+    Whole,
+    Range(Value),
+    Offset(Value, Value),
+}
+
+impl SpliceArg {
+    fn convert(self, vm: &mut Executor, globals: &mut Globals, size: usize) -> Result<(i64, i64)> {
+        match self {
+            Self::Whole => Ok((0, size as i64)),
+            Self::Offset(index, len) => {
+                Ok((index.num2long(vm, globals)?, len.num2long(vm, globals)?))
             }
-        } {
-            Some(s) => s,
-            None => return Ok(Value::nil()),
-        };
-        let end = if endless {
-            byte_len
-        } else if end >= 0 {
-            let e = if range.exclude_end() {
-                end as usize
-            } else {
-                (end as usize).saturating_add(1)
-            };
-            e.min(byte_len)
-        } else {
-            // Only an out-of-range *begin* is nil; an end that resolves
-            // below zero just makes the slice empty
-            // (`"hello".byteslice(2..-99)` is `""`, not nil).
-            let idx = byte_len as i64 + end;
-            let e = if range.exclude_end() { idx } else { idx + 1 };
-            if e <= 0 {
-                0
-            } else {
-                (e as usize).min(byte_len)
-            }
-        };
-        if start > end {
-            return Ok(Value::string_from_inner(RStringInner::from_encoding(
-                &[],
-                enc,
-            )));
-        }
-        // Zero-copy shared substring when long enough (CoW).
-        Ok(string_substring(self_, start, end))
-    } else {
-        let i = start_arg;
-        if let Some(len) = len_arg {
-            // byteslice(nth, len)
-            if len < 0 {
-                return Ok(Value::nil());
-            }
-            let start = match {
-                if i >= 0 {
-                    if (i as usize) <= byte_len {
-                        Some(i as usize)
-                    } else {
-                        None
-                    }
-                } else {
-                    let idx = byte_len as i64 + i;
-                    if idx < 0 { None } else { Some(idx as usize) }
-                }
-            } {
-                Some(s) => s,
-                None => return Ok(Value::nil()),
-            };
-            let end = (start + len as usize).min(byte_len);
-            // Zero-copy shared substring when long enough (CoW).
-            Ok(string_substring(self_, start, end))
-        } else {
-            // byteslice(nth)
-            match conv_byte_index(i) {
-                Some(idx) => Ok(Value::string_from_inner(RStringInner::from_substring(
-                    s,
-                    idx,
-                    idx + 1,
-                ))),
-                None => Ok(Value::nil()),
+            Self::Range(arg) => {
+                let RangeResolution::Span { start, len } =
+                    arg.range_beg_len(vm, globals, size, RangeMode::StringWrite)?
+                else {
+                    return Err(MonorubyErr::typeerr(format!(
+                        "wrong argument type {} (expected Range)",
+                        arg.builtin_class_name(&globals.store)
+                    ))
+                    .quoting(&globals.store, arg));
+                };
+                Ok((start as i64, len as i64))
             }
         }
     }
+}
+
+/// CRuby's str_check_beg_len. An empty span must still start on a character
+/// boundary, including when selecting part of the replacement.
+fn checked_splice_span(
+    string: &RStringInner,
+    (index, len): (i64, i64),
+) -> Result<std::ops::Range<usize>> {
+    let len = usize::try_from(len)
+        .map_err(|_| MonorubyErr::indexerr(format!("negative length {len}")))?;
+    let start = conv_index(index, string.len())
+        .ok_or_else(|| MonorubyErr::indexerr(format!("index {index} out of string")))?;
+    let end = start + len.min(string.len() - start);
+    for pos in [start, end] {
+        if !is_byte_pos_boundary(string, pos) {
+            return Err(MonorubyErr::indexerr(format!(
+                "offset {pos} does not land on character boundary"
+            )));
+        }
+    }
+    Ok(start..end)
 }
 
 ///
@@ -8894,259 +8824,68 @@ fn byteslice(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/bytesplice.html]
 #[monoruby_builtin]
-fn bytesplice(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    // The frozen check comes where `rb_str_bytesplice` has its
-    // `str_modify_keep_cr`: after both spans are checked, ahead of the
-    // encoding negotiation.
-    lfp.self_val().warn_chilled_mutation(vm, globals)?;
-    let arg_count = if lfp.try_arg(4).is_some() {
-        5
-    } else if lfp.try_arg(3).is_some() {
-        return Err(MonorubyErr::argumenterr(
-            "wrong number of arguments (given 4, expected 2, 3, or 5)",
-        ));
-    } else if lfp.try_arg(2).is_some() {
-        3
-    } else if lfp.try_arg(1).is_some() {
-        2
-    } else {
-        return Err(MonorubyErr::argumenterr(
-            "wrong number of arguments (given 1, expected 2, 3, or 5)",
-        ));
+fn bytesplice(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    first: Value,
+    second: Value,
+    third: Option<Value>,
+    fourth: Option<Value>,
+    fifth: Option<Value>,
+) -> Result<Value> {
+    use SpliceArg::*;
+    // Only an actual Integer selects the three-argument offset form.
+    let (dest, replacement, src) = match (third, fourth, fifth) {
+        (None, None, None) => (Range(first), second, Whole),
+        (Some(s), None, None) if first.is_integer() => (Offset(first, second), s, Whole),
+        (Some(range), None, None) => (Range(first), second, Range(range)),
+        (Some(s), Some(i), Some(n)) => (Offset(first, second), s, Offset(i, n)),
+        _ => {
+            return Err(MonorubyErr::argumenterr(
+                "wrong number of arguments (given 4, expected 2, 3, or 5)",
+            ));
+        }
     };
 
-    let mut self_ = lfp.self_val();
-    let byte_len = self_.as_rstring_inner().len();
-
-    // `rb_str_bytesplice`: two arguments are `(range, str)`, five are
-    // `(index, length, str, str_index, str_length)`, and three are
-    // `(index, length, str)` only when the first is an Integer — anything
-    // else there is read as the Range of `(range, str, str_range)`.
-    let range_form = arg_count == 2 || (arg_count == 3 && !lfp.arg(0).is_integer());
-    let not_a_range = |globals: &Globals, v: Value| {
-        MonorubyErr::typeerr(format!(
-            "wrong argument type {} (expected Range)",
-            v.builtin_class_name(&globals.store)
-        ))
-        .quoting(&globals.store, v)
-    };
-    let (start, splice_len) = if range_form {
-        let arg0 = lfp.arg(0);
-        let range = arg0.is_range().ok_or_else(|| not_a_range(globals, arg0))?;
-        let rstart = range.start().num2long(vm, globals)?;
-        let rend = range.end().num2long(vm, globals)?;
-        // The Range form reports an out-of-range left boundary the way
-        // `rb_range_beg_len` does under `bytesplice` — a RangeError
-        // naming the range — where the (index, length) form raises the
-        // IndexError `conv_byte_index_for_splice` builds.
-        let start = conv_byte_index_for_splice(rstart, byte_len).map_err(|_| {
-            MonorubyErr::rangeerr(format!(
-                "{} out of range",
-                lfp.arg(0).inspect(&globals.store)
-            ))
-        })?;
-        let end = if rend >= 0 {
-            let e = if range.exclude_end() {
-                rend as usize
-            } else {
-                (rend as usize).saturating_add(1)
-            };
-            e.min(byte_len)
-        } else {
-            let idx = byte_len as i64 + rend;
-            if idx < 0 {
-                // Negative end that resolves below 0 means length=0 (insert, no replace)
-                0
-            } else {
-                let e = if range.exclude_end() {
-                    idx as usize
-                } else {
-                    (idx as usize).saturating_add(1)
-                };
-                e.min(byte_len)
-            }
+    let mut receiver = lfp.self_val();
+    let dest = dest.convert(vm, globals, receiver.as_rstring_inner().len())?;
+    let source = replacement.coerce_to_rstring(vm, globals)?.as_val();
+    vm.with_temp_scope(|vm| {
+        // A fresh result of to_str must survive the source's range accessors,
+        // to_int and any warning. Never keep a borrowed slice across Ruby.
+        vm.temp_push(source);
+        let src = src.convert(vm, globals, source.as_rstring_inner().len())?;
+        let spans = |receiver: Value| -> Result<_> {
+            let dest = checked_splice_span(receiver.as_rstring_inner(), dest)?;
+            let src = checked_splice_span(source.as_rstring_inner(), src)?;
+            Ok((dest, src))
         };
-        let len = if end > start { end - start } else { 0 };
-        (start, len)
-    } else {
-        // index, length form
-        let idx = lfp.arg(0).num2long(vm, globals)?;
-        let len = lfp.arg(1).num2long(vm, globals)?;
-        if len < 0 {
-            return Err(MonorubyErr::indexerr(format!("negative length {}", len)));
+        let mut checked = spans(receiver)?;
+        if receiver.is_chilled() {
+            receiver.warn_chilled_mutation(vm, globals)?;
+            // Warning.warn can resize either string.
+            checked = spans(receiver)?;
         }
-        let start = conv_byte_index_for_splice(idx, byte_len)?;
-        let splice_len = (len as usize).min(byte_len - start);
-        (start, splice_len)
-    };
+        receiver.ensure_str_unlocked_and_unfrozen(&globals.store)?;
+        let (dest, src) = checked;
 
-    // Determine the replacement string and optional sub-range
-    let (str_arg_idx, has_src_range) = if range_form {
-        // range form: bytesplice(range, str) or bytesplice(range, str, str_range)
-        (1, arg_count == 3)
-    } else {
-        // index form: bytesplice(idx, len, str) or bytesplice(idx, len, str, str_idx, str_len)
-        (2, arg_count == 5)
-    };
-
-    // `StringValue`: `#to_str` counts, and anything else is a TypeError.
-    let str_val = lfp
-        .arg(str_arg_idx)
-        .coerce_to_rstring(vm, globals)?
-        .as_val();
-    let str_inner = str_val.as_rstring_inner();
-    let str_bytes = str_inner.as_bytes();
-    let str_byte_len = str_bytes.len();
-
-    // The byte span of `replacement` inside `str_bytes`, kept alongside
-    // the slice: an empty span still has a position, and CRuby checks
-    // *that* position against the source's character boundaries
-    // (`"abc".bytesplice(0, 3, "\u3042\u3044", 1, 0)` is an IndexError,
-    // not a no-op).
-    let mut src_span = (0usize, 0usize);
-    let replacement = if has_src_range {
-        if range_form {
-            // bytesplice(range, str, str_range)
-            let src_range = lfp.arg(str_arg_idx + 1);
-            let src_range = src_range
-                .is_range()
-                .ok_or_else(|| not_a_range(globals, src_range))?;
-            let src_start = src_range.start().num2long(vm, globals)?;
-            let src_end = src_range.end().num2long(vm, globals)?;
-            // Same as the receiver's range above: an out-of-range left
-            // boundary is a RangeError naming the range.
-            let src_start_i = src_start;
-            let src_start =
-                conv_byte_index_for_splice(src_start_i, str_byte_len).map_err(|_| {
-                    MonorubyErr::rangeerr(format!(
-                        "{} out of range",
-                        lfp.arg(str_arg_idx + 1).inspect(&globals.store)
-                    ))
-                })?;
-            let src_end_val = if src_end >= 0 {
-                let e = if src_range.exclude_end() {
-                    src_end as usize
-                } else {
-                    (src_end as usize).saturating_add(1)
-                };
-                e.min(str_byte_len)
-            } else {
-                let idx = str_byte_len as i64 + src_end;
-                if idx < 0 {
-                    0
-                } else {
-                    let e = if src_range.exclude_end() {
-                        idx as usize
-                    } else {
-                        (idx as usize).saturating_add(1)
-                    };
-                    e.min(str_byte_len)
-                }
-            };
-            let src_end_val = src_end_val.max(src_start);
-            src_span = (src_start, src_end_val);
-            &str_bytes[src_start..src_end_val]
-        } else {
-            // bytesplice(idx, len, str, str_idx, str_len)
-            let src_idx = lfp.arg(str_arg_idx + 1).num2long(vm, globals)?;
-            let src_len = lfp.arg(str_arg_idx + 2).num2long(vm, globals)?;
-            if src_len < 0 {
-                return Err(MonorubyErr::indexerr(format!(
-                    "negative length {}",
-                    src_len
-                )));
-            }
-            let src_start = conv_byte_index_for_splice(src_idx, str_byte_len)?;
-            let src_splice_len = (src_len as usize).min(str_byte_len - src_start);
-            src_span = (src_start, src_start + src_splice_len);
-            &str_bytes[src_start..src_start + src_splice_len]
-        }
-    } else {
-        str_bytes
-    };
-
-    // `str_check_byte_pos`: both ends of the receiver's span, and of
-    // the source's when one was given, have to be character boundaries
-    // in their own encoding — whatever that encoding is, not only
-    // UTF-8 (`"あ".encode("EUC-JP").bytesplice(1, 1, "Z")` is the same
-    // IndexError as in UTF-8).
-    let boundary_err = |pos: usize| {
-        MonorubyErr::indexerr(format!("offset {pos} does not land on character boundary"))
-    };
-    let self_enc = self_.as_rstring_inner().encoding();
-    let str_enc = str_inner.encoding();
-    {
-        let inner = self_.as_rstring_inner();
-        for pos in [start, start + splice_len] {
-            if !is_byte_pos_boundary(&inner, pos) {
-                return Err(boundary_err(pos));
-            }
-        }
-    }
-    if has_src_range {
-        for pos in [src_span.0, src_span.1] {
-            if !is_byte_pos_boundary(&str_inner, pos) {
-                return Err(boundary_err(pos));
-            }
-        }
-    }
-
-    // Encoding-compatibility is delegated to `bytesplice_with`,
-    // which raises `Encoding::CompatibilityError` (matching CRuby)
-    // when the receiver and replacement disagree. The bytes were
-    // already extracted as a sub-slice, so we wrap them with the
-    // source string's encoding to preserve its semantics — the
-    // splice can promote the receiver's encoding (e.g. US-ASCII
-    // target + UTF-8 replacement → UTF-8 result, mirroring
-    // `String#+`).
-    //
-    // *Empty* replacements are special: `s.clear` (and
-    // `s.bytesplice(0, n, "")`) must not promote the receiver's
-    // encoding to the replacement's, since no source bytes are
-    // actually introduced. Tag the empty slice with the
-    // receiver's own encoding so `compatible_encoding`'s
-    // empty-other rule trivially returns `self_enc`.
-    let repl_enc = if replacement.is_empty() {
-        self_enc
-    } else {
-        str_enc
-    };
-    let repl_inner = RStringInner::from_encoding_scanned(replacement, repl_enc);
-    self_.ensure_str_unlocked_and_unfrozen(&globals.store)?;
-    self_
-        .as_rstring_inner_mut()
-        .bytesplice_with(start, splice_len, &repl_inner, &globals.store)?;
-
-    Ok(self_)
+        // CRuby negotiates encoding against the entire source, even when
+        // selecting an ASCII-only or empty part. Copy before self-splicing.
+        let target = receiver.as_rstring_inner();
+        let source = source.as_rstring_inner();
+        let enc = target.compatible_encoding(source).ok_or_else(|| {
+            MonorubyErr::incompatible_encoding(&globals.store, target.encoding(), source.encoding())
+        })?;
+        let piece = RStringInner::from_encoding_scanned(&source.as_bytes()[src], enc);
+        let target = receiver.as_rstring_inner_mut();
+        target.set_encoding(enc);
+        target.bytesplice_with(dest.start, dest.len(), &piece, &globals.store)?;
+        Ok(receiver)
+    })
 }
 
-/// Convert a signed byte index to unsigned, raising IndexError if out of bounds.
-/// For splice operations, index == byte_len is valid (for appending).
-fn conv_byte_index_for_splice(idx: i64, byte_len: usize) -> Result<usize> {
-    if idx >= 0 {
-        if (idx as usize) <= byte_len {
-            Ok(idx as usize)
-        } else {
-            Err(MonorubyErr::indexerr(format!(
-                "index {} out of string",
-                idx
-            )))
-        }
-    } else {
-        let actual = byte_len as i64 + idx;
-        if actual < 0 {
-            Err(MonorubyErr::indexerr(format!(
-                "index {} out of string",
-                idx
-            )))
-        } else {
-            Ok(actual as usize)
-        }
-    }
-}
-
-/// Check if the given byte offset is on a UTF-8 character boundary.
-/// Returns true for offset == bytes.len() (end of string).
 /// CRuby's `str_check_byte_pos`: whether byte `pos` is where a
 /// character of `inner`'s encoding starts, or the end of the string —
 /// the offsets `rb_enc_left_char_head` hands back unchanged. UTF-8
