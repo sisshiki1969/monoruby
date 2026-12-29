@@ -538,6 +538,15 @@ fn process_exit_bang(
     std::process::exit(status);
 }
 
+/// A clock the system refuses: `Errno::EINVAL` (or what the call set),
+/// "Invalid argument - clock_gettime(99999)" with the clock as it was
+/// given, inspected (CRuby's `clock_failed`).
+fn clock_failed(globals: &Globals, func: &str, errno: i32, clock: Value) -> MonorubyErr {
+    let err = std::io::Error::from_raw_os_error(errno);
+    let msg = format!("{func}({})", clock.inspect(&globals.store));
+    MonorubyErr::errno_with_msg(&globals.store, &err, &msg)
+}
+
 ///
 /// ### Process.#clock_gettime
 ///
@@ -553,6 +562,22 @@ fn clock_gettime(
     arg0: Value,
     arg1_: Option<Value>,
 ) -> Result<Value> {
+    // The clock is read first and the unit looked at afterwards, as
+    // CRuby's `make_clock_result` does: a wrong clock is the error of a
+    // call that has both wrong.
+    let mut tp = TimeSpec::default();
+    if let Some(sym) = arg0.try_symbol() {
+        // The clocks CRuby emulates with other functions.
+        match clock_gettime::emulated(sym.get_name().as_str()) {
+            Some(t) => tp = t,
+            None => return Err(clock_failed(globals, "clock_gettime", libc::EINVAL, arg0)),
+        }
+    } else {
+        let clk_id = arg0.num2long(vm, globals)? as i32;
+        if let Err(errno) = clock_gettime::clock_gettime(clk_id, &mut tp) {
+            return Err(clock_failed(globals, "clock_gettime", errno, arg0));
+        }
+    }
     // `nil` (or an omitted unit) selects the default :float_second.
     let unit = match arg1_.filter(|v| !v.is_nil()) {
         Some(arg1) => match arg1.try_symbol() {
@@ -566,14 +591,6 @@ fn clock_gettime(
         },
         None => IdentId::FLOAT_SECOND,
     };
-    let mut tp = TimeSpec::default();
-    let clk_id = arg0.num2long(vm, globals)? as i32;
-    if let Err(errno) = clock_gettime::clock_gettime(clk_id, &mut tp) {
-        return Err(MonorubyErr::runtimeerr(format!(
-            "clock_gettime failed: errno {}",
-            errno
-        )));
-    }
     Ok(match unit {
         IdentId::FLOAT_SECOND => Value::float(tp.nanosec().to_f64().unwrap() / 1_000_000_000.0),
         IdentId::FLOAT_MILLISECOND => Value::float(tp.nanosec().to_f64().unwrap() / 1_000_000.0),
@@ -849,24 +866,37 @@ fn process_groups(
 
 /// The supplementary group list, getgroups(2).
 fn current_groups(globals: &Globals) -> Result<Value> {
-    // First call with size 0 returns the number of supplementary
-    // groups; then read them into a sized buffer.
-    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    let groups = supplementary_groups().map_err(|err| sys_fail(&globals.store, &err))?;
+    let elems: Vec<Value> = groups.iter().map(|g| Value::integer(*g as i64)).collect();
+    Ok(Value::array_from_vec(elems))
+}
+
+/// getgroups(2): the supplementary groups of the process.
+///
+/// On macOS the plain `getgroups` answers at most 16 groups
+/// (`NGROUPS_MAX`), whatever the user is a member of. CRuby is compiled
+/// with `_DARWIN_C_SOURCE`, where the name is the extended variant
+/// without that limit, so this asks the same one: a user of a seventeenth
+/// group (a GitHub runner's is) is a member of it for `Process.groups`
+/// and for the file tests.
+pub(crate) fn supplementary_groups() -> std::io::Result<Vec<libc::gid_t>> {
+    unsafe extern "C" {
+        #[cfg_attr(target_os = "macos", link_name = "getgroups$DARWIN_EXTSN")]
+        fn getgroups(size: libc::c_int, list: *mut libc::gid_t) -> libc::c_int;
+    }
+    // SAFETY: with a size of 0 getgroups(2) only answers the count.
+    let count = unsafe { getgroups(0, std::ptr::null_mut()) };
     if count < 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(sys_fail(&globals.store, &err));
+        return Err(std::io::Error::last_os_error());
     }
     let mut buf: Vec<libc::gid_t> = vec![0; count as usize];
-    let n = unsafe { libc::getgroups(count, buf.as_mut_ptr()) };
+    // SAFETY: `buf` has room for the `count` entries asked for.
+    let n = unsafe { getgroups(count, buf.as_mut_ptr()) };
     if n < 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(sys_fail(&globals.store, &err));
+        return Err(std::io::Error::last_os_error());
     }
-    let elems: Vec<Value> = buf[..n as usize]
-        .iter()
-        .map(|g| Value::integer(*g as i64))
-        .collect();
-    Ok(Value::array_from_vec(elems))
+    buf.truncate(n as usize);
+    Ok(buf)
 }
 
 ///
@@ -2181,16 +2211,30 @@ fn process_clock_getres(
                 }
             }
             "CLOCK_BASED_CLOCK_PROCESS_CPUTIME_ID" => 1_000,
-            other => {
-                // CRuby raises Errno::EINVAL (not ArgumentError) for an
-                // unknown symbolic clock.
-                let err = std::io::Error::from_raw_os_error(libc::EINVAL);
-                return Err(MonorubyErr::errno_with_msg(
-                    &globals.store,
-                    &err,
-                    &format!("clock_getres(:{other})"),
-                ));
+            // One tick of mach_absolute_time(): numer / denom nanoseconds
+            // (125 / 3 on Apple Silicon), which is not a whole number.
+            #[cfg(target_os = "macos")]
+            "MACH_ABSOLUTE_TIME_BASED_CLOCK_MONOTONIC" => {
+                let (numer, denom) = clock_gettime::mach_timebase();
+                return Ok(match unit {
+                    IdentId::FLOAT_SECOND => Value::float(numer / denom / 1e9),
+                    IdentId::FLOAT_MILLISECOND => Value::float(numer / denom / 1e6),
+                    IdentId::FLOAT_MICROSECOND => Value::float(numer / denom / 1e3),
+                    IdentId::SECOND => Value::integer((numer / denom / 1e9) as i64),
+                    IdentId::MILLISECOND => Value::integer((numer / denom / 1e6) as i64),
+                    IdentId::MICROSECOND => Value::integer((numer / denom / 1e3) as i64),
+                    IdentId::NANOSECOND => Value::integer((numer / denom) as i64),
+                    _ => {
+                        return Err(MonorubyErr::argumenterr(format!(
+                            "unexpected unit: {}",
+                            arg1_.unwrap().to_s(&globals.store)
+                        )));
+                    }
+                });
             }
+            // CRuby raises Errno::EINVAL (not ArgumentError) for an
+            // unknown symbolic clock.
+            _ => return Err(clock_failed(globals, "clock_getres", libc::EINVAL, clock)),
         }
     } else {
         let clk_id = clock.num2long(vm, globals)?;
@@ -2199,12 +2243,8 @@ fn process_clock_getres(
         // clockid_t is i32 on Linux but u32 on macOS.
         let rc = unsafe { libc::clock_getres(clk_id as _, &mut tp) };
         if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            return Err(MonorubyErr::errno_with_msg(
-                &globals.store,
-                &err,
-                "clock_getres",
-            ));
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            return Err(clock_failed(globals, "clock_getres", errno, clock));
         }
         tp.tv_sec * 1_000_000_000 + tp.tv_nsec
     };

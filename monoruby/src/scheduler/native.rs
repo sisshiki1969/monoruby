@@ -431,17 +431,20 @@ pub(crate) fn run_foreign(
 
 /// `fd` is about to be closed. A thread parked in `poll(2)` on it would
 /// not notice — the kernel keeps polling the file the descriptor
-/// referred to. Wake every thread waiting on it; each re-checks its stream and
-/// finds it closed (`IOError`, as CRuby's `rb_thread_fd_close`).
+/// referred to. Wake every thread waiting on it, with a note of why: the
+/// wait of a single descriptor raises "stream closed in another thread"
+/// for it (`IOError`, as CRuby's `rb_thread_io_close_interrupt`), and
+/// `IO.select` looks at its streams again.
 pub(super) fn fd_closing(fd: i32) {
     // Reached from `FileDescriptor::drop`, possibly inside a sweep or
     // the interpreter's teardown: touch nothing that is not there.
     let threads = SCHEDULER
         .try_with(|s| s.try_borrow().ok().map(|s| s.threads.clone()))
         .flatten();
-    for t in threads.unwrap_or_default() {
-        let inner = &*t;
+    for mut t in threads.unwrap_or_default() {
+        let inner = &mut *t;
         if inner.state() == ThreadState::IoWaiting && inner.park_fds.contains(&fd) {
+            inner.park_fd_closed = true;
             wake_parked(t);
         }
     }
@@ -1169,17 +1172,19 @@ pub(super) fn join(
 }
 
 /// Wait for fd readiness (`wait_fd` / `wait_fds`): one park; the caller
-/// re-checks readiness and loops.
+/// re-checks readiness and loops. Answers whether the park ended because
+/// one of `fds` was closed ([`fd_closing`]).
 pub(super) fn wait_fds(
     vm: &mut Executor,
     globals: &mut Globals,
     fds: &[(i32, i16)],
     deadline: Option<Instant>,
-) -> Result<()> {
+) -> Result<bool> {
     ensure_main(vm);
-    let cur = current();
+    let mut cur = current();
     deliver_pending_now(vm, globals, cur, true)?;
-    park(
+    cur.park_fd_closed = false;
+    let parked = park(
         vm,
         globals,
         cur,
@@ -1187,8 +1192,11 @@ pub(super) fn wait_fds(
         fds,
         deadline,
         false,
-    )?;
-    deliver_pending_now(vm, globals, cur, true)
+    );
+    let closed = std::mem::take(&mut cur.park_fd_closed);
+    parked?;
+    deliver_pending_now(vm, globals, cur, true)?;
+    Ok(closed)
 }
 
 /// Kill every other live thread at process exit and join their kernel

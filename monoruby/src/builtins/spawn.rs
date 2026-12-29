@@ -1213,6 +1213,18 @@ unsafe fn child_exec(spec: &ExecSpec, fds: &mut ChildFds, ptrs: &ExecPtrs) -> (u
         let Some(program) = &spec.program else {
             return (STAGE_EXEC, libc::ENOENT);
         };
+        // CRuby's `stdfd_clear_nonblock`: "many programs cannot deal with
+        // non-blocking stdin/stdout/stderr". A socket is non-blocking from
+        // the start, a pipe after `nonblock = true`; handed over as it
+        // is, a plain read(2) or write(2) of the new program fails with
+        // `EAGAIN`. The flag belongs to the open file description, so the
+        // parent's stream loses it too, as there.
+        for fd in 0..3 {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 && flags & libc::O_NONBLOCK != 0 {
+                libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+            }
+        }
         libc::execve(program.as_ptr(), ptrs.argv.as_ptr(), ptrs.envp());
         if errno() == libc::ENOEXEC {
             // A script without a shebang: sh <path> <args...>

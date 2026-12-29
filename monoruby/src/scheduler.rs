@@ -1019,6 +1019,11 @@ pub(crate) fn reset_child_sigmask() {
 /// Park the current thread until `fd` reports one of `events` (or the
 /// deadline passes, or another thread wakes/interrupts it). The caller
 /// re-checks readiness afterwards — spurious wakeups are fine.
+///
+/// A wait that ends because `fd` was closed is an `IOError`, "stream
+/// closed in another thread" (CRuby's `rb_thread_io_close_interrupt`):
+/// the stream was open when the operation began to wait, which is not
+/// the "closed stream" of an operation on a stream closed before it.
 pub(crate) fn wait_fd(
     vm: &mut Executor,
     globals: &mut Globals,
@@ -1026,7 +1031,10 @@ pub(crate) fn wait_fd(
     events: i16,
     deadline: Option<Instant>,
 ) -> Result<()> {
-    wait_fds(vm, globals, &[(fd, events)], deadline)
+    if wait_fds_or_close(vm, globals, &[(fd, events)], deadline)? {
+        return Err(MonorubyErr::ioerr("stream closed in another thread"));
+    }
+    Ok(())
 }
 
 /// Multi-fd variant of [`wait_fd`] (backs `IO.select`).
@@ -1040,6 +1048,17 @@ pub(crate) fn wait_fds(
     fds: &[(i32, i16)],
     deadline: Option<Instant>,
 ) -> Result<()> {
+    wait_fds_or_close(vm, globals, fds, deadline).map(|_| ())
+}
+
+/// [`wait_fds`], answering whether the wait ended because one of `fds`
+/// was closed.
+fn wait_fds_or_close(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    fds: &[(i32, i16)],
+    deadline: Option<Instant>,
+) -> Result<bool> {
     #[cfg(target_os = "macos")]
     let deadline = if fds.iter().any(|&(fd, _)| is_named_fifo(fd)) {
         let slice = Instant::now() + std::time::Duration::from_millis(20);

@@ -497,7 +497,9 @@ fn a_wait_answered_after_close() {
 }
 
 /// A signal's handler makes the room that the main thread's `syswrite`
-/// waits for, and two threads close the same stream.
+/// waits for, and two threads close the same stream: the one whose flush
+/// waits for room is told that the other closed the stream under it, as
+/// in CRuby (#3270).
 #[test]
 fn what_ends_the_wait_for_room() {
     let out = monoruby(
@@ -522,12 +524,16 @@ fn what_ends_the_wait_for_room() {
 
         r, w, full = fill.()
         w << "z"
-        closers = 2.times.map { Thread.new { w.close } }
+        closers = 2.times.map { Thread.new { begin; w.close; rescue IOError => e; e.message; end } }
         sleep 0.02
-        p r.read.size - full, closers.map(&:value), w.closed?
+        n = r.read.size - full
+        p n, closers.map(&:value).sort_by(&:to_s), w.closed?
         "##,
     );
-    assert_eq!(out, "10\n1\n[nil, nil]\ntrue\n");
+    assert_eq!(
+        out,
+        "10\n1\n[nil, \"stream closed in another thread\"]\ntrue\n"
+    );
 }
 
 /// What a scheduler's hook raises in the closes at the end of a block form

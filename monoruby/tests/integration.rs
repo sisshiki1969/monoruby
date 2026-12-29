@@ -368,6 +368,7 @@ mod retry_redo_safepoint;
 mod return_state;
 mod rs_setter_module_bind_time_range_complex_parts_ary_growth;
 mod ruby2_keywords;
+mod rubyspec_small_fixes;
 mod rubyspec_unreached_files;
 mod runtime_malloc_trim;
 mod runtime_warnings;
