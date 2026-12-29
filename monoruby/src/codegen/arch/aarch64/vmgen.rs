@@ -1910,6 +1910,8 @@ impl Codegen {
             mov x0, x(EXEC.0);
             mov x1, x(GLOBALS.0);
             ldr x2, [x(PC.0), #(8)];  // literal Value
+            // The redefined method's caller is the literal's call site.
+            str x(PC.0), [x(EXEC.0), #(EXECUTOR_SITE_PC as u32)];
             mov x9, (runtime::string_freeze_literal as *const () as u64);
             blr x9;
         );

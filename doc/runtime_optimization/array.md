@@ -138,10 +138,17 @@ VM スタブ `vm_index` / `vm_index_assign` は二項演算と同じ簿記をし
 `runtime::get_index` はまず `basic_op_redefined_for(base_class, :[])` を見る。
 ディスパッチテーブル型の演算子と違ってこのヘルパ自体が実装なので、
 `_no_opt` 版と差し替えるのではなくフラグを直接読む。再定義されていれば
-`invoke_method`。`ARRAY_CLASS` アームは、Fixnum でも Range でもない添字が
-`Enumerator::ArithmeticSequence` なら `aseq.[](self)` に委ね（スライスの
-規則は AS 側にある）、それ以外は `to_int` して `ArrayInner::get_elem1`。
-続いて `HASH_CLASS` / `METHOD_CLASS` のアームがあり、他は dispatch。
+`invoke_method_at_site`。`ARRAY_CLASS` アームが直接 `read_at` を呼ぶのは
+添字が Fixnum のときだけ。それ以外は呼び出し箇所の情報を保ったまま
+通常のメソッド探索に進み、`builtins/array.rb` の `[]` に到達する。
+組み込みの `Array` に単一の添字でアクセスした場合、CRuby の `opt_aref` は
+メソッドフレームを作らない。これに合わせて `is_opt_aref_frame` が
+`caller` や例外のバックトレースからこのフレームを除く。
+`slice`、引数が 2 個の呼び出し、再定義された `[]` は対象外。
+一方、[TracePoint の規則](../tracepoint.md#3-ruby-のフレームと-c-のフレーム) に従い、
+`:call`、`:return`、`:line` の監視中は Fixnum でも Ruby 本体を実行する。
+内部ヘルパーで発生した例外の `:raise` も呼び出し元の Ruby メソッドで通知する。
+ほかに `HASH_CLASS` の専用経路があり、`Method#[]` は通常のメソッド探索に従う。
 
 このヘルパの `is_func_call` が VM のフラグ語ではなく `bool` なのは、型を
 `BinaryOpFn` に揃えて JIT が多相サイトの残余アームとして再利用できるように
@@ -154,18 +161,30 @@ frozen 検査（`FrozenError`）の後 `Array::set_index` を呼び、メソッ�
 
 ### 2.3 添字計算
 
-`value/rvalue/array.rs`:
+`[]` と `slice` は Ruby の同じ本体で引数形式を選ぶ。開始位置と長さを
+両方指定した場合はこの順に整数へ変換する。長さの省略と明示的な `nil` は
+区別する。内部処理は非公開の凍結済みモジュール `Array::IndexAccess` に
+配列を明示的に渡すため、サブクラスに同名のメソッドがあっても影響しない。
+
+`[]` と `slice` の単独の添字が等差数列なら、内部型を確認して
+`arithmetic_sequence::slice_array` を呼ぶ。`===` や添字のメソッドは呼ばない。
+ほかの形式は `slice!` や `[]=` と同じ `Value::index_args` を使う。
+これは単独の Fixnum をそのまま受け取り、ほかの単独の添字については
+`Value::range_beg_len` が範囲でないと判断した場合だけ整数変換に進む。
+範囲の正規化には変換前の要素数を使い、読み取りと削除では
+`IndexArgs::read_span` が変換後の要素数で範囲を再確認する。
+
+`value/rvalue/array.rs` の操作は次のとおり。
 
 - `get_array_index(i64) -> Option<usize>`: 負なら折り返し、それでも負なら
   `None`。
-- `get_elem1`: Range 添字（beginless / endless / exclusive、負の折り返し、
-  `len == start → []` と `len < start → nil` の区別）とスカラ。Range 形の
-  結果は `slice_value` が作る（16 要素以上なら共有ビュー、短ければコピー。§1.4）。
-- `get_elem2`: `ary[start, len]` 形。
+- `slice_value` は範囲指定と `ary[start, len]` の結果を作る。
+  16 要素以上なら共有ビューを返し、短ければコピーする（§1.4）。
 - `set_index`: 末尾より先の正の添字は nil で埋めて伸ばす、範囲外の負は
   `IndexError`。
-- `set_index2`: スライス代入の splice。自己代入は先にスナップショットを取り
-  （`is_self`）、伸縮方向に応じて `copy_within`。
+- `set_index2` はスライス代入の右辺を受け取る。範囲指定でも開始位置と長さの
+  指定でも、呼び出し側が先に `to_ary` を試す。自己代入はスナップショットを
+  取ってから `splice` し、`[]=` は変換前の右辺を返す。
 
 ### 2.4 `ExpandArray` と `case/when`
 
@@ -182,7 +201,11 @@ frozen 検査（`FrozenError`）の後 `Array::set_index` を呼び、メソッ�
 
 ### 3.1 登録されているインライン生成器
 
-`builtins/array.rs::init` で `inline_gen2!`（中身は `Box::new`）により登録:
+ネイティブ関数の生成器は `builtins/array.rs::init` で登録する。
+`[]` と `slice` は Ruby の組み込みメソッドを読み込んでから
+`init_recv_escape_ruby` で共通の `FuncId` に生成器を登録する。
+この関数の `native_reflection` により、`Method` などは可変長の C メソッドと
+同じ引数情報とソース位置を返す。実行時の引数検査は Ruby の定義に従う。
 
 | メソッド | 生成器 | 出るもの |
 |---|---|---|
@@ -295,6 +318,8 @@ aarch64 は `cmov` を `csel` で置き換えた同型で、cold ブロックは
 - **`ary[start, len] = other`**（`array_slice_assign`）: 動機は optcarrot の
   `@bg_pixels[@scroll_xfine, 8] = ...` で、支配的な形は「配列の内側の
   run を同じ長さの run で置き換える」、つまりサイズが変わらない素のコピー。
+  `a.[]=(...)` や `send(:[]=, ...)` の戻り値を使う場合は、結果を格納する
+  必要があるので通常のメソッド呼び出しに任せる。
   ゲートは `may_be_fixnum(start)`（意図的に弱い — `ary[ivar, 8]` の start は
   抽象状態が絞っていない ivar から来るので、`load_fixnum` のガードに任せる。
   Float / Range と**証明された**スロットだけ断る）と、`len` が

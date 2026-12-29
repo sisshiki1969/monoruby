@@ -361,10 +361,9 @@ pub struct Executor {
     /// by the VM and by JIT code just before they call one: an operator's
     /// generic helper (`executor::op::cmp_eq_values`, `add_values`,
     /// `neg_value`, …), `[]` / `[]=` (`runtime::get_index` /
-    /// `set_index`), string and regexp interpolation, `when *list`, a
-    /// splat (`to_a`), a multiple assignment (`expand_array`), `alias` and
-    /// `undef`. A
-    /// helper that has to call a method for the instruction has the
+    /// `set_index`), `"lit".freeze`, string and regexp interpolation,
+    /// `when *list`, a splat (`to_a`), a multiple assignment (`expand_array`),
+    /// `alias` and `undef`. A helper that calls a method has the
     /// invoker ([`Self::at_site`]) put it where a send would have put the
     /// call site's pc: in the callee's cont-frame slot
     /// ([`Cfp::caller_pc_slot`]), for backtraces and `caller` to read the

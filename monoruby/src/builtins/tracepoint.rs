@@ -1237,7 +1237,12 @@ fn raise_passes_through(globals: &Globals, func_id: FuncId) -> bool {
 #[cold]
 #[inline(never)]
 pub(crate) fn builtin_raised(vm: &mut Executor, globals: &mut Globals, func_id: FuncId) {
-    if !raise_passes_through(globals, func_id) && raise(vm, globals, None) {
+    // As for :c_call and :c_return, an internal primitive belongs to
+    // the Ruby method that called it. Let that frame announce the raise.
+    if !raise_passes_through(globals, func_id)
+        && !kernel::is_hidden_builtin_helper(globals, vm.cfp())
+        && raise(vm, globals, None)
+    {
         // A hook raised: that exception leaves this frame instead.
         let mut err = vm.take_error();
         kernel::push_builtin_trace(vm, globals, &mut err, func_id);

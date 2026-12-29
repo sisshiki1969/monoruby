@@ -3,7 +3,7 @@ use smallvec::SmallVec;
 
 use super::*;
 use crate::codegen::jitgen::deopt_log::DeoptCause;
-use crate::value::range_bounds::RangeMode;
+use crate::value::range_bounds::{IndexOrder, RangeMode, RangeResolution};
 use crate::value::rvalue::{
     CodepointErr, MbcPiece, char_width_at, is_utf8_char_head, mbc_walker, utf8_char_count,
     utf8_nth_char_offset, walk_mbc,
@@ -170,7 +170,7 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(STRING_CLASS, builtin_sig("byteslice", BYTESLICE_SIG));
     let bytesplice_fid =
-        globals.define_builtin(STRING_CLASS, builtin("bytesplice", bytesplice, 2).max(5));
+        globals.define_builtin(STRING_CLASS, builtin_sig("bytesplice", BYTESPLICE_SIG));
     globals.define_builtin(
         STRING_CLASS,
         builtin_sig("setbyte", SETBYTE_SIG).inline(inline_gen2!(string_setbyte)),
@@ -1357,25 +1357,8 @@ fn conv_index(i: i64, len: usize) -> Option<usize> {
     }
 }
 
-/// How many characters `String#[]` takes for its optional length: one
-/// without it, none for a length it answers nil or "" for.
-fn substr_char_len(len: Option<i64>) -> usize {
-    match len {
-        None => 1,
-        Some(l) if l <= 0 => 0,
-        Some(l) => l as usize,
-    }
-}
-
 ///
-/// ### String#[]
-///
-/// - self[nth] -> String | nil
-/// - self[nth, len] -> String | nil
-/// [NOT SUPPORTED] - self[substr] -> String | nil
-/// - self[regexp, nth = 0] -> String
-/// [NOT SUPPORTED] - self[regexp, nth = 0] -> String
-/// - self[range] -> String
+/// ### String#[] / String#slice
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/=5b=5d.html]
 #[monoruby_builtin]
@@ -1385,165 +1368,115 @@ fn index(
     lfp: Lfp,
     _: BytecodePtr,
     arg0: Value,
-    arg1_: Option<Value>,
+    arg1: Option<Value>,
 ) -> Result<Value> {
-    let self_ = lfp.self_val();
-    let lhs = self_.as_rstring_inner();
-    let enc = lhs.encoding();
-    if let Some(i) = arg0.try_fixnum() {
-        // The length is converted before the receiver is read
-        // (`rb_str_aref_m`: both `NUM2LONG`s, then `rb_str_substr`): its
-        // `to_int` may change the receiver.
-        let len = match arg1_ {
-            Some(arg1) => Some(arg1.num2long(vm, globals)?),
-            None => None,
-        };
-        let Some(r) = lhs.char_substr_range(i, substr_char_len(len)) else {
-            return Ok(Value::nil());
-        };
-        if let Some(len) = len {
-            match len {
-                0 => return Ok(string_substring(self_, 0, 0)),
-                i if i < 0 => return Ok(Value::nil()),
-                _ => {}
-            };
-            // Zero-copy shared substring (CoW) for long enough slices.
-            Ok(string_substring(self_, r.start, r.end))
-        } else {
-            if !r.is_empty() {
-                Ok(string_substring(self_, r.start, r.end))
-            } else {
-                Ok(Value::nil())
-            }
-        }
-    } else if let Some(info) = arg0.is_range() {
-        // CRuby rejects `str[range, length]` — the length form only
-        // pairs with an integer / Regexp first argument.
-        if arg1_.is_some() {
-            return Err(MonorubyErr::no_implicit_conversion(
-                globals,
-                arg0,
-                INTEGER_CLASS,
-            ));
-        }
-        // Resolve the Range following CRuby's `rb_range_beg_len`: normalize a
-        // negative begin/end against the length *first*, then fold
-        // `exclude_end` into an exclusive upper bound. Doing the exclusive
-        // adjustment before negative-index resolution is what previously made
-        // `"abc"[0...0]` wrap the end to -1 and return the whole string.
-        // `char_length` is O(1) for ASCII-only strings (cached SevenBit).
-        let char_length = lhs.char_length() as i64;
-        let mut beg = if info.start().is_nil() {
-            0
-        } else {
-            info.start().num2long(vm, globals)?
-        };
-        if beg < 0 {
-            beg += char_length;
-        }
-        // A begin past the end is out of range (nil); begin == length yields "".
-        if beg < 0 || beg > char_length {
-            return Ok(Value::nil());
-        }
-        let end_excl = if info.end().is_nil() {
-            char_length
-        } else {
-            let mut end = info.end().num2long(vm, globals)?;
-            if end < 0 {
-                end += char_length;
-            }
-            if !info.exclude_end() {
-                end += 1;
-            }
-            end
-        };
-        let len = (end_excl - beg).max(0) as usize;
-        let r = lhs.get_range(beg as usize, len);
-        // Zero-copy shared substring (CoW) for long enough slices.
-        Ok(string_substring(self_, r.start, r.end))
-    } else if let Some(re) = arg0.is_regex() {
-        // Second arg may be an Integer (group number) or a String/Symbol
-        // (named capture group).
-        if let Some(arg1) = arg1_ {
-            if let Some(name) = arg1.is_rstring_inner() {
-                let name = name.as_bytes().to_vec();
-                return string_match_named(vm, globals, self_, lhs, &re, &name);
-            }
-            if let Some(sym) = arg1.try_symbol() {
-                let name = sym.with_ident_name(|name, _| name.as_bytes().to_vec());
-                return string_match_named(vm, globals, self_, lhs, &re, &name);
-            }
-            let nth = arg1.num2long(vm, globals)?;
-            string_match_index(vm, globals, self_, lhs, &re, nth)
-        } else {
-            string_match_index(vm, globals, self_, lhs, &re, 0)
-        }
-    } else if let Some(needle) = arg0.is_rstring_inner() {
-        // `str[other_str, len]` is intentionally unsupported by CRuby.
-        if arg1_.is_some() {
-            return Err(MonorubyErr::no_implicit_conversion(
-                globals,
-                arg0,
-                INTEGER_CLASS,
-            ));
-        }
-        check_pattern_encoding_compat(vm, globals, &self_.as_rstring_inner(), arg0)?;
-        // String argument: return a copy of the matched substring
-        // tagged with the *argument's* encoding, matching CRuby
-        // (`"abc".force_encoding("US-ASCII")["bc".force_encoding("BINARY")]`
-        // returns a BINARY string). Byte search suffices — the views
-        // keep 8-bit needles byte-aligned with 8-bit haystacks.
-        // The search aligns to the receiver's characters: a Shift_JIS
-        // trail byte is not the ASCII character it looks like (#1458).
-        if char_aligned_search_fwd(&lhs, &needle, 0).is_some() {
-            Ok(Value::string_from_inner(RStringInner::from_encoding(
-                needle.as_bytes(),
-                needle.encoding(),
-            )))
-        } else {
-            Ok(Value::nil())
-        }
-    } else {
-        // Try to_int coercion first, then to_str
-        // No `#to_str` fallback: CRuby's `rb_str_aref` only takes an
-        // Integer, a Range, a Regexp or a String that already *is* one,
-        // and anything else is read by `NUM2LONG` (pinned by ruby/spec's
-        // "doesn't call to_str on its argument") — `to_int` through
-        // `rb_check_funcall`, a mismatch TypeError for one that answers
-        // a non-Integer, a RangeError for a Bignum, and a message of
-        // its own for nil.
-        let i = arg0.num2long(vm, globals)?;
-        let len = match arg1_ {
-            Some(arg1) => Some(arg1.num2long(vm, globals)?),
-            None => None,
-        };
-        let Some(r) = lhs.char_substr_range(i, substr_char_len(len)) else {
-            return Ok(Value::nil());
-        };
-        if let Some(len) = len {
-            match len {
-                0 => return Ok(string_substring(self_, 0, 0)),
-                i if i < 0 => return Ok(Value::nil()),
-                _ => {}
-            };
-            Ok(Value::string_from_inner(RStringInner::from_encoding(
-                &lhs[r], enc,
-            )))
-        } else {
-            if !r.is_empty() {
-                Ok(Value::string_from_inner(RStringInner::from_encoding(
-                    &lhs[r], enc,
-                )))
-            } else {
-                Ok(Value::nil())
-            }
-        }
-    }
+    index_string(vm, globals, lfp.self_val(), arg0, arg1, StringIndexOp::Read)
 }
 
-/// Build a match/capture result string: a direct byte copy tagged
-/// `enc`, or — when the haystack ran through `regex_view`'s
-/// surrogate space (`mapped`) — the decoded bytes.
+#[derive(Clone, Copy)]
+enum StringIndexOp {
+    Read,
+    Remove,
+    Replace(Value),
+}
+
+/// The same argument forms select the text read by `[]` / `slice`,
+/// removed by `slice!` or replaced by `[]=`. With a second argument,
+/// only a Regexp can take anything other than a start and length.
+fn index_string(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    recv: Value,
+    key: Value,
+    length: Option<Value>,
+    op: StringIndexOp,
+) -> Result<Value> {
+    if let Some(re) = key.is_regex() {
+        return index_regexp(vm, globals, recv, &re, length, op);
+    }
+    if length.is_none()
+        && let Some(needle) = key.is_rstring_inner()
+    {
+        let inner = recv.as_rstring_inner();
+        check_string_encoding_compat(inner, needle, globals)?;
+        let Some(pos) = char_aligned_search_fwd(inner, needle, 0) else {
+            return match op {
+                StringIndexOp::Replace(_) => Err(MonorubyErr::indexerr("string not matched")),
+                _ => Ok(Value::nil()),
+            };
+        };
+        if let StringIndexOp::Replace(value) = op {
+            // rb_str_aset resolves character positions before to_str,
+            // which can change the bytes at those positions.
+            let start = inner.char_index_of_byte(pos) as i64;
+            let len = needle.char_length();
+            return replace_chars(vm, globals, recv, start, len, value);
+        }
+        // The returned string carries the needle's own encoding.
+        let len = needle.len();
+        let found = string_substring(key, 0, len);
+        if matches!(op, StringIndexOp::Remove) {
+            remove_bytes(globals, recv, pos, pos + len)?;
+        }
+        return Ok(found);
+    }
+
+    // CRuby passes both NUM2LONGs as C arguments for [] and []=. Follow
+    // the GCC build's length-first order. slice! evaluates them in separate
+    // statements, as do byteslice and the Array methods.
+    let (mode, order) = match op {
+        StringIndexOp::Read => (RangeMode::Read, IndexOrder::LengthFirst),
+        StringIndexOp::Remove => (RangeMode::Read, IndexOrder::StartFirst),
+        StringIndexOp::Replace(_) => (RangeMode::StringWrite, IndexOrder::LengthFirst),
+    };
+    let Some(args) = key.index_args(
+        vm,
+        globals,
+        length,
+        order,
+        || recv.as_rstring_inner().char_length(),
+        mode,
+    )?
+    else {
+        return Ok(Value::nil());
+    };
+    let len = args.len.unwrap_or(1);
+    let Ok(count) = usize::try_from(len) else {
+        return match op {
+            StringIndexOp::Replace(_) => {
+                Err(MonorubyErr::indexerr(format!("negative length {len}")))
+            }
+            _ => Ok(Value::nil()),
+        };
+    };
+    if let StringIndexOp::Replace(value) = op {
+        return replace_chars(vm, globals, recv, args.start, count, value);
+    }
+
+    // Read the receiver after all conversions. A length in characters
+    // can never exceed the bytes available, even for a broken string.
+    let inner = recv.as_rstring_inner();
+    let Some(r) = inner.char_substr_range(args.start, count.min(inner.len())) else {
+        return Ok(Value::nil());
+    };
+    if args.len.is_none() && r.is_empty() {
+        return Ok(Value::nil());
+    }
+    let found = string_substring(recv, r.start, r.end);
+    if matches!(op, StringIndexOp::Remove) {
+        remove_bytes(globals, recv, r.start, r.end)?;
+    }
+    Ok(found)
+}
+
+fn remove_bytes(globals: &Globals, recv: Value, start: usize, end: usize) -> Result<()> {
+    if start != end {
+        let empty = RStringInner::from_str_scanned("");
+        replace_byte_range(globals, recv, start, end, &empty)?;
+    }
+    Ok(())
+}
+
 /// The subject a slicing / searching operation walks for the receiver
 /// `inner` (the String `self_val`) with the Regexp `re`: its raw bytes
 /// under Onigmo's codec when it is a byte-oriented string with 8-bit
@@ -1698,82 +1631,118 @@ fn rpartition(
     partition_main(vm, globals, lfp.self_val(), arg0, true)
 }
 
-fn string_match_index(
+/// CRuby's rb_str_subpat, rb_str_subpat_set and rb_str_slice_bang all
+/// search before interpreting the capture. A miss clears $~ without
+/// even asking the capture for its number.
+fn index_regexp(
     vm: &mut Executor,
     globals: &mut Globals,
-    self_val: Value,
-    s: &RStringInner,
+    recv: Value,
     re: &Regexp,
-    nth: i64,
+    capture: Option<Value>,
+    op: StringIndexOp,
 ) -> Result<Value> {
-    let mut view = None;
-    let subject = slice_subject(vm, globals, s, re, true, &mut view)?;
-    let mut region = crate::value::rvalue::regexp::ScratchRegion::take();
-    if !re.find_spans(&subject, 0, &mut region)? {
-        vm.clear_capture_special_variables();
-        return Ok(Value::nil());
-    }
-    let spans = spans_of(&region);
-    save_spans(
-        vm,
-        &subject,
-        &spans,
-        self_val,
-        MatchOrigin::Regexp(re.as_val()),
-    );
-    let len = spans.len() as i64;
-    let nth = if nth >= 0 {
-        nth as usize
-    } else {
-        match len + nth {
-            i if i > 0 => i as usize,
-            _ => return Ok(Value::nil()),
+    let md = {
+        let mut view = None;
+        let subject = slice_subject(vm, globals, recv.as_rstring_inner(), re, true, &mut view)?;
+        let mut region = crate::value::rvalue::regexp::ScratchRegion::take();
+        if !re.find_spans(&subject, 0, &mut region)? {
+            vm.clear_capture_special_variables();
+            return match op {
+                StringIndexOp::Replace(_) => Err(MonorubyErr::indexerr("regexp not matched")),
+                _ => Ok(Value::nil()),
+            };
+        }
+        // The offsets used for mutation are always in the original
+        // string. Each character of a surrogate view stands for one byte.
+        let mut spans = spans_of(&region);
+        if subject.mapped() {
+            for (start, end) in spans.iter_mut().flatten() {
+                *start = subject.char_index(*start);
+                *end = subject.char_index(*end);
+            }
+        }
+        let data = crate::value::rvalue::MatchDataInner::from_spans_bytes(&spans, recv);
+        vm.new_match(data, MatchOrigin::Regexp(re.as_val()))
+    };
+    vm.set_backref(md);
+    let n = match capture {
+        None => 0,
+        Some(arg) => {
+            if let Some(name) = super::match_data::group_name_of(arg) {
+                if let Some(s) = arg.is_rstring_inner() {
+                    s.check_c_str()?;
+                } else if name.contains(&0) {
+                    return Err(MonorubyErr::argumenterr("string contains null byte"));
+                }
+                let members = re.get_group_members(&name);
+                // Prefer the last participating group. If none matched,
+                // the last group supplies the number in []='s error.
+                let last = members
+                    .last()
+                    .ok_or_else(|| super::match_data::undefined_group_name(&name))?;
+                members
+                    .iter()
+                    .rev()
+                    .find(|&&i| md.as_match_data().pos(i as usize).is_some())
+                    .copied()
+                    .unwrap_or(*last)
+            } else {
+                // to_int may run another match, replace $~ and collect
+                // the snapshot we still need for this operation.
+                vm.with_temp_scope(|vm| {
+                    vm.temp_push(md);
+                    arg.num2int(vm, globals)
+                })?
+            }
         }
     };
-    match spans.get(nth).copied().flatten() {
-        Some((start, end)) => Ok(subject.chunk(None, start..end)),
-        None => Ok(Value::nil()),
+    let data = md.as_match_data();
+    let size = data.len();
+    // Negative capture numbers never designate group zero.
+    if n.unsigned_abs() as usize >= size {
+        return match op {
+            StringIndexOp::Replace(_) => {
+                Err(MonorubyErr::indexerr(format!("index {n} out of regexp")))
+            }
+            _ => Ok(Value::nil()),
+        };
     }
-}
-
-fn string_match_named(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    self_val: Value,
-    s: &RStringInner,
-    re: &Regexp,
-    name: &[u8],
-) -> Result<Value> {
-    re.check()?;
-    let members = re.get_group_members(name);
-    if members.is_empty() {
-        return Err(MonorubyErr::indexerr(format!(
-            "undefined group name reference: {}",
-            String::from_utf8_lossy(name)
-        )));
+    let idx = if n < 0 {
+        size - n.unsigned_abs() as usize
+    } else {
+        n as usize
+    };
+    if matches!(op, StringIndexOp::Read) {
+        return Ok(data.at_value(idx).unwrap_or_default());
     }
-    let mut view = None;
-    let subject = slice_subject(vm, globals, s, re, true, &mut view)?;
-    let mut region = crate::value::rvalue::regexp::ScratchRegion::take();
-    if !re.find_spans(&subject, 0, &mut region)? {
-        vm.clear_capture_special_variables();
+    let Some((start, end)) = data.pos(idx) else {
+        // An existing group that did not participate removes nothing.
+        return match op {
+            StringIndexOp::Replace(_) => Err(group_not_matched(idx)),
+            _ => Ok(string_substring(recv, 0, 0)),
+        };
+    };
+    if let StringIndexOp::Replace(value) = op {
+        let subst = replacement_string(vm, globals, value)?;
+        check_replacement_encoding_compat(globals, recv, subst)?;
+        let len = recv.as_rstring_inner().len();
+        if start > len {
+            return Err(index_out_of_string(start as i64));
+        }
+        replace_byte_range(globals, recv, start, end.min(len), subst.as_rstring_inner())?;
+        return Ok(value);
+    }
+    // slice! copies from the live receiver, not the MatchData snapshot.
+    // A callback can have shortened it since the search.
+    let len = recv.as_rstring_inner().len();
+    if start > len {
         return Ok(Value::nil());
     }
-    let spans = spans_of(&region);
-    save_spans(
-        vm,
-        &subject,
-        &spans,
-        self_val,
-        MatchOrigin::Regexp(re.as_val()),
-    );
-    // Pick the rightmost matched group sharing the name (matches CRuby).
-    for &idx in members.iter().rev() {
-        if let Some((start, end)) = spans.get(idx as usize).copied().flatten() {
-            return Ok(subject.chunk(None, start..end));
-        }
-    }
-    Ok(Value::nil())
+    let end = end.min(len);
+    let found = string_substring(recv, start, end);
+    remove_bytes(globals, recv, start, end)?;
+    Ok(found)
 }
 
 ///
@@ -1797,223 +1766,49 @@ fn index_assign(
     arg1: Value,
     arg2: Option<Value>,
 ) -> Result<Value> {
-    // A frozen receiver is refused where `rb_str_update` refuses it
-    // (`str_modify_keep_cr`): once the index, the replacement and their
-    // encodings have been accepted, so that `"abc".freeze[9] = "x"` is the
-    // IndexError and `"abc".freeze[0] = 1` the TypeError. The check sits
-    // at each store below (`replace_byte_range`, and the write-back of the
-    // `&str` path). The chilled-String warning stays here: it may run
-    // Ruby (`Warning.warn`), which nothing past the conversion of the
-    // replacement may do.
-    lfp.self_val().warn_chilled_mutation(vm, globals)?;
-    // The replacement String's encoding must be compatible with the
-    // receiver before any of the index-resolution work runs. CRuby
-    // raises `Encoding::CompatibilityError` here, ahead of the
-    // index/range/regex match-or-error.
-    let replacement_val = if arg2.is_some() { arg2.unwrap() } else { arg1 };
-    check_replacement_encoding_compat(globals, lfp.self_val(), replacement_val)?;
-    let arg1_opt = arg2.map(|_| arg1);
-    let arg_val = if arg1_opt.is_some() {
-        arg2.unwrap()
-    } else {
-        arg1
+    // Chilled warnings may run Ruby. The frozen check belongs at the
+    // store, after selection, replacement conversion and encoding checks.
+    let mut recv = lfp.self_val();
+    recv.warn_chilled_mutation(vm, globals)?;
+    let (length, value) = match arg2 {
+        Some(value) => (Some(arg1), value),
+        None => (None, arg1),
     };
+    index_string(
+        vm,
+        globals,
+        recv,
+        arg0_val,
+        length,
+        StringIndexOp::Replace(value),
+    )
+}
 
-    if let Some(re) = arg0_val.is_regex() {
-        // s[/regex/] = val  /  s[/regex/, nth] = val.
-        // CRuby checks the match (and the optional capture index) *before*
-        // calling `to_str` on the replacement; spec exercises this with a
-        // mock that should not receive `to_str` when the match fails.
-        let (start, end) = locate_regex_match(vm, &re, &lfp.self_val(), arg1_opt, globals)?;
-        let subst = replacement_string(vm, globals, arg_val)?;
-        replace_byte_range(
-            globals,
-            lfp.self_val(),
-            start,
-            end,
-            subst.as_rstring_inner(),
-        )?;
-        return Ok(arg_val);
-    }
-
-    if let Some(needle) = arg0_val.is_rstring_inner() {
-        // s["needle"] = val. With a length the first argument is an
-        // index (`NUM2LONG`), which a String is not.
-        if arg1_opt.is_some() {
-            return Err(MonorubyErr::no_implicit_conversion(
-                globals,
-                arg0_val,
-                INTEGER_CLASS,
-            ));
-        }
-        // `rb_str_index`: the two encodings are negotiated, then a byte
-        // search aligned to the receiver's characters — whatever the
-        // receiver's encoding, and whether or not either side is UTF-8
-        // (a receiver with 8-bit content in any other encoding used to
-        // raise "invalid byte sequence in UTF-8", #1959). The match is
-        // looked for before the replacement is converted, as
-        // `rb_str_aset` does.
-        let self_ = lfp.self_val();
-        check_pattern_encoding_compat(vm, globals, self_.as_rstring_inner(), arg0_val)?;
-        let needle_len = needle.len();
-        let Some(pos) = char_aligned_search_fwd(self_.as_rstring_inner(), needle, 0) else {
-            return Err(MonorubyErr::indexerr("string not matched"));
-        };
-        let subst = replacement_string(vm, globals, arg_val)?;
-        // The conversion may have run a `to_str` that shrank the
-        // receiver under the match (`rb_str_update_1`'s own check).
-        let len = lfp.self_val().as_rstring_inner().len();
-        if pos > len {
-            return Err(MonorubyErr::indexerr(format!("index {pos} out of string")));
-        }
-        replace_byte_range(
-            globals,
-            lfp.self_val(),
-            pos,
-            (pos + needle_len).min(len),
-            subst.as_rstring_inner(),
-        )?;
-        return Ok(arg_val);
-    }
-
-    // Where the replacement goes is settled before the replacement is
-    // converted, in CRuby's order: `rb_str_aset` converts the index with
-    // `NUM2LONG`, and `rb_str_update` checks the length before its
-    // `StringValue`. Those conversions run `to_int`, and no Ruby may run
-    // once the replacement is in hand: a String that `to_str` answered is
-    // referenced from nowhere else, so a collection would free the bytes
-    // about to be spliced in.
-    let self_ = lfp.self_val();
-    let args = arg0_val
-        .index_args(
-            vm,
-            globals,
-            arg1_opt,
-            || self_.as_rstring_inner().char_length(),
-            RangeMode::StringWrite,
-        )?
-        .expect("out-of-bounds string writes raise RangeError");
-    if let Some(len) = args.len
-        && len < 0
-    {
-        return Err(MonorubyErr::indexerr(format!("negative length {len}")));
-    }
-
-    let subst_val = replacement_string(vm, globals, arg_val)?;
-    let subst_inner = subst_val.as_rstring_inner();
-    // `get_range` walks the receiver's declared encoding (O(1) on a
-    // single-byte-optimizable one) and `bytesplice_with` settles the
-    // result's encoding and code range from the two operands, so the
-    // receiver is spliced in place whatever it holds. (A valid UTF-8
-    // receiver used to be rebuilt through a Rust `String`: two copies
-    // and three scans of the whole receiver for one `s[i] = c`, #2658.)
-    let inner = self_.as_rstring_inner();
-    let char_len = inner.char_length();
-    // The replacement's to_str can change the size. Recheck the resolved
-    // start against the new size without reinterpreting a negative range.
-    let start = conv_index(args.start, char_len).ok_or_else(|| index_out_of_string(args.start))?;
-    let len = args.len.unwrap_or(1) as usize;
-    let r = inner.get_range(start, len.min(char_len - start));
-    replace_byte_range(globals, self_, r.start, r.end, subst_inner)?;
-    Ok(arg_val)
+/// rb_str_update converts the replacement after validating the length.
+/// Its to_str can change the receiver's size or encoding. No more Ruby
+/// calls may run while the returned String is held only in a local.
+fn replace_chars(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    recv: Value,
+    start: i64,
+    count: usize,
+    value: Value,
+) -> Result<Value> {
+    let subst = replacement_string(vm, globals, value)?;
+    check_replacement_encoding_compat(globals, recv, subst)?;
+    let inner = recv.as_rstring_inner();
+    let r = inner
+        .char_substr_range(start, count.min(inner.len()))
+        .ok_or_else(|| index_out_of_string(start))?;
+    replace_byte_range(globals, recv, r.start, r.end, subst.as_rstring_inner())?;
+    Ok(value)
 }
 
 /// CRuby's `rb_str_update_1` IndexError for an Integer index outside
 /// the receiver.
 fn index_out_of_string(idx: i64) -> MonorubyErr {
     MonorubyErr::indexerr(format!("index {idx} out of string"))
-}
-
-/// Locate the byte range to replace for `s[/regex/] = val` /
-/// `s[/regex/, nth] = val`. Resolves the optional `nth` capture
-/// argument (Integer or `to_int`-coercible; can be negative). Raises
-/// `IndexError` if the regex doesn't match or the requested capture
-/// isn't available, *before* the replacement string is applied.
-fn locate_regex_match(
-    vm: &mut Executor,
-    re: &Regexp,
-    self_val: &Value,
-    nth_arg: Option<Value>,
-    globals: &mut Globals,
-) -> Result<(usize, usize)> {
-    let inner = self_val.as_rstring_inner();
-    // Enable zero-copy $~ haystack snapshots (CoW).
-    vm.set_match_haystack(*self_val);
-    // A byte-oriented receiver with 8-bit content is walked on its raw
-    // bytes (#1377); anything else must be valid UTF-8, as before.
-    let text;
-    let subject = match re.native_subject(vm, globals, inner, true)? {
-        Some(subject) => subject,
-        None => {
-            text = inner.check_utf8()?;
-            Subject::text(text, inner.encoding(), false)
-        }
-    };
-    let mut region = crate::value::rvalue::regexp::ScratchRegion::take();
-    if !re.find_spans(&subject, 0, &mut region)? {
-        vm.clear_capture_special_variables();
-        return Err(MonorubyErr::indexerr("regexp not matched"));
-    }
-    let spans = spans_of(&region);
-    save_spans(
-        vm,
-        &subject,
-        &spans,
-        *self_val,
-        MatchOrigin::Regexp(re.as_val()),
-    );
-    let total = spans.len();
-    // The capture may be named (a String or a Symbol), as in `String#[]`
-    // and `slice!`; `rb_str_subpat_set` resolves the name against the
-    // match it just made (`rb_reg_backref_number`), so an unknown name
-    // is reported only when the pattern matched.
-    let name = nth_arg.and_then(|nth| match nth.is_rstring_inner() {
-        Some(name) => Some(name.as_bytes().to_vec()),
-        None => nth
-            .try_symbol()
-            .map(|sym| sym.with_ident_name(|name, _| name.as_bytes().to_vec())),
-    });
-    if let Some(name) = name {
-        let members = re.get_group_members(&name);
-        if members.is_empty() {
-            return Err(MonorubyErr::indexerr(format!(
-                "undefined group name reference: {}",
-                String::from_utf8_lossy(&name)
-            )));
-        }
-        // The rightmost matched group sharing the name; when none took
-        // part in the match, the last of them is the one reported.
-        return members
-            .iter()
-            .rev()
-            .find_map(|&idx| spans.get(idx as usize).copied().flatten())
-            .ok_or_else(|| group_not_matched(*members.last().unwrap() as usize));
-    }
-    let n = match nth_arg {
-        Some(nth) => nth.num2long(vm, globals)?,
-        None => 0,
-    };
-    let out_of_regexp = || MonorubyErr::indexerr(format!("index {n} out of regexp"));
-    let idx = if n < 0 {
-        // Negative indexing counts from the end of the capture
-        // groups (group 0 being the full match is *not* a valid
-        // target this way — CRuby raises `IndexError` for
-        // `s[/a(b)/, -2]` because -2 would resolve to group 0).
-        let resolved = total as i64 + n;
-        if resolved < 1 {
-            return Err(out_of_regexp());
-        }
-        resolved as usize
-    } else {
-        n as usize
-    };
-    if idx >= total {
-        return Err(out_of_regexp());
-    }
-    match spans[idx] {
-        Some(span) => Ok(span),
-        None => Err(group_not_matched(idx)),
-    }
 }
 
 /// `rb_str_subpat_set`'s IndexError for a group that exists and took no
@@ -4308,7 +4103,7 @@ fn split_yield(
 ///
 /// - slice!(nth) -> String
 /// - slice!(pos, len) -> String
-/// - [NOT SUPPRTED] slice!(substr) -> String
+/// - slice!(substr) -> String
 /// - slice!(regexp, nth = 0) -> String
 /// - slice!(first..last) -> String
 /// - slice!(first...last) -> String
@@ -4325,136 +4120,7 @@ fn slice_(
 ) -> Result<Value> {
     lfp.self_val().ensure_string_mutable(vm, globals)?;
     let self_ = lfp.self_val();
-    // A Regexp, over any receiver: walked as `String#[]` walks it — the
-    // raw bytes under their Onigmo codec (#1377), or the UTF-8 view —
-    // and the match cut out byte-wise. `$~` is over the receiver in its
-    // own encoding either way (a `UTF8-MAC` one used to leave UTF-8
-    // strings there).
-    if let Some(re) = arg0.is_regex() {
-        // The capture: a number, or a group name (String / Symbol) —
-        // checked against the pattern before anything is matched.
-        let (nth, members) = match arg1 {
-            None => (0, None),
-            Some(arg1) => {
-                let name = if let Some(name) = arg1.is_rstring_inner() {
-                    Some(name.as_bytes().to_vec())
-                } else {
-                    arg1.try_symbol()
-                        .map(|sym| sym.with_ident_name(|name, _| name.as_bytes().to_vec()))
-                };
-                match name {
-                    Some(name) => {
-                        re.check()?;
-                        let members = re.get_group_members(&name);
-                        if members.is_empty() {
-                            return Err(MonorubyErr::indexerr(format!(
-                                "undefined group name reference: {}",
-                                String::from_utf8_lossy(&name)
-                            )));
-                        }
-                        (0, Some(members))
-                    }
-                    None => (arg1.num2long(vm, globals)?, None),
-                }
-            }
-        };
-        vm.set_match_haystack(self_);
-        let mut view = None;
-        let subject = slice_subject(vm, globals, self_.as_rstring_inner(), &re, true, &mut view)?;
-        let mut region = crate::value::rvalue::regexp::ScratchRegion::take();
-        if !re.find_spans(&subject, 0, &mut region)? {
-            vm.clear_capture_special_variables();
-            return Ok(Value::nil());
-        }
-        let spans = spans_of(&region);
-        save_spans(vm, &subject, &spans, self_, MatchOrigin::Regexp(arg0));
-        let len = spans.len() as i64;
-        let span = match &members {
-            // The rightmost matched group sharing the name.
-            Some(members) => members
-                .iter()
-                .rev()
-                .find_map(|&idx| spans.get(idx as usize).copied().flatten()),
-            None => {
-                let nth = if nth >= 0 {
-                    nth as usize
-                } else {
-                    match len + nth {
-                        i if i > 0 => i as usize,
-                        _ => return Ok(Value::nil()),
-                    }
-                };
-                spans.get(nth).copied().flatten()
-            }
-        };
-        // A group that exists and took no part in the match removes
-        // nothing and answers "" (`rb_str_slice_bang` cuts `BEG(nth)`
-        // for a length of zero), where `String#[]` answers nil.
-        let Some((start, end)) = span else {
-            if members.is_none() && nth.unsigned_abs() as usize >= spans.len() {
-                return Ok(Value::nil());
-            }
-            return Ok(subject.chunk(None, 0..0));
-        };
-        // The removed text, and where it sat in the receiver's own
-        // bytes: the walked bytes are those, except for a surrogate
-        // image, whose characters stand for one byte each.
-        let removed = subject.chunk(None, start..end);
-        let (start, end) = if subject.mapped() {
-            let at = |pos: usize| subject.char_index(pos);
-            (at(start), at(end))
-        } else {
-            (start, end)
-        };
-        let empty = RStringInner::from_str_scanned("");
-        replace_byte_range(globals, self_, start, end, &empty)?;
-        return Ok(removed);
-    }
-    // A String: `rb_str_index` — the encodings are negotiated, then a
-    // byte search aligned to the receiver's characters, whatever the
-    // receiver's encoding (#1959) — and the result is a copy of the
-    // *argument*, its encoding included.
-    if arg1.is_none()
-        && let Some(needle) = arg0.is_rstring_inner()
-    {
-        check_pattern_encoding_compat(vm, globals, self_.as_rstring_inner(), arg0)?;
-        let Some(pos) = char_aligned_search_fwd(self_.as_rstring_inner(), needle, 0) else {
-            return Ok(Value::nil());
-        };
-        let removed = needle.clone();
-        let empty = RStringInner::from_str_scanned("");
-        replace_byte_range(globals, self_, pos, pos + removed.len(), &empty)?;
-        return Ok(Value::string_from_inner(removed));
-    }
-    let Some(args) = arg0.index_args(
-        vm,
-        globals,
-        arg1,
-        || self_.as_rstring_inner().char_length(),
-        RangeMode::Read,
-    )? else {
-        return Ok(Value::nil());
-    };
-    let Ok(count) = usize::try_from(args.len.unwrap_or(1)) else {
-        return Ok(Value::nil());
-    };
-    let inner = self_.as_rstring_inner();
-    let size = inner.char_length();
-    let Some(start) = conv_index(args.start, size) else {
-        return Ok(Value::nil());
-    };
-    if start == size && args.len.is_none() {
-        return Ok(Value::nil());
-    }
-    // get_range walks the declared encoding and counts each broken byte
-    // as one character. Only convert to byte offsets after all Ruby calls.
-    let r = inner.get_range(start, count.min(size - start));
-    let removed = RStringInner::from_encoding(&inner[r.clone()], inner.encoding());
-    if !r.is_empty() {
-        let empty = RStringInner::from_str_scanned("");
-        replace_byte_range(globals, self_, r.start, r.end, &empty)?;
-    }
-    Ok(Value::string_from_inner(removed))
+    index_string(vm, globals, self_, arg0, arg1, StringIndexOp::Remove)
 }
 
 /// Compute the new byte-end after `chomp(rs)`. Operates on raw
@@ -9081,144 +8747,74 @@ fn byteslice(
     arg1_: Option<Value>,
 ) -> Result<Value> {
     let self_ = lfp.self_val();
-    // Every index is converted before the receiver is read: a `to_int`
-    // may change it, and a length read before that would cut past the
-    // end of what is left.
-    let range = arg0.is_range();
-    let (start_arg, end_arg, len_arg) = if let Some(range) = range {
-        // `byteslice(range, length)` is rejected — range form takes
-        // exactly one argument.
-        if arg1_.is_some() {
-            return Err(MonorubyErr::no_implicit_conversion(
-                globals,
-                arg0,
-                INTEGER_CLASS,
-            ));
-        }
-        let start = if range.start().is_nil() {
-            0
-        } else {
-            range.start().num2long(vm, globals)?
-        };
-        let end = if range.end().is_nil() {
-            None
-        } else {
-            Some(range.end().num2long(vm, globals)?)
-        };
-        (start, end, None)
-    } else {
-        let i = arg0.num2long(vm, globals)?;
-        let len = match arg1_ {
-            Some(arg1) => Some(arg1.num2long(vm, globals)?),
-            None => None,
-        };
-        (i, None, len)
+    let Some(args) = arg0.index_args(
+        vm,
+        globals,
+        arg1_,
+        IndexOrder::StartFirst,
+        || self_.as_rstring_inner().len(),
+        RangeMode::Read,
+    )?
+    else {
+        return Ok(Value::nil());
     };
-    let s = self_.as_rstring_inner();
-    let byte_len = s.len();
-    let enc = s.encoding();
-
-    let conv_byte_index = |i: i64| -> Option<usize> {
-        if i >= 0 {
-            if (i as usize) < byte_len {
-                Some(i as usize)
-            } else {
-                None
-            }
-        } else {
-            let idx = byte_len as i64 + i;
-            if idx < 0 { None } else { Some(idx as usize) }
-        }
+    // An endpoint's to_int may have changed the receiver.
+    let Some(span) = args.read_span(self_.as_rstring_inner().len()) else {
+        return Ok(Value::nil());
     };
+    Ok(string_substring(self_, span.start, span.end))
+}
 
-    if let Some(range) = range {
-        let start = start_arg;
-        // For endless ranges, treat the end as `byte_len` so the slice
-        // extends to the end of the string. Apply the inclusive/
-        // exclusive bookkeeping uniformly below.
-        let endless = end_arg.is_none();
-        let end = end_arg.unwrap_or(byte_len as i64);
-        let start = match {
-            if start >= 0 {
-                if (start as usize) <= byte_len {
-                    Some(start as usize)
-                } else {
-                    None
-                }
-            } else {
-                let idx = byte_len as i64 + start;
-                if idx < 0 { None } else { Some(idx as usize) }
+/// The same forms describe both sides of a bytesplice. Resolve ranges at
+/// conversion time, but keep signed offsets until both sides are converted.
+enum SpliceArg {
+    Whole,
+    Range(Value),
+    Offset(Value, Value),
+}
+
+impl SpliceArg {
+    fn convert(self, vm: &mut Executor, globals: &mut Globals, size: usize) -> Result<(i64, i64)> {
+        match self {
+            Self::Whole => Ok((0, size as i64)),
+            Self::Offset(index, len) => {
+                Ok((index.num2long(vm, globals)?, len.num2long(vm, globals)?))
             }
-        } {
-            Some(s) => s,
-            None => return Ok(Value::nil()),
-        };
-        let end = if endless {
-            byte_len
-        } else if end >= 0 {
-            let e = if range.exclude_end() {
-                end as usize
-            } else {
-                (end as usize).saturating_add(1)
-            };
-            e.min(byte_len)
-        } else {
-            // Only an out-of-range *begin* is nil; an end that resolves
-            // below zero just makes the slice empty
-            // (`"hello".byteslice(2..-99)` is `""`, not nil).
-            let idx = byte_len as i64 + end;
-            let e = if range.exclude_end() { idx } else { idx + 1 };
-            if e <= 0 {
-                0
-            } else {
-                (e as usize).min(byte_len)
-            }
-        };
-        if start > end {
-            return Ok(Value::string_from_inner(RStringInner::from_encoding(
-                &[],
-                enc,
-            )));
-        }
-        // Zero-copy shared substring when long enough (CoW).
-        Ok(string_substring(self_, start, end))
-    } else {
-        let i = start_arg;
-        if let Some(len) = len_arg {
-            // byteslice(nth, len)
-            if len < 0 {
-                return Ok(Value::nil());
-            }
-            let start = match {
-                if i >= 0 {
-                    if (i as usize) <= byte_len {
-                        Some(i as usize)
-                    } else {
-                        None
-                    }
-                } else {
-                    let idx = byte_len as i64 + i;
-                    if idx < 0 { None } else { Some(idx as usize) }
-                }
-            } {
-                Some(s) => s,
-                None => return Ok(Value::nil()),
-            };
-            let end = (start + len as usize).min(byte_len);
-            // Zero-copy shared substring when long enough (CoW).
-            Ok(string_substring(self_, start, end))
-        } else {
-            // byteslice(nth)
-            match conv_byte_index(i) {
-                Some(idx) => Ok(Value::string_from_inner(RStringInner::from_substring(
-                    s,
-                    idx,
-                    idx + 1,
-                ))),
-                None => Ok(Value::nil()),
+            Self::Range(arg) => {
+                let RangeResolution::Span { start, len } =
+                    arg.range_beg_len(vm, globals, size, RangeMode::StringWrite)?
+                else {
+                    return Err(MonorubyErr::typeerr(format!(
+                        "wrong argument type {} (expected Range)",
+                        arg.builtin_class_name(&globals.store)
+                    ))
+                    .quoting(&globals.store, arg));
+                };
+                Ok((start as i64, len as i64))
             }
         }
     }
+}
+
+/// CRuby's str_check_beg_len. An empty span must still start on a character
+/// boundary, including when selecting part of the replacement.
+fn checked_splice_span(
+    string: &RStringInner,
+    (index, len): (i64, i64),
+) -> Result<std::ops::Range<usize>> {
+    let len = usize::try_from(len)
+        .map_err(|_| MonorubyErr::indexerr(format!("negative length {len}")))?;
+    let start = conv_index(index, string.len())
+        .ok_or_else(|| MonorubyErr::indexerr(format!("index {index} out of string")))?;
+    let end = start + len.min(string.len() - start);
+    for pos in [start, end] {
+        if !is_byte_pos_boundary(string, pos) {
+            return Err(MonorubyErr::indexerr(format!(
+                "offset {pos} does not land on character boundary"
+            )));
+        }
+    }
+    Ok(start..end)
 }
 
 ///
@@ -9231,259 +8827,68 @@ fn byteslice(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/bytesplice.html]
 #[monoruby_builtin]
-fn bytesplice(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    // The frozen check comes where `rb_str_bytesplice` has its
-    // `str_modify_keep_cr`: after both spans are checked, ahead of the
-    // encoding negotiation.
-    lfp.self_val().warn_chilled_mutation(vm, globals)?;
-    let arg_count = if lfp.try_arg(4).is_some() {
-        5
-    } else if lfp.try_arg(3).is_some() {
-        return Err(MonorubyErr::argumenterr(
-            "wrong number of arguments (given 4, expected 2, 3, or 5)",
-        ));
-    } else if lfp.try_arg(2).is_some() {
-        3
-    } else if lfp.try_arg(1).is_some() {
-        2
-    } else {
-        return Err(MonorubyErr::argumenterr(
-            "wrong number of arguments (given 1, expected 2, 3, or 5)",
-        ));
+fn bytesplice(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    first: Value,
+    second: Value,
+    third: Option<Value>,
+    fourth: Option<Value>,
+    fifth: Option<Value>,
+) -> Result<Value> {
+    use SpliceArg::*;
+    // Only an actual Integer selects the three-argument offset form.
+    let (dest, replacement, src) = match (third, fourth, fifth) {
+        (None, None, None) => (Range(first), second, Whole),
+        (Some(s), None, None) if first.is_integer() => (Offset(first, second), s, Whole),
+        (Some(range), None, None) => (Range(first), second, Range(range)),
+        (Some(s), Some(i), Some(n)) => (Offset(first, second), s, Offset(i, n)),
+        _ => {
+            return Err(MonorubyErr::argumenterr(
+                "wrong number of arguments (given 4, expected 2, 3, or 5)",
+            ));
+        }
     };
 
-    let mut self_ = lfp.self_val();
-    let byte_len = self_.as_rstring_inner().len();
-
-    // `rb_str_bytesplice`: two arguments are `(range, str)`, five are
-    // `(index, length, str, str_index, str_length)`, and three are
-    // `(index, length, str)` only when the first is an Integer — anything
-    // else there is read as the Range of `(range, str, str_range)`.
-    let range_form = arg_count == 2 || (arg_count == 3 && !lfp.arg(0).is_integer());
-    let not_a_range = |globals: &Globals, v: Value| {
-        MonorubyErr::typeerr(format!(
-            "wrong argument type {} (expected Range)",
-            v.builtin_class_name(&globals.store)
-        ))
-        .quoting(&globals.store, v)
-    };
-    let (start, splice_len) = if range_form {
-        let arg0 = lfp.arg(0);
-        let range = arg0.is_range().ok_or_else(|| not_a_range(globals, arg0))?;
-        let rstart = range.start().num2long(vm, globals)?;
-        let rend = range.end().num2long(vm, globals)?;
-        // The Range form reports an out-of-range left boundary the way
-        // `rb_range_beg_len` does under `bytesplice` — a RangeError
-        // naming the range — where the (index, length) form raises the
-        // IndexError `conv_byte_index_for_splice` builds.
-        let start = conv_byte_index_for_splice(rstart, byte_len).map_err(|_| {
-            MonorubyErr::rangeerr(format!(
-                "{} out of range",
-                lfp.arg(0).inspect(&globals.store)
-            ))
-        })?;
-        let end = if rend >= 0 {
-            let e = if range.exclude_end() {
-                rend as usize
-            } else {
-                (rend as usize).saturating_add(1)
-            };
-            e.min(byte_len)
-        } else {
-            let idx = byte_len as i64 + rend;
-            if idx < 0 {
-                // Negative end that resolves below 0 means length=0 (insert, no replace)
-                0
-            } else {
-                let e = if range.exclude_end() {
-                    idx as usize
-                } else {
-                    (idx as usize).saturating_add(1)
-                };
-                e.min(byte_len)
-            }
+    let mut receiver = lfp.self_val();
+    let dest = dest.convert(vm, globals, receiver.as_rstring_inner().len())?;
+    let source = replacement.coerce_to_rstring(vm, globals)?.as_val();
+    vm.with_temp_scope(|vm| {
+        // A fresh result of to_str must survive the source's range accessors,
+        // to_int and any warning. Never keep a borrowed slice across Ruby.
+        vm.temp_push(source);
+        let src = src.convert(vm, globals, source.as_rstring_inner().len())?;
+        let spans = |receiver: Value| -> Result<_> {
+            let dest = checked_splice_span(receiver.as_rstring_inner(), dest)?;
+            let src = checked_splice_span(source.as_rstring_inner(), src)?;
+            Ok((dest, src))
         };
-        let len = if end > start { end - start } else { 0 };
-        (start, len)
-    } else {
-        // index, length form
-        let idx = lfp.arg(0).num2long(vm, globals)?;
-        let len = lfp.arg(1).num2long(vm, globals)?;
-        if len < 0 {
-            return Err(MonorubyErr::indexerr(format!("negative length {}", len)));
+        let mut checked = spans(receiver)?;
+        if receiver.is_chilled() {
+            receiver.warn_chilled_mutation(vm, globals)?;
+            // Warning.warn can resize either string.
+            checked = spans(receiver)?;
         }
-        let start = conv_byte_index_for_splice(idx, byte_len)?;
-        let splice_len = (len as usize).min(byte_len - start);
-        (start, splice_len)
-    };
+        receiver.ensure_str_unlocked_and_unfrozen(&globals.store)?;
+        let (dest, src) = checked;
 
-    // Determine the replacement string and optional sub-range
-    let (str_arg_idx, has_src_range) = if range_form {
-        // range form: bytesplice(range, str) or bytesplice(range, str, str_range)
-        (1, arg_count == 3)
-    } else {
-        // index form: bytesplice(idx, len, str) or bytesplice(idx, len, str, str_idx, str_len)
-        (2, arg_count == 5)
-    };
-
-    // `StringValue`: `#to_str` counts, and anything else is a TypeError.
-    let str_val = lfp
-        .arg(str_arg_idx)
-        .coerce_to_rstring(vm, globals)?
-        .as_val();
-    let str_inner = str_val.as_rstring_inner();
-    let str_bytes = str_inner.as_bytes();
-    let str_byte_len = str_bytes.len();
-
-    // The byte span of `replacement` inside `str_bytes`, kept alongside
-    // the slice: an empty span still has a position, and CRuby checks
-    // *that* position against the source's character boundaries
-    // (`"abc".bytesplice(0, 3, "\u3042\u3044", 1, 0)` is an IndexError,
-    // not a no-op).
-    let mut src_span = (0usize, 0usize);
-    let replacement = if has_src_range {
-        if range_form {
-            // bytesplice(range, str, str_range)
-            let src_range = lfp.arg(str_arg_idx + 1);
-            let src_range = src_range
-                .is_range()
-                .ok_or_else(|| not_a_range(globals, src_range))?;
-            let src_start = src_range.start().num2long(vm, globals)?;
-            let src_end = src_range.end().num2long(vm, globals)?;
-            // Same as the receiver's range above: an out-of-range left
-            // boundary is a RangeError naming the range.
-            let src_start_i = src_start;
-            let src_start =
-                conv_byte_index_for_splice(src_start_i, str_byte_len).map_err(|_| {
-                    MonorubyErr::rangeerr(format!(
-                        "{} out of range",
-                        lfp.arg(str_arg_idx + 1).inspect(&globals.store)
-                    ))
-                })?;
-            let src_end_val = if src_end >= 0 {
-                let e = if src_range.exclude_end() {
-                    src_end as usize
-                } else {
-                    (src_end as usize).saturating_add(1)
-                };
-                e.min(str_byte_len)
-            } else {
-                let idx = str_byte_len as i64 + src_end;
-                if idx < 0 {
-                    0
-                } else {
-                    let e = if src_range.exclude_end() {
-                        idx as usize
-                    } else {
-                        (idx as usize).saturating_add(1)
-                    };
-                    e.min(str_byte_len)
-                }
-            };
-            let src_end_val = src_end_val.max(src_start);
-            src_span = (src_start, src_end_val);
-            &str_bytes[src_start..src_end_val]
-        } else {
-            // bytesplice(idx, len, str, str_idx, str_len)
-            let src_idx = lfp.arg(str_arg_idx + 1).num2long(vm, globals)?;
-            let src_len = lfp.arg(str_arg_idx + 2).num2long(vm, globals)?;
-            if src_len < 0 {
-                return Err(MonorubyErr::indexerr(format!(
-                    "negative length {}",
-                    src_len
-                )));
-            }
-            let src_start = conv_byte_index_for_splice(src_idx, str_byte_len)?;
-            let src_splice_len = (src_len as usize).min(str_byte_len - src_start);
-            src_span = (src_start, src_start + src_splice_len);
-            &str_bytes[src_start..src_start + src_splice_len]
-        }
-    } else {
-        str_bytes
-    };
-
-    // `str_check_byte_pos`: both ends of the receiver's span, and of
-    // the source's when one was given, have to be character boundaries
-    // in their own encoding — whatever that encoding is, not only
-    // UTF-8 (`"あ".encode("EUC-JP").bytesplice(1, 1, "Z")` is the same
-    // IndexError as in UTF-8).
-    let boundary_err = |pos: usize| {
-        MonorubyErr::indexerr(format!("offset {pos} does not land on character boundary"))
-    };
-    let self_enc = self_.as_rstring_inner().encoding();
-    let str_enc = str_inner.encoding();
-    {
-        let inner = self_.as_rstring_inner();
-        for pos in [start, start + splice_len] {
-            if !is_byte_pos_boundary(&inner, pos) {
-                return Err(boundary_err(pos));
-            }
-        }
-    }
-    if has_src_range {
-        for pos in [src_span.0, src_span.1] {
-            if !is_byte_pos_boundary(&str_inner, pos) {
-                return Err(boundary_err(pos));
-            }
-        }
-    }
-
-    // Encoding-compatibility is delegated to `bytesplice_with`,
-    // which raises `Encoding::CompatibilityError` (matching CRuby)
-    // when the receiver and replacement disagree. The bytes were
-    // already extracted as a sub-slice, so we wrap them with the
-    // source string's encoding to preserve its semantics — the
-    // splice can promote the receiver's encoding (e.g. US-ASCII
-    // target + UTF-8 replacement → UTF-8 result, mirroring
-    // `String#+`).
-    //
-    // *Empty* replacements are special: `s.clear` (and
-    // `s.bytesplice(0, n, "")`) must not promote the receiver's
-    // encoding to the replacement's, since no source bytes are
-    // actually introduced. Tag the empty slice with the
-    // receiver's own encoding so `compatible_encoding`'s
-    // empty-other rule trivially returns `self_enc`.
-    let repl_enc = if replacement.is_empty() {
-        self_enc
-    } else {
-        str_enc
-    };
-    let repl_inner = RStringInner::from_encoding_scanned(replacement, repl_enc);
-    self_.ensure_str_unlocked_and_unfrozen(&globals.store)?;
-    self_
-        .as_rstring_inner_mut()
-        .bytesplice_with(start, splice_len, &repl_inner, &globals.store)?;
-
-    Ok(self_)
+        // CRuby negotiates encoding against the entire source, even when
+        // selecting an ASCII-only or empty part. Copy before self-splicing.
+        let target = receiver.as_rstring_inner();
+        let source = source.as_rstring_inner();
+        let enc = target.compatible_encoding(source).ok_or_else(|| {
+            MonorubyErr::incompatible_encoding(&globals.store, target.encoding(), source.encoding())
+        })?;
+        let piece = RStringInner::from_encoding_scanned(&source.as_bytes()[src], enc);
+        let target = receiver.as_rstring_inner_mut();
+        target.set_encoding(enc);
+        target.bytesplice_with(dest.start, dest.len(), &piece, &globals.store)?;
+        Ok(receiver)
+    })
 }
 
-/// Convert a signed byte index to unsigned, raising IndexError if out of bounds.
-/// For splice operations, index == byte_len is valid (for appending).
-fn conv_byte_index_for_splice(idx: i64, byte_len: usize) -> Result<usize> {
-    if idx >= 0 {
-        if (idx as usize) <= byte_len {
-            Ok(idx as usize)
-        } else {
-            Err(MonorubyErr::indexerr(format!(
-                "index {} out of string",
-                idx
-            )))
-        }
-    } else {
-        let actual = byte_len as i64 + idx;
-        if actual < 0 {
-            Err(MonorubyErr::indexerr(format!(
-                "index {} out of string",
-                idx
-            )))
-        } else {
-            Ok(actual as usize)
-        }
-    }
-}
-
-/// Check if the given byte offset is on a UTF-8 character boundary.
-/// Returns true for offset == bytes.len() (end of string).
 /// CRuby's `str_check_byte_pos`: whether byte `pos` is where a
 /// character of `inner`'s encoding starts, or the end of the string —
 /// the offsets `rb_enc_left_char_head` hands back unchanged. UTF-8

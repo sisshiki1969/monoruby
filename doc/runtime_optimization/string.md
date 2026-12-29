@@ -296,16 +296,18 @@ call になる。`FrozenLiteral` は純粋なレジスタロード。
 
 ### 3.5 `"lit".freeze` の畳み込み（CRuby の `opt_str_freeze`）
 
-`bytecodegen/method_call.rs` が、safe-nav でなく・**pragma 下でなく**
-（pragma 下ではリテラルが既にインターン済みオブジェクトで `Object#freeze` は
-安い no-op）・メソッドが `freeze`・引数無し・レシーバが `NodeKind::String`
-のときだけ `BytecodeInst::StringFreeze(reg, interned)` を出す。実行時の
-`string_freeze_literal` は `String#freeze` が未再定義ならインターン済み
-リテラルをそのまま返し（複製も呼び出しも無し）、再定義されていれば
-`dup` + `set_chilled_literal` + 再定義された `freeze` を dispatch する。
-BOP 表に `(STRING_CLASS, "freeze")` があり、JIT は `basic_op_assumable` の
-もとで BOP 依存を記録して定数ロードにし、再定義は本体を evict、コンパイル時
-に再定義済みなら無条件 deopt。
+`bytecodegen/method_call.rs` は `NodeKind::String` に対する引数・ブロックなしの
+`.freeze` に `BytecodeInst::StringFreeze(reg, interned)` を出す。
+safe navigation は対象外で、`frozen_string_literal` の指定は問わない。
+VM と JIT は BOP 表の `(STRING_CLASS, "freeze")` を参照し、未再定義なら
+インターン済みリテラルをそのまま返す。JIT はこの依存を記録して定数ロードにし、
+再定義時にコンパイル済みの本体を破棄する。
+
+refinement を含む再定義が一度でもあれば、JIT は VM に戻り、
+`string_freeze_literal` が CRuby の `rb_str_resurrect` と同様に変更可能な
+複製を作る。これにより refinement が有効なスコープの外でも毎回別の
+オブジェクトになる。複製に対する `freeze` の呼び出しには、呼び出し元の
+refinement と可視性の規則が適用される。
 
 計測: `'abc'.freeze` **67.6 → 9.8 ns**（YJIT 26）、`buf << 'lit'.freeze`
 **73 → 15.9 ns**（YJIT 21）。
@@ -398,10 +400,18 @@ JIT の `TraceIr::ConcatStr` → `AsmInst::ConcatStr` → `LInst::CallRuntime`
 
 ### 4.4 `[]`、`to_sym`、`%`、その他
 
-- `String#[]` の Fixnum / Range 形は**コピー無しの共有部分文字列**。Range は
-  `rb_range_beg_len` の順（負の正規化 → `exclude_end` の畳み込み）で、
-  以前 `"abc"[0...0]` が折り返していたバグの記録がある。ASCII のみの
-  レシーバは SevenBit キャッシュで `char_length` が O(1)。
+- `[]` / `slice` / `slice!` / `[]=` の添字は `index_string` が解釈する。
+  正規表現の照合に成功してからキャプチャ名や番号を解決する。
+  添字が 1 個のときは文字列による検索と範囲指定も受け付ける。
+  範囲の端点は Array と共通の `Value::range_beg_len` で解決し、
+  長い部分文字列には共有ビューを使う（§1.2）。
+- 開始位置と長さを指定したとき、`IndexOrder` が暗黙の整数変換の順序を表す。
+  `[]` / `slice` / `[]=` は CRuby 4.0.9 の GCC ビルドに合わせて長さを先に変換する。
+  CRuby でのこの順序は C コンパイラに依存する。`slice!` / `byteslice` /
+  `bytesplice` は開始位置から変換する。いずれも Ruby の引数式の評価順は変わらない。
+- `bytesplice` は置換先と置換元の両方で `SpliceArg` を使う。
+  置換先の指定、置換文字列、置換元の指定の順に変換し、変換後の両文字列で
+  バイト位置が文字境界にあることを確認する。文字コードの互換性は置換元全体で判定する。
 - `to_sym` / `intern` は CRuby のシンボルエンコーディング正規化を実装する:
   ASCII 互換エンコーディングの ASCII のみ内容は US-ASCII に畳む
   （`"a".force_encoding("KOI8-R").to_sym == :a`）、US-ASCII / UTF-8 名は

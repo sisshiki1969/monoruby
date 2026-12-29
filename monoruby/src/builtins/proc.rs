@@ -569,7 +569,7 @@ fn source_location(
     } else {
         proc.func_id()
     };
-    if let Some(iseq) = globals.store.resolve_iseq(func_id) {
+    if let Some(iseq) = globals.store.reflection_iseq(func_id) {
         let iseq_info = &globals.store[iseq];
         // Absolute path, consistent with Method#source_location.
         let file_name = crate::globals::source_path_value(&iseq_info.sourceinfo);
@@ -876,7 +876,7 @@ pub(crate) fn signature_string(store: &Store, func_id: FuncId) -> String {
     // parameters for a fixed arity, and a lone rest for the variadic
     // `argc == -1` — so `Integer#to_s` renders `(*)`, not `(_=...)`
     // (#1494).
-    if store.resolve_iseq(func_id).is_none() {
+    if store.reflection_iseq(func_id).is_none() {
         let arity = store[func_id].arity();
         return if arity < 0 {
             "(*)".to_string()

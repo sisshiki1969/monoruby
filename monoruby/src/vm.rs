@@ -61,8 +61,6 @@ pub(crate) struct Vm {
     fstrings: RefCell<crate::value::rvalue::fstring::FstringTable>,
     /// See [`PROBE_MEMOS`].
     probe_memos: RefCell<Vec<Box<[u64; 2]>>>,
-    /// Cached `ClassId` of `Enumerator::ArithmeticSequence`.
-    as_class_id_cache: Cell<Option<ClassId>>,
     /// `JSON::Ext::Generator::State` / `JSON::Fragment`, once loaded.
     json_state_class: Cell<Option<ClassId>>,
     json_fragment_class: Cell<Option<ClassId>>,
@@ -107,7 +105,6 @@ impl Vm {
             weakmaps: RefCell::new(Vec::new()),
             fstrings: RefCell::new(Default::default()),
             probe_memos: RefCell::new(Vec::new()),
-            as_class_id_cache: Cell::new(None),
             json_state_class: Cell::new(None),
             json_fragment_class: Cell::new(None),
             const_epoch_wildcard: Cell::new(0),
@@ -350,9 +347,6 @@ pub(crate) fn zero_probe_memos() {
 }
 
 pub(crate) static BRANCH_MARKERS: VmField<Cell<bool>> = VmField::new(|vm| &vm.branch_markers);
-
-pub(crate) static AS_CLASS_ID_CACHE: VmField<Cell<Option<ClassId>>> =
-    VmField::new(|vm| &vm.as_class_id_cache);
 
 pub(crate) static JSON_STATE_CLASS: VmField<Cell<Option<ClassId>>> =
     VmField::new(|vm| &vm.json_state_class);

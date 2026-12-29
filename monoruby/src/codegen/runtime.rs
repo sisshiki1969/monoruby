@@ -900,19 +900,31 @@ pub(crate) fn entered_by(globals: &Globals, cfp: executor::Cfp) -> Option<(bool,
 /// A helper may call another method than the operator's (`coerce`, or `==`
 /// for a `!=`), so what the invoker noted goes before this
 /// (`Executor::invoked_func`).
-fn entered_by_operator(globals: &Globals, cfp: executor::Cfp) -> Option<CallSiteId> {
+fn entered_by_operator(store: &Store, cfp: executor::Cfp) -> Option<CallSiteId> {
     let slot = cfp.caller_pc_slot();
     if slot == 0 || slot % 8 != 0 {
         return None;
     }
-    let iseq = globals.store[cfp.prev()?.lfp().func_id()].is_iseq()?;
+    let iseq = store[cfp.prev()?.lfp().func_id()].is_iseq()?;
     // SAFETY: validated against the bytecode span below.
     let pc = unsafe { crate::bytecode::BytecodePtr::from_raw(slot as *mut _)? };
-    if !globals.store[iseq].contains_pc(pc) || pc.op()?.has_inline_cache() {
+    if !store[iseq].contains_pc(pc) || pc.op()?.has_inline_cache() {
         return None;
     }
-    let bc_pos = globals.store[iseq].get_pc_index(Some(pc));
-    globals.store.get_callsite_id(iseq, bc_pos)
+    let bc_pos = store[iseq].get_pc_index(Some(pc));
+    store.get_callsite_id(iseq, bc_pos)
+}
+
+/// CRuby's opt_aref on an Array proper has no method frame, even when
+/// an index conversion calls Ruby. The Ruby implementation still runs
+/// here, but caller and exception backtraces should skip that one frame.
+/// A subclass, an override, a send, slice and the two-argument form keep it.
+pub(crate) fn is_opt_aref_frame(store: &Store, cfp: executor::Cfp) -> bool {
+    let lfp = cfp.lfp();
+    lfp.meta().is_internal_builtin()
+        && lfp.self_val().class() == ARRAY_CLASS
+        && store.builtin_method(ARRAY_CLASS, IdentId::_INDEX) == Some(lfp.func_id())
+        && entered_by_operator(store, cfp).is_some_and(|id| store[id].name == Some(IdentId::_INDEX))
 }
 
 /// What the running method was dispatched through, as far as `super` in it
@@ -1064,7 +1076,7 @@ fn method_position_of(
         }
         Some((false, callid)) => called(callid).or_else(by_noted),
         None if noted.is_some_and(|n| n.from == cfp.prev()) => by_noted(),
-        None => match entered_by_operator(globals, cfp) {
+        None => match entered_by_operator(store, cfp) {
             Some(callid) => called(callid).or_else(by_noted),
             // An invoker that notes nothing called a `def`.
             None => by_noted().or_else(|| func(body)),
@@ -3860,58 +3872,6 @@ pub(super) extern "C" fn jit_handle_arguments_no_block_for_send_splat(
     }
 }
 
-/// Cached `ClassId` of `Enumerator::ArithmeticSequence`. The
-/// class is defined in Ruby (`monoruby/builtins/enumerable.rb`)
-/// so its `ClassId` isn't known at compile time, but it's
-/// stable across the lifetime of a `Globals` once the startup
-/// files have loaded. We pay one constant lookup the first
-/// time, then a plain `ClassId` compare from there.
-use crate::vm::AS_CLASS_ID_CACHE;
-
-/// Fast check: is `v` an instance of `Enumerator::ArithmeticSequence`?
-/// Mirrors the way Array's `[]` dispatch needs to recognise an AS
-/// index — without the per-call cost of walking the class chain and
-/// joining names into a string.
-///
-/// Uses `real_class` rather than `Value::class` so a singleton class
-/// attached to the AS (e.g. `Range#%` calls `define_singleton_method`
-/// to swap in a custom `inspect`) doesn't make the cached `ClassId`
-/// compare miss. Without this, `arr[(0..-1).%(2)]` fell through to
-/// the `to_int` path and raised `TypeError`.
-pub(crate) fn is_arithmetic_sequence(globals: &Globals, v: Value) -> bool {
-    let v_class = v.real_class(&globals.store).id();
-    AS_CLASS_ID_CACHE.with(|cell| {
-        if let Some(cached) = cell.get() {
-            return v_class == cached;
-        }
-        // First-time lookup: resolve `Enumerator::ArithmeticSequence`
-        // via the constant table. Cache the resulting `ClassId` so
-        // subsequent calls bypass the lookup entirely.
-        let Some(enum_const) = globals
-            .store
-            .get_constant(OBJECT_CLASS, IdentId::get_id("Enumerator"))
-        else {
-            return false;
-        };
-        let enum_class_id = match enum_const.loaded_value() {
-            Some(val) if val.is_class_or_module().is_some() => val.as_class_id(),
-            _ => return false,
-        };
-        let Some(as_const) = globals
-            .store
-            .get_constant(enum_class_id, IdentId::get_id("ArithmeticSequence"))
-        else {
-            return false;
-        };
-        let as_class_id = match as_const.loaded_value() {
-            Some(val) if val.is_class_or_module().is_some() => val.as_class_id(),
-            _ => return false,
-        };
-        cell.set(Some(as_class_id));
-        v_class == as_class_id
-    })
-}
-
 ///
 /// Generic index operation.
 ///
@@ -3960,53 +3920,20 @@ pub(super) extern "C" fn get_index(
     }
     match base_classid {
         ARRAY_CLASS => {
-            // Non-fixnum, non-range index: ask the index to slice
-            // the array itself. `Enumerator::ArithmeticSequence`
-            // defines `#__slice_array` for this — the
-            // slicing logic lives on the AS, not parasitically in
-            // Array's `[]` path. Other types fall through to the
-            // existing `to_int` coercion. Mirrors `builtins/
-            // array.rs::index`, but `vm_index` / the JIT inline
-            // path land here, so both need the dispatch.
-            let idx = if index.try_fixnum().is_none() && index.is_range().is_none() {
-                if is_arithmetic_sequence(globals, index) {
-                    return match vm.invoke_method_inner(
-                        globals,
-                        IdentId::get_id("__slice_array"),
-                        index,
-                        &[base],
-                        None,
-                        None,
-                    ) {
-                        Ok(val) => Some(val),
-                        Err(err) => {
-                            vm.set_error(err);
-                            None
-                        }
-                    };
-                }
-                // `to_int` is called at the `[]`, under `Array#[]` in
-                // CRuby (`Executor::at_site`).
-                match vm.at_site(|vm| index.num2long(vm, globals)) {
-                    Ok(i) => Value::integer(i),
-                    Err(err) => {
-                        vm.set_error(err);
-                        return None;
-                    }
-                }
-            } else {
-                index
-            };
-            return match base.as_array().get_elem1(vm, globals, idx) {
-                Ok(val) => Some(val),
-                Err(err) => {
-                    vm.set_error(err);
-                    None
-                }
-            };
+            // A tagged integer can bypass the Ruby builtin unless a
+            // tracer needs to see that frame (doc/tracepoint.md §3).
+            use tracepoint::event;
+            if let Some(start) = index.try_fixnum()
+                && globals.trace.events & (event::CALL | event::RETURN | event::LINE) == 0
+            {
+                return Some(crate::builtins::array::read_at(
+                    base.as_array(),
+                    crate::value::range_bounds::IndexArgs { start, len: None },
+                ));
+            }
         }
         HASH_CLASS => {
-            // So are the key's `hash` / `eql?`, and the default proc.
+            // Run the key's `hash` / `eql?` and the default proc at the [] site.
             return match vm.at_site(|vm| Hashmap::new(base).index(vm, globals, index)) {
                 Ok(val) => Some(val),
                 Err(err) => {
@@ -4041,35 +3968,17 @@ pub(super) extern "C" fn get_index(
                 }
             };
         }*/
-        METHOD_CLASS => {
-            let method = base.as_method();
-            let receiver = method.receiver();
-            if let Some(target) = method.method_missing_name() {
-                vm.reset_method_missing_vcall();
-                return vm.invoke_method(
-                    globals,
-                    IdentId::METHOD_MISSING,
-                    true,
-                    receiver,
-                    &[Value::symbol(target), index],
-                    None,
-                    None,
-                );
-            }
-            let func_id = method.func_id();
-            return vm.at_site(|vm| vm.invoke_func(globals, func_id, receiver, &[index], None, None));
-        }
         _ => {}
     }
+    // Method#[] is an alias of #call only until lookup says otherwise.
+    // It has no basic-op guard, including at a polymorphic JIT site.
     vm.invoke_method_at_site(globals, IdentId::_INDEX, is_func_call, base, &[index])
 }
 
 /// `StringFreeze` (`"lit".freeze`, CRuby's `opt_str_freeze`): while
 /// `String#freeze` is the builtin the answer is `lit` itself — the interned
-/// frozen literal, no copy, no call. Once it has been redefined the literal
-/// is copied (chilled, as a plain literal evaluation would produce) and the
-/// redefined `freeze` is called on the copy, exactly as the unfolded form
-/// would have done.
+/// frozen literal, no copy, no call. After any redefinition or refinement
+/// CRuby's `rb_str_resurrect` hands the call a fresh, unchilled copy.
 pub(super) extern "C" fn string_freeze_literal(
     vm: &mut Executor,
     globals: &mut Globals,
@@ -4081,15 +3990,8 @@ pub(super) extern "C" fn string_freeze_literal(
     {
         return Some(lit);
     }
-    let mut copy = lit.dup();
-    copy.set_chilled_literal();
-    match vm.invoke_method_inner(globals, IdentId::FREEZE, copy, &[], None, None) {
-        Ok(v) => Some(v),
-        Err(err) => {
-            vm.set_error(err);
-            None
-        }
-    }
+    // An explicit receiver sees the caller's refinements and visibility.
+    vm.invoke_method_at_site(globals, IdentId::FREEZE, false, lit.dup(), &[])
 }
 
 pub(super) extern "C" fn set_index(

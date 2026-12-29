@@ -6894,6 +6894,134 @@ fn uminus_deduplicates_through_the_fstring_table() {
 }
 
 #[test]
+fn string_index_converts_scalar_arguments_in_the_methods_order() {
+    // The order of the two C arguments in CRuby's [] and []= depends on
+    // its compiler. Pin the GCC behavior without consulting a host oracle.
+    run_test_no_result_check(
+        r#"
+        calls = []
+        start = Object.new
+        length = Object.new
+        start.define_singleton_method(:to_int) { calls << :start; 0 }
+        length.define_singleton_method(:to_int) { calls << :length; 1 }
+        [:[], :slice, :[]=, :slice!, :byteslice].each do |name|
+          args = [start, length]
+          args << "x" if name == :[]=
+          calls.clear
+          "abc".dup.send(name, *args)
+          first = [:slice!, :byteslice].include?(name)
+          raise unless calls == (first ? [:start, :length] : [:length, :start])
+          calls.clear
+          args[1] = nil
+          begin
+            "abc".dup.send(name, *args)
+            raise "expected TypeError"
+          rescue TypeError
+            raise unless calls == (first ? [:start] : [])
+          end
+        end
+        "#,
+    );
+}
+
+#[test]
+fn string_index_selects_the_argument_form_before_conversion() {
+    run_test_once(
+        r#"
+        class SpanIndex
+          def begin = 1
+          def end = -1
+          def exclude_end? = true
+          def to_int = 0
+        end
+        class StringIndex < String
+          def to_int = 2
+        end
+        span = SpanIndex.new
+        key = StringIndex.new("é")
+        s = +"aébc"
+        r = [s[span], s.slice(span), s[span, 1], s[key], s[key, 1]]
+        s[key, 1] = "X"
+        r + [s.dup, s.slice!(key, 1), s]
+        "#,
+    );
+}
+
+#[test]
+fn string_index_checks_the_capture_only_after_a_match() {
+    run_test_once(
+        r#"
+        def attempt
+          yield
+        rescue => e
+          [e.class, e.message]
+        end
+        s = +"abc"
+        [:unknown, "x\0", nil, 2**40, -(2**40), -2, -1, :b].map do |key|
+          [/x/, /(?<b>b)/].map do |pat|
+            [
+              attempt { s[pat, key] },
+              attempt { s.dup.slice!(pat, key) },
+              attempt { s.dup.send(:[]=, pat, key, "X") },
+              $&
+            ]
+          end
+        end
+        "#,
+    );
+}
+
+#[test]
+fn string_index_captures_survive_conversion_callbacks() {
+    run_test_once(
+        r#"
+        class CaptureIndex
+          def initialize(s) = @s = s
+          def to_int
+            @s.replace("XYZ")
+            GC.start
+            1
+          end
+        end
+        [:[], :slice!, :[]=].map do |method|
+          s = +"abc"
+          key = CaptureIndex.new(s)
+          args = method == :[]= ? ["!"] : []
+          miss = (s.send(method, /(x)/, key, *args) rescue $!.class)
+          before = s.dup
+          found = s.send(method, /(b)/, key, *args)
+          [miss, before, found, s, $&]
+        end
+        "#,
+    );
+}
+
+#[test]
+fn string_index_resolves_the_selection_before_replacement_encoding() {
+    run_test_once(
+        r#"
+        def attempt
+          yield
+        rescue => e
+          e.class
+        end
+        s = +"éa"
+        bad = "\xff".b
+        replacement = Object.new
+        replacement.define_singleton_method(:to_str) { s.replace("abc"); "X" }
+        [
+          attempt { s[/x/] = bad },
+          attempt { s["x"] = bad },
+          attempt { s[0, -1] = bad },
+          attempt { s[0] = bad },
+          s.send(:[]=, "a", replacement).equal?(replacement),
+          s
+        ]
+        "#,
+    );
+}
+
+#[test]
 fn string_range_protocol_precedes_integer_conversion() {
     run_test_once(
         r#"
@@ -7051,6 +7179,70 @@ fn sub_with_a_block_that_mutates_the_receiver() {
 ]
             "##,
         r#"[[RuntimeError, "string modified"], ["heylo", "hellox"], ["hello", "xello"], [[RuntimeError, "string modified"], "xello"], [RuntimeError, "string modified"], ["heLlo", "he_o", "hello"]]"#,
+    );
+}
+
+#[test]
+fn byteslice_and_bytesplice_share_range_resolution() {
+    run_test_once(
+        r#"
+        class ByteRange
+          def begin = 1
+          def end = nil
+          def exclude_end? = true
+          def to_int = 0
+        end
+        r = ByteRange.new
+        s = +"abc"
+        [
+          s.byteslice(r), s.byteslice(r, 1), s.byteslice(3), s.byteslice(3..),
+          s.dup.bytesplice(1.., "XYZ", ..1),
+          s.dup.bytesplice(..1, "XYZ", 1..),
+          s.dup.bytesplice(r, "XYZ", r),
+          s.bytesplice(0..1, s, 1..)
+        ]
+        "#,
+    );
+}
+
+#[test]
+fn bytesplice_coerces_both_spans_before_checking_offsets() {
+    run_test_once(
+        r#"
+        log = []
+        number = ->(n) {
+          obj = Object.new
+          obj.define_singleton_method(:to_int) { log << n; GC.start; n }
+          obj
+        }
+        str = Object.new
+        str.define_singleton_method(:to_str) { log << :str; "xyz".dup }
+        s = +"abc"
+        a = (s.bytesplice(7, number.call(-1), str, number.call(2), number.call(0)) rescue $!.message)
+        b = s.bytesplice(1, 1, str, number.call(1), number.call(2))
+        c = ("é".dup.bytesplice(1, 0, str, 0, -1) rescue $!.message)
+        [a, b, c, log]
+        "#,
+    );
+}
+
+#[test]
+fn bytesplice_rereads_mutated_strings_and_uses_the_full_source_encoding() {
+    run_test_once(
+        r#"
+        target = +"abc"
+        source = +"xyz"
+        str = Object.new
+        str.define_singleton_method(:to_str) { target.clear; source }
+        offset = Object.new
+        offset.define_singleton_method(:to_int) { source.replace("new"); GC.start; 1 }
+        [
+          (target.bytesplice(2, 1, str) rescue $!.message),
+          target.bytesplice(0, 0, source, offset, 2),
+          "a".b.bytesplice(0, 0, "éx", 2, 0).encoding.name,
+          ("é".dup.bytesplice(0, 0, "éx".b, 2, 1) rescue $!.class)
+        ]
+        "#,
     );
 }
 

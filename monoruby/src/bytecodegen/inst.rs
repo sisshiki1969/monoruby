@@ -77,7 +77,7 @@ pub(super) enum BytecodeInst {
     /// Heap object (not frozen)
     Literal(BcReg, Value),
     /// `"lit".freeze` (CRuby's `opt_str_freeze`): the interned frozen
-    /// literal while `String#freeze` is the builtin, otherwise a chilled
+    /// literal while `String#freeze` is the builtin, otherwise a mutable
     /// copy of the literal handed to the redefined `freeze`.
     StringFreeze(BcReg, Value),
     Array(BcReg, Box<CallSite>),

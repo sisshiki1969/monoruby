@@ -92,12 +92,6 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(ARITHMETIC_SEQUENCE_CLASS, "__float_step", float_step, 0);
     globals.define_builtin(ARITHMETIC_SEQUENCE_CLASS, builtin_sig("first", FIRST_SIG));
     globals.define_builtin(ARITHMETIC_SEQUENCE_CLASS, builtin_sig("last", LAST_SIG));
-    // `Array#[]` with a sequence as its index. Not a method of the class in
-    // CRuby, hence the internal name.
-    globals.define_builtin(
-        ARITHMETIC_SEQUENCE_CLASS,
-        builtin_sig("__slice_array", INDEX_OP_SIG),
-    );
 }
 
 ///
@@ -858,28 +852,10 @@ fn last(
 
 // ─── [] (Array stride-aware index) ─────────────────────────────────
 
-///
-/// ### Enumerator::ArithmeticSequence#__slice_array
-///
-/// - __slice_array(ary) -> Array
-///
-/// `aseq.__slice_array(ary)` extracts the slice of `ary` whose indices are the terms
-/// of this sequence. Mirrors CRuby's `rb_ary_subseq_step`: integer
-/// indices only (the caller is expected to be passing an AS built for
-/// slicing — `Numeric#step` / `Range#step` / `Range#%`).
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Enumerator=3a=3aArithmeticSequence/i/=5b=5d.html]
-#[monoruby_builtin]
-fn index_op(
-    _vm: &mut Executor,
-    _globals: &mut Globals,
-    lfp: Lfp,
-    _: BytecodePtr,
-    arr_v: Value,
-) -> Result<Value> {
-    let (raw_b, raw_e, s_val, raw_excl) = unpack_as(lfp.self_val());
-
-    let arr = arr_v.as_array();
+/// Like CRuby's rb_ary_subseq_step. The caller has checked the native
+/// sequence tag. Read the fields even when Ruby methods are overridden.
+pub(super) fn slice_array(sequence: Value, arr: Array) -> Result<Value> {
+    let (raw_b, raw_e, s_val, raw_excl) = unpack_as(sequence);
     let alen = arr.len() as i64;
 
     // `s == 0` ⇒ empty result (matches existing Ruby behaviour).
@@ -1133,15 +1109,15 @@ mod tests {
     // Coverage for the two error-prone helpers that aren't directly
     // exposed: `Tail::for_size` (the Rational / user-Numeric path of
     // `size`) and `format_oob` (the error builder dispatched from
-    // `index_op`).
+    // `slice_array`).
     //
     // `Tail::for_size` is reached only when the sequence is neither
     // all-Fixnum nor a Float one — i.e. at least one of (b, e, s) is a
     // Rational / Bignum / user-defined Numeric. Rational steps below
     // drive `.size` through it.
     //
-    // `format_oob` fires from `index_op` whenever the underlying
-    // `rb_arithmetic_sequence_beg_len_step` (folded into `index_op`)
+    // `format_oob` fires from `slice_array` whenever the underlying
+    // `rb_arithmetic_sequence_beg_len_step` (folded into `slice_array`)
     // sees `|step| > 1` AND either `begin > len` or `(end_excl_adj
     // - begin) > len` after CRuby's range normalisation. Each error
     // case uses `rescue $!.message` so the rendered string is compared

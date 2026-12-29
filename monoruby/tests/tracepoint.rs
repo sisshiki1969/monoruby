@@ -2372,10 +2372,46 @@ fn the_runtime_tracepoint_code_is_not_traced() {
 // --- :c_call / :c_return ---
 
 #[test]
+fn array_reads_trace_the_ruby_body_but_not_its_primitives() {
+    // Core methods written in Ruby have Ruby events (doc/tracepoint.md
+    // §3). Exercise both trace modes: enabling C hooks also disables
+    // the native operator fast paths, which can hide a missing Ruby event.
+    let v = run_test_no_result_check(
+        r#"
+        def read(a)
+          [a[0], a.slice(1), a[0..0], a[1, 1]]
+        end
+        a = [2, 3]
+        160.times { read(a) }
+        [[:call, :return], [:call, :return, :c_call, :c_return]].each do |events|
+          seen = []
+          tp = TracePoint.new(*events) do |t|
+            next if t.method_id == :read
+            seen << [t.event, t.method_id, (t.return_value if t.event == :return)]
+          end
+          tp.enable { read(a) }
+          expected = [[:call, :[], nil], [:return, :[], 2],
+                      [:call, :slice, nil], [:return, :slice, 3],
+                      [:call, :[], nil], [:return, :[], [2]],
+                      [:call, :[], nil], [:return, :[], [3]]]
+          raise seen.inspect unless seen == expected
+        end
+        errors = []
+        tp = TracePoint.new(:raise) { |t| errors << [t.method_id, t.defined_class] }
+        tp.enable { (a[nil] rescue nil); (a.slice(nil) rescue nil) }
+        raise errors.inspect unless errors == [[:[], Array], [:slice, Array]]
+        read(a).first
+        "#,
+    );
+    assert_eq!(v.try_fixnum(), Some(2));
+}
+
+#[test]
 fn c_events_of_operators_accessors_and_structs() {
     // Warmed up first, so the method is compiled when the hook comes:
     // enabling evicts it, and every operator, accessor and Struct member
-    // of it is a call of its own, as in CRuby.
+    // of it is a call of its own, as in CRuby. Use String for the
+    // native [] operator; Array's Ruby body is covered above.
     run_test_once(
         r#"
         $tp_base = __LINE__
@@ -2383,7 +2419,7 @@ fn c_events_of_operators_accessors_and_structs() {
         TpS = Struct.new(:a) unless defined?(TpS)
         def tp_ops(x, a, h, s, c)
           y = x + 2
-          z = a[0]
+          z = "ab"[0]
           w = 1.5 * x
           e = "a" == "b"
           n = x != 3

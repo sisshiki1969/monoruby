@@ -1,6 +1,22 @@
 class Array
   include Enumerable
 
+  # Use the same operations even when an Array subclass has its own
+  # __aref, or the index has a singleton class. None of those lookups
+  # should be visible to Ruby code.
+  IndexAccess.freeze
+  private_constant :IndexAccess
+
+  def [](index, length = (single = true; nil))
+    return IndexAccess.__read(self, index, length) unless single
+    if IndexAccess.__sequence?(index)
+      IndexAccess.__slice_array(self, index)
+    else
+      IndexAccess.__read(self, index)
+    end
+  end
+  __define_twin :slice, :[]
+
   # NOTE: no `def self.new` here. It used to be defined as
   # `o = allocate; o.__send__(:initialize, ...); o`, which predates the
   # Ruby-level `Class#new`. That override is now both slower and less
@@ -1257,23 +1273,11 @@ class Array
     __aref(i, __size - i)
   end
 
-  def fetch_values(*indexes)
-    result = []
-    if __block_given?
-      indexes.each do |i|
-        idx = i.to_int
-        if idx < -__size || idx >= __size
-          result << yield(i)
-        else
-          result << __aref(idx)
-        end
-      end
-    else
-      indexes.each do |i|
-        result << fetch(i)
-      end
-    end
-    result
+  # CRuby dispatches fetch for every index, including on subclasses.
+  # Let fetch handle NUM2LONG and yield the original argument on a miss.
+  def fetch_values(*indexes, &block)
+    indexes.map! { |index| fetch(index, &block) }
+    indexes
   end
 
   def rindex(val = (no_val = true; nil))
