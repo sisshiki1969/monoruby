@@ -743,7 +743,14 @@ impl<'a> JitContext<'a> {
                 self.restore_unfrozen(Some(dst));
             }
             TraceIr::StringFreeze(dst, val) => {
-                if self.basic_op_assumable(CachedClass::STRING, IdentId::FREEZE) {
+                // After a refinement even an unrefined call site receives
+                // a fresh String. Match the VM's global guard here: a
+                // scope-only guard would change object identity on warm-up.
+                if self.store.is_basic_op_pair(STRING_CLASS, IdentId::FREEZE)
+                    && !self
+                        .store
+                        .basic_op_redefined_for(STRING_CLASS, IdentId::FREEZE)
+                {
                     // The builtin `String#freeze`: the answer is the interned
                     // literal itself, loaded like any frozen literal. The
                     // recorded dependency evicts this body if `freeze` is

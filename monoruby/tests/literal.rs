@@ -728,7 +728,7 @@ fn string_literal_freeze_fold() {
         [s.frozen?, s.equal?(t), s]
         "##,
     );
-    // A redefined String#freeze still runs (and sees a frozen receiver).
+    // A redefined String#freeze still runs and sees a mutable receiver.
     run_test_once(
         r##"
         class String
@@ -757,6 +757,54 @@ fn string_literal_freeze_fold() {
         # frozen_string_literal: true
         a = 'abc'.freeze
         [a.frozen?, a.equal?('abc'), a.equal?('abc'.freeze)]
+        "##,
+    );
+}
+
+#[test]
+fn string_literal_freeze_uses_the_callers_scope() {
+    run_test_once(
+        r#"
+        def plain = "abc".freeze
+        module Refined
+          refine String do
+            def freeze = :refined
+          end
+        end
+        using Refined
+        def refined = "abc".freeze
+        200.times.map { [refined, plain.equal?(plain), plain.frozen?] }.uniq
+        "#,
+    );
+    run_test_once(
+        r#"
+        class String
+          private
+          def freeze = :overridden_private
+        end
+        def explicit_receiver
+          "abc".freeze
+        rescue NoMethodError
+          :missing
+        end
+        200.times.map { explicit_receiver }.uniq
+        "#,
+    );
+}
+
+#[test]
+fn redefined_literal_freeze_receives_a_fresh_string_at_the_call_site() {
+    run_test_once(
+        r##"
+        class String
+          def freeze = [self, frozen?, caller_locations(1, 1).first.lineno]
+        end
+        eval(<<~'RUBY')
+          # frozen_string_literal: true
+          a, frozen, line = "abc".freeze
+          b = "abc".freeze.first
+          [a.equal?(b), frozen, line]
+        RUBY
         "##,
     );
 }

@@ -1312,6 +1312,9 @@ impl Codegen {
             movq rdx, [r13 - 8];
             movq rdi, rbx;
             movq rsi, r12;
+            // The redefined method's caller is the literal's call site.
+            lea  rax, [r13 - 16];
+            movq [rbx + (EXECUTOR_SITE_PC)], rax;
             movq rax, (runtime::string_freeze_literal);
             call rax;
         };

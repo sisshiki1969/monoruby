@@ -296,16 +296,18 @@ call になる。`FrozenLiteral` は純粋なレジスタロード。
 
 ### 3.5 `"lit".freeze` の畳み込み（CRuby の `opt_str_freeze`）
 
-`bytecodegen/method_call.rs` が、safe-nav でなく・**pragma 下でなく**
-（pragma 下ではリテラルが既にインターン済みオブジェクトで `Object#freeze` は
-安い no-op）・メソッドが `freeze`・引数無し・レシーバが `NodeKind::String`
-のときだけ `BytecodeInst::StringFreeze(reg, interned)` を出す。実行時の
-`string_freeze_literal` は `String#freeze` が未再定義ならインターン済み
-リテラルをそのまま返し（複製も呼び出しも無し）、再定義されていれば
-`dup` + `set_chilled_literal` + 再定義された `freeze` を dispatch する。
-BOP 表に `(STRING_CLASS, "freeze")` があり、JIT は `basic_op_assumable` の
-もとで BOP 依存を記録して定数ロードにし、再定義は本体を evict、コンパイル時
-に再定義済みなら無条件 deopt。
+`bytecodegen/method_call.rs` は `NodeKind::String` に対する引数・ブロックなしの
+`.freeze` に `BytecodeInst::StringFreeze(reg, interned)` を出す。
+safe navigation は対象外で、`frozen_string_literal` の指定は問わない。
+VM と JIT は BOP 表の `(STRING_CLASS, "freeze")` を参照し、未再定義なら
+インターン済みリテラルをそのまま返す。JIT はこの依存を記録して定数ロードにし、
+再定義時にコンパイル済みの本体を破棄する。
+
+refinement を含む再定義が一度でもあれば、JIT は VM に戻り、
+`string_freeze_literal` が CRuby の `rb_str_resurrect` と同様に変更可能な
+複製を作る。これにより refinement が有効なスコープの外でも毎回別の
+オブジェクトになる。複製に対する `freeze` の呼び出しには、呼び出し元の
+refinement と可視性の規則が適用される。
 
 計測: `'abc'.freeze` **67.6 → 9.8 ns**（YJIT 26）、`buf << 'lit'.freeze`
 **73 → 15.9 ns**（YJIT 21）。

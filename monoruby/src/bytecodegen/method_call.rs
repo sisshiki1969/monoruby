@@ -143,17 +143,10 @@ impl<'a> BytecodeGen<'a> {
             (dst, push_flag)
         };
         let old_temp = self.temp;
-        // `"lit".freeze` with no arguments, in a file without the
-        // `frozen_string_literal` pragma: CRuby's `opt_str_freeze`. One
-        // `StringFreeze` yields the interned frozen literal while
-        // `String#freeze` is the builtin — no per-evaluation copy, no call,
-        // the same object every time — and otherwise hands a chilled copy of
-        // the literal to the redefined method (`runtime::string_freeze_literal`
-        // consults the basic-op table). Under the pragma the literal already
-        // is the interned object and `Object#freeze` on it is a cheap no-op
-        // call, so there is nothing to fold.
+        // CRuby's `opt_str_freeze` applies even under the frozen-string
+        // pragma: a redefined `freeze` receives a fresh, mutable String.
+        // While the builtin stands, the result is the interned literal.
         if !safe_nav
-            && !self.frozen_string_literal()
             && method == IdentId::FREEZE
             && arglist.args.is_empty()
             && arglist.kw_args.is_empty()
@@ -166,6 +159,9 @@ impl<'a> BytecodeGen<'a> {
         {
             let enc = self.source_encoding();
             let v = fstring::fstr(s.as_bytes(), enc);
+            if self.frozen_string_literal() {
+                self.record_literal_origin(v, loc);
+            }
             self.store.push_literal(v);
             let r: BcReg = dst.unwrap_or_else(|| self.sp().into());
             // Push before emitting (as `emit_call` does): the instruction's
@@ -304,14 +300,15 @@ impl<'a> BytecodeGen<'a> {
 
         // Privileged intrinsic: `recv.__builtin_initialize__(...)` is a
         // visibility-bypassing call to `recv.initialize(...)`. Used by
-        // the Ruby `Class#new` (startup.rb) so a class's private
+        // the Ruby `Class#new` (builtins/class.rb) so a class's private
         // `initialize` is driven without the `__send__(:initialize, ...)`
         // indirection — keeping the natural forwarding-call shape that
         // the JIT's D1 forwarding-rest deferral can specialize (the
         // forwarded `...` rest is then routed straight from the caller
         // with no rest `Array` materialized).
-        let builtin_initialize =
-            method == IdentId::get_id("__builtin_initialize__");
+        // Outside the core this spelling is an ordinary method name.
+        let builtin_initialize = method == IdentId::get_id("__builtin_initialize__")
+            && self.store[self.func_id].meta().is_internal_builtin();
         let method = if builtin_initialize {
             IdentId::INITIALIZE
         } else {

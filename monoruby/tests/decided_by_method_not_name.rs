@@ -6,6 +6,26 @@
 extern crate monoruby;
 use monoruby::tests::*;
 
+/// The spelling used by the Ruby implementation of Class#new is an
+/// ordinary method in a user's program, even with argument forwarding.
+#[test]
+fn builtin_initialize_is_an_ordinary_name_in_user_code() {
+    run_test_once(
+        r#"
+        class Box
+          attr_reader :value
+          def initialize(x) = @value = x
+          def __builtin_initialize__(x) = [:mine, x]
+        end
+        def build_and_call(...)
+          b = Box.new(...)
+          [b.__builtin_initialize__(2), b.__builtin_initialize__(...), b.value]
+        end
+        200.times.map { build_and_call(1) }.uniq
+        "#,
+    );
+}
+
 /// One body behind several methods: `super`, `__method__` and `__callee__`
 /// in it tell under which one it runs.
 const SHARED: &str = r#"

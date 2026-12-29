@@ -4041,35 +4041,17 @@ pub(super) extern "C" fn get_index(
                 }
             };
         }*/
-        METHOD_CLASS => {
-            let method = base.as_method();
-            let receiver = method.receiver();
-            if let Some(target) = method.method_missing_name() {
-                vm.reset_method_missing_vcall();
-                return vm.invoke_method(
-                    globals,
-                    IdentId::METHOD_MISSING,
-                    true,
-                    receiver,
-                    &[Value::symbol(target), index],
-                    None,
-                    None,
-                );
-            }
-            let func_id = method.func_id();
-            return vm.at_site(|vm| vm.invoke_func(globals, func_id, receiver, &[index], None, None));
-        }
         _ => {}
     }
+    // Method#[] is an alias of #call only until lookup says otherwise.
+    // It has no basic-op guard, including at a polymorphic JIT site.
     vm.invoke_method_at_site(globals, IdentId::_INDEX, is_func_call, base, &[index])
 }
 
 /// `StringFreeze` (`"lit".freeze`, CRuby's `opt_str_freeze`): while
 /// `String#freeze` is the builtin the answer is `lit` itself — the interned
-/// frozen literal, no copy, no call. Once it has been redefined the literal
-/// is copied (chilled, as a plain literal evaluation would produce) and the
-/// redefined `freeze` is called on the copy, exactly as the unfolded form
-/// would have done.
+/// frozen literal, no copy, no call. After any redefinition or refinement
+/// CRuby's `rb_str_resurrect` hands the call a fresh, unchilled copy.
 pub(super) extern "C" fn string_freeze_literal(
     vm: &mut Executor,
     globals: &mut Globals,
@@ -4081,15 +4063,8 @@ pub(super) extern "C" fn string_freeze_literal(
     {
         return Some(lit);
     }
-    let mut copy = lit.dup();
-    copy.set_chilled_literal();
-    match vm.invoke_method_inner(globals, IdentId::FREEZE, copy, &[], None, None) {
-        Ok(v) => Some(v),
-        Err(err) => {
-            vm.set_error(err);
-            None
-        }
-    }
+    // An explicit receiver sees the caller's refinements and visibility.
+    vm.invoke_method_at_site(globals, IdentId::FREEZE, false, lit.dup(), &[])
 }
 
 pub(super) extern "C" fn set_index(

@@ -4,6 +4,59 @@
 extern crate monoruby;
 use monoruby::tests::*;
 
+/// A one-argument `[]` has its own instruction. Exercise a cached Method
+/// site and the Method arm of a mixed Array/Method site across redefinition.
+#[test]
+fn method_index_follows_lookup_before_and_after_warmup() {
+    run_test_once(
+        r#"
+        def read_method(m) = m[2]
+        def mixed(x) = x[2]
+        def sample(m)
+          a = [0, 1, :array]
+          200.times.map { [read_method(m), mixed(a), mixed(m)] }.uniq
+        end
+        m = 1.method(:+)
+        answers = [sample(m)]
+        class Method
+          def [](i) = [:changed, i]
+        end
+        answers << sample(m)
+        module First
+          def [](i) = [:prepended, i]
+        end
+        Method.prepend(First)
+        answers << sample(m)
+        "#,
+    );
+}
+
+#[test]
+fn method_index_respects_visibility_and_refinements() {
+    run_test_once(
+        r#"
+        class Method
+          private :[]
+          def private_index = self[2]
+        end
+        def unrefined(m)
+          m[2]
+        rescue NoMethodError
+          :missing
+        end
+        module Refined
+          refine Method do
+            def [](i) = [:refined, i]
+          end
+        end
+        using Refined
+        def refined(m) = m[2]
+        m = 1.method(:+)
+        200.times.map { [unrefined(m), m.private_index, refined(m)] }.uniq
+        "#,
+    );
+}
+
 /// The ordinary shape, hot enough to be JIT-compiled: a fixed-arity
 /// method called through a `Method` held in a local.
 #[test]
