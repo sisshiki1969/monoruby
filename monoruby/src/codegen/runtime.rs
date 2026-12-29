@@ -3920,9 +3920,12 @@ pub(super) extern "C" fn get_index(
     }
     match base_classid {
         ARRAY_CLASS => {
-            // Only a tagged integer bypasses the Ruby builtin. Bignums,
-            // ranges and coercions use the same body as Array#slice.
-            if let Some(start) = index.try_fixnum() {
+            // A tagged integer can bypass the Ruby builtin unless a
+            // tracer needs to see that frame (doc/tracepoint.md §3).
+            use tracepoint::event;
+            if let Some(start) = index.try_fixnum()
+                && globals.trace.events & (event::CALL | event::RETURN | event::LINE) == 0
+            {
                 return Some(crate::builtins::array::read_at(
                     base.as_array(),
                     crate::value::range_bounds::IndexArgs { start, len: None },

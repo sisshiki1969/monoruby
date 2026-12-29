@@ -145,6 +145,9 @@ VM スタブ `vm_index` / `vm_index_assign` は二項演算と同じ簿記をし
 メソッドフレームを作らない。これに合わせて `is_opt_aref_frame` が
 `caller` や例外のバックトレースからこのフレームを除く。
 `slice`、引数が 2 個の呼び出し、再定義された `[]` は対象外。
+一方、[TracePoint の規則](../tracepoint.md#3-ruby-のフレームと-c-のフレーム) に従い、
+`:call`、`:return`、`:line` の監視中は Fixnum でも Ruby 本体を実行する。
+内部ヘルパーで発生した例外の `:raise` も呼び出し元の Ruby メソッドで通知する。
 ほかに `HASH_CLASS` の専用経路があり、`Method#[]` は通常のメソッド探索に従う。
 
 このヘルパの `is_func_call` が VM のフラグ語ではなく `bool` なのは、型を
