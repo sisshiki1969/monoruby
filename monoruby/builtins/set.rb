@@ -65,8 +65,18 @@ class Set
     self
   end
 
-  def to_set
-    self
+  # The receiver itself, unless it is an instance of a subclass or a class,
+  # arguments (both deprecated) or a block ask for another Set.
+  def to_set(klass = (none = true; ::Set), *args, &block)
+    if none
+      return self if __instance_of?(::Set) && !__block_given?
+    else
+      __warn_deprecated_caller "warning: passing arguments to Set#to_set is deprecated"
+      if ::Set.equal?(klass) && args.empty? && __instance_of?(::Set) && !__block_given?
+        return self
+      end
+    end
+    klass.new(self, *args, &block)
   end
 
   # The members the operators and `merge` take from an argument that is
@@ -82,16 +92,6 @@ class Set
       raise ArgumentError, "value must be enumerable"
     end
     buf
-  end
-end
-
-module Enumerable
-  def to_set(klass = nil, *args, &block)
-    # Ruby 4.0 deprecates only the *set-class* form; a bare `to_set` is
-    # still the ordinary way to build a Set. `warn(uplevel:)` supplies
-    # the "file:line: warning: " prefix itself.
-    warn "Enumerable#to_set is deprecated. Use Set[] or Set.new directly instead.", uplevel: 1 if klass
-    (klass || Set).new(self, *args, &block)
   end
 end
 

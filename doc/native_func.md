@@ -127,6 +127,7 @@ no program defines:
 | `__aref` / `__aset`, `__key?`, `__delete`, `__each`, `__to_a` (Hash) | `[]` / `[]=`, .. | `rb_hash_aref`, `rb_hash_foreach`, .. |
 | `__begin`, `__end`, `__exclude_end?` (Range) | `begin`, .. | `RANGE_BEG`, .. |
 | `__sized_enum(name, nil)` | `to_enum(name)` | `rb_enumeratorize` |
+| `__sized_enum_with(name, size, args)` (`args` of a `ruby2_keywords` method) | `to_enum(name, *args)` | `rb_enumeratorize_with_size_kw` |
 
 Each is the public builtin itself under a second, private name:
 `Globals::add_internal_names` adds the same `FuncId`, so the inline code

@@ -1109,7 +1109,7 @@ fn time_gm_invalid_string_year_raises() {
 
 #[test]
 fn time_gm_unknown_month_name_raises() {
-    // `time_month_to_i64` falls through to numeric parse; an
+    // `month_arg` falls through to numeric parse; an
     // unknown 3-letter name doesn't match either branch.
     run_test_error(r#"Time.gm(2024, "xyz", 1)"#);
 }

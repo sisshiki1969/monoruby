@@ -223,22 +223,22 @@ fn enumerator_inspect(
     }
     let obj = e.obj;
     let method = e.method;
-    let args: Vec<Value> = e.args.iter().copied().collect();
+    let mut args = e.args.to_vec();
     // The keywords go in as `key: value` with *`to_s`* on both halves
     // (`kwd_append`) — which is why `k: nil` comes out as a bare `k: `
     // and `k: :v` as `k: v`. A keyword hash holding a key that is not a
     // Symbol cannot be written that way at all, so the whole hash goes
-    // in as one positional instead.
+    // in as one positional instead. What decides is the last argument
+    // alone: a Hash that was passed as one is written like keywords too.
+    args.extend(e.kw_args.map(|kw| kw.as_val()));
     let mut kwds: Vec<(Value, Value)> = vec![];
-    let mut kw_hash = None;
-    if let Some(kw) = &e.kw_args
+    if let Some(last) = args.last()
+        && let Some(kw) = last.try_hash_ty()
         && !kw.is_empty()
+        && kw.iter().all(|(k, _)| k.try_symbol().is_some())
     {
-        if kw.iter().all(|(k, _)| k.try_symbol().is_some()) {
-            kwds = kw.iter().collect();
-        } else {
-            kw_hash = Some(kw.as_val());
-        }
+        kwds = kw.iter().collect();
+        args.pop();
     }
     let recursive = Value::string_sprintf(format!("#<{name}: ...>"));
     crate::value::exec_recursive(
@@ -250,10 +250,10 @@ fn enumerator_inspect(
             let s = rb_inspect_in(vm, globals, obj, resenc)?;
             buf.append(&globals.store, s.as_rstring_inner())?;
             buf.append_str(&globals.store, &format!(":{method}"))?;
-            if !args.is_empty() || !kwds.is_empty() || kw_hash.is_some() {
+            if !args.is_empty() || !kwds.is_empty() {
                 buf.cat("(");
                 let mut first = true;
-                for arg in args.iter().copied().chain(kw_hash) {
+                for arg in args.iter().copied() {
                     if !std::mem::take(&mut first) {
                         buf.cat(", ");
                     }
@@ -512,8 +512,9 @@ fn next_values(
 ///
 /// ### Enumerator#each
 ///
-/// - each {...} -> object
+/// - each(*args) {...} -> object
 /// - each -> self
+/// - each(*args) -> Enumerator
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Enumerator/i/each.html]
 #[monoruby_builtin]
@@ -521,29 +522,21 @@ fn each(
     vm: &mut Executor,
     globals: &mut Globals,
     lfp: Lfp,
-    pc: BytecodePtr,
+    _: BytecodePtr,
     #[rest] extra: Array,
 ) -> Result<Value> {
-    let self_val = receiver(vm, globals, lfp.self_val(), Backing::Iterate)?;
+    let mut self_val = receiver(vm, globals, lfp.self_val(), Backing::Iterate)?;
+    if extra.len() != 0 {
+        self_val = with_extra_args(vm, globals, self_val, &extra)?;
+    }
     let Some(bh) = lfp.block() else {
-        if extra.len() == 0 {
-            // The receiver itself: an arithmetic sequence, not the
-            // Enumerator standing behind it.
-            return Ok(lfp.self_val());
-        }
-        // `e.each(*args)` without a block hands back a *new* enumerator
-        // carrying the extra arguments, of unknown size (CRuby's
-        // `enumerator_each`: `e->size = Qnil; e->size_fn = 0`).
-        let args: Vec<Value> = self_val.args.iter().chain(extra.iter()).copied().collect();
-        return vm.generate_enumerator_inner(
-            lfp.self_val().real_class(&globals.store).id(),
-            self_val.method,
-            self_val.obj,
-            args,
-            None,
-            pc,
-            EnumSize::Unknown,
-        );
+        // Without arguments the receiver itself: an arithmetic sequence,
+        // not the Enumerator standing behind it.
+        return Ok(if extra.len() == 0 {
+            lfp.self_val()
+        } else {
+            self_val.into()
+        });
     };
 
     // Internal iteration: re-invoke the source method with the caller's
@@ -563,18 +556,7 @@ fn each(
         .func_id()
         .map(|fid| globals[fid].arity())
         .unwrap_or(-1);
-    // `e.each(*args)` appends `args` to the ones captured at construction
-    // (CRuby's `enumerator_block_call`: `argc ? ... : e->args`).
-    let args: Vec<Value> = if extra.len() == 0 {
-        self_val.args.to_vec()
-    } else {
-        self_val
-            .args
-            .iter()
-            .chain(extra.iter())
-            .copied()
-            .collect()
-    };
+    let args = self_val.args.to_vec();
     globals.push_enum_block_arity(blk_arity);
     let res = vm.invoke_method_inner(
         globals,
@@ -586,6 +568,25 @@ fn each(
     );
     globals.pop_enum_block_arity();
     Ok(iteration_result(lfp.self_val(), res?))
+}
+
+/// What `e.each(*extra)` iterates, or answers without a block: a copy of
+/// `e` with `extra` appended to its arguments, of unknown size
+/// (`enumerator_each`). It is a `dup`, so the class, the instance
+/// variables and `#initialize_copy` are the receiver's, and one stopped
+/// in the middle of its external iteration cannot be copied. The
+/// recorded keywords are no longer the last of the arguments, hence a
+/// Hash among them.
+fn with_extra_args(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    e: Enumerator,
+    extra: &[Value],
+) -> Result<Enumerator> {
+    let copy = kernel::dup_generic(vm, globals, e.into())?;
+    let mut copy = Enumerator::expect_initialized(copy)?;
+    copy.append_args(extra);
+    Ok(copy)
 }
 
 ///
@@ -666,12 +667,26 @@ fn enum_init_method(
         .quoting(&globals.store, self_val));
     }
     let method = arg1.expect_symbol_or_to_str(vm, globals)?;
-    let args: Vec<Value> = arg2.as_array().iter().copied().collect();
+    let args = arg2.as_array();
+    let (args, kw) = split_keywords(&args);
     let size = arg3.filter(|v| !v.is_nil());
     self_val
         .as_enumerator_inner_mut()
-        .initialize(obj, method, pc, args, None, size.into());
+        .initialize(obj, method, pc, args.to_vec(), kw, size.into());
     Ok(self_val)
+}
+
+/// The arguments a `ruby2_keywords` method gathered in its rest Array,
+/// split into the positional ones and the keywords: a last Hash that
+/// carries the flag. An empty one is no keywords at all.
+pub(super) fn split_keywords(args: &[Value]) -> (&[Value], Option<Hashmap>) {
+    if let Some((last, rest)) = args.split_last()
+        && let Some(kw) = last.try_hash_ty()
+        && last.as_hashmap_inner().ruby2_keywords_flag()
+    {
+        return (rest, (!kw.is_empty()).then_some(kw));
+    }
+    (args, None)
 }
 
 ///

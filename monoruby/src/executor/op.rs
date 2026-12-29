@@ -1942,6 +1942,27 @@ impl Executor {
         }
     }
 
+    ///
+    /// [`Self::ruby_warn_caller`] in the `:deprecated` category
+    /// ([`Self::warn_deprecated`]).
+    ///
+    pub(crate) fn warn_deprecated_caller(
+        &mut self,
+        globals: &mut Globals,
+        msg: &str,
+    ) -> Result<()> {
+        // `$;` and `$,` are asked about by every `split` and `join` of a
+        // program that sets them (`ruby -F`): with the category off, as
+        // it is by default, no location is looked up.
+        if !globals.warning_category_enabled(WarningCategory::Deprecated) {
+            return Ok(());
+        }
+        match self.nearest_caller_location(&globals.store) {
+            Some(loc) => self.warn_deprecated(globals, &format!("{loc}: {msg}")),
+            None => self.warn_deprecated(globals, msg),
+        }
+    }
+
     pub(crate) fn compare_values(
         &mut self,
         globals: &mut Globals,

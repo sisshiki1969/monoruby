@@ -103,6 +103,9 @@ class IO
 
   # The walk of `each_line`, with its arguments parsed.
   def __each_line(args, chomp)
+    if args.size > 2
+      raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..2)"
+    end
     # CRuby rejects a zero limit before it reads (a zero-limit #gets
     # would return "" forever), but only once the walk starts: without a
     # block `each_line(0)` is an Enumerator that raises when iterated.

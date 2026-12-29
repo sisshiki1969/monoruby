@@ -228,6 +228,19 @@ impl EnumeratorInner {
         self.size = size;
     }
 
+    /// `Enumerator#each` with arguments, on the copy it works with: they
+    /// go behind the recorded ones, keywords included (by then a Hash like
+    /// any other, not the caller's own), and the size is unknown.
+    pub(crate) fn append_args(&mut self, extra: &[Value]) {
+        if let Some(kw) = self.kw_args.take() {
+            let mut kw = kw.as_val().dup();
+            kw.as_hashmap_inner_mut().unset_ruby2_keywords_flag();
+            self.args.push(kw);
+        }
+        self.args.extend_from_slice(extra);
+        self.size = EnumSize::Unknown;
+    }
+
     /// The stored size, before it is resolved.
     pub(crate) fn size(&self) -> EnumSize {
         self.size

@@ -3583,7 +3583,10 @@ fn split(
                 // catches it; a fresh command-line subprocess like
                 // `-naF:` leaves it off, so autosplit stays quiet). Not
                 // gated on `$VERBOSE`.
-                vm.warn_deprecated(globals, "warning: $; is set to non-nil value")?;
+                vm.warn_deprecated_caller(
+                    globals,
+                    "warning: $; is set to non-nil value",
+                )?;
                 resolve(vm, globals, fs)?
             }
             _ => SepKind::Awk,
