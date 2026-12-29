@@ -1257,23 +1257,11 @@ class Array
     __aref(i, __size - i)
   end
 
-  def fetch_values(*indexes)
-    result = []
-    if __block_given?
-      indexes.each do |i|
-        idx = i.to_int
-        if idx < -__size || idx >= __size
-          result << yield(i)
-        else
-          result << __aref(idx)
-        end
-      end
-    else
-      indexes.each do |i|
-        result << fetch(i)
-      end
-    end
-    result
+  # CRuby dispatches fetch for every index, including on subclasses.
+  # Let fetch handle NUM2LONG and yield the original argument on a miss.
+  def fetch_values(*indexes, &block)
+    indexes.map! { |index| fetch(index, &block) }
+    indexes
   end
 
   def rindex(val = (no_val = true; nil))

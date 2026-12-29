@@ -3487,6 +3487,27 @@ fn fetch_values() {
 }
 
 #[test]
+fn fetch_values_dispatches_fetch_with_the_original_index_and_block() {
+    run_test_once(
+        r#"
+        class FetchArray < Array
+          def fetch(index, &block)
+            [index, block && block.call(index)]
+          end
+        end
+        index = Object.new
+        def index.to_int = 9
+        [
+          ([1].fetch_values("x") { :miss } rescue $!.class),
+          [1].fetch_values(index) { |arg| arg.equal?(index) },
+          FetchArray.new.fetch_values(:key),
+          FetchArray.new.fetch_values(:key) { |k| k.to_s }
+        ]
+        "#,
+    );
+}
+
+#[test]
 fn min_max_homogeneous_fast_path() {
     run_tests(&[
         // Each class the fast path takes, and each it declines.
