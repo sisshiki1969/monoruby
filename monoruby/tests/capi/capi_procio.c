@@ -299,6 +299,53 @@ io_get_open_file(VALUE self, VALUE io)
     return INT2FIX(fptr->fd >= 0);
 }
 
+/* The IO that is written to when `io` is, as `rb_io_get_write_io` and as
+ * the struct has it (nil: none). */
+static VALUE
+io_write_side(VALUE self, VALUE io)
+{
+    rb_io_t *fptr;
+    GetOpenFile(io, fptr);
+    VALUE tied = fptr->tied_io_for_writing;
+    return rb_ary_new_from_args(2, rb_io_get_write_io(io), tied ? tied : Qnil);
+}
+
+/* write(2) to the descriptor of the write side. */
+static VALUE
+io_write_raw(VALUE self, VALUE io, VALUE str)
+{
+    rb_io_t *fptr;
+    GetOpenFile(rb_io_get_write_io(io), fptr);
+    rb_io_check_writable(fptr);
+    return LONG2NUM((long)write(fptr->fd, RSTRING_PTR(str), RSTRING_LEN(str)));
+}
+
+/* The modes both kinds of stream know, and the check they decide. */
+static VALUE
+io_access(VALUE self, VALUE io)
+{
+    rb_io_t *fptr;
+    GetOpenFile(io, fptr);
+    return INT2FIX(fptr->mode & (FMODE_READWRITE | FMODE_SYNC | FMODE_DUPLEX | FMODE_BINMODE));
+}
+
+/* The struct is brought up to date after a call into Ruby. */
+static VALUE
+io_tied_after_close_write(VALUE self, VALUE io)
+{
+    rb_io_t *fptr;
+    GetOpenFile(io, fptr);
+    VALUE before = fptr->tied_io_for_writing;
+    rb_funcall(io, rb_intern("close_write"), 0);
+    return rb_ary_new_from_args(2, before ? Qtrue : Qfalse, fptr->tied_io_for_writing ? Qtrue : Qfalse);
+}
+
+static VALUE
+io_close(VALUE self, VALUE io)
+{
+    return rb_io_close(io);
+}
+
 static VALUE
 io_open_descriptor(VALUE self, VALUE path)
 {
@@ -624,6 +671,11 @@ Init_capi_procio(void)
     rb_define_module_function(m, "io_maybe_wait_closed", io_maybe_wait_closed, 1);
     rb_define_module_function(m, "io_get_open_file", io_get_open_file, 1);
     rb_define_module_function(m, "io_open_descriptor", io_open_descriptor, 1);
+    rb_define_module_function(m, "io_write_side", io_write_side, 1);
+    rb_define_module_function(m, "io_write_raw", io_write_raw, 2);
+    rb_define_module_function(m, "io_access", io_access, 1);
+    rb_define_module_function(m, "io_tied_after_close_write", io_tied_after_close_write, 1);
+    rb_define_module_function(m, "io_close", io_close, 1);
     rb_define_module_function(m, "cloexec", cloexec, 0);
     rb_define_module_function(m, "fdsets", fdsets, 0);
     rb_define_module_function(m, "gc_misc", gc_misc, 0);

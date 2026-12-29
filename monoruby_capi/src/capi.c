@@ -852,7 +852,7 @@ __attribute__((visibility("default"))) int
 monoruby_capi_init(MrContext *c, void (*init)(void))
 {
     if (c->api->abi_version != MR_ABI_VERSION ||
-        c->api->size < offsetof(MrApi, frame_callee) + sizeof(void *))
+        c->api->size < offsetof(MrApi, io_write_io) + sizeof(void *))
         return -2;
     api = c->api;
     if (HAVE_API(layer_register))
@@ -10165,6 +10165,14 @@ io_fill(struct capi_io *e, const MrIoState *st)
     e->fptr.rbuf.off = 0;
     e->fptr.rbuf.len = (int)st->rbuf_len;
     e->fptr.rbuf.capa = (int)st->rbuf_len;
+    /* Only a duplex popen stream (FMODE_DUPLEX, and no FMODE_WRITABLE of
+     * its own) has another IO for what is written to it. */
+    e->fptr.tied_io_for_writing = Qfalse;
+    if ((mode & (FMODE_DUPLEX | FMODE_WRITABLE)) == FMODE_DUPLEX) {
+        VALUE w = rb_io_get_write_io(e->obj);
+        if (w != e->obj)
+            e->fptr.tied_io_for_writing = w;
+    }
     e->fd0 = st->fd;
     e->mode0 = mode;
     e->rlen0 = (int)st->rbuf_len;
@@ -10289,7 +10297,6 @@ io_entry(VALUE obj)
     e->owner = frame()->owner;
     e->fptr.self = obj;
     e->fptr.pathv = Qnil;
-    e->fptr.tied_io_for_writing = Qfalse;
     e->fptr.timeout = Qnil;
     e->fptr.encs.ecopts = Qnil;
     e->fptr.writeconv_asciicompat = Qnil;
@@ -10438,7 +10445,10 @@ rb_io_mode(VALUE io)
 VALUE
 rb_io_get_write_io(VALUE io)
 {
-    return io;
+    MrValue w = api->io_write_io(ctx(), M(io));
+    if (w == MR_UNDEF)
+        capi_unwind();
+    return R(w);
 }
 
 VALUE

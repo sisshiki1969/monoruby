@@ -90,7 +90,7 @@ pub(crate) use kernel::{
     parse_kernel_integer, send_unknown_name,
 };
 pub(crate) use process::signal_name_to_number;
-pub(crate) use io::write_error_str;
+pub(crate) use io::{write_error_str, write_side_io};
 pub(crate) use fiber::{close_scheduler, thread_fiber_scheduler};
 pub use time::TimeInner;
 

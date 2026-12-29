@@ -1,4 +1,5 @@
 require "capi_procio"
+require "objspace"
 P = CapiProcio
 def t = (yield) rescue [$!.class, $!.message]
 
@@ -81,6 +82,51 @@ Dir.mktmpdir do |dir|
   end
 end
 p P.io_open_descriptor(path)
+
+# The two sides of a popen stream (#3249)
+io = IO.popen("cat", "r+")
+side, tied = P.io_write_side(io)
+p side.equal?(io), side.equal?(tied), side.equal?(P.io_write_side(io)[0]), P.io_write_side(side) == [side, nil]
+p side.class, side.fileno == io.fileno, side.inspect == "#<IO:fd #{side.fileno}>", side.pid
+p [io, side].map { |i| P.io_access(i) }, t { side.read }
+p P.io_write_raw(io, "hi"), io.read(2), t { P.io_write_raw($stdin.dup, "") }
+p side.write("abc"), io.read(3), side.autoclose?, side.external_encoding
+io.sync = false
+p side.sync, io.write("1"), side.write("2"), io.write("3")
+p ObjectSpace.memsize_of(side) > 0
+side.flush
+p io.read(3)
+side.autoclose = false
+side.autoclose = true
+io.binmode
+p P.io_access(side), side.binmode?
+copy = side.dup
+p P.io_write_side(copy) == [copy, nil], copy.fileno == side.fileno
+copy.close
+p side.closed?, side.write("4"), io.flush.class, io.read(1), P.io_close(side), side.closed?, io.closed?
+io.close
+p $?.exitstatus
+
+io = IO.popen("cat", "r+")
+p P.io_tied_after_close_write(io), P.io_write_side(io) == [io, nil], P.io_access(io), io.read
+io = IO.popen("cat", "r+")
+side = P.io_write_side(io)[0]
+io.close_read
+p side.closed? ? true : side, P.io_write_side(io) == [io, nil], P.io_write_raw(io, "x")
+io.close
+["w", "r"].each do |mode|
+  IO.popen("exit", mode) { |i| p P.io_write_side(i) == [i, nil], P.io_access(i) }
+end
+Dir.mktmpdir do |dir|
+  f = File.join(dir, "out")
+  io = IO.popen("cat", "r+")
+  side = P.io_write_side(io)[0]
+  side.reopen(File.open(f, "w"))
+  io.write("to a file")
+  p io.read, side.autoclose?
+  io.close
+  p File.read(f)
+end
 p P.cloexec
 P.fdsets.each { |row| p row }
 

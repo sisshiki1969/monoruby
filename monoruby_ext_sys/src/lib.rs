@@ -1007,6 +1007,10 @@ pub struct MrApi {
     /// `rb_frame_callee`: the name the running method was called by (an
     /// alias's own), as a Symbol; `MR_UNDEF` outside a method.
     pub frame_callee: unsafe extern "C" fn(ctx: *mut MrContext) -> MrValue,
+    /// `rb_io_get_write_io`: the IO that is written to when `io` is, the
+    /// write side of a duplex `popen` stream and `io` itself for any
+    /// other object. Runs no Ruby.
+    pub io_write_io: unsafe extern "C" fn(ctx: *mut MrContext, io: MrValue) -> MrValue,
 }
 
 /// A copy of the C API layer, as the interpreter and the other copies see it

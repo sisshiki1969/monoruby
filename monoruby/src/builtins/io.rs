@@ -3560,6 +3560,10 @@ fn close_stream(vm: &mut Executor, globals: &mut Globals, mut io: Value) -> Resu
     if io.as_io_inner().is_closed() {
         return Ok(None);
     }
+    if let Some(stream) = write_side_owner(globals, io) {
+        close_popen_write(vm, globals, stream)?;
+        return Ok(None);
+    }
     let failed = flush_for_close(vm, globals, io)?;
     if io.as_io_inner().is_closed() {
         // Closed by another thread or fiber while this one waited.
@@ -3576,6 +3580,17 @@ fn close_stream(vm: &mut Executor, globals: &mut Globals, mut io: Value) -> Resu
         Some(err) => Err(err),
         None => Ok(child),
     }
+}
+
+/// Close the write side of `io`, a duplex `popen` stream.
+fn close_popen_write(vm: &mut Executor, globals: &mut Globals, mut io: Value) -> Result<()> {
+    let failed = flush_for_close(vm, globals, io)?;
+    let writer = io.as_io_inner_mut().popen_close_write();
+    close_write_side_io(globals, io);
+    let interrupted = interrupt_fiber_waits(vm, globals, io, 4);
+    drop(writer);
+    interrupted?;
+    failed.map_or(Ok(()), Err)
 }
 
 /// Write out what `io` still holds, before it is closed, waiting for room
@@ -3619,15 +3634,22 @@ fn close(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
     // stream is a no-op that returns nil (no IOError). A stream that was
     // never initialized is not a closed one, though.
     lfp.self_val().as_io_inner().check_initialized()?;
+    close_and_wait(vm, globals, lfp.self_val())?;
+    Ok(Value::nil())
+}
+
+/// [`close_stream`], and wait for the child of a `popen` stream, whose
+/// status is `$?` then.
+fn close_and_wait(vm: &mut Executor, globals: &mut Globals, io: Value) -> Result<()> {
     // The child is reaped outside the GVL: the wait runs as long as the
     // child does, and holding the GVL across it stops every other Ruby
     // thread for that long.
-    if let Some(pid) = close_stream(vm, globals, lfp.self_val())?
+    if let Some(pid) = close_stream(vm, globals, io)?
         && let Some((_, status_obj)) = crate::builtins::process::wait_popen_child(vm, globals, pid)?
     {
         crate::scheduler::set_last_status(vm, status_obj);
     }
-    Ok(Value::nil())
+    Ok(())
 }
 
 ///
@@ -3641,20 +3663,13 @@ fn close_write(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    let mut self_ = lfp.self_val();
-    let io = self_.as_io_inner_mut();
+    let self_ = lfp.self_val();
+    let io = self_.as_io_inner();
     match io.kind() {
-        IoKind::Popen(_) => {
-            let failed = flush_for_close(vm, globals, self_)?;
-            let writer = self_.as_io_inner_mut().popen_close_write();
-            close_write_side_io(globals, self_);
-            let interrupted = interrupt_fiber_waits(vm, globals, self_, 4);
-            drop(writer);
-            interrupted?;
-            if let Some(err) = failed {
-                return Err(err);
-            }
-        }
+        IoKind::Popen(_) if io.is_duplex_pipe() => close_popen_write(vm, globals, self_)?,
+        // The one side a `popen` stream has, whichever it is, is all of
+        // the stream (CRuby's `FMODE_DUPLEX`).
+        IoKind::Popen(_) => close_and_wait(vm, globals, self_)?,
         // CRuby: no-op on an already-closed stream.
         IoKind::Closed(..) => {}
         // CRuby: a stream that is not readable (nothing left once the
@@ -3682,8 +3697,11 @@ fn close_read(
     let mut self_ = lfp.self_val();
     let io = self_.as_io_inner_mut();
     match io.kind() {
+        IoKind::Popen(_) if !io.is_duplex_pipe() => close_and_wait(vm, globals, self_)?,
         IoKind::Popen(_) => {
             let reader = io.popen_close_read();
+            // The stream is the write side itself from here on.
+            close_write_side_io(globals, self_);
             let interrupted = interrupt_fiber_waits(vm, globals, self_, 1);
             drop(reader);
             interrupted?;
@@ -5262,6 +5280,7 @@ fn io_initialize_copy(
     let mut self_ = lfp.self_val();
     // What belongs to the original only: the waits on it, and the other
     // side of a duplex pipe.
+    close_write_side_io(globals, self_);
     for name in [fiber_waits_id(), write_side_id()] {
         if globals.store.get_ivar(self_, name).is_some() {
             globals.store.set_ivar(self_, name, Value::nil())?;
@@ -5283,6 +5302,13 @@ fn io_initialize_copy(
         })?;
     }
     orig.as_io_inner_mut().give_back_read_ahead();
+    if let Some(dup) = other.as_io_inner().dup_popen() {
+        let mut dup =
+            dup.map_err(|err| MonorubyErr::errno_with_msg(&globals.store, &err, "dup"))?;
+        dup.copy_state_from(other.as_io_inner());
+        *self_.as_io_inner_mut() = dup;
+        return Ok(self_);
+    }
     // SAFETY: dup(2) of a validated fd.
     let newfd = unsafe { libc::dup(fd) };
     if newfd == -1 {
@@ -5309,6 +5335,7 @@ fn io_initialize_copy(
     // `#lineno`, the encodings and binmode are per-object state that the
     // copy inherits (and then advances independently).
     dup.copy_state_from(other.as_io_inner());
+    dup.set_sync(other.as_io_inner().sync());
     *self_.as_io_inner_mut() = dup;
     Ok(self_)
 }
@@ -5773,7 +5800,9 @@ fn rebuild_reopened_inner(
     writable: bool,
 ) {
     let inner = self_.as_io_inner_mut();
-    if !matches!(inner.kind(), IoKind::File(_)) {
+    // The write side of a `popen` stream goes on writing to the descriptor
+    // of the stream.
+    if !matches!(inner.kind(), IoKind::File(_)) || inner.is_write_side() {
         return;
     }
     let was_autoclose = inner.is_autoclose();
@@ -5897,6 +5926,9 @@ fn ascii8bit_binmode(globals: &mut Globals, mut io: Value) -> Result<()> {
         .unwrap_or(ExtSlot::Nil);
     store_io_encodings(globals, io, bin, None);
     io.as_io_inner_mut().set_binmode();
+    if let Some(mut side) = own_ivar(globals, io, write_side_id()) {
+        side.as_io_inner_mut().set_binmode();
+    }
     // `encs.ecflags = 0; encs.ecopts = Qnil`.
     set_io_ecopts(globals, io, IoEcopts::default())
 }
@@ -8751,20 +8783,20 @@ fn write_side_id() -> IdentId {
 ///
 /// CRuby keeps the two sides of such a stream as two IOs
 /// (`tied_io_for_writing`). Here the stream has both descriptors, so the
-/// second object is made when it is first asked for, and only borrows its
-/// descriptor: it keeps the stream alive, and is closed with it.
-fn write_side_io(globals: &mut Globals, io: Value) -> Result<Value> {
-    let Some(fd) = io.as_io_inner().tied_write_fd() else {
+/// second object is made when it is first asked for, over the descriptor
+/// and the write buffer of the stream ([`IoInner::write_side`]). It keeps
+/// the stream alive, is closed with its write side, and closes that when
+/// it is closed itself.
+pub(crate) fn write_side_io(globals: &mut Globals, io: Value) -> Result<Value> {
+    if !io.as_io_inner().is_duplex_pipe() {
         return Ok(io);
-    };
-    if let Some(side) = own_ivar(globals, io, write_side_id())
-        && !side.as_io_inner().is_closed()
-    {
+    }
+    if let Some(side) = own_ivar(globals, io, write_side_id()) {
         return Ok(side);
     }
-    let mut inner =
-        IoInner::from_raw_fd_autoclose(fd, format!("fd {fd}"), false, false, true, false);
-    inner.set_sync(io.as_io_inner().sync());
+    let Some(inner) = io.as_io_inner().write_side() else {
+        return Ok(io);
+    };
     // A plain IO, whatever subclass `popen` was called on.
     let side = Value::new_io_with_class(inner, IO_CLASS);
     globals.store.set_ivar(io, write_side_id(), side)?;
@@ -8772,10 +8804,21 @@ fn write_side_io(globals: &mut Globals, io: Value) -> Result<Value> {
     Ok(side)
 }
 
-/// Close the [`write_side_io`] of a duplex `popen` stream whose write side
-/// has been closed.
+/// The duplex `popen` stream that `io` is the [`write_side_io`] of.
+fn write_side_owner(globals: &Globals, io: Value) -> Option<Value> {
+    if !io.as_io_inner().is_write_side() {
+        return None;
+    }
+    own_ivar(globals, io, write_side_id())
+}
+
+/// Close the [`write_side_io`] of a duplex `popen` stream that has no
+/// other side any more. (A copy that is being made has the original's in
+/// its instance variable, which is left alone.)
 fn close_write_side_io(globals: &Globals, io: Value) {
-    if let Some(mut side) = own_ivar(globals, io, write_side_id()) {
+    if let Some(mut side) = own_ivar(globals, io, write_side_id())
+        && write_side_owner(globals, side).is_some_and(|owner| owner.id() == io.id())
+    {
         side.as_io_inner_mut().close_kind();
     }
 }

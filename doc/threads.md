@@ -276,8 +276,9 @@ Mutex / Queue / SizedQueue / ConditionVariable は **thread.rb の純 Ruby 実�
   書き込みで待つときに渡すのは、ストリーム自身ではなく書き込み側の IO(`write_side_io`、
   CRuby の `GetWriteIO`)で、その `#fileno` が監視すべき番号になる(#3206)。CRuby は両側を
   2 つの IO(`tied_io_for_writing`)で持つが、ここでは 1 つのストリームが両方の fd を持つので、
-  最初に要るときに作って隠しインスタンス変数に置く。fd は借りるだけで、ストリームの書き込み側と
-  一緒に閉じる。`IO#wait` 系は CRuby と同じく呼ばれた IO をそのまま渡す。待っている間は
+  最初に要るときに作って隠しインスタンス変数に置く。fd と書き込みバッファはストリームと共有し、
+  ストリームの書き込み側と一緒に閉じる(この IO を閉じればストリームの書き込み側も閉じる。
+  C API の `rb_io_get_write_io` も同じものを返す。`doc/c_api.md` §3.39)。`IO#wait` 系は CRuby と同じく呼ばれた IO をそのまま渡す。待っている間は
   IO の隠しインスタンス変数 `@__fiber_waits` に 1 件載る(`IO.__fiber_wait`、CRuby の
   `rb_io::blocking_operations`)。`IO#close` / `close_read` / `close_write` と `IO.pipe` /
   `IO.popen` のブロックの終わりは、ストリームを閉じた状態にしてから、載っている fiber ごとに

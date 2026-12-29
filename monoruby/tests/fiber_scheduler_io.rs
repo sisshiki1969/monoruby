@@ -674,8 +674,9 @@ fn the_write_side_of_a_popen_is_closed_with_it() {
         loop = Watch.new
         p(sched(loop) do |log|
           io = IO.popen("sleep 0.1; cat >/dev/null", "r+")
-          Fiber.schedule {{ log << io.write("x" * 300_000) << loop.given[0][0].closed?; io.close }}
-          Fiber.schedule {{ io.dup.close; log << loop.given[0][0].closed? }}
+          copy = io.dup
+          Fiber.schedule {{ log << io.write("x" * 300_000) << loop.given[0][0].closed?; io.close; copy.close }}
+          Fiber.schedule {{ copy.close_write; log << loop.given[0][0].closed? }}
         end)
         "##
     ));
