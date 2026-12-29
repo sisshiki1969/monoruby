@@ -866,24 +866,37 @@ fn process_groups(
 
 /// The supplementary group list, getgroups(2).
 fn current_groups(globals: &Globals) -> Result<Value> {
-    // First call with size 0 returns the number of supplementary
-    // groups; then read them into a sized buffer.
-    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    let groups = supplementary_groups().map_err(|err| sys_fail(&globals.store, &err))?;
+    let elems: Vec<Value> = groups.iter().map(|g| Value::integer(*g as i64)).collect();
+    Ok(Value::array_from_vec(elems))
+}
+
+/// getgroups(2): the supplementary groups of the process.
+///
+/// On macOS the plain `getgroups` answers at most 16 groups
+/// (`NGROUPS_MAX`), whatever the user is a member of. CRuby is compiled
+/// with `_DARWIN_C_SOURCE`, where the name is the extended variant
+/// without that limit, so this asks the same one: a user of a seventeenth
+/// group (a GitHub runner's is) is a member of it for `Process.groups`
+/// and for the file tests.
+pub(crate) fn supplementary_groups() -> std::io::Result<Vec<libc::gid_t>> {
+    unsafe extern "C" {
+        #[cfg_attr(target_os = "macos", link_name = "getgroups$DARWIN_EXTSN")]
+        fn getgroups(size: libc::c_int, list: *mut libc::gid_t) -> libc::c_int;
+    }
+    // SAFETY: with a size of 0 getgroups(2) only answers the count.
+    let count = unsafe { getgroups(0, std::ptr::null_mut()) };
     if count < 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(sys_fail(&globals.store, &err));
+        return Err(std::io::Error::last_os_error());
     }
     let mut buf: Vec<libc::gid_t> = vec![0; count as usize];
-    let n = unsafe { libc::getgroups(count, buf.as_mut_ptr()) };
+    // SAFETY: `buf` has room for the `count` entries asked for.
+    let n = unsafe { getgroups(count, buf.as_mut_ptr()) };
     if n < 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(sys_fail(&globals.store, &err));
+        return Err(std::io::Error::last_os_error());
     }
-    let elems: Vec<Value> = buf[..n as usize]
-        .iter()
-        .map(|g| Value::integer(*g as i64))
-        .collect();
-    Ok(Value::array_from_vec(elems))
+    buf.truncate(n as usize);
+    Ok(buf)
 }
 
 ///

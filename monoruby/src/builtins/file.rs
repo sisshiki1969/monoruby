@@ -2632,15 +2632,7 @@ fn group_member(gid: libc::gid_t) -> bool {
     if unsafe { libc::getgid() == gid || libc::getegid() == gid } {
         return true;
     }
-    // SAFETY: with a size of 0 getgroups(2) only answers the count.
-    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
-    if count <= 0 {
-        return false;
-    }
-    let mut groups: Vec<libc::gid_t> = vec![0; count as usize];
-    // SAFETY: `groups` has room for the `count` entries asked for.
-    let n = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
-    n > 0 && groups[..n as usize].contains(&gid)
+    super::process::supplementary_groups().is_ok_and(|groups| groups.contains(&gid))
 }
 
 /// `File.__group_member?(gid)`: [`group_member`] for `File::Stat`'s
