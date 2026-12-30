@@ -332,6 +332,10 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     );
     globals.define_builtin(
         kernel_class,
+        builtin("__block_object?", kernel_block_object, 0).private(),
+    );
+    globals.define_builtin(
+        kernel_class,
         builtin("__lambda_args", kernel_lambda_args, 1).private(),
     );
     globals.define_builtin(
@@ -7705,11 +7709,7 @@ fn home_frame(vm: &Executor, cfp: Cfp) -> Option<(&Executor, Cfp)> {
 /// The block that the method was given in which the block of a proxy
 /// handler of depth *depth*, held by the frame *cfp*, is written, and
 /// the frame that holds it: what a stand-in stands for.
-fn given_block(
-    vm: &Executor,
-    cfp: Cfp,
-    depth: usize,
-) -> Option<(&Executor, Cfp, BlockHandler)> {
+fn given_block(vm: &Executor, cfp: Cfp, depth: usize) -> Option<(&Executor, Cfp, BlockHandler)> {
     let (mut vm, mut cfp) = (vm, cfp);
     for _ in 0..depth {
         (vm, cfp) = Executor::try_prev_cfp(vm, cfp)?;
@@ -7749,10 +7749,10 @@ fn proc_block_arity(globals: &Globals, proc: &Proc) -> i64 {
         Some(StandIn::AsProc) => {
             given_proc(proc).map_or(-1, |given| proc_block_arity(globals, &given))
         }
-        // A Proc of `map`'s stand-in answers its method's block's arity
-        // (`proc_arity_value`, #1556), as a Proc of a Method its
-        // method's.
-        Some(StandIn::GivenArity) | None => super::proc::proc_arity_value(globals, proc),
+        // A Proc of `map`'s stand-in has its method's block's counts,
+        // and a Proc of a Method its method's.
+        Some(StandIn::GivenArity) | None => super::proc::given_block_lambda_arity(globals, proc)
+            .unwrap_or_else(|| super::proc::proc_arity_value(globals, proc)),
     }
 }
 
@@ -7785,6 +7785,9 @@ fn given_proc(proc: &Proc) -> Option<Proc> {
 /// moved the frame to the heap for a reason of its own
 /// (`ProcInner::held_as_block`), which says nothing about how it was
 /// passed: that one is asked as the block it was.
+///
+/// A block that is still a block here can be a Proc in CRuby all the
+/// same, and is asked as one too ([`handed_on_as_proc`]).
 pub(crate) fn yields_pair_as_values(
     vm: &Executor,
     globals: &Globals,
@@ -7801,18 +7804,111 @@ pub(crate) fn yields_pair_as_values(
         return match stand_in_kind(&globals.store, proc.func_id()) {
             Some(StandIn::Unpacked) => true,
             Some(StandIn::GivenArity) => arity_min(proc_block_arity(globals, &proc)) > 1,
-            Some(StandIn::AsProc) => given_proc(&proc)
-                .is_some_and(|given| proc_yields_pair_as_values(globals, &given)),
+            Some(StandIn::AsProc) => {
+                given_proc(&proc).is_some_and(|given| proc_yields_pair_as_values(globals, &given))
+            }
             None => false,
         };
     };
-    match stand_in_kind(&globals.store, fid) {
+    let kind = stand_in_kind(&globals.store, fid);
+    if matches!(kind, Some(StandIn::Unpacked | StandIn::GivenArity))
+        && handed_on_as_proc(vm, globals, cfp, fid, depth)
+    {
+        return as_proc_yields_pair_as_values(vm, globals, cfp, bh);
+    }
+    match kind {
         Some(StandIn::Unpacked) => true,
         Some(StandIn::GivenArity) => arity_min(block_arity(vm, globals, cfp, bh)) > 1,
         Some(StandIn::AsProc) => given_block(vm, cfp, depth as usize)
             .is_some_and(|(vm, cfp, given)| as_proc_yields_pair_as_values(vm, globals, cfp, given)),
         None => false,
     }
+}
+
+/// Whether the block of the proxy handler (*fid*, *depth*) that the
+/// frame *cfp* holds came through a frame in which CRuby has it as a
+/// Proc and monoruby as the block it was, handed on with `&b`:
+///
+/// - the block parameter of a block (`define_method(:each) { |&b| .. }`),
+///   which CRuby makes a Proc when the block is entered;
+/// - a method frame that CRuby has moved to the heap and monoruby has
+///   not (`Lfp::set_block_made_proc`).
+///
+/// The frames between *cfp* and the one the block is written in are the
+/// ones it came through; one that holds the same block has a handler
+/// that counts the rest of the way.
+fn handed_on_as_proc(vm: &Executor, globals: &Globals, cfp: Cfp, fid: FuncId, depth: u16) -> bool {
+    let (mut vm, mut cfp, mut left) = (vm, cfp, depth);
+    while left > 1
+        && let Some(prev) = Executor::try_prev_cfp(vm, cfp)
+    {
+        (vm, cfp) = prev;
+        left -= 1;
+        let lfp = cfp.lfp();
+        if lfp.block().and_then(|bh| bh.try_proxy()) != Some((fid, left)) {
+            continue;
+        }
+        let meta = lfp.meta();
+        if meta.block_made_proc() {
+            return true;
+        }
+        let info = &globals.store[meta.func_id()];
+        if info.is_iseq().is_some() && !info.is_method() {
+            return true;
+        }
+    }
+    false
+}
+
+/// `Kernel#__block_object?`: whether the block of the calling method was
+/// passed as an object (`&pr`, `&:sym`, a lambda written at the call).
+/// A block written at the call is not, and is noted to be a Proc from
+/// now on as far as CRuby goes (`Lfp::set_block_made_proc`).
+///
+/// For a method of the core whose C original makes a Proc of its block
+/// (`rb_block_proc` in `Enumerator::Chain#each`) and hands that on: an
+/// object is handed on as it is here too, and a block is called from a
+/// block of the method's own (`StandIn::AsProc`), which spares moving
+/// the frame it is written in to the heap (#2615). CRuby does move that
+/// frame, and makes a Proc of the block the frame holds itself
+/// (`vm_make_env_each`); the note is what is left of that.
+///
+/// A Proc that monoruby made of a block for a reason of its own
+/// (`ProcInner::held_as_block`) is a block too.
+#[monoruby_builtin]
+fn kernel_block_object(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    let Some((vm, cfp, bh)) = caller_block(vm) else {
+        return Ok(Value::bool(false));
+    };
+    let Some((fid, depth)) = bh.try_proxy() else {
+        return Ok(Value::bool(
+            !bh.try_proc().is_some_and(|proc| proc.is_held_as_block()),
+        ));
+    };
+    // A lambda written at the call (`each(&->(k, v) { })`) is handed
+    // over as a block is, and is an object all the same.
+    if !globals.store[fid].is_block_style() {
+        return Ok(Value::bool(true));
+    }
+    note_block_made_proc(vm, cfp, depth);
+    Ok(Value::bool(false))
+}
+
+/// Leave the note of [`kernel_block_object`] on the method frame that
+/// the block of the proxy handler held by *cfp* is written in, *depth*
+/// frames up and then out of the blocks around it.
+fn note_block_made_proc(vm: &Executor, cfp: Cfp, depth: u16) -> Option<()> {
+    let (mut vm, mut cfp) = (vm, cfp);
+    for _ in 0..depth {
+        (vm, cfp) = Executor::try_prev_cfp(vm, cfp)?;
+    }
+    home_frame(vm, cfp)?.1.lfp().set_block_made_proc();
+    Some(())
 }
 
 /// [`yields_pair_as_values`] for the block *bh* once it is made a Proc,

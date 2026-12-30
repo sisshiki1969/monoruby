@@ -1,4 +1,5 @@
 # monoruby-hidden-ivars: true
+# monoruby-block-procs: true
 #
 # Enumerator::Lazy — a chain of *pending* transformations over a source
 # enumerable.

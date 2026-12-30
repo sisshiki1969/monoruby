@@ -505,7 +505,13 @@ class Hash
       pat = pattern[0]
       each { |k, v| return false unless pat === [k, v] }
     elsif __block_given?
-      each { |k, v| return false unless yield([k, v]) }
+      # As `Enumerable#all?` (`ENUM_BLOCK_CALL`): a block of the core
+      # that takes key and value as two values is handed them (#3276).
+      if __yield_pair_as_values?
+        each { |k, v| return false unless yield(k, v) }
+      else
+        each { |k, v| return false unless yield([k, v]) }
+      end
     else
       each { |k, v| return false unless [k, v] }
     end

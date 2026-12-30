@@ -152,6 +152,122 @@ fn hash_any_asks_its_block() {
     );
 }
 
+/// `all?`, `any?`, `none?` and `one?` call `each` with a block that
+/// takes the values one by one when the block they were given does
+/// (`ENUM_BLOCK_CALL`), and hand them on as they come (#3276).
+#[test]
+fn all_any_none_one_hand_the_values_on() {
+    run_test_with_prelude(
+        r#"
+        l = ->(k, v) { v > 1 }
+        w = Pass.new(H)
+        %i[all? any? none? one?].map { |m|
+          [m] + [H, w, ST.to_enum(:each_pair), SUB, H.each, H.to_enum(:all?)].map { |o|
+            [err { o.to_enum(m).find(&l) }, err { o.to_enum(m).map(&l) }, err { o.to_enum(m).map(&->(k, v, *r) { v }) },
+             err { o.to_enum(m).find(&->(kv) { kv[1] > 1 }) }, err { o.to_enum(m).map(&:first) },
+             err { o.to_enum(m).find { |k, v| v > 1 } }, err { o.to_enum(m).map { |*a| a } },
+             err { o.to_enum(m).each_slice(2).to_a }, err { o.to_enum(m).with_index.map(&->(kv, i) { [kv, i] }) }]
+          }
+        }
+        "#,
+        PRELUDE,
+    );
+    // The methods themselves, with every kind of block.
+    run_test_with_prelude(
+        r#"
+        pr = proc { |k, v| v > 1 }
+        r = []
+        [H, Pass.new(H), [[1, 2], [3, 4]], ST.to_enum(:each_pair), H.each_entry].map { |o|
+          [o.all? { |k, v| r << [k, v]; v > 0 }, o.any? { |k, v| v > 1 }, o.none? { |k, v| v > 2 }, o.one? { |k, v| v > 1 },
+           o.all? { |kv| r << kv; kv[1] }, o.one? { |*a| r << a; a.size > 1 }, o.all?(&pr), o.any?(&pr), o.none?(&pr),
+           o.one?(&pr), err { o.all?(&->(k, v) { v }) }, err { o.one?(&->(kv) { kv }) }, o.all?(&:first), o.none?(&:last),
+           o.to_enum(:one?).each(&pr), err { o.to_enum(:none?).each(&->(k, v) { v }) }]
+        } << r
+        "#,
+        PRELUDE,
+    );
+}
+
+/// What a Proc of the block `map` passes to `each` says of itself: the
+/// counts of the block `map` was given, by the rule for a proc (#3277).
+#[test]
+fn arity_and_parameters_of_the_block_of_map() {
+    run_test_with_prelude(
+        r#"
+        class Shows
+          include Enumerable
+          def each(&b) = ($seen << [b.arity, b.parameters, b.parameters(lambda: true), b.lambda?]; self)
+        end
+        def opt2(a, b = 1) = 1
+        $seen = []
+        o = Shows.new
+        [->(k, v, w = 7) { }, ->(k, v = 1) { }, ->(k, v) { }, ->(*a) { }, ->(a, *b) { }, ->(a, k:) { }, ->(a, k: 1) { },
+         ->(a, **k) { }, -> { }, method(:opt2), [].method(:push), method(:two), :itself, proc { |a, b = 1| }, proc { |a, *b| },
+         ->(k, v) { }.curry].each { |b| o.map(&b); o.collect(&b); o.to_enum.map(&b) }
+        o.map { |a, (b, c), d = 1| }
+        o.map { |a, *b| }
+        o.map { }
+        o.map { |a| }
+        o.map.with_index { |a, i| }
+        $seen
+        "#,
+        PRELUDE,
+    );
+}
+
+/// The same for a block of `map` that stands in for another block of
+/// `map`, and for a Method that answers through `method_missing`; and
+/// what `Hash#each` makes of such a block once it is a Proc.
+#[test]
+fn arity_of_a_block_of_map_given_a_block_of_map() {
+    run_test_with_prelude(
+        r#"
+        class Shows2
+          include Enumerable
+          def each(&b) = ($seen << [b.arity, b.parameters, b.lambda?]; self)
+        end
+        class Nest; include Enumerable; def each(&b) = Shows2.new.map(&b); end
+        class NestMoved; include Enumerable; def each(&b) = (pr = proc { 1 }; H.each(&b); pr); end
+        class Missing
+          def respond_to_missing?(n, p = false) = n == :mm
+          def method_missing(n, *a) = n == :mm ? a : super
+        end
+        $seen = []
+        [->(k, v, w = 7) { }, ->(k, v) { }, ->(*a) { }, :itself, proc { |a, b| }, Missing.new.method(:mm)].each { |b|
+          Nest.new.map(&b)
+          Shows2.new.map(&b)
+        }
+        Nest.new.map { |a, b| }
+        [$seen] + [->(k, v) { v }, ->(k, v = 1) { v }, ->(k, v, *r) { v }, ->(kv) { kv }, proc { |k, v| v },
+                   Missing.new.method(:mm), :first].map { |b|
+          [err { NestMoved.new.map(&b).size }, err { NestMoved.new.each_entry.map(&b).size },
+           err { NestMoved.new.map.map(&b).size }, err { NestMoved.new.to_enum.map.map(&b).size }]
+        }
+        "#,
+        PRELUDE,
+    );
+}
+
+/// `Kernel#__block_object?`, which `Enumerator::Chain#each` decides by
+/// whether to hand its block on as it is: a block written at the call
+/// is not an object, anything passed with `&` is.
+#[test]
+fn block_object_query() {
+    let res = run_test_no_result_check(
+        r##"
+        def asks(&b) = __block_object?
+        def from_a_block = [1].map { __block_object? }
+        pr = proc { }
+        r = [asks, asks { }, asks(&pr), asks(&:itself), asks(&-> { }), asks(&method(:p)), from_a_block { },
+             from_a_block(&pr), [1].each_slice(1).map { asks { } }]
+        expected = [false, false, true, true, true, true, [false], [true], [false]]
+        $stderr.puts r.inspect unless r == expected
+        r == expected ? 0 : 1
+        "##,
+    );
+    assert_eq!(res.try_fixnum(), Some(0));
+}
+
 #[test]
 fn struct_each_pair() {
     run_test_with_prelude(
@@ -271,7 +387,9 @@ fn a_block_made_a_proc_on_the_way() {
 /// CRuby too (`vm_make_env_each`), and `&b` passes that Proc from then
 /// on: `find(&->(k, v) { })` gets the pair and raises. That is a frame
 /// with a `proc { }`, a lambda or a `binding` in it, or a block that a
-/// method of the program made a Proc of. A block that only the core
+/// method of the program, `Enumerator::Chain#each` or a method of
+/// `Enumerator::Lazy` made a Proc of (#3280); the block parameter of a
+/// block is a Proc from the start. A block that only monoruby's core
 /// made a Proc of (`with_index`, `with_object`) moves the frame in
 /// monoruby alone, and the block stays what it was.
 #[test]
@@ -289,6 +407,13 @@ fn an_each_whose_frame_moved_to_the_heap() {
         class MvRead < Mv; def each(&b) = (pr = proc { 1 }; b.arity; H.each(&b); pr); end
         class MvStruct < Mv; def each(&b) = (pr = proc { 1 }; ST.each_pair(&b); pr); end
         class MvNew < Mv; def each(&b) = (Enumerator.new { |y| y << 1 }.first; H.each(&b)); end
+        class MvChain < Mv; def each(&b) = (([1].each + [2].each).each { |x| x }; H.each(&b)); end
+        class MvLazy < Mv; def each(&b) = ([1].lazy.map { |x| x }.first(1); H.each(&b)); end
+        class MvLazySelect < Mv; def each(&b) = ([1].lazy.select { |x| x }.with_index { |x, i| x }.to_a; H.each(&b)); end
+        class MvDefine < Mv; define_method(:each) { |&b| H.each(&b) }; end
+        class MvDefineStruct < Mv; define_method(:each) { |&b| ST.each_pair(&b) }; end
+        class MvProcCall < Mv; def each(&b) = proc { |&c| H.each(&c) }.call(&b); end
+        class NoChainObject < Mv; def each(&b) = (([1].each + [2].each).each(&:itself); H.each(&b)); end
         class NoYield < Mv; def each(&b) = (pass { 1 }; H.each(&b)); end
         class NoIndex < Mv; def each(&b) = ([1].each.with_index { |x, i| x }; H.each(&b)); end
         class NoEachIndex < Mv; def each(&b) = ([1].each.each_with_index { |x, i| x }; H.each(&b)); end
@@ -376,6 +501,12 @@ fn chain() {
         c.each(&proc { |kv| r << kv })
         m.each { |k, v| r << [k, v] }
         [r, c.find(&proc { |k, v| v == 2 }), c.map(&proc { |k, v| [k, v] }), c.map(&proc { |k, v, w| [k, v, w] }),
+         err { (H.map + H.find).each(&->(k, v) { r << [k, v]; nil }).size }, err { (H.map + H.find).each(&->(k, v, *w) { }).size },
+         err { H.find.chain.each(&->(k, v) { }).size }, err { H.select.chain.each(&->(k, v) { true }).class },
+         err { (H.each + H.each).each(&->(k, v) { }).class }, err { (H.map + H.find).each(&method(:two)).class },
+         err { ([[1, 2]].each + [3]).each(&:itself).class }, err { (H.each + H.each).each(&->(kv) { break 5 }).class },
+         err { l = lambda { |x| return 9 }; ([1].each + [2].each).each(&l).class },
+         err { ([1].each + [2].each).each_with_index.map(&->(x, i) { [x, i] }) },
          err { c.each(&method(:two)) }, err { c.each(&method(:any)).equal?(c) }, c.map(&method(:two)), c.map(&:first),
          c.find(&:first), err { m.map(&->(k, v) { v }) }, err { m.find(&->(k, v) { v }) }, err { m.map(&->(k, v = 1) { v }) },
          err { m.map(&->(k, v, *w) { w }) }, m.map { |k, v| v }, m.find { |k, v| v == 2 }, m.map(&method(:two))]

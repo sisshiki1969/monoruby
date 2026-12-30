@@ -126,6 +126,12 @@ pub struct SourceInfo {
     /// `builtins/tracepoint.rb`, whose `enable` / `disable` are C
     /// functions in CRuby.
     pub untraced: bool,
+    /// Value of the `# monoruby-block-procs:` magic comment: a method of
+    /// this file that reads its block parameter makes a Proc of the
+    /// block where its C original in CRuby does (`rb_block_proc`), so
+    /// what that does to the frames of the program in CRuby it does
+    /// here (`Executor::makes_proc_for_core`). `builtins/lazy.rb`.
+    pub block_procs: bool,
     /// The source did not end in a newline and one was added (so its
     /// last line is not one `Coverage` counts, as in CRuby).
     pub newline_added: bool,
@@ -181,6 +187,7 @@ impl SourceInfo {
             frozen_string_literal: None,
             hidden_ivars: false,
             untraced: false,
+            block_procs: false,
             newline_added,
             message_positions: RefCell::default(),
             added_head: 0,
@@ -237,6 +244,7 @@ impl SourceInfo {
             frozen_string_literal: None,
             hidden_ivars: false,
             untraced: false,
+            block_procs: false,
             newline_added,
             message_positions: RefCell::default(),
             added_head: 0,
@@ -282,6 +290,12 @@ impl SourceInfo {
     /// Builder: attach the `# monoruby-untraced:` magic-comment value.
     pub fn with_untraced(mut self, untraced: bool) -> Self {
         self.untraced = untraced;
+        self
+    }
+
+    /// Builder: attach the `# monoruby-block-procs:` magic-comment value.
+    pub fn with_block_procs(mut self, block_procs: bool) -> Self {
+        self.block_procs = block_procs;
         self
     }
 

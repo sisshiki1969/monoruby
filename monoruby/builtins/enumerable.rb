@@ -44,6 +44,21 @@ module Enumerable
     self
   end
 
+  # `each` with a block that a pair yielder hands key and value as two
+  # values (`Kernel#__yield_pair_as_values?`), and which hands on what
+  # it gets. CRuby's `all?`, `any?`, `none?` and `one?` call `each` with
+  # such a block when the block they were given is one too
+  # (`ENUM_BLOCK_CALL`: `RB_BLOCK_NO_USE_PACKED_ARGS` where
+  # `rb_block_pair_yield_optimizable()`), so that
+  # `h.to_enum(:all?).find(&->(k, v) { })` gets key and value (#3276).
+  # A block of a program is not one (it cannot tell), so those methods
+  # come here for a block of the core alone, and the JIT knows a block
+  # written at the call not to be one.
+  private def __each_values
+    each { |*xs| yield(*xs) }
+  end
+  __unpacked_block_args :__each_values
+
   # The methods that call the block they were given the way CRuby's
   # `enum_yield` does walk `each` themselves, since they need to know how
   # many values each element was made of: they keep the packed element,
@@ -531,6 +546,10 @@ module Enumerable
         return true if pat === x
       end
     elsif __block_given?
+      if __yield_pair_as_values?
+        __each_values { |*xs| return true if yield(*xs) }
+        return false
+      end
       each do |*xs|
         n = xs.__values_size
         x = xs.__values_first
@@ -557,6 +576,10 @@ module Enumerable
         return false if pat === x
       end
     elsif __block_given?
+      if __yield_pair_as_values?
+        __each_values { |*xs| return false if yield(*xs) }
+        return true
+      end
       each do |*xs|
         n = xs.__values_size
         x = xs.__values_first
@@ -588,6 +611,16 @@ module Enumerable
         nil
       end
     elsif __block_given?
+      if __yield_pair_as_values?
+        __each_values do |*xs|
+          if yield(*xs)
+            n += 1
+            return false if n > 1
+          end
+          nil
+        end
+        return n == 1
+      end
       each do |*xs|
         argc = xs.__values_size
         x = xs.__values_first
@@ -1178,6 +1211,10 @@ module Enumerable
       pat = pattern[0]
       __gather_each { |x| return false unless pat === x }
     elsif __block_given?
+      if __yield_pair_as_values?
+        __each_values { |*xs| return false unless yield(*xs) }
+        return true
+      end
       each do |*xs|
         n = xs.__values_size
         x = xs.__values_first
@@ -1886,9 +1923,14 @@ class Enumerator
         return __sized_enum(:each, args.empty? ? :size : nil, *args)
       end
       @__pos = -1
+      pr = __block_object? ? block : nil
       @__enums.each_with_index do |e, i|
         @__pos = i
-        e.each(*args) { |*x| block.call(*x) }
+        if pr
+          e.each(*args, &pr)
+        else
+          e.each(*args) { |*x| block.call(*x) }
+        end
       end
       self
     end
@@ -1897,9 +1939,13 @@ class Enumerator
     # `enum_chain_each`), and a `Hash#each` among the members asks a Proc
     # another question than a block: the stand-in of `map` over
     # `->(k, v) { }` is handed two values, the one over
-    # `->(k, v, *r) { }` and the one of `find` the pair (#2836). The
-    # block above says that it is that Proc, and calls the block where a
-    # Proc of it would move the frame of the program's block to the heap.
+    # `->(k, v, *r) { }` and the one of `find` the pair (#2836). A block
+    # that came as an object (a lambda, a Proc, a Symbol:
+    # `Kernel#__block_object?`) is handed on as that, so a member that
+    # binds a lambda its own way gets the lambda (#3278). For a block
+    # written at the call, the block above says that it is that Proc,
+    # and calls the block where a Proc of it would move the frame of the
+    # program's block to the heap.
     __block_as_proc :each
 
     def size

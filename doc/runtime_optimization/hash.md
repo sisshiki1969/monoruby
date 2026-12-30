@@ -274,6 +274,31 @@ Rust の builtin が要素ごとにブロックを起動すると 1 要素ごと
   実行時の問い合わせは残らない（1 呼び出しあたり +7〜18 命令）。ループを
   2 本に分ける形は計測で遅かった（+24 命令）。`Hash#any?`、`Struct#each_pair`、`ENV.each` も同じ問い合わせを
   する。
+- 問い合わせの答えは「CRuby でそのブロックがどう渡っているか」で決まるので、
+  monoruby がブロックのまま運んでいても CRuby では Proc になっている場合は
+  Proc の規則で答える（#3280）。該当するのは 3 つ。(1) ブロックの `&b`
+  引数（`define_method(:each) { |&b| h.each(&b) }`）。CRuby はブロックに
+  入った時点で Proc にする。(2) `Enumerator::Chain#each` にブロックを書いた
+  メソッドのフレーム。CRuby の `rb_block_proc` はフレームをヒープへ移し、
+  そのフレームが持つブロックも Proc にする（`vm_make_env_each`）。monoruby
+  はフレームを移さない（#2615）ので、`Kernel#__block_object?` がそのフレーム
+  の `Meta` に印を付ける（`Lfp::set_block_made_proc`）。(3)
+  `Enumerator::Lazy` のメソッドにブロックを書いた場合。`lazy.rb` の
+  `# monoruby-block-procs: true` が「このファイルのメソッドが作る Proc は
+  CRuby でも作られる」ことを示す（`SourceInfo::block_procs`）。問い合わせは
+  ブロックが通ってきたフレームを辿り、(1) か (2) を見つけたら Proc の規則に
+  切り替える（`kernel::handed_on_as_proc`）。
+- `Enumerable#all?` / `any?` / `none?` / `one?`（と `Hash#all?`）は、自分に
+  渡されたブロックが 2 値を受け取るものなら（同じ問い合わせ）、`each` に
+  渡す内部ブロックも値を 1 つずつ受け取ってそのまま渡す（`__each_values`、
+  CRuby の `ENUM_BLOCK_CALL`、#3276）。リテラルブロックでは JIT が問い合わせ
+  を false に畳むので、従来の経路のままになる。
+- `map` の内部ブロックを Proc として見たときの `arity` / `parameters` は、
+  `map` に渡されたブロックの必須数と最大数を proc の規則で読んだもの
+  （`->(k, v, w = 7) { }` なら `2` と `[[:req], [:req]]`、#3277）。
+- `Enumerator::Chain#each` は、Proc・lambda・Symbol がオブジェクトとして
+  渡されたとき（`each(&l)`）はそれをそのまま各メンバーに渡す（#3278）。
+  ブロックが書かれたときだけ、従来どおり自分のブロックから呼ぶ。
 - `select` / `filter` は `Table.__copy` で生きているペアだけを詰めたコピーを
   作る。元の Hash がブロック内で変更されても、渡すペアは変わらない。
   ブロックの戻り値を真偽値で記録し、`Table.__retain` で一度に詰める。

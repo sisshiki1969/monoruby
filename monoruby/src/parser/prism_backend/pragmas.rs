@@ -85,18 +85,22 @@ pub(super) fn detect_frozen_string_literal(code: &[u8]) -> Option<bool> {
 }
 
 /// Detect monoruby's own magic comments, which the runtime's Ruby files
-/// use: `(hidden_ivars, untraced)`.
+/// use: `(hidden_ivars, untraced, block_procs)`.
 ///
 /// - `# monoruby-hidden-ivars: true` keeps state where CRuby keeps it in a
 ///   C struct (see `SourceInfo::hidden_ivars`).
 /// - `# monoruby-untraced: true` keeps the file's frames out of what a
 ///   `TracePoint` is told (see `SourceInfo::untraced`).
+/// - `# monoruby-block-procs: true` says that the file's methods make a
+///   Proc of their block where their C originals do (see
+///   `SourceInfo::block_procs`).
 ///
 /// Same placement rules as `frozen_string_literal`. One scan answers
-/// both: every file read pays for it, and the names share their prefix.
-pub(super) fn detect_monoruby_pragmas(code: &[u8]) -> (bool, bool) {
+/// all: every file read pays for it, and the names share their prefix.
+pub(super) fn detect_monoruby_pragmas(code: &[u8]) -> (bool, bool, bool) {
     let mut hidden_ivars = None;
     let mut untraced = None;
+    let mut block_procs = None;
     for_each_leading_comment(code, |comment| {
         let lower = normalize_directive(comment);
         if lower.contains("monoruby_") {
@@ -106,9 +110,16 @@ pub(super) fn detect_monoruby_pragmas(code: &[u8]) -> (bool, bool) {
             if let Some(v) = bool_directive(&lower, "monoruby_untraced") {
                 untraced = Some(v);
             }
+            if let Some(v) = bool_directive(&lower, "monoruby_block_procs") {
+                block_procs = Some(v);
+            }
         }
     });
-    (hidden_ivars == Some(true), untraced == Some(true))
+    (
+        hidden_ivars == Some(true),
+        untraced == Some(true),
+        block_procs == Some(true),
+    )
 }
 
 /// The value of the boolean magic comment `key` in the leading comment
