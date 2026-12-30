@@ -6,8 +6,15 @@ module File::Constants
   FNM_DOTMATCH = 4
   FNM_CASEFOLD = 8
   FNM_EXTGLOB = 16
-  # The open(2) flags (RDONLY, WRONLY, APPEND, ...) are defined here by
-  # the core (`builtins/file.rs`), from the platform's `O_*` values.
+  # The open(2) flags. Their values are the platform's `O_*`, which the
+  # core hands over in this order (`File.__open_flags`): Linux and Darwin
+  # disagree on almost every one (O_APPEND is 0o2000 on Linux and 0x8 on
+  # Darwin), and comparisons against fcntl(F_GETFL) depend on them.
+  flags = ::File.__open_flags
+  RDONLY, WRONLY, RDWR, APPEND, CREAT, EXCL, TRUNC, NOCTTY, NONBLOCK, SYNC, DSYNC, NOFOLLOW = flags
+  # Linux's own: Darwin's open(2) has none of them, and CRuby defines
+  # each only where the platform does.
+  RSYNC, DIRECT, NOATIME, TMPFILE = flags[12, 4] if flags.size > 12
   # No-op outside Windows; defined for source compatibility (CRuby).
   SHARE_DELETE = 0
   BINARY   = 0

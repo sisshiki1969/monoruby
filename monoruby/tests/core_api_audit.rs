@@ -64,7 +64,7 @@ fn ruby_box_is_there_and_disabled() {
         res << Ruby::Box::Loader.require("set")
         res << 1.method(:+).box << Method.instance_method(:box).arity
         res << Ruby.constants.include?(:Box)
-        res << [defined?(UnicodeNormalize), UnicodeNormalize.class, Object.const_source_location(:UnicodeNormalize)]
+        res << [defined?(UnicodeNormalize), UnicodeNormalize.class, UnicodeNormalize.constants, UnicodeNormalize.singleton_methods]
         res
         "##,
     );
@@ -330,7 +330,7 @@ fn core_string_constants_and_file_constants() {
         res << [File::RDONLY, File::WRONLY, File::RDWR, IO::RDONLY, File::Stat.const_defined?(:RDONLY)]
         res << (File::WRONLY | File::CREAT | File::TRUNC == IO::WRONLY | IO::CREAT | IO::TRUNC)
         res << File.ancestors.first(4) << IO.ancestors.first(3)
-        res << File.const_source_location(:RDONLY) << IO.include?(File::Constants)
+        res << IO.include?(File::Constants) << File::Constants.constants.grep(/\A[A-Z]+\z/).all? { |c| File.const_get(c).equal?(IO.const_get(c)) }
         res
         "##,
     );

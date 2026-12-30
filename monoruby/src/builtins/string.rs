@@ -21,10 +21,6 @@ mod tr;
 //
 
 pub(super) fn init(globals: &mut Globals) {
-    // The namespace of `unicode_normalize/normalize`, which CRuby makes
-    // at start and fills when that file is loaded.
-    // `String#unicode_normalize` is native here and does not need it.
-    globals.store.define_toplevel_module("UnicodeNormalize");
     globals.define_builtin_class_under_obj("String", STRING_CLASS, ObjTy::STRING);
     // No class-level `new` here: `String.new` resolves to the generic
     // `Class#new` (builtins/class.rb) — allocate via `string_alloc_func`,

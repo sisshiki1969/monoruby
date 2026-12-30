@@ -20,38 +20,9 @@ pub(super) fn init(globals: &mut Globals) {
         .define_builtin_class("File", FILE_CLASS, io_class, OBJECT_CLASS, ObjTy::IO)
         .id();
     let file_test = globals.define_toplevel_module("FileTest").id();
-    // POSIX `open(2)` mode flags (used by File.open / IO#reopen mode
-    // forms and propagated to StringIO#reopen via ruby/spec). Values
-    // come from `libc::O_*`: Linux and Darwin disagree on almost every
-    // one. They are File::Constants', as in CRuby, which IO includes
-    // (`builtins/io.rb`), so `IO::RDONLY` and `File::RDONLY` find them
-    // there and `IO.constants(false)` lists none of them.
-    let file_constants = globals
-        .store
-        .define_module_with_identid(IdentId::get_id("Constants"), file)
-        .id();
-    globals.set_constant_by_str(file_constants, "RDONLY", Value::integer(libc::O_RDONLY as i64));
-    globals.set_constant_by_str(file_constants, "WRONLY", Value::integer(libc::O_WRONLY as i64));
-    globals.set_constant_by_str(file_constants, "RDWR", Value::integer(libc::O_RDWR as i64));
-    globals.set_constant_by_str(file_constants, "APPEND", Value::integer(libc::O_APPEND as i64));
-    globals.set_constant_by_str(file_constants, "CREAT", Value::integer(libc::O_CREAT as i64));
-    globals.set_constant_by_str(file_constants, "EXCL", Value::integer(libc::O_EXCL as i64));
-    globals.set_constant_by_str(file_constants, "TRUNC", Value::integer(libc::O_TRUNC as i64));
-    globals.set_constant_by_str(file_constants, "NOCTTY", Value::integer(libc::O_NOCTTY as i64));
-    globals.set_constant_by_str(file_constants, "NONBLOCK", Value::integer(libc::O_NONBLOCK as i64));
-    globals.set_constant_by_str(file_constants, "SYNC", Value::integer(libc::O_SYNC as i64));
-    globals.set_constant_by_str(file_constants, "DSYNC", Value::integer(libc::O_DSYNC as i64));
-    globals.set_constant_by_str(file_constants, "NOFOLLOW", Value::integer(libc::O_NOFOLLOW as i64));
-    // Linux-only bits — absent from Darwin's open(2) (and from CRuby
-    // on Darwin, which defines these constants only `#ifdef O_*`).
-    #[cfg(target_os = "linux")]
-    {
-        globals.set_constant_by_str(file_constants, "RSYNC", Value::integer(libc::O_RSYNC as i64));
-        globals.set_constant_by_str(file_constants, "DIRECT", Value::integer(libc::O_DIRECT as i64));
-        globals.set_constant_by_str(file_constants, "NOATIME", Value::integer(libc::O_NOATIME as i64));
-        // `O_TMPFILE`: an unnamed file in the directory opened (#2396).
-        globals.set_constant_by_str(file_constants, "TMPFILE", Value::integer(libc::O_TMPFILE as i64));
-    }
+    // The platform's `open(2)` flags, which `builtins/file.rb` names
+    // (`File::Constants::RDONLY` and the rest).
+    globals.define_builtin_class_func(file, "__open_flags", file_open_flags, 0);
     // CRuby: `File.write(name, string, offset=nil, **opts)` where
     // opts ⊃ {mode:, perm:, encoding:, …}. monoruby honours only
     // arity here — offset is currently ignored (always truncating
@@ -496,6 +467,54 @@ fn io_try_convert(
         globals.get_class_name(result.class()),
     ))
     .quoting_both(&globals.store, v, result))
+}
+
+/// ### File.__open_flags
+///
+/// - __open_flags -> [Integer]
+///
+/// The values of `open(2)`'s flags on this platform, for the constants
+/// of File::Constants (`builtins/file.rb`), in the order RDONLY, WRONLY,
+/// RDWR, APPEND, CREAT, EXCL, TRUNC, NOCTTY, NONBLOCK, SYNC, DSYNC,
+/// NOFOLLOW, and on Linux RSYNC, DIRECT, NOATIME, TMPFILE after them
+/// (Darwin's open(2) has none of the four, and CRuby defines those
+/// constants only `#ifdef O_*`). Linux and Darwin disagree on almost
+/// every value, and so do Linux's architectures on some (`O_DIRECT`,
+/// `O_NOFOLLOW`), which is why they come from `libc` and not from a
+/// table in Ruby.
+#[monoruby_builtin]
+fn file_open_flags(
+    _vm: &mut Executor,
+    _globals: &mut Globals,
+    _lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    let flags = [
+        libc::O_RDONLY,
+        libc::O_WRONLY,
+        libc::O_RDWR,
+        libc::O_APPEND,
+        libc::O_CREAT,
+        libc::O_EXCL,
+        libc::O_TRUNC,
+        libc::O_NOCTTY,
+        libc::O_NONBLOCK,
+        libc::O_SYNC,
+        libc::O_DSYNC,
+        libc::O_NOFOLLOW,
+        #[cfg(target_os = "linux")]
+        libc::O_RSYNC,
+        #[cfg(target_os = "linux")]
+        libc::O_DIRECT,
+        #[cfg(target_os = "linux")]
+        libc::O_NOATIME,
+        // `O_TMPFILE`: an unnamed file in the directory opened (#2396).
+        #[cfg(target_os = "linux")]
+        libc::O_TMPFILE,
+    ];
+    Ok(Value::array_from_iter(
+        flags.into_iter().map(|f| Value::integer(f as i64)),
+    ))
 }
 
 ///

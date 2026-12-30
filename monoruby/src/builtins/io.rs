@@ -144,7 +144,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.set_constant_by_str(IO_CLASS, "PRIORITY", Value::integer(2));
     globals.set_constant_by_str(IO_CLASS, "WRITABLE", Value::integer(4));
     // (The `open(2)` flags, RDONLY and the rest, are File::Constants',
-    //  which IO includes: `file::init`.)
+    //  which IO includes: `builtins/file.rb`.)
     // (IO::SEEK_SET / SEEK_CUR / SEEK_END are already defined elsewhere
     //  in startup; do not re-define here.)
     let stdin = Value::new_io_stdin();
