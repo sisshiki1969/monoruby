@@ -1,4 +1,6 @@
 use crate::RValue;
+#[cfg(not(feature = "mimalloc"))]
+use std::alloc::System;
 use std::alloc::{GlobalAlloc, Layout};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
