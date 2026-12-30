@@ -167,6 +167,7 @@ fn each_caller_location_takes_start_and_length() {
         res << (ecl_a(1, -1) rescue [$!.class, $!.message])
         res << (ecl_a("a") rescue [$!.class, $!.message])
         res << ecl_nb << ecl_nb(0) << ecl_nb(1000) << ecl_nb(0, 0) << ecl_nb(-1)
+        res << (ecl_a(1, foo: 1) rescue [$!.class, $!.message]) << (ecl_a(a: 1, b: 2) rescue [$!.class, $!.message])
         res << [Thread.each_caller_location { }]
         res << Thread.method(:each_caller_location).arity
         res

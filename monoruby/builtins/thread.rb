@@ -24,7 +24,11 @@ class Thread
   #
   # The frames `caller_locations` answers for the same arguments, one at
   # a time.
-  def self.each_caller_location(start = 1, length = nil, &block)
+  def self.each_caller_location(start = 1, length = nil, **kw, &block)
+    unless kw.empty?
+      Kernel.raise ArgumentError,
+        "unknown keyword#{'s' if kw.size > 1}: #{kw.keys.map { |k| k.inspect }.join(', ')}"
+    end
     if start.is_a?(::Range) && length.nil?
       # From the caller's own frame on, which is level 0 of its range.
       locs = caller_locations(1)
