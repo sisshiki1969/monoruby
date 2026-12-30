@@ -8,6 +8,7 @@ use super::*;
 use std::{cell::RefCell, pin::Pin};
 
 mod basic_op;
+mod chunked;
 mod class;
 mod class_dispatch;
 mod function;
@@ -164,6 +165,11 @@ impl MethodTableEntry {
     }
 }
 
+/// How many [`ISeqInfo`]s / [`CallSiteInfo`]s one chunk of their tables
+/// holds (`chunked.rs`): what the tables can have allocated without using.
+const ISEQ_CHUNK: usize = 64;
+const CALLSITE_CHUNK: usize = 512;
+
 pub struct Store {
     /// Facts about builtin methods the fast paths test for (`well_known.rs`).
     well_known: well_known::WellKnown,
@@ -185,7 +191,7 @@ pub struct Store {
     /// code tests the byte in place (`GLOBALS_PROC_CALL_REDEFINED`).
     pub(crate) proc_call_redefined: bool,
     /// ISeq info.
-    pub(crate) iseqs: Vec<ISeqInfo>,
+    pub(crate) iseqs: chunked::ChunkedVec<ISeqInfo, ISEQ_CHUNK>,
     /// The interpreter's trace mode (`doc/tracepoint.md` §5): 0 while no
     /// enabled `TracePoint` asks for an event of the ordinary execution
     /// path, 1 for the frame events (`:call`, `:return`, `:b_call`,
@@ -232,7 +238,7 @@ pub struct Store {
     /// class table.
     pub(in crate::globals) classes: ClassInfoTable,
     /// call site info.
-    callsite_info: Vec<CallSiteInfo>,
+    callsite_info: chunked::ChunkedVec<CallSiteInfo, CALLSITE_CHUNK>,
     /// const access site info.
     constsite_info: Vec<ConstSiteInfo>,
     ///
@@ -608,7 +614,7 @@ impl Store {
             basic_ops: basic_op::BasicOpTable::new(),
             proc_call: None,
             proc_call_redefined: false,
-            iseqs: vec![],
+            iseqs: chunked::ChunkedVec::new(),
             trace_level: 0,
             coverage: crate::coverage::Coverage::default(),
             ivar_order_used: false,
@@ -620,7 +626,7 @@ impl Store {
             literals: vec![],
             constsite_info: vec![],
             cached_constsites: vec![],
-            callsite_info: vec![],
+            callsite_info: chunked::ChunkedVec::new(),
             optcase_info: vec![],
             classes: ClassInfoTable::new(),
             inline_info: InlineTable::default(),
