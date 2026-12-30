@@ -191,6 +191,7 @@ mod frameless_call;
 mod frameless_iterator;
 mod frameless_loop;
 mod frozen_init_errno_id2ref_gc_info;
+mod frozen_receiver_scheduler_io;
 mod fused_branch_nested;
 mod gem_boot_compat;
 mod gem_prelude;

@@ -52,6 +52,79 @@ impl Executor {
         self.exception = None
     }
 
+    ///
+    /// The pending error is a FrozenError the interpreter built, and its
+    /// message still shows the receiver in the builtin form: ask the
+    /// receiver's `inspect` method, as CRuby's `rb_error_frozen_object`
+    /// does at the raise (`rb_inspect`).
+    ///
+    /// Called where the error first meets code that can run Ruby: the
+    /// first frame it reaches (`handle_error`), which is before any
+    /// `ensure` body, and where an exception object is made of it
+    /// (`take_ex_obj`), for an error that Rust or C catches before that.
+    /// An exception `inspect` raises is the pending one afterwards.
+    ///
+    #[inline]
+    pub(crate) fn show_frozen_receiver(&mut self, globals: &mut Globals) {
+        if let Some(err) = &self.exception
+            && matches!(err.frozen_receiver, FrozenReceiver::Unshown { .. })
+        {
+            self.show_frozen_receiver_cold(globals);
+        }
+    }
+
+    #[cold]
+    fn show_frozen_receiver_cold(&mut self, globals: &mut Globals) {
+        let err = self.exception.as_mut().unwrap();
+        let builtin = match err.frozen_receiver {
+            FrozenReceiver::Unshown { at, end } => Some((at, end)),
+            _ => None,
+        };
+        err.frozen_receiver = FrozenReceiver::Shown;
+        let MonorubyErrKind::Frozen(Some(receiver)) = err.kind else {
+            return;
+        };
+        // `inspect` of this receiver is running for another FrozenError,
+        // and raised this one: CRuby's `rb_exec_recursive` gives up there.
+        let recursive = self.held_errors.iter().any(|held| {
+            held.frozen_receiver == FrozenReceiver::Showing
+                && matches!(held.kind, MonorubyErrKind::Frozen(Some(v)) if v.id() == receiver.id())
+        });
+        if recursive {
+            let err = self.exception.as_mut().unwrap();
+            err.show_frozen_receiver(
+                &globals.store,
+                receiver,
+                b" ...",
+                crate::value::Encoding::UsAscii,
+                None,
+            );
+            return;
+        }
+        self.exception.as_mut().unwrap().frozen_receiver = FrozenReceiver::Showing;
+        // The error is held, and with it the receiver, while Ruby runs.
+        let shown = self.with_pending_error_held(|vm| {
+            crate::builtins::encoding::rb_inspect(vm, globals, receiver)
+        });
+        match shown {
+            Ok(shown) => {
+                let err = self.exception.as_mut().unwrap();
+                err.frozen_receiver = FrozenReceiver::Shown;
+                let inner = shown.as_rstring_inner();
+                err.show_frozen_receiver(
+                    &globals.store,
+                    receiver,
+                    inner.as_bytes(),
+                    inner.encoding(),
+                    builtin,
+                );
+            }
+            // `inspect` raised: that exception takes the place of the
+            // FrozenError.
+            Err(raised) => self.exception = Some(raised),
+        }
+    }
+
     /// Whether anything is remembered about any call into C that this
     /// executor is inside (`callback_notes`): the one test a call makes
     /// when it returns.
@@ -421,6 +494,7 @@ impl Executor {
     }
 
     pub(crate) fn take_ex_obj(&mut self, globals: &mut Globals) -> Value {
+        self.show_frozen_receiver(globals);
         let mut err = self.take_error();
         let explicit_cause = err.explicit_cause;
         let handled_at_raise = err.handled_at_raise;

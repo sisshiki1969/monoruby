@@ -2,7 +2,7 @@ use super::encoding::IoEcopts;
 use super::file::{FilePath, open_path, read_onto};
 use super::*;
 use crate::value::coerce::CInt;
-use crate::value::rvalue::io::NewlineMode;
+use crate::value::rvalue::io::{Fed, NewlineMode};
 use crate::value::transcode::XmlMode;
 
 //
@@ -71,6 +71,8 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(IO_CLASS, builtin_sig("pread", IO_PREAD_SIG));
     globals.define_builtin(IO_CLASS, builtin_sig("pwrite", IO_PWRITE_SIG));
     globals.define_builtin(IO_CLASS, builtin_sig("sysread", IO_SYSREAD_SIG));
+    globals.define_builtin(IO_CLASS, builtin_sig("__read_raw", IO_READ_RAW_SIG));
+    globals.define_builtin(IO_CLASS, builtin_sig("__write_raw", IO_WRITE_RAW_SIG));
     globals.define_builtin(IO_CLASS, builtin_sig("readpartial", IO_READPARTIAL_SIG));
     globals.define_builtin(IO_CLASS, builtin_sig("read_nonblock", IO_READ_NONBLOCK_SIG));
     globals.define_builtin(
@@ -1846,7 +1848,9 @@ pub(crate) fn write_error_str(vm: &mut Executor, globals: &mut Globals, msg: Val
     {
         let mut done = 0;
         let mut io = stderr;
-        blocking_io_region(vm, globals, stderr, libc::POLLOUT, |store| {
+        // A write(2) of its own in CRuby, which no fiber scheduler's
+        // `io_write` sees.
+        plain_io_region(vm, globals, stderr, libc::POLLOUT, |store| {
             io.as_io_inner_mut().write(&bytes, &mut done, store)
         })?;
         return Ok(());
@@ -2850,16 +2854,131 @@ fn flush_before_read_into(
     })
 }
 
+#[inline]
 pub(crate) fn blocking_io_region<T>(
     vm: &mut Executor,
     globals: &mut Globals,
     io: Value,
     events: i16,
+    f: impl FnMut(&Store) -> Result<T>,
+) -> Result<T> {
+    io_region(vm, globals, io, events, true, f)
+}
+
+/// [`blocking_io_region`] for an operation CRuby does not hand to a fiber
+/// scheduler's `io_read` / `io_write` (`IO.copy_stream`, which reads and
+/// writes the descriptors itself).
+fn plain_io_region<T>(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    io: Value,
+    events: i16,
+    f: impl FnMut(&Store) -> Result<T>,
+) -> Result<T> {
+    io_region(vm, globals, io, events, false, f)
+}
+
+/// What a [`blocking_io_region`] keeps while a fiber scheduler does its
+/// reads and writes. Boxed and worked on out of line: the region of a
+/// program without a scheduler pays one test for it.
+struct HookedRegion {
+    hooks: SchedulerIo,
+    /// What the scheduler answered to the read the last run of the
+    /// operation asked for.
+    fed: Option<Fed>,
+}
+
+impl HookedRegion {
+    /// The region of the current fiber, where its scheduler defines
+    /// `io_read` or `io_write`.
+    #[inline]
+    fn of(vm: &mut Executor, globals: &mut Globals) -> Result<Option<Box<Self>>> {
+        match current_scheduler(vm) {
+            Some(scheduler) => Self::with(vm, globals, scheduler),
+            None => Ok(None),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn with(
+        vm: &mut Executor,
+        globals: &mut Globals,
+        scheduler: Value,
+    ) -> Result<Option<Box<Self>>> {
+        let hooks = scheduler_io_hooks_of(vm, globals, scheduler)?;
+        Ok(hooks.map(|hooks| Box::new(HookedRegion { hooks, fed: None })))
+    }
+
+    /// Before a run of the operation: its `read(2)`s and `write(2)`s are
+    /// the scheduler's from here on (`value/rvalue/io/buf.rs` has how).
+    #[cold]
+    #[inline(never)]
+    fn begin(&mut self) {
+        crate::value::rvalue::io::sched_begin(self.hooks.read, self.hooks.write, self.fed.take());
+    }
+
+    /// After a run of the operation, which stopped at a read it could
+    /// not do when `would_block`: the scheduler writes what the run
+    /// wrote and reads what it asked for. `true` when the operation is
+    /// to run again, with what was read.
+    #[cold]
+    #[inline(never)]
+    fn end(
+        &mut self,
+        vm: &mut Executor,
+        globals: &mut Globals,
+        mut io: Value,
+        would_block: bool,
+    ) -> Result<bool> {
+        let done = crate::value::rvalue::io::sched_end();
+        // Fed and not read: the next bytes of the stream still.
+        if !done.unread.is_empty() {
+            let _ = io.as_io_inner_mut().unget(&done.unread);
+        }
+        if !done.outbox.is_empty() {
+            scheduler_write(vm, globals, io, self.hooks.scheduler, done.outbox)?;
+        }
+        if let Some(size) = done.asked
+            && would_block
+        {
+            self.fed = scheduler_read(vm, globals, io, self.hooks.scheduler, size, None)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// The region is left before the operation ran again: what was read
+    /// for it stays the next bytes of the stream.
+    #[cold]
+    #[inline(never)]
+    fn give_back(&mut self, mut io: Value) {
+        if let Some(Fed::Data(bytes)) = self.fed.take() {
+            let _ = io.as_io_inner_mut().unget(&bytes);
+        }
+    }
+}
+
+#[inline(always)]
+fn io_region<T>(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    io: Value,
+    events: i16,
+    hooked: bool,
     mut f: impl FnMut(&Store) -> Result<T>,
 ) -> Result<T> {
     if events & libc::POLLIN != 0 {
         flush_before_read(vm, globals, io)?;
     }
+    // In a non-blocking fiber, the `read(2)`s and `write(2)`s of the
+    // operation are the scheduler's where it defines `io_read` /
+    // `io_write`.
+    let mut hooks = if hooked {
+        HookedRegion::of(vm, globals)?
+    } else {
+        None
+    };
     loop {
         // Entry parking (wait for readiness *before* attempting the
         // operation) is kept only for the std streams: their open file
@@ -2887,6 +3006,9 @@ pub(crate) fn blocking_io_region<T>(
             != 0
             && crate::executor::execute_gc(vm, globals).is_none()
         {
+            if let Some(hooks) = &mut hooks {
+                hooks.give_back(io);
+            }
             return Err(vm.take_error());
         }
         // Mid-operation would-block emulation. Skipped for the std streams
@@ -2923,6 +3045,9 @@ pub(crate) fn blocking_io_region<T>(
         };
         #[cfg(test)]
         crate::scheduler::native::before_block_hook(crate::scheduler::native::BlockSite::IoCall);
+        if let Some(hooks) = &mut hooks {
+            hooks.begin();
+        }
         let res = f(&globals.store);
         #[cfg(feature = "prof")]
         crate::prof::wait_end(wait, crate::prof::Wait::Io);
@@ -2930,6 +3055,12 @@ pub(crate) fn blocking_io_region<T>(
         // thread is parked, other threads (or a spawned child) may
         // use the same fd and must see it in its original mode.
         drop(guard);
+        if let Some(hooks) = &mut hooks {
+            let would_block = matches!(&res, Err(err) if err.is_would_block_interrupt());
+            if hooks.end(vm, globals, io, would_block)? {
+                continue;
+            }
+        }
         match res {
             Err(err) if err.is_signal_interrupt() => {
                 if crate::executor::execute_gc(vm, globals).is_none() {
@@ -3027,10 +3158,12 @@ pub(super) fn read_line(
     if let Some(intl) = reads_in_steps(ext, intl, io.as_io_inner().universal_newline()) {
         return read_line_in_steps(vm, globals, io, (ext, intl), args);
     }
+    // The two cheap tests first: the search of the table was 80 to 140
+    // instructions of every `gets` on a stream that converts nothing.
     if let Some(sep) = sep
-        && sep.iter().all(|b| XML_ESCAPE_BYTES.contains(b))
         && !sep.is_empty()
         && reads_through_converter(io, ext, intl)
+        && sep.iter().all(|b| XML_ESCAPE_BYTES.contains(b))
         && io_ecopts(globals, io).xml().is_some()
     {
         return read_line_of_chars(vm, globals, io, sep, args);
@@ -3806,6 +3939,7 @@ fn seek(
     let offset = arg0.num2long(vm, globals)?;
     let whence = parse_whence(vm, globals, arg1)?;
     let mut self_ = lfp.self_val();
+    flush_for_scheduler(vm, globals, self_)?;
     self_.as_io_inner_mut().clear_pushback();
     self_
         .as_io_inner_mut()
@@ -6066,9 +6200,10 @@ fn io_advise(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/i/pos.html]
 #[monoruby_builtin]
-fn io_pos(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn io_pos(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     ensure_io_open(lfp.self_val())?;
     let mut self_ = lfp.self_val();
+    flush_for_scheduler(vm, globals, self_)?;
     let pos = self_
         .as_io_inner_mut()
         .tell_for(&globals.store, "rb_io_tell")?;
@@ -6093,6 +6228,7 @@ fn io_pos_set(
     ensure_io_open(lfp.self_val())?;
     let n = arg0.num2long(vm, globals)?;
     let mut self_ = lfp.self_val();
+    flush_for_scheduler(vm, globals, self_)?;
     self_.as_io_inner_mut().clear_pushback();
     self_
         .as_io_inner_mut()
@@ -6108,14 +6244,10 @@ fn io_pos_set(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/i/rewind.html]
 #[monoruby_builtin]
-fn io_rewind(
-    _vm: &mut Executor,
-    globals: &mut Globals,
-    lfp: Lfp,
-    _: BytecodePtr,
-) -> Result<Value> {
+fn io_rewind(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     ensure_io_open(lfp.self_val())?;
     let mut self_ = lfp.self_val();
+    flush_for_scheduler(vm, globals, self_)?;
     self_.as_io_inner_mut().clear_pushback();
     self_
         .as_io_inner_mut()
@@ -6598,7 +6730,8 @@ fn io_path(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/i/fsync.html]
 #[monoruby_builtin]
-fn io_fsync(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn io_fsync(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    flush_for_scheduler(vm, globals, lfp.self_val())?;
     let ret = lfp.self_val().as_io_inner_mut().fsync(false, &globals.store)?;
     Ok(Value::integer(ret as i64))
 }
@@ -6610,11 +6743,12 @@ fn io_fsync(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/i/fdatasync.html]
 #[monoruby_builtin]
 fn io_fdatasync(
-    _vm: &mut Executor,
+    vm: &mut Executor,
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
+    flush_for_scheduler(vm, globals, lfp.self_val())?;
     let ret = lfp.self_val().as_io_inner_mut().fsync(true, &globals.store)?;
     Ok(Value::integer(ret as i64))
 }
@@ -6705,7 +6839,22 @@ fn io_syswrite(
         s.into_bytes()
     };
     io.give_back_read_ahead();
-    let written = blocking_io_region(vm, globals, self_, libc::POLLOUT, |store| {
+    // One write(2), which is the fiber scheduler's where it defines
+    // `io_write`: what it wrote is the answer, short or not.
+    if !bytes.is_empty()
+        && let Some(scheduler) = scheduler_defining(vm, globals, "io_write")?
+    {
+        return scheduler_write_at(
+            vm,
+            globals,
+            self_,
+            scheduler,
+            &bytes,
+            None,
+            "rb_io_syswrite",
+        );
+    }
+    let written = plain_io_region(vm, globals, self_, libc::POLLOUT, |store| {
         let fd = self_.as_io_inner().wait_fd_for(libc::POLLOUT)?;
         loop {
             // SAFETY: fd is a valid file descriptor, bytes is a valid buffer.
@@ -6736,6 +6885,88 @@ fn io_syswrite(
         }
     })?;
     Ok(Value::integer(written as i64))
+}
+
+/// One system call on the descriptor of `io` that waits for `events`:
+/// retried on `EINTR` once the interrupts ran, the thread parked on
+/// `EAGAIN`. The stream's buffers and a fiber scheduler's `io_read` /
+/// `io_write` have no part in it.
+fn raw_fd_call(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    io: Value,
+    events: i16,
+    func: &str,
+    mut call: impl FnMut(i32) -> isize,
+) -> Result<usize> {
+    plain_io_region(vm, globals, io, events, |store| {
+        let fd = io.as_io_inner().wait_fd_for(events)?;
+        let n = call(fd);
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let err = std::io::Error::last_os_error();
+        match err.kind() {
+            std::io::ErrorKind::Interrupted => Err(MonorubyErr::signal_interrupt()),
+            std::io::ErrorKind::WouldBlock => Err(MonorubyErr::would_block_interrupt()),
+            _ => Err(io.as_io_inner().errno_for(store, &err, func)),
+        }
+    })
+}
+
+///
+/// ### IO#__read_raw
+///
+/// - __read_raw(maxlen) -> String
+///
+/// One `read(2)` of at most `maxlen` bytes from the descriptor, past
+/// whatever the stream has buffered; empty at the end of the stream.
+/// What `IO::Buffer#read` reads with (CRuby's `io_buffer_read_internal`).
+///
+#[monoruby_builtin]
+fn io_read_raw(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    maxlen: i64,
+) -> Result<Value> {
+    let self_ = lfp.self_val();
+    self_.as_io_inner().ensure_readable()?;
+    let mut buf = vec![0u8; maxlen.max(0) as usize];
+    let n = raw_fd_call(vm, globals, self_, libc::POLLIN, "read", |fd| {
+        // SAFETY: `buf` has room for its length.
+        unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) }
+    })?;
+    buf.truncate(n);
+    Ok(Value::bytes(buf))
+}
+
+///
+/// ### IO#__write_raw
+///
+/// - __write_raw(string) -> Integer
+///
+/// One `write(2)` of `string` to the descriptor, past whatever the stream
+/// has buffered; how many bytes were written. What `IO::Buffer#write`
+/// writes with (CRuby's `io_buffer_write_internal`).
+///
+#[monoruby_builtin]
+fn io_write_raw(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    string: Value,
+) -> Result<Value> {
+    let self_ = lfp.self_val();
+    self_.as_io_inner().ensure_writable()?;
+    let bytes = string.expect_bytes(&globals.store)?.to_vec();
+    let n = raw_fd_call(vm, globals, self_, libc::POLLOUT, "write", |fd| {
+        // SAFETY: `bytes` is that long.
+        unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) }
+    })?;
+    Ok(Value::integer(n as i64))
 }
 
 /// The output buffer argument of a read that goes around the IO's own
@@ -6829,19 +7060,50 @@ fn io_pread(
 
     let fd = lfp.self_val().as_io_inner().fileno()?;
     let mut buf = vec![0u8; maxlen as usize];
-    // SAFETY: fd is valid, buf has `maxlen` bytes of capacity.
-    let n = unsafe {
-        libc::pread(
-            fd,
-            buf.as_mut_ptr() as *mut libc::c_void,
-            maxlen as usize,
-            offset as libc::off_t,
-        )
+    // In a non-blocking fiber whose scheduler defines `io_pread`, the
+    // read is the scheduler's (`rb_fiber_scheduler_io_pread_memory`).
+    let n = if let Some(scheduler) = scheduler_defining(vm, globals, "io_pread")? {
+        let io = lfp.self_val();
+        let fed = vm.with_temp_scope(|vm| {
+            if let Some(b) = buffer {
+                vm.temp_push(b);
+            }
+            loop {
+                if let Some(fed) =
+                    scheduler_read(vm, globals, io, scheduler, buf.len(), Some(offset))?
+                {
+                    break Ok(fed);
+                }
+            }
+        })?;
+        match fed {
+            Fed::Data(bytes) => {
+                buf[..bytes.len()].copy_from_slice(&bytes);
+                bytes.len() as isize
+            }
+            Fed::Fail(errno) => {
+                let err = std::io::Error::from_raw_os_error(errno);
+                return Err(io
+                    .as_io_inner()
+                    .errno_for(&globals.store, &err, "rb_io_pread"));
+            }
+        }
+    } else {
+        // SAFETY: fd is valid, buf has `maxlen` bytes of capacity.
+        let n = unsafe {
+            libc::pread(
+                fd,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                maxlen as usize,
+                offset as libc::off_t,
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(lfp.self_val().as_io_inner().errno_for(&globals.store, &err, "rb_io_pread"));
+        }
+        n
     };
-    if n < 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(lfp.self_val().as_io_inner().errno_for(&globals.store, &err, "rb_io_pread"));
-    }
     if n == 0 {
         // CRuby empties the caller's buffer before raising at EOF.
         if let Some(mut v) = buffer {
@@ -6893,6 +7155,21 @@ fn io_pwrite(
     self_.as_io_inner().ensure_writable()?;
     self_.as_io_inner_mut().give_back_read_ahead();
     let fd = self_.as_io_inner().fileno()?;
+    // The scheduler's in a non-blocking fiber, where it defines
+    // `io_pwrite` (`rb_fiber_scheduler_io_pwrite_memory`).
+    if !bytes.is_empty()
+        && let Some(scheduler) = scheduler_defining(vm, globals, "io_pwrite")?
+    {
+        return scheduler_write_at(
+            vm,
+            globals,
+            self_,
+            scheduler,
+            &bytes,
+            Some(offset),
+            "rb_io_pwrite",
+        );
+    }
     // SAFETY: fd is valid, bytes is a valid buffer of `bytes.len()`.
     let n = unsafe {
         libc::pwrite(
@@ -7131,11 +7408,34 @@ fn io_read_nonblock(
             None => Value::string_from_vec(vec![]),
         });
     }
-    let outcome = lfp
-        .self_val()
-        .as_io_inner_mut()
-        .read_nonblock(maxlen as usize, &globals.store)?;
+    let mut self_ = lfp.self_val();
+    let scheduler = scheduler_defining(vm, globals, "io_read")?;
+    let mut outcome = self_.as_io_inner_mut().read_nonblock(
+        maxlen as usize,
+        &globals.store,
+        scheduler.is_none(),
+    )?;
+    if let NonblockRead::Unbuffered = outcome
+        && let Some(scheduler) = scheduler
+    {
+        // The one read is the fiber scheduler's: what it answers is the
+        // outcome, with nothing waited for.
+        outcome = match scheduler_read_once(vm, globals, self_, scheduler, maxlen as usize, None)? {
+            Ok(data) if data.is_empty() => NonblockRead::Eof,
+            Ok(data) => NonblockRead::Data(data),
+            Err(libc::EAGAIN) => NonblockRead::WouldBlock,
+            Err(errno) => {
+                let err = std::io::Error::from_raw_os_error(errno);
+                return Err(self_.as_io_inner().errno_for(
+                    &globals.store,
+                    &err,
+                    "io_read_nonblock",
+                ));
+            }
+        };
+    }
     match outcome {
+        NonblockRead::Unbuffered => unreachable!(),
         NonblockRead::Data(buf) => match buffer {
             Some(mut v) => {
                 let enc = v.as_rstring_inner().encoding();
@@ -8729,14 +9029,7 @@ fn scheduler_io_wait(
     } else {
         io
     };
-    let waits = match own_ivar(globals, io, fiber_waits_id()) {
-        Some(waits) => waits,
-        None => {
-            let waits = Value::array_empty();
-            globals.store.set_ivar(io, fiber_waits_id(), waits)?;
-            waits
-        }
-    };
+    let waits = fiber_waits(globals, io)?;
     // The entry is made and taken out in Ruby (`builtins/io.rb`), which
     // is what the fiber's own `ensure` does when it is raised in.
     let args = [
@@ -8773,13 +9066,328 @@ fn io_scheduler_wait(
     Ok(scheduler_io_wait(vm, globals, io, events, Some(timeout), false)?.unwrap_or_default())
 }
 
+/// The fiber scheduler that reads and writes for the current fiber
+/// ([`scheduler_io_hooks`]).
+pub(super) struct SchedulerIo {
+    scheduler: Value,
+    /// It defines `io_read`.
+    pub(super) read: bool,
+    /// It defines `io_write`.
+    write: bool,
+}
+
+/// Whether the reads and the writes of the current fiber are its
+/// scheduler's: CRuby's `rb_fiber_scheduler_io_read_memory` and
+/// `rb_fiber_scheduler_io_write_memory` ask a scheduler that responds to
+/// `io_read` / `io_write`, and do the system call themselves otherwise.
+#[inline]
+pub(super) fn scheduler_io_hooks(
+    vm: &mut Executor,
+    globals: &mut Globals,
+) -> Result<Option<SchedulerIo>> {
+    match current_scheduler(vm) {
+        Some(scheduler) => scheduler_io_hooks_of(vm, globals, scheduler),
+        None => Ok(None),
+    }
+}
+
+#[cold]
+fn scheduler_io_hooks_of(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    scheduler: Value,
+) -> Result<Option<SchedulerIo>> {
+    let read = scheduler_responds(vm, globals, scheduler, "io_read")?;
+    let write = scheduler_responds(vm, globals, scheduler, "io_write")?;
+    Ok((read || write).then_some(SchedulerIo {
+        scheduler,
+        read,
+        write,
+    }))
+}
+
+/// `rb_respond_to(scheduler, name)`.
+fn scheduler_responds(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    scheduler: Value,
+    name: &str,
+) -> Result<bool> {
+    let name = IdentId::get_id(name);
+    match globals.check_method(scheduler, IdentId::RESPOND_TO_) {
+        Some(fid) if Some(fid) != globals.store.respond_to_fid() => Ok(vm
+            .invoke_func_inner(globals, fid, scheduler, &[Value::symbol(name)], None, None)?
+            .as_bool()),
+        _ => crate::builtins::basic_obj_respond_to(
+            vm,
+            globals,
+            scheduler,
+            name,
+            false,
+            RefinementSetId::EMPTY,
+        ),
+    }
+}
+
+/// The list of the waits on `io` that a fiber scheduler was asked for
+/// ([`fiber_waits_id`]).
+fn fiber_waits(globals: &mut Globals, io: Value) -> Result<Value> {
+    if let Some(waits) = own_ivar(globals, io, fiber_waits_id()) {
+        return Ok(waits);
+    }
+    let waits = Value::array_empty();
+    globals.store.set_ivar(io, fiber_waits_id(), waits)?;
+    Ok(waits)
+}
+
+/// A read of up to `size` bytes of `io` that the fiber scheduler does:
+/// `scheduler.io_read(io, buffer, 0, 0)`, or `io_pread(io, buffer, from,
+/// 0, 0)` for a read at the position `from` (`IO.__fiber_read` in
+/// `builtins/io.rb`). `None` when the read is to be asked for again, after
+/// an `EINTR` or the wait an `EAGAIN` calls for.
+fn scheduler_read(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    io: Value,
+    scheduler: Value,
+    size: usize,
+    from: Option<i64>,
+) -> Result<Option<Fed>> {
+    Ok(
+        match scheduler_read_once(vm, globals, io, scheduler, size, from)? {
+            Ok(data) => Some(Fed::Data(data)),
+            Err(libc::EINTR) => None,
+            Err(libc::EAGAIN) => {
+                scheduler_wait_fd(vm, globals, io, libc::POLLIN)?;
+                None
+            }
+            Err(errno) => Some(Fed::Fail(errno)),
+        },
+    )
+}
+
+/// One `io_read` (or, with `from`, `io_pread`) of the fiber scheduler for
+/// up to `size` bytes of `io`: the bytes it read, or the `errno` it
+/// answered.
+fn scheduler_read_once(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    io: Value,
+    scheduler: Value,
+    size: usize,
+    from: Option<i64>,
+) -> Result<std::result::Result<Vec<u8>, i32>> {
+    let waits = fiber_waits(globals, io)?;
+    let args = [
+        waits,
+        scheduler,
+        io,
+        Value::integer(size as i64),
+        from.map(Value::integer).unwrap_or_default(),
+    ];
+    let res = vm.invoke_method_inner(
+        globals,
+        IdentId::get_id("__fiber_read"),
+        globals.store[IO_CLASS].get_module().as_val(),
+        &args,
+        None,
+        None,
+    )?;
+    if let Some(bytes) = res.is_rstring_inner() {
+        return Ok(Ok(bytes.as_bytes().to_vec()));
+    }
+    Ok(Err(res.try_fixnum().map_or(libc::EIO, |n| -n as i32)))
+}
+
+/// `File.read` and its relatives where the fiber scheduler reads
+/// (`hooks.read`): up to `limit` bytes of the descriptor `fd`, which is
+/// open on `path`, onto `buf`. The scheduler is handed a File of the
+/// same open file. As CRuby's `io_fread` it is asked for what a regular
+/// file has left, and by the buffer where that is not known.
+pub(super) fn scheduler_read_onto(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    hooks: &SchedulerIo,
+    fd: i32,
+    path: &FilePath,
+    limit: u64,
+    buf: &mut Vec<u8>,
+) -> Result<()> {
+    use std::os::fd::FromRawFd;
+    let fail = |globals: &Globals, err: &std::io::Error| {
+        MonorubyErr::errno_with_path(&globals.store, err, "io_fread", path)
+    };
+    // SAFETY: `fd` is open.
+    let dup = unsafe { libc::dup(fd) };
+    if dup < 0 {
+        return Err(fail(globals, &std::io::Error::last_os_error()));
+    }
+    // SAFETY: `dup` is a descriptor nothing else owns.
+    let file = unsafe { std::fs::File::from_raw_fd(dup) };
+    let rest = |file: &std::fs::File| {
+        use std::io::Seek;
+        let mut file = file;
+        let len = file.metadata().ok().filter(|m| m.is_file())?.len();
+        Some(len.saturating_sub(file.stream_position().ok()?))
+    };
+    let mut known = rest(&file);
+    let mut io = Value::new_file(file, path.display(), Some(path.raw()), true, false);
+    let res = vm.with_temp_scope(|vm| {
+        vm.temp_push(io);
+        let mut left = limit;
+        while left > 0 {
+            let want = match known {
+                Some(rest) if rest > 0 => rest,
+                _ => crate::value::rvalue::io::IO_BUF_CAPA as u64,
+            }
+            .min(left)
+            .min(isize::MAX as u64 >> 8) as usize;
+            match scheduler_read(vm, globals, io, hooks.scheduler, want, None)? {
+                None => {}
+                Some(Fed::Fail(errno)) => {
+                    return Err(fail(globals, &std::io::Error::from_raw_os_error(errno)));
+                }
+                Some(Fed::Data(bytes)) if bytes.is_empty() => break,
+                Some(Fed::Data(bytes)) => {
+                    left -= bytes.len() as u64;
+                    known = known.map(|rest| rest.saturating_sub(bytes.len() as u64));
+                    buf.extend_from_slice(&bytes);
+                }
+            }
+        }
+        Ok(())
+    });
+    let _ = io.as_io_inner_mut().close(&globals.store);
+    res
+}
+
+/// One `scheduler.io_write(io, buffer, 0, 0)` of `bytes`, or
+/// `io_pwrite(io, buffer, from, 0, 0)` for a write at the position `from`
+/// (`IO.__fiber_write`): how many bytes it wrote, or `-errno`.
+fn scheduler_write_once(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    io: Value,
+    scheduler: Value,
+    bytes: &[u8],
+    from: Option<i64>,
+) -> Result<i64> {
+    let target = write_side_io(globals, io)?;
+    let waits = fiber_waits(globals, io)?;
+    let args = [
+        waits,
+        scheduler,
+        target,
+        Value::bytes_from_slice(bytes),
+        from.map(Value::integer).unwrap_or_default(),
+    ];
+    let res = vm.invoke_method_inner(
+        globals,
+        IdentId::get_id("__fiber_write"),
+        globals.store[IO_CLASS].get_module().as_val(),
+        &args,
+        None,
+        None,
+    )?;
+    Ok(res.try_fixnum().unwrap_or(-(libc::EIO as i64)))
+}
+
+/// One write of `bytes` that the fiber scheduler does for `syswrite`
+/// (`from` is `None`) or `pwrite`: how many bytes it wrote. `func` names
+/// the operation in the message of a failure.
+fn scheduler_write_at(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    io: Value,
+    scheduler: Value,
+    bytes: &[u8],
+    from: Option<i64>,
+    func: &str,
+) -> Result<Value> {
+    loop {
+        let n = scheduler_write_once(vm, globals, io, scheduler, bytes, from)?;
+        match -n as i32 {
+            _ if n >= 0 => return Ok(Value::integer(n.min(bytes.len() as i64))),
+            libc::EINTR => {}
+            libc::EAGAIN => {
+                scheduler_wait_fd(vm, globals, io, libc::POLLOUT)?;
+            }
+            errno => {
+                let err = std::io::Error::from_raw_os_error(errno);
+                return Err(io.as_io_inner().errno_for(&globals.store, &err, func));
+            }
+        }
+    }
+}
+
+/// The fiber scheduler of the current fiber where it defines `name`, a
+/// hook for one operation (`io_pread`, `io_pwrite`, the `io_write` of
+/// `syswrite`).
+fn scheduler_defining(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    name: &str,
+) -> Result<Option<Value>> {
+    let Some(scheduler) = current_scheduler(vm) else {
+        return Ok(None);
+    };
+    Ok(scheduler_responds(vm, globals, scheduler, name)?.then_some(scheduler))
+}
+
+/// What `io` has buffered for writing goes out before an operation that
+/// writes it out itself (a seek, `fsync`): through the fiber scheduler,
+/// where the writes of the current fiber are its.
+fn flush_for_scheduler(vm: &mut Executor, globals: &mut Globals, io: Value) -> Result<()> {
+    if io.as_io_inner().write_data_buffered() && current_scheduler(vm).is_some() {
+        flush_pending(vm, globals, io)?;
+    }
+    Ok(())
+}
+
+/// The writes to `io` an operation made, which the fiber scheduler does:
+/// `scheduler.io_write(io, buffer, 0, 0)` for each (`IO.__fiber_write`),
+/// again with the rest when it wrote less.
+fn scheduler_write(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    io: Value,
+    scheduler: Value,
+    chunks: Vec<Vec<u8>>,
+) -> Result<()> {
+    for chunk in chunks {
+        let mut rest = chunk.as_slice();
+        while !rest.is_empty() {
+            let written = scheduler_write_once(vm, globals, io, scheduler, rest, None)?;
+            if written > 0 {
+                rest = &rest[(written as usize).min(rest.len())..];
+                continue;
+            }
+            match -written as i32 {
+                libc::EINTR => {}
+                // Nothing written is no room.
+                0 | libc::EAGAIN => {
+                    scheduler_wait_fd(vm, globals, io, libc::POLLOUT)?;
+                }
+                errno => {
+                    let err = std::io::Error::from_raw_os_error(errno);
+                    return Err(io.as_io_inner().errno_for(
+                        &globals.store,
+                        &err,
+                        "rb_sys_fail_on_write",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The fiber scheduler a wait of the current fiber goes to: the thread's,
 /// in a non-blocking fiber.
+#[inline]
 fn current_scheduler(vm: &mut Executor) -> Option<Value> {
-    if vm.is_fiber_blocking() {
-        return None;
-    }
-    crate::builtins::thread_fiber_scheduler(vm)
+    let scheduler = crate::builtins::thread_fiber_scheduler(vm)?;
+    (!vm.is_fiber_blocking()).then_some(scheduler)
 }
 
 /// The hidden instance variable of an IO holding the waits on it that a
@@ -9332,7 +9940,7 @@ fn copy_stream_body(
                     // immediately — Rust's stdout is block-buffered).
                     let mut vv = *v;
                     let mut done = 0;
-                    blocking_io_region(vm, globals, vv, libc::POLLOUT, |_store| {
+                    plain_io_region(vm, globals, vv, libc::POLLOUT, |_store| {
                         vv.as_io_inner_mut().write(chunk, &mut done, _store)
                     })?;
                     vv.as_io_inner_mut().flush(&globals.store)
@@ -9396,7 +10004,7 @@ fn copy_stream_body(
                             break;
                         }
                         let mut vv = *v;
-                        let chunk = blocking_io_region(vm, globals, vv, libc::POLLIN, |store| {
+                        let chunk = plain_io_region(vm, globals, vv, libc::POLLIN, |store| {
                             vv.as_io_inner_mut().readpartial(want, store)
                         })?;
                         if chunk.is_empty() {
@@ -9497,7 +10105,7 @@ fn copy_stream_fds(
         let buffered = src.as_io_inner_mut().take_read_buffered(max);
         if !buffered.is_empty() {
             let mut done = 0;
-            blocking_io_region(vm, globals, dst, libc::POLLOUT, |store| {
+            plain_io_region(vm, globals, dst, libc::POLLOUT, |store| {
                 dst.as_io_inner_mut().write(&buffered, &mut done, store)
             })?;
             copied += buffered.len() as u64;
@@ -9506,7 +10114,7 @@ fn copy_stream_fds(
             }
         }
     }
-    blocking_io_region(vm, globals, dst, libc::POLLOUT, |store| {
+    plain_io_region(vm, globals, dst, libc::POLLOUT, |store| {
         match dst.as_io_inner_mut().flush(store) {
             Err(e) if e.is_signal_interrupt() || e.is_would_block_interrupt() => Err(e),
             Err(_) => Err(MonorubyErr::ioerr("flush failed")),
@@ -9531,7 +10139,7 @@ fn copy_stream_fds(
         events: i16,
         mut call: impl FnMut() -> isize,
     ) -> Result<std::result::Result<usize, std::io::Error>> {
-        blocking_io_region(vm, globals, io, events, |_| {
+        plain_io_region(vm, globals, io, events, |_| {
             let n = call();
             if n >= 0 {
                 return Ok(Ok(n as usize));

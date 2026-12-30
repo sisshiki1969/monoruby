@@ -288,6 +288,37 @@ Mutex / Queue / SizedQueue / ConditionVariable は **thread.rb の純 Ruby 実�
   CRuby との違いは 2 つ: `IO#read` などで待つ fiber に CRuby は `fiber_interrupt` を 2 回
   (read とその待ちで 1 回ずつ)呼ぶが、ここでは 1 回。スケジューラが走るスレッドを閉じる側が
   ブロックする場合(blocking fiber からの `close`)、CRuby は永久に待つが、ここでは待たない。
+- 読み書きそのものもスケジューラに渡る(#3299、CRuby の `rb_io_read_memory` /
+  `rb_io_write_memory`)。non-blocking fiber のスケジューラが `io_read` / `io_write` を
+  持っていれば(`scheduler_io_hooks`。`rb_respond_to` と同じ問い方)、`blocking_io_region` の
+  中の `read(2)` / `write(2)` はスケジューラが行う(`HookedRegion`。スケジューラを一度も
+  入れていないプロセスでは `fiber::SCHEDULER_SEEN` の 1 バイトを見るだけで、領域の本体には
+  out-of-line の呼び出ししか増えない)。操作の本体(`f`)は Rust だけで書かれた
+  再開可能なクロージャで、途中から Ruby を呼べないので、fd に触る 3 か所
+  (`value/rvalue/io/buf.rs` の `raw_read`、`WriteBuf::drain`、`write_direct`)に目印を
+  置く: 読み込みは「何バイト要るか」を記録して would-block を返し、領域がいったん抜けてから
+  `io_read(io, buffer, 0, 0)` を呼び(`IO.__fiber_read`。`buffer` は要求と同じ大きさで
+  locked、戻ると解放される)、得たバイト列を次の実行に渡して `f` をやり直す(途中まで読んだ分は
+  既存の pushback に戻っている)。書き込みは「書けた」ことにしてバイト列を溜め、`f` が戻って
+  から `io_write` を呼ぶ(`scheduler_write`。0 と `-EAGAIN` は `io_wait` で待って続き、
+  それ以外の負数は `-errno` として `rb_sys_fail_on_write` の名前で raise)。戻り値が Integer で
+  なければ `rb_to_int` と同じ変換、`-EAGAIN` は `io_wait` 後に再要求、`-EINTR` は再要求、
+  他の負数は操作ごとの CRuby の関数名(`io_fread` / `io_fillbuf` / `io_getpartial` /
+  `rb_io_sysread` / `io_read_nonblock`)で Errno。`pread` / `pwrite` は `io_pread` /
+  `io_pwrite(io, buffer, from, 0, 0)`、`syswrite` は 1 回の `io_write`、`read_nonblock` は
+  1 回の `io_read`(`-EAGAIN` は待たずに `IO::EAGAINWaitReadable`)。バッファ済みの書き込みは
+  CRuby と同じく flush の時点で渡り、`seek` / `pos` / `rewind` / `fsync` の前にも flush する
+  (`flush_for_scheduler`)。`File.read` / `File.binread` はクラスメソッド側の専用経路
+  (`scheduler_read_onto`)。スケジューラを通らないもの: `write_nonblock`、`IO.copy_stream`
+  (`plain_io_region`)、警告(`write_error_str`。CRuby も標準エラーへ自分で書く)、
+  blocking fiber。`IO::Buffer#read` / `#write` / `#pread` / `#pwrite` は non-blocking fiber
+  ならスケジューラに、そうでなければ fd への 1 回の `read(2)` / `write(2)`(`IO#__read_raw` /
+  `__write_raw`。IO 自身のバッファは通らない。フックの中で `Fiber.blocking { buffer.read(io, ..) }`
+  と書くのが定石なので、ここが IO のバッファを通ると読んだ分が二重になる)。CRuby と違うのは
+  1 回に頼む大きさだけ: 長さ無しの `read` は残りサイズではなく 8192 バイトずつ、`eof?` は
+  1 バイト、同期ストリームへの `puts` は本文と改行を 1 回の `io_write` で渡す(CRuby は 2 回)。
+  短い `io_write` が続いたとき、CRuby は flush 1 回につき 1 回しか呼ばず残りを失うことが
+  あるが、ここでは書き切るまで呼ぶ。
 - **Monitor**(`builtins/monitor.rb`)は CRuby の `ext/monitor/monitor.c` を Ruby で書いたもので、
   Mutex + 所有 **Fiber**(`@__owner`)+ 進入回数(`@__count`)。`@__count` を読み書きするのは所有者
   だけ、`@__owner` が変わるのは mutex を握っている間だけなので、この 2 つに別のロックは要らない。

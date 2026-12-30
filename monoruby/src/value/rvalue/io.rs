@@ -10,7 +10,8 @@ use std::{
     sync::{LazyLock, Mutex, MutexGuard},
 };
 
-use buf::{DrainErr, IoReader, IoWriter, StdFd, WriteBuf};
+use buf::{DrainErr, IoReader, IoWriter, RawRead, StdFd, WriteBuf};
+pub(crate) use buf::{Fed, IO_BUF_CAPA, sched_begin, sched_end};
 pub(crate) use writeconv::WriteConv;
 
 use super::*;
@@ -1058,6 +1059,8 @@ pub enum NonblockRead {
     Data(Vec<u8>),
     WouldBlock,
     Eof,
+    /// Nothing is buffered, and the caller does the read.
+    Unbuffered,
 }
 
 /// Outcome of a non-blocking `IO#write_nonblock`.
@@ -2438,7 +2441,7 @@ impl IoInner {
                             reader.consume(avail);
                         }
                         if buf.len() < length {
-                            read_upto(reader.get_mut(), length, &mut buf)
+                            read_upto(&mut RawRead(reader.get_mut()), length, &mut buf)
                         } else {
                             Ok(())
                         }
@@ -2513,7 +2516,7 @@ impl IoInner {
                 // `sysread` bypasses the buffer (CRuby raises if anything
                 // is buffered; monoruby just reads the fd directly).
                 let mut buf = vec![0u8; need];
-                let n = read_step(stdin_buf().get_mut(), &mut buf)
+                let n = read_step(&mut RawRead(stdin_buf().get_mut()), &mut buf)
                     .map_err(|e| map_read_err(e, MonorubyErr::runtimeerr))?;
                 buf.truncate(n);
                 buf
@@ -2531,7 +2534,7 @@ impl IoInner {
                 // below simply returns whatever is available.
                 let _ = reader.seek(SeekFrom::Current(0));
                 let mut buf = vec![0u8; need];
-                let n = match read_step(reader.get_mut(), &mut buf) {
+                let n = match read_step(&mut RawRead(reader.get_mut()), &mut buf) {
                     Ok(n) => n,
                     Err(e) if is_interrupt_kind(e.kind()) => {
                         // Preserve pushback bytes already drained into
@@ -2560,7 +2563,7 @@ impl IoInner {
                     None => return Err(MonorubyErr::ioerr("not opened for reading")),
                 };
                 let mut buf = vec![0u8; need];
-                let n = match read_step(reader.get_mut(), &mut buf) {
+                let n = match read_step(&mut RawRead(reader.get_mut()), &mut buf) {
                     Ok(n) => n,
                     Err(e) if is_interrupt_kind(e.kind()) => {
                         if !out.is_empty() {
@@ -2633,7 +2636,16 @@ impl IoInner {
         }
     }
 
-    pub fn read_nonblock(&mut self, maxlen: usize, store: &Store) -> Result<NonblockRead> {
+    /// `IO#read_nonblock` core: what is buffered, else one non-blocking
+    /// `read(2)`. With `raw` false the descriptor is not read: an empty
+    /// buffer answers `Unbuffered`, and the caller reads (a fiber
+    /// scheduler's `io_read`).
+    pub fn read_nonblock(
+        &mut self,
+        maxlen: usize,
+        store: &Store,
+        raw: bool,
+    ) -> Result<NonblockRead> {
         self.flush_wbuf_before_read()?;
         // Pushback first, then whatever the buffered path already took
         // from the fd; only an empty result reaches the raw read below.
@@ -2663,6 +2675,9 @@ impl IoInner {
         }
         let fd = self.fileno()?;
         Self::set_nonblock(fd)?;
+        if !raw {
+            return Ok(NonblockRead::Unbuffered);
+        }
         let mut buf = vec![0u8; maxlen];
         // SAFETY: fd is valid; buf has `maxlen` bytes of capacity.
         let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, maxlen) };

@@ -1662,6 +1662,13 @@ pub(super) fn read_onto(
         MonorubyErr::errno_with_path(&globals.store, &err, "io_fread", path)
     };
     let fd = file.as_raw_fd();
+    // In a non-blocking fiber whose scheduler defines `io_read`, the reads
+    // are the scheduler's.
+    if let Some(hooks) = super::io::scheduler_io_hooks(vm, globals)?
+        && hooks.read
+    {
+        return super::io::scheduler_read_onto(vm, globals, &hooks, fd, path, limit, buf);
+    }
     let regular = file.metadata().ok().filter(|m| m.is_file());
     if let Some(regular) = regular {
         // The size is a guess: the file may grow, and one of `/proc` says 0.
@@ -3694,7 +3701,7 @@ const STAT_FIELDS: [&str; 15] = [
 /// (`Store::add_replacing_initialize_copy`).
 #[monoruby_builtin]
 fn stat_initialize_copy(
-    vm: &mut Executor,
+    _vm: &mut Executor,
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
@@ -3704,16 +3711,7 @@ fn stat_initialize_copy(
     if self_.id() == orig.id() {
         return Ok(self_);
     }
-    if self_.is_frozen() {
-        // `rb_error_frozen_object` shows the receiver by its `inspect`,
-        // which is Ruby here (`builtins/file_stat.rb`).
-        let shown = super::encoding::rb_inspect(vm, globals, self_)?;
-        return Err(MonorubyErr::cant_modify_frozen_shown(
-            &globals.store,
-            self_,
-            &String::from_utf8_lossy(shown.as_rstring_inner().as_bytes()),
-        ));
-    }
+    self_.ensure_not_frozen(&globals.store)?;
     if self_.ty() != orig.ty() || self_.real_class(globals).id() != orig.real_class(globals).id() {
         return Err(MonorubyErr::typeerr(
             "initialize_copy should take same class object",

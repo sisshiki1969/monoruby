@@ -755,6 +755,33 @@ Ruby `Value`, called only at a catch point or the top level:
   `MonorubyErr::handled_at_raise` when the exception has left a rescue clause
   since (§5), else `$!` as it is.
 
+### A FrozenError's receiver (#3298)
+
+CRuby's `rb_error_frozen_object` writes `can't modify frozen <class>: ` and
+then `rb_inspect(receiver)`: the receiver's own `inspect` method, called
+where the error is raised. The Rust sites that find a frozen receiver
+(`MonorubyErr::cant_modify_frozen`, about a hundred of them, most without an
+`Executor`) cannot call a method, so they write the message with the builtin
+rendering and mark the error `FrozenReceiver::Unshown`.
+`Executor::show_frozen_receiver` then does what CRuby did at the raise, at
+the two places every error passes first: the first frame `handle_error_inner`
+unwinds it through (before any `ensure` body and before the `:raise` event),
+and `take_ex_obj` for an error a native caller takes over without unwinding a
+Ruby frame. The pending error is parked in `held_errors` (GC roots) while
+`inspect` runs, and the message is rebuilt from what it answered (escaped for
+the default external encoding as `rb_inspect` does; an answer that is no
+String falls back to the default rendering). When the answer is the builtin
+rendering the message already has (`FrozenReceiver::Unshown` remembers where
+it is), which is the case for every class without an `inspect` of its own,
+the message is left as it is. An exception `inspect` raises
+replaces the FrozenError, as in CRuby. A receiver whose `inspect` runs into
+the same FrozenError again is shown as ` ...` (CRuby's `rb_exec_recursive`),
+found by the `Showing` mark on a held error for the same object.
+
+The cost is the check of one byte per raised error of any class, and the
+`inspect` call per FrozenError: 12,300 → 15,000 instructions for a raise and
+rescue of one (cachegrind, a loop over a frozen String, Array and Object).
+
 ### CRuby contrast
 
 CRuby builds the exception object at `raise` (it *is* the raise). monoruby's

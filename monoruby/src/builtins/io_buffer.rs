@@ -85,6 +85,11 @@ pub(super) fn init(globals: &mut Globals) {
         builtin_sig("initialize_copy", INITIALIZE_COPY_SIG).private(),
     );
     globals.define_builtin_func(IO_BUFFER_CLASS, "free", free, 0);
+    globals.define_builtin(
+        IO_BUFFER_CLASS,
+        builtin_sig("__for_scheduler", __FOR_SCHEDULER_SIG).class_method(),
+    );
+    globals.define_builtin(IO_BUFFER_CLASS, builtin("__release", __release, 0));
     globals.define_builtin_func(IO_BUFFER_CLASS, "transfer", transfer, 0);
     globals.define_builtin(IO_BUFFER_CLASS, builtin_sig("resize", RESIZE_SIG));
     globals.define_builtin(IO_BUFFER_CLASS, builtin_sig("slice", SLICE_SIG));
@@ -1048,6 +1053,56 @@ fn __alloc(
         return Err(MonorubyErr::argumenterr("Size can't be negative!"));
     };
     Ok(Value::new_io_buffer(zeroed(size)))
+}
+
+///
+/// ### IO::Buffer.__for_scheduler
+///
+/// - __for_scheduler(size) -> IO::Buffer
+/// - __for_scheduler(string) -> IO::Buffer
+///
+/// The buffer a fiber scheduler's `io_read` / `io_write` is handed
+/// (CRuby's `rb_fiber_scheduler_io_read_memory` and
+/// `rb_fiber_scheduler_io_write_memory`): `size` bytes to read into, or
+/// the bytes of `string` to write, read-only. It is locked, and neither
+/// internal nor external as far as its flags say: the memory is the
+/// stream's in CRuby. [`__release`] ends it.
+///
+#[monoruby_builtin]
+fn __for_scheduler(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    source: Value,
+) -> Result<Value> {
+    experimental(vm, globals)?;
+    let (bytes, flags) = match source.is_rstring_inner() {
+        Some(bytes) => (bytes.as_bytes().to_vec(), BUF_READONLY),
+        None => (
+            vec![0u8; source.expect_integer(&globals.store)? as usize],
+            0,
+        ),
+    };
+    let mut inner = IoBufferInner::owned(bytes, flags);
+    inner.locked = true;
+    Ok(Value::new_io_buffer(inner))
+}
+
+///
+/// ### IO::Buffer#__release
+///
+/// - __release -> self
+///
+/// `free` for the buffer of [`__for_scheduler`], locked as it is (CRuby's
+/// `rb_io_buffer_free_locked`): a scheduler that kept the buffer finds it
+/// null.
+///
+#[monoruby_builtin]
+fn __release(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let mut buf = lfp.self_val().as_iobuffer();
+    *buf = IoBufferInner::null();
+    Ok(buf.into())
 }
 
 ///

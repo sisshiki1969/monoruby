@@ -33,7 +33,9 @@ class IO
     # What the first buffer of the process says (`experimental` in
     # builtins/io_buffer.rs calls this once), at the caller's line.
     def self.__experimental
-      at = caller(1, 1)&.first&.sub(/:in .*\z/, "")
+      # The line of the program: a buffer made for a fiber scheduler's
+      # `io_read` is made under methods of the core.
+      at = caller.find { |line| !line.start_with?("<internal:") }&.sub(/:in .*\z/, "")
       Kernel.warn("#{at}#{": " if at}warning: IO::Buffer is experimental and both the Ruby and C " \
                   "interface may change in the future!", category: :experimental)
     end
@@ -48,9 +50,16 @@ class IO
     def read(io, length = nil, offset = 0)
       length, offset = __length_and_offset(length, offset)
       io = __io_for(io, length, offset)
+      # CRuby's `rb_io_buffer_read`: in a non-blocking fiber the read is
+      # the scheduler's, into this buffer.
+      if (scheduler = Fiber.current_scheduler) && scheduler.respond_to?(:io_read)
+        return scheduler.io_read(io, self, length, offset)
+      end
       Kernel.raise AccessError, "Buffer is not writable!" if readonly?
+      # One read(2) of the descriptor after another: what the stream has
+      # buffered is not looked at (`io_buffer_read_internal`).
       __transfer(length, size - offset) do |total, room|
-        chunk = io.readpartial(room)
+        chunk = io.__read_raw(room)
         set_string(chunk, offset + total)
         chunk.bytesize
       end
@@ -63,6 +72,9 @@ class IO
       from = __num2long(from)
       length, offset = __length_and_offset(length, offset)
       io = __io_for(io, length, offset)
+      if (scheduler = Fiber.current_scheduler) && scheduler.respond_to?(:io_pread)
+        return scheduler.io_pread(io, self, from, length, offset)
+      end
       Kernel.raise AccessError, "Buffer is not writable!" if readonly?
       __transfer(length, size - offset) do |total, room|
         chunk = io.pread(room, from + total)
@@ -78,8 +90,13 @@ class IO
     def write(io, length = nil, offset = 0)
       length, offset = __length_and_offset(length, offset)
       io = __io_for(io, length, offset)
+      # `rb_io_buffer_write`: the scheduler's in a non-blocking fiber.
+      if (scheduler = Fiber.current_scheduler) && scheduler.respond_to?(:io_write)
+        return scheduler.io_write(io, self, length, offset)
+      end
+      # write(2) to the descriptor, ahead of what the stream has buffered.
       __transfer(length, size - offset) do |total, room|
-        io.write(get_string(offset + total, room))
+        io.__write_raw(get_string(offset + total, room))
       end
     end
 
@@ -90,6 +107,9 @@ class IO
       from = __num2long(from)
       length, offset = __length_and_offset(length, offset)
       io = __io_for(io, length, offset)
+      if (scheduler = Fiber.current_scheduler) && scheduler.respond_to?(:io_pwrite)
+        return scheduler.io_pwrite(io, self, from, length, offset)
+      end
       __transfer(length, size - offset) do |total, room|
         io.pwrite(get_string(offset + total, room), from + total)
       end

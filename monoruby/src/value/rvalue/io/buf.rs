@@ -99,6 +99,146 @@ impl Write for StdFd {
 }
 
 // ---------------------------------------------------------------------
+// reads and writes a fiber scheduler does
+// ---------------------------------------------------------------------
+//
+// In a non-blocking fiber whose scheduler defines `io_read` / `io_write`,
+// CRuby hands every `read(2)` and `write(2)` of a stream to the scheduler
+// (`rb_io_read_memory`, `rb_io_write_memory`). The scheduler is Ruby and
+// the places that would make the system call are deep inside an operation
+// that holds the stream, so they do not call it themselves:
+//
+// * a read with nothing fed to it notes how much it wanted and reports
+//   `WouldBlock`, which every operation already survives (what it has
+//   read so far is kept for the retry). The caller
+//   (`builtins::io::blocking_io_region`) asks the scheduler, feeds the
+//   bytes it answered and runs the operation again;
+// * a write is taken as written and its bytes are queued, a chunk per
+//   `write(2)`. The caller hands the chunks to the scheduler once the
+//   operation is through, so the stream's own buffer is never left with
+//   bytes a second fiber could send again.
+//
+// The state lives for one run of the operation: `sched_begin` to
+// `sched_end`, with no Ruby in between.
+
+/// What the scheduler answered to the read a stream asked for.
+pub(crate) enum Fed {
+    /// The bytes read; none at the end of the stream.
+    Data(Vec<u8>),
+    /// The read failed with this `errno`.
+    Fail(i32),
+}
+
+/// What an operation left for its caller ([`sched_end`]).
+#[derive(Default)]
+pub(crate) struct SchedDone {
+    /// The size of the read the operation stopped at, with `WouldBlock`.
+    pub(crate) asked: Option<usize>,
+    /// Bytes that were fed and not read.
+    pub(crate) unread: Vec<u8>,
+    /// The writes the operation made, in order.
+    pub(crate) outbox: Vec<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct SchedState {
+    asked: Option<usize>,
+    fed: Option<Fed>,
+    outbox: Vec<Vec<u8>>,
+}
+
+thread_local! {
+    /// Bit 0: reads are the scheduler's; bit 1: writes are.
+    static SCHED_HOOKS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static SCHED_STATE: std::cell::RefCell<SchedState> =
+        std::cell::RefCell::new(SchedState::default());
+}
+
+const SCHED_READ: u8 = 1;
+const SCHED_WRITE: u8 = 2;
+
+/// The operation that follows on this thread reads and / or writes
+/// through a fiber scheduler; `fed` answers the read its last run asked
+/// for.
+pub(crate) fn sched_begin(read: bool, write: bool, fed: Option<Fed>) {
+    SCHED_HOOKS.set(if read { SCHED_READ } else { 0 } | if write { SCHED_WRITE } else { 0 });
+    SCHED_STATE.with_borrow_mut(|st| {
+        st.asked = None;
+        st.fed = fed;
+    });
+}
+
+/// The operation is through, or stopped.
+pub(crate) fn sched_end() -> SchedDone {
+    SCHED_HOOKS.set(0);
+    SCHED_STATE.with_borrow_mut(|st| SchedDone {
+        asked: st.asked.take(),
+        unread: match st.fed.take() {
+            Some(Fed::Data(rest)) => rest,
+            _ => vec![],
+        },
+        outbox: std::mem::take(&mut st.outbox),
+    })
+}
+
+/// One `read(2)` of a stream, which is the scheduler's where reads are.
+#[inline]
+pub(crate) fn raw_read(inner: &mut impl Read, out: &mut [u8]) -> std::io::Result<usize> {
+    if SCHED_HOOKS.get() & SCHED_READ != 0 && !out.is_empty() {
+        return sched_read(out);
+    }
+    inner.read(out)
+}
+
+#[cold]
+fn sched_read(out: &mut [u8]) -> std::io::Result<usize> {
+    SCHED_STATE.with_borrow_mut(|st| match st.fed.take() {
+        Some(Fed::Data(mut data)) => {
+            let n = data.len().min(out.len());
+            out[..n].copy_from_slice(&data[..n]);
+            if n < data.len() {
+                data.drain(..n);
+                st.fed = Some(Fed::Data(data));
+            }
+            Ok(n)
+        }
+        Some(Fed::Fail(errno)) => Err(std::io::Error::from_raw_os_error(errno)),
+        None => {
+            st.asked = Some(out.len());
+            Err(std::io::ErrorKind::WouldBlock.into())
+        }
+    })
+}
+
+/// Whether the `write(2)` of `data` that would come next is the
+/// scheduler's: it is queued then, and counts as written in full.
+#[inline]
+pub(crate) fn sched_write(data: &[u8]) -> bool {
+    if SCHED_HOOKS.get() & SCHED_WRITE == 0 {
+        return false;
+    }
+    sched_queue(data);
+    true
+}
+
+#[cold]
+fn sched_queue(data: &[u8]) {
+    if !data.is_empty() {
+        SCHED_STATE.with_borrow_mut(|st| st.outbox.push(data.to_vec()));
+    }
+}
+
+/// A stream read by [`raw_read`]: for a read that goes around the buffer
+/// of an [`IoReader`] (`sysread`).
+pub(crate) struct RawRead<'a, T>(pub(crate) &'a mut T);
+
+impl<T: Read> Read for RawRead<'_, T> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        raw_read(self.0, out)
+    }
+}
+
+// ---------------------------------------------------------------------
 // read side
 // ---------------------------------------------------------------------
 
@@ -185,7 +325,7 @@ impl<T> IoReader<T> {
     {
         debug_assert!(self.pos == self.cap);
         self.discard_buffer();
-        self.inner.read(out)
+        raw_read(&mut self.inner, out)
     }
 
     fn discard_buffer(&mut self) {
@@ -201,7 +341,7 @@ impl<T: Read> Read for IoReader<T> {
         // would only add a copy.
         if self.pos == self.cap && out.len() >= self.buf.len() {
             self.discard_buffer();
-            return self.inner.read(out);
+            return raw_read(&mut self.inner, out);
         }
         let n = {
             let avail = self.fill_buf()?;
@@ -220,7 +360,7 @@ impl<T: Read> std::io::BufRead for IoReader<T> {
             // The buffer is spent, so refilling cannot lose anything. On
             // error `pos`/`cap` are left as they are (both meaning
             // "empty"), so a retry simply reads again.
-            self.cap = self.inner.read(&mut self.buf)?;
+            self.cap = raw_read(&mut self.inner, &mut self.buf)?;
             self.pos = 0;
         }
         Ok(&self.buf[self.pos..self.cap])
@@ -383,6 +523,10 @@ impl WriteBuf {
             if signal_pending() {
                 break Err(DrainErr::Signal);
             }
+            if sched_write(&self.buf[written..]) {
+                written = self.buf.len();
+                continue;
+            }
             match sink.write(&self.buf[written..]) {
                 Ok(0) => break Err(DrainErr::Io(std::io::Error::other("write returned 0"))),
                 Ok(n) => written += n,
@@ -455,6 +599,10 @@ fn write_direct(
     while *progress < data.len() {
         if signal_pending() {
             return Err(DrainErr::Signal);
+        }
+        if sched_write(&data[*progress..]) {
+            *progress = data.len();
+            continue;
         }
         match sink.write(&data[*progress..]) {
             Ok(0) => return Err(DrainErr::Io(std::io::Error::other("write returned 0"))),
