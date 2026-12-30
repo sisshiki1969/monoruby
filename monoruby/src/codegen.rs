@@ -2373,8 +2373,8 @@ impl Codegen {
     /// `(offset from the block start, instruction text)`.
     #[cfg(feature = "emit-asm")]
     fn disas_current_page(&self) -> Vec<(usize, String)> {
-        let (start, code_end, _) = self.jit.code_block.last().unwrap();
-        if *code_end - *start == 0 {
+        let (start, code_end, _) = self.jit.last_code_block.unwrap();
+        if code_end - start == 0 {
             return vec![];
         }
         let dump = self.jit.dump_code().unwrap();
@@ -2423,12 +2423,12 @@ impl Codegen {
     ///
     #[cfg(feature = "emit-asm")]
     pub(crate) fn dump_disas(&mut self, store: &Store, asmir_dump: &[AsmIrDumpEntry]) {
-        let (start, code_end, end) = self.jit.code_block.last().unwrap();
+        let (start, code_end, end) = self.jit.last_code_block.unwrap();
         eprintln!(
             "      offset:{:?} code: {} bytes  data: {} bytes",
             start,
-            *code_end - *start,
-            *end - *code_end
+            code_end - start,
+            end - code_end
         );
         let print_entry = |e: &AsmIrDumpEntry| {
             let indent = "   ".repeat(e.depth);
@@ -2450,7 +2450,7 @@ impl Codegen {
         };
         let list_page = |this: &mut Self, page: usize| {
             this.jit.select_page(page);
-            let base = this.jit.code_block.last().unwrap().0 - Pos::from(0);
+            let base = this.jit.last_code_block.unwrap().0 - Pos::from(0);
             let dump = this.disas_current_page();
             let mut entries = asmir_dump.iter().filter(|e| e.page == page).peekable();
             for (off, text) in dump {

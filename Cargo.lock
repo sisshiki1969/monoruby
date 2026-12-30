@@ -980,7 +980,7 @@ dependencies = [
 [[package]]
 name = "monoasm"
 version = "0.1.0"
-source = "git+https://github.com/sisshiki1969/monoasm.git?branch=aarch#225dec7328b964f98146b91cead2d7693f708450"
+source = "git+https://github.com/sisshiki1969/monoasm.git?branch=aarch#7cc27bb4482c0a43ebfcaee78cf1839a26ddc657"
 dependencies = [
  "chrono",
  "libc",
@@ -994,7 +994,7 @@ dependencies = [
 [[package]]
 name = "monoasm_macro"
 version = "0.1.0"
-source = "git+https://github.com/sisshiki1969/monoasm.git?branch=aarch#225dec7328b964f98146b91cead2d7693f708450"
+source = "git+https://github.com/sisshiki1969/monoasm.git?branch=aarch#7cc27bb4482c0a43ebfcaee78cf1839a26ddc657"
 dependencies = [
  "proc-macro2",
  "quote",
