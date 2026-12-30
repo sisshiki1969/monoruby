@@ -333,6 +333,11 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(file, builtin_sig("stat", FILE_STAT_SIG).class_method());
     globals.define_builtin(file, builtin_sig("lstat", FILE_LSTAT_SIG).class_method());
     globals.define_builtin(stat, builtin_sig("initialize", STAT_INITIALIZE_SIG));
+    let init_copy_fid = globals.define_builtin(
+        stat,
+        builtin_sig("initialize_copy", STAT_INITIALIZE_COPY_SIG).private(),
+    );
+    globals.store.add_replacing_initialize_copy(init_copy_fid);
     globals.define_builtin_func(IO_CLASS, "stat", file_instance_stat, 0);
     globals.define_builtin_func(file, "stat", file_instance_stat, 0);
     globals.define_builtin_func(file, "lstat", file_instance_lstat, 0);
@@ -3654,6 +3659,77 @@ fn stat_initialize(
         .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "rb_stat_init", &path))?;
     fill_stat_ivars(globals, lfp.self_val(), &metadata)?;
     Ok(Value::nil())
+}
+
+/// The hidden instance variables a `File::Stat` keeps its `struct stat`
+/// in ([`fill_stat_ivars`]).
+const STAT_FIELDS: [&str; 15] = [
+    "/__dev",
+    "/__ino",
+    "/__mode",
+    "/__nlink",
+    "/__uid",
+    "/__gid",
+    "/__rdev",
+    "/__size",
+    "/__blksize",
+    "/__blocks",
+    "/__atime",
+    "/__mtime",
+    "/__ctime",
+    "/__btime_sec",
+    "/__btime_nsec",
+];
+
+///
+/// ### File::Stat#initialize_copy
+///
+/// - initialize_copy(orig) -> self
+///
+/// CRuby's `rb_stat_init_copy`: after `rb_obj_init_copy`'s checks (the
+/// receiver itself, a frozen receiver, another class), the receiver's
+/// `struct stat` becomes *orig*'s, an uninitialized one included. `dup`
+/// and `clone` do not come here while the hooks are the builtin ones:
+/// their shallow copy has the fields already
+/// (`Store::add_replacing_initialize_copy`).
+#[monoruby_builtin]
+fn stat_initialize_copy(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    orig: Value,
+) -> Result<Value> {
+    let self_ = lfp.self_val();
+    if self_.id() == orig.id() {
+        return Ok(self_);
+    }
+    if self_.is_frozen() {
+        // `rb_error_frozen_object` shows the receiver by its `inspect`,
+        // which is Ruby here (`builtins/file_stat.rb`).
+        let shown = super::encoding::rb_inspect(vm, globals, self_)?;
+        return Err(MonorubyErr::cant_modify_frozen_shown(
+            &globals.store,
+            self_,
+            &String::from_utf8_lossy(shown.as_rstring_inner().as_bytes()),
+        ));
+    }
+    if self_.ty() != orig.ty() || self_.real_class(globals).id() != orig.real_class(globals).id() {
+        return Err(MonorubyErr::typeerr(
+            "initialize_copy should take same class object",
+        ));
+    }
+    for name in STAT_FIELDS {
+        let name = IdentId::get_id(name);
+        // A field *orig* lacks (all of them when it is uninitialized, the
+        // birth time on a file system that records none) reads as `nil`
+        // in the Ruby half, set or not.
+        let val = globals.store.get_ivar(orig, name).unwrap_or_default();
+        if !val.is_nil() || globals.store.get_ivar(self_, name).is_some() {
+            globals.store.set_ivar(self_, name, val)?;
+        }
+    }
+    Ok(self_)
 }
 
 ///

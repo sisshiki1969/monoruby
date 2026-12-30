@@ -334,7 +334,7 @@ fn div(
             let r = val_to_rat(vm, globals, rhs)?;
             Ok(Value::rational_from_inner(lhs.div(&r)?))
         }
-        RV::Float(f) => Ok(Value::float(lhs.to_f() / f)),
+        RV::Float(f) => Ok(Value::float(lhs.to_f().ruby_div(&f))),
         _ => {
             // `rb_num_coerce_bin`
             crate::value::coerce::num_coerce_bin(
