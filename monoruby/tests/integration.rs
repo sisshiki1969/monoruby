@@ -169,6 +169,7 @@ mod finalizers;
 mod fixpoint_chain;
 mod flip_flop;
 mod float_across_block_call;
+mod float_boxing_registers;
 mod float_call_convention;
 mod fixnum_or_float_cache;
 mod float_copy_literal_merge;
