@@ -300,6 +300,12 @@ fn handle_error_inner(
                 // fall through to the ordinary exception handling below
                 // (rescue table of this frame, or propagate).
             }
+            // A FrozenError shows its receiver by the receiver's `inspect`,
+            // asked in the first frame the error reaches. That runs Ruby,
+            // which can move this frame to the heap and can raise.
+            vm.show_frozen_receiver(globals);
+            lfp = vm.cfp().lfp();
+            let info = &globals.store[iseq_id];
             let sourceinfo = info.sourceinfo.clone();
             let loc = info.sourcemap[pc.to_usize()];
             let fid = info.func_id();

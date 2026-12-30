@@ -314,6 +314,27 @@ impl std::ops::DerefMut for MonorubyErr {
 
 const NO_KEYWORDS_ACCEPTED: &str = "no keywords accepted";
 
+/// How far the message of a FrozenError is.
+///
+/// CRuby's `rb_error_frozen_object` shows the receiver with `rb_inspect`,
+/// which calls its `inspect` method. Most of the places that find an
+/// object frozen have no `Executor` to call a method with, so
+/// [`MonorubyErr::cant_modify_frozen`] writes the builtin rendering and
+/// leaves the error `Unshown`; the first place the error passes that can
+/// run Ruby asks the method (`Executor::show_frozen_receiver`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrozenReceiver {
+    /// The message is final.
+    Shown,
+    /// The receiver's `inspect` has not been asked yet: the bytes
+    /// `at..end` of the message are the builtin rendering.
+    Unshown { at: u32, end: u32 },
+    /// The receiver's `inspect` is running for this error. A second
+    /// FrozenError of the same receiver raised meanwhile shows ` ...`
+    /// instead (CRuby's `rb_exec_recursive`).
+    Showing,
+}
+
 /// What a [`MonorubyErr`] points to; its fields and methods are reached
 /// through the `MonorubyErr`.
 #[derive(Debug, Clone, PartialEq)]
@@ -331,6 +352,9 @@ pub struct ErrorBody {
     /// or past the `rescue` clauses that did not match is the same raise
     /// going on (`builtins/tracepoint.rs`).
     pub(crate) raise_traced: bool,
+    /// Whether the message of a FrozenError the interpreter built still
+    /// shows its receiver in the builtin form ([`FrozenReceiver`]).
+    pub(crate) frozen_receiver: FrozenReceiver,
     /// An explicitly given `cause:` keyword (`Some(nil)` for `cause: nil`).
     /// When set, `take_ex_obj` records it as the exception's cause and
     /// suppresses the implicit `$!` chaining.
@@ -446,6 +470,7 @@ impl MonorubyErr {
             trace: vec![],
             original: None,
             raise_traced: false,
+            frozen_receiver: FrozenReceiver::Shown,
             explicit_cause: None,
             handled_at_raise: None,
             payload: None,
@@ -708,6 +733,7 @@ impl MonorubyErr {
             trace,
             original: None,
             raise_traced: false,
+            frozen_receiver: FrozenReceiver::Shown,
             explicit_cause: None,
             handled_at_raise: None,
             payload: None,
@@ -742,6 +768,7 @@ impl MonorubyErr {
             trace: vec![(Some((loc, sourceinfo)), func_id, None)],
             original: None,
             raise_traced: false,
+            frozen_receiver: FrozenReceiver::Shown,
             explicit_cause: None,
             handled_at_raise: None,
             raw_message: None,
@@ -2235,36 +2262,76 @@ impl MonorubyErr {
         MonorubyErr::new(MonorubyErrKind::Frozen(None), msg)
     }
 
+    ///
+    /// `can't modify frozen C: <receiver>` (CRuby's
+    /// `rb_error_frozen_object`).
+    ///
+    /// The receiver is shown in the builtin form here; its `inspect`
+    /// method is asked by the first place the error passes that can run
+    /// Ruby ([`FrozenReceiver`]).
+    ///
     pub(crate) fn cant_modify_frozen(store: &Store, val: Value) -> MonorubyErr {
-        // Under --debug-frozen-string-literal, point at the string
-        // literal's creation site (CRuby: `..., created at file:line`).
-        let created = match crate::value::string_origin(val.id()) {
-            Some(origin) => format!(", created at {origin}"),
-            None => String::new(),
-        };
-        MonorubyErr::new(
-            MonorubyErrKind::Frozen(Some(val)),
-            format!(
-                "can't modify frozen {}: {}{}",
-                val.get_real_class_name(store),
-                val.inspect(store),
-                created,
-            ),
-        )
-        .quoting(store, val)
+        let mut msg = format!("can't modify frozen {}: ", val.get_real_class_name(store));
+        let at = msg.len() as u32;
+        msg.push_str(&val.inspect(store));
+        let end = msg.len() as u32;
+        msg.push_str(&Self::frozen_created_at(val));
+        let mut err = MonorubyErr::new(MonorubyErrKind::Frozen(Some(val)), msg).quoting(store, val);
+        err.frozen_receiver = FrozenReceiver::Unshown { at, end };
+        err
     }
 
-    /// [`Self::cant_modify_frozen`] for a receiver whose `inspect` is a
-    /// method written in Ruby: *shown* is what it answered.
-    pub(crate) fn cant_modify_frozen_shown(store: &Store, val: Value, shown: &str) -> MonorubyErr {
-        MonorubyErr::new(
-            MonorubyErrKind::Frozen(Some(val)),
-            format!(
-                "can't modify frozen {}: {shown}",
-                val.get_real_class_name(store),
-            ),
-        )
-        .quoting(store, val)
+    /// Under --debug-frozen-string-literal, point at the string
+    /// literal's creation site (CRuby: `..., created at file:line`).
+    fn frozen_created_at(val: Value) -> String {
+        match crate::value::string_origin(val.id()) {
+            Some(origin) => format!(", created at {origin}"),
+            None => String::new(),
+        }
+    }
+
+    ///
+    /// Write the message of [`Self::cant_modify_frozen`] again, with the
+    /// receiver shown as *shown*: what its `inspect` answered
+    /// (`rb_inspect`), as bytes in *enc*. *builtin* is where the message
+    /// has the builtin rendering (`FrozenReceiver::Unshown`).
+    ///
+    pub(crate) fn show_frozen_receiver(
+        &mut self,
+        store: &Store,
+        val: Value,
+        shown: &[u8],
+        enc: Encoding,
+        builtin: Option<(u32, u32)>,
+    ) {
+        // The method answered what the message already says, which is
+        // the case for every class that has no `inspect` of its own.
+        if let Some((at, end)) = builtin
+            && self.raw_message.is_none()
+            && (enc == Encoding::UTF8 || shown.is_ascii())
+            && self.message.as_bytes().get(at as usize..end as usize) == Some(shown)
+        {
+            return;
+        }
+        // The class's name as `quoting` leaves it, which is exact where
+        // the name is not UTF-8 text.
+        let head = MonorubyErr::frozenerr(format!(
+            "can't modify frozen {}: ",
+            val.get_real_class_name(store)
+        ))
+        .quoting(store, val);
+        let mut buf = MessageBuf::default();
+        match &head.raw_message {
+            Some((raw, enc)) => buf.push(store, raw, *enc),
+            None => buf.push(store, head.message.as_bytes(), Encoding::UTF8),
+        }
+        buf.push(store, shown, enc);
+        buf.push(
+            store,
+            Self::frozen_created_at(val).as_bytes(),
+            Encoding::UTF8,
+        );
+        self.set_message_buf(buf);
     }
 
     pub(crate) fn loaderr(msg: impl ToString, path: PathBuf) -> MonorubyErr {

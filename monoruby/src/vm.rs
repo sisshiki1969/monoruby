@@ -87,6 +87,11 @@ pub(crate) struct Vm {
     /// Whether branch coverage is set up (`coverage::branch_markers`),
     /// for the parser, which is handed no `Store`.
     branch_markers: Cell<bool>,
+    /// Whether a Ruby thread other than the running one is alive: what
+    /// the registry's list and its current thread say, kept by
+    /// `Scheduler::sync_others` at every change of either, so that
+    /// asking (every IO operation does) is one load.
+    other_threads: Cell<bool>,
 }
 
 impl Vm {
@@ -116,6 +121,7 @@ impl Vm {
             ancestry: RefCell::new(Default::default()),
             class_version_word: Cell::new(std::ptr::null()),
             branch_markers: Cell::new(false),
+            other_threads: Cell::new(false),
         }
     }
 }
@@ -219,6 +225,12 @@ fn create() -> &'static Vm {
     let _ = OWNER.try_with(|o| o.set(Some(VmOwner(p))));
     // SAFETY: freshly allocated, now owned by this thread (see `vm`).
     unsafe { &*p }
+}
+
+/// See `Vm::other_threads`.
+#[inline]
+pub(crate) fn other_threads() -> &'static Cell<bool> {
+    &vm().other_threads
 }
 
 /// A field of the current thread's [`Vm`], with the `with` / `try_with`

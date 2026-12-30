@@ -295,5 +295,54 @@ class IO
     count.times { left.pop }
     raise error if raise_here
   end
-  private_class_method :__fiber_wait, :__interrupt_fiber_waits
+
+  # A `read(2)` of `io` that `scheduler` does for the fiber (CRuby's
+  # rb_fiber_scheduler_io_read_memory): `scheduler.io_read(io, buffer, 0, 0)`
+  # with a locked buffer of `size` bytes for it to fill, which is gone
+  # when the call returns. Answers the bytes read, none at the end of the
+  # stream, or the `-errno` of a read that failed. The read has an entry
+  # in `waits` like a wait (`__fiber_wait`). With `from`, a read at that
+  # position of the stream: `scheduler.io_pread(io, buffer, from, 0, 0)`.
+  def self.__fiber_read(waits, scheduler, io, size, from)
+    wait = [Fiber.current, Thread.current, scheduler, READABLE, nil]
+    waits << wait
+    buffer = Buffer.__for_scheduler(size)
+    begin
+      result = if from
+        scheduler.io_pread(io, buffer, from, 0, 0)
+      else
+        scheduler.io_read(io, buffer, 0, 0)
+      end
+      result = __to_int(result) unless ::Integer === result
+      result < 0 ? result : buffer.get_string(0, result < size ? result : size)
+    ensure
+      buffer.__release
+      waits.delete(wait)
+      wait[4]&.push(true)
+    end
+  end
+
+  # A `write(2)` of `bytes` to `io` that `scheduler` does
+  # (rb_fiber_scheduler_io_write_memory): `scheduler.io_write(io, buffer,
+  # 0, 0)` with a locked read-only buffer of the bytes. Answers how many
+  # were written, or `-errno`. With `from`, a write at that position:
+  # `scheduler.io_pwrite(io, buffer, from, 0, 0)`.
+  def self.__fiber_write(waits, scheduler, io, bytes, from)
+    wait = [Fiber.current, Thread.current, scheduler, WRITABLE, nil]
+    waits << wait
+    buffer = Buffer.__for_scheduler(bytes)
+    begin
+      result = if from
+        scheduler.io_pwrite(io, buffer, from, 0, 0)
+      else
+        scheduler.io_write(io, buffer, 0, 0)
+      end
+      ::Integer === result ? result : __to_int(result)
+    ensure
+      buffer.__release
+      waits.delete(wait)
+      wait[4]&.push(true)
+    end
+  end
+  private_class_method :__fiber_wait, :__interrupt_fiber_waits, :__fiber_read, :__fiber_write
 end

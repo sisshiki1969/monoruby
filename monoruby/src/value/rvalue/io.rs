@@ -10,7 +10,8 @@ use std::{
     sync::{LazyLock, Mutex, MutexGuard},
 };
 
-use buf::{DrainErr, IoReader, IoWriter, StdFd, WriteBuf};
+use buf::{DrainErr, IoReader, IoWriter, RawRead, ReadOnto, StdFd, WriteBuf};
+pub(crate) use buf::{Fed, IO_BUF_CAPA, sched_begin, sched_end};
 pub(crate) use writeconv::WriteConv;
 
 use super::*;
@@ -376,14 +377,50 @@ fn read_step(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
     }
 }
 
-/// How much a single unbuffered `read(2)` asks for at most.
+/// The first piece of a read to the end of a stream, and the least a
+/// later one asks for.
 const READ_CHUNK: usize = 8192;
+
+/// The first piece of a sized read.
+const READ_FIRST_SIZED: usize = 64 * 1024;
+
+/// [`read_step`] for a read appended to `out` ([`ReadOnto`]).
+fn read_step_onto(
+    reader: &mut impl ReadOnto,
+    out: &mut Vec<u8>,
+    want: usize,
+) -> std::io::Result<usize> {
+    loop {
+        match reader.read_onto(out, want) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted && !signal_pending() => continue,
+            r => return r,
+        }
+    }
+}
 
 /// Signal-interruptible replacement for `bytes().take(len).collect()`:
 /// append up to `len` bytes to `out`, stopping early at EOF. On
 /// `Interrupted`, bytes read so far remain in `out` so the caller can
 /// preserve them (pushback) before surfacing the interrupt.
-fn read_upto(reader: &mut impl Read, len: usize, out: &mut Vec<u8>) -> std::io::Result<()> {
+///
+/// The pieces it reads in (#3302). The first is small (`first` at most):
+/// most streams end within it, and a `read(1 << 40)` of a short file must
+/// not allocate what it asks for. When that piece comes back full, a
+/// regular file is asked how much it has left, and the rest is one
+/// `read(2)` into a result sized once, with one byte to spare for the read
+/// that finds the end, as in CRuby (`remain_size`). Any other stream is
+/// read in pieces as large as what it has given so far.
+fn read_upto_by(
+    reader: &mut impl ReadOnto,
+    len: usize,
+    first: usize,
+    out: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    // Whether the piece before came back as large as it was asked for,
+    // and whether the stream has been asked for its size.
+    let mut full = false;
+    let mut sized = false;
+    let mut began = false;
     while out.len() < len {
         // A signal delivered while we were in userspace (e.g. right after
         // the previous chunk) sets the pending bit without EINTR-ing
@@ -392,52 +429,50 @@ fn read_upto(reader: &mut impl Read, len: usize, out: &mut Vec<u8>) -> std::io::
         if signal_pending() {
             return Err(std::io::ErrorKind::Interrupted.into());
         }
-        // Read straight into `out`'s tail. A fixed `[0u8; 8192]` scratch
-        // array here cost an 8 KiB `memset` *per call* — 60% of `IO#getc`,
-        // which asks for a single byte.
-        let want = (len - out.len()).min(READ_CHUNK);
-        let start = out.len();
-        out.resize(start + want, 0);
-        let n = match read_step(reader, &mut out[start..]) {
-            Ok(n) => n,
-            Err(e) => {
-                // Drop the uninitialised tail but keep what was read, so
-                // the caller can push it back before the interrupt
-                // propagates.
-                out.truncate(start);
-                return Err(e);
+        let left = len - out.len();
+        if full && !sized {
+            sized = true;
+            if let Some(rest) = reader.rest_of_file()
+                && rest > 0
+            {
+                out.reserve_exact(rest.saturating_add(1).min(left));
             }
-        };
-        out.truncate(start + n);
+        }
+        let spare = out.capacity() - out.len();
+        let want = if !began {
+            first
+        } else if spare > 0 {
+            // What is reserved is read into before anything is added to
+            // it: the one spare byte of a sized result finds the end
+            // without the megabytes before it being moved.
+            spare
+        } else {
+            out.len().max(READ_CHUNK)
+        }
+        .min(left);
+        began = true;
+        // Straight into `out`'s tail. A fixed `[0u8; 8192]` scratch array
+        // here cost an 8 KiB `memset` *per call* — 60% of `IO#getc`, which
+        // asks for a single byte. On an error `out` holds what was read
+        // before it, so the caller can push that back before the
+        // interrupt propagates.
+        let n = read_step_onto(reader, out, want)?;
         if n == 0 {
             break;
         }
+        full = n == want;
     }
     Ok(())
 }
 
+fn read_upto(reader: &mut impl ReadOnto, len: usize, out: &mut Vec<u8>) -> std::io::Result<()> {
+    read_upto_by(reader, len, READ_FIRST_SIZED, out)
+}
+
 /// Signal-interruptible replacement for `read_to_end`. On `Interrupted`,
 /// bytes read so far remain in `out`.
-fn read_all(reader: &mut impl Read, out: &mut Vec<u8>) -> std::io::Result<()> {
-    loop {
-        // See `read_upto` on why this is checked before every kernel entry.
-        if signal_pending() {
-            return Err(std::io::ErrorKind::Interrupted.into());
-        }
-        let start = out.len();
-        out.resize(start + READ_CHUNK, 0);
-        let n = match read_step(reader, &mut out[start..]) {
-            Ok(n) => n,
-            Err(e) => {
-                out.truncate(start);
-                return Err(e);
-            }
-        };
-        out.truncate(start + n);
-        if n == 0 {
-            return Ok(());
-        }
-    }
+fn read_all(reader: &mut impl ReadOnto, out: &mut Vec<u8>) -> std::io::Result<()> {
+    read_upto_by(reader, usize::MAX, READ_CHUNK, out)
 }
 
 /// Signal-interruptible replacement for `BufRead::read_until`: append to
@@ -1058,6 +1093,8 @@ pub enum NonblockRead {
     Data(Vec<u8>),
     WouldBlock,
     Eof,
+    /// Nothing is buffered, and the caller does the read.
+    Unbuffered,
 }
 
 /// Outcome of a non-blocking `IO#write_nonblock`.
@@ -1728,6 +1765,11 @@ impl IoInner {
         reader: Option<std::os::fd::OwnedFd>,
         writer: Option<std::os::fd::OwnedFd>,
     ) -> Self {
+        // The parent's ends are non-blocking, as every pipe CRuby makes
+        // is (#3304); the child's are its standard streams.
+        for fd in reader.iter().chain(writer.iter()) {
+            crate::builtins::spawn::set_nonblock(fd.as_raw_fd());
+        }
         let reader = reader.map(|fd| IoReader::new(std::process::ChildStdout::from(fd)));
         // Synchronized, as CRuby's `IO.popen` is — the child is waiting on
         // the other end of this pipe.
@@ -1913,9 +1955,15 @@ impl IoInner {
     /// `Popen` are separate descriptors: what its child has to see before
     /// it answers goes out ahead of the wait for input
     /// (`flush_before_read` in `builtins/io.rs`), as the pipe can be full.
+    ///
+    /// Not for a stream that is not readable: the read that follows
+    /// raises for that, as CRuby checks the mode first
+    /// (`rb_io_check_readable`). Flushing first, the read of the write
+    /// end of a full pipe waited for room, or failed with the flush's
+    /// error.
     fn flush_wbuf_before_read(&self) -> Result<()> {
         match &self.kind {
-            IoKind::File(file) => file.drain_wbuf().map_err(|e| match e {
+            IoKind::File(file) if file.readable => file.drain_wbuf().map_err(|e| match e {
                 DrainErr::Signal => MonorubyErr::signal_interrupt(),
                 DrainErr::WouldBlock => MonorubyErr::would_block_interrupt(),
                 DrainErr::Io(e) => MonorubyErr::ioerr(e.to_string()),
@@ -2395,7 +2443,14 @@ impl IoInner {
             if !partial.is_empty()
                 && let Some(cell) = pushback
             {
-                cell.borrow_mut().splice(0..0, partial);
+                let mut pb = cell.borrow_mut();
+                if pb.is_empty() {
+                    // Handed over, not copied: a pipe is non-blocking, so
+                    // a long read of one runs dry and comes here often.
+                    *pb = partial;
+                } else {
+                    pb.splice(0..0, partial);
+                }
             }
             interrupt_marker(kind)
         };
@@ -2438,7 +2493,7 @@ impl IoInner {
                             reader.consume(avail);
                         }
                         if buf.len() < length {
-                            read_upto(reader.get_mut(), length, &mut buf)
+                            read_upto(&mut RawRead(reader.get_mut()), length, &mut buf)
                         } else {
                             Ok(())
                         }
@@ -2513,7 +2568,7 @@ impl IoInner {
                 // `sysread` bypasses the buffer (CRuby raises if anything
                 // is buffered; monoruby just reads the fd directly).
                 let mut buf = vec![0u8; need];
-                let n = read_step(stdin_buf().get_mut(), &mut buf)
+                let n = read_step(&mut RawRead(stdin_buf().get_mut()), &mut buf)
                     .map_err(|e| map_read_err(e, MonorubyErr::runtimeerr))?;
                 buf.truncate(n);
                 buf
@@ -2531,7 +2586,7 @@ impl IoInner {
                 // below simply returns whatever is available.
                 let _ = reader.seek(SeekFrom::Current(0));
                 let mut buf = vec![0u8; need];
-                let n = match read_step(reader.get_mut(), &mut buf) {
+                let n = match read_step(&mut RawRead(reader.get_mut()), &mut buf) {
                     Ok(n) => n,
                     Err(e) if is_interrupt_kind(e.kind()) => {
                         // Preserve pushback bytes already drained into
@@ -2560,7 +2615,7 @@ impl IoInner {
                     None => return Err(MonorubyErr::ioerr("not opened for reading")),
                 };
                 let mut buf = vec![0u8; need];
-                let n = match read_step(reader.get_mut(), &mut buf) {
+                let n = match read_step(&mut RawRead(reader.get_mut()), &mut buf) {
                     Ok(n) => n,
                     Err(e) if is_interrupt_kind(e.kind()) => {
                         if !out.is_empty() {
@@ -2633,7 +2688,16 @@ impl IoInner {
         }
     }
 
-    pub fn read_nonblock(&mut self, maxlen: usize, store: &Store) -> Result<NonblockRead> {
+    /// `IO#read_nonblock` core: what is buffered, else one non-blocking
+    /// `read(2)`. With `raw` false the descriptor is not read: an empty
+    /// buffer answers `Unbuffered`, and the caller reads (a fiber
+    /// scheduler's `io_read`).
+    pub fn read_nonblock(
+        &mut self,
+        maxlen: usize,
+        store: &Store,
+        raw: bool,
+    ) -> Result<NonblockRead> {
         self.flush_wbuf_before_read()?;
         // Pushback first, then whatever the buffered path already took
         // from the fd; only an empty result reaches the raw read below.
@@ -2663,6 +2727,9 @@ impl IoInner {
         }
         let fd = self.fileno()?;
         Self::set_nonblock(fd)?;
+        if !raw {
+            return Ok(NonblockRead::Unbuffered);
+        }
         let mut buf = vec![0u8; maxlen];
         // SAFETY: fd is valid; buf has `maxlen` bytes of capacity.
         let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, maxlen) };
