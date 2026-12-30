@@ -337,6 +337,7 @@ mod range_eqq_cover;
 mod range_struct_copy;
 mod rational;
 mod rbconfig;
+mod read_pieces_pipe_nonblock;
 mod receiver_eval_order;
 mod receiver_overrides;
 mod recompile_budget;

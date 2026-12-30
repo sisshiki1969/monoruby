@@ -84,6 +84,21 @@ pub(crate) struct Scheduler {
 }
 
 impl Scheduler {
+    /// Publish whether a thread other than the current one is alive
+    /// (`has_other_live_threads`). Called at every change of `threads`
+    /// or `current`. A thread is marked dead and taken off the list
+    /// under one borrow, so the list holds live threads only and its
+    /// length answers: no walk, whatever the number of threads.
+    fn sync_others(&self) {
+        debug_assert!(self.threads.iter().all(|t| !t.is_dead()));
+        let others = match self.threads.as_slice() {
+            [] => false,
+            [t] => Some(*t) != self.current,
+            _ => true,
+        };
+        crate::vm::other_threads().set(others);
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             threads: vec![],
@@ -139,7 +154,10 @@ impl Scheduler {
 /// (`Executor::init`) so state from a previous interpreter on the same
 /// OS thread (e.g. the test harness) cannot leak across.
 pub(crate) fn reset() {
-    SCHEDULER.with(|s| *s.borrow_mut() = Scheduler::new());
+    SCHEDULER.with(|s| {
+        *s.borrow_mut() = Scheduler::new();
+        s.borrow().sync_others();
+    });
 }
 
 /// GC root hook (called from `Root::mark`).
@@ -510,12 +528,13 @@ pub(crate) fn thread_alive_by_id(id: u64) -> bool {
 
 /// Whether any *other* live thread exists (i.e. whether blocking
 /// operations must go through the scheduler instead of really blocking).
+///
+/// Every read and write asks, so the answer is kept (`Vm::other_threads`,
+/// `Scheduler::sync_others`) rather than taken from the thread list each
+/// time (#3303).
+#[inline]
 pub(crate) fn has_other_live_threads() -> bool {
-    SCHEDULER.with(|s| {
-        let s = s.borrow();
-        let cur = s.current;
-        s.threads.iter().any(|t| Some(*t) != cur && !t.is_dead())
-    })
+    crate::vm::other_threads().get()
 }
 
 fn ensure_main(vm: &mut Executor) {
@@ -530,6 +549,7 @@ fn ensure_main(vm: &mut Executor) {
                 s.threads.push(main);
                 s.main = Some(main);
                 s.current = Some(main);
+                s.sync_others();
             }
         });
     }
@@ -1192,6 +1212,7 @@ fn finalize_common(globals: &mut Globals, mut thread: Thread) {
         let left = std::mem::take(&mut thread.fiber_joiners);
         s.pending_unblocks.extend(left);
         s.threads.retain(|t| *t != thread);
+        s.sync_others();
     });
     notify_thread_count();
     // A `SystemExit` that escapes any thread terminates the process: CRuby

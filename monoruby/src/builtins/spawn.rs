@@ -165,6 +165,20 @@ pub(crate) fn pipe_cloexec() -> std::io::Result<(libc::c_int, libc::c_int)> {
     }
 }
 
+/// CRuby's `rb_fd_set_nonblock`: what it does to both ends of every pipe
+/// it makes (`rb_cloexec_pipe`, since 3.0), so that a read or a write
+/// that would block comes back to the interpreter, which then waits for
+/// the descriptor. Best effort, as there.
+pub(crate) fn set_nonblock(fd: libc::c_int) {
+    // SAFETY: flags of a descriptor the caller owns.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 && flags & libc::O_NONBLOCK == 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
 /// The words a lone command string names only as shell syntax, never as a
 /// program: CRuby's `posix_sh_cmds` (process.c), POSIX's reserved words
 /// and special built-ins. `IO.popen("exit 99")` is exit status 99, not

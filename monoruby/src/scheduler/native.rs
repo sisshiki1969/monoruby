@@ -160,10 +160,19 @@ fn with_gvl<R>(f: impl FnOnce(&Gvl, &GvlThread) -> R) -> R {
     })
 }
 
+/// The thread that holds the GVL from here on.
+fn set_current(cur: Option<Thread>) {
+    SCHEDULER.with(|s| {
+        let mut s = s.borrow_mut();
+        s.current = cur;
+        s.sync_others();
+    });
+}
+
 /// Take the GVL for `cur`, which becomes the current thread.
 fn acquire(cur: Thread) {
     with_gvl(|gvl, th| gvl.acquire(th));
-    SCHEDULER.with(|s| s.borrow_mut().current = Some(cur));
+    set_current(Some(cur));
 }
 
 fn release() {
@@ -173,7 +182,7 @@ fn release() {
 /// Let a waiting thread run (if any) and come back as current.
 fn yield_now(cur: Thread) {
     with_gvl(|gvl, th| gvl.yield_now(th));
-    SCHEDULER.with(|s| s.borrow_mut().current = Some(cur));
+    set_current(Some(cur));
 }
 
 fn current() -> Thread {
@@ -513,6 +522,7 @@ pub(super) fn spawn(vm: &mut Executor, globals: &mut Globals, mut thread: Thread
     SCHEDULER.with(|s| {
         let mut s = s.borrow_mut();
         s.threads.push(thread);
+        s.sync_others();
         // Reap the kernel threads of threads that have died since.
         s.native_joins.retain(|(_, h)| !h.is_finished());
         s.native_joins.push((thread.id(), handle));
@@ -1254,10 +1264,8 @@ pub(super) fn terminate_all(vm: &mut Executor, globals: &mut Globals) {
                     std::thread::sleep(Duration::from_millis(1));
                     gvl.acquire(th);
                 });
-                SCHEDULER.with(|s| {
-                    let main = s.borrow().main;
-                    s.borrow_mut().current = main;
-                });
+                let main = SCHEDULER.with(|s| s.borrow().main);
+                set_current(main);
             } else {
                 yield_now(current());
             }
@@ -1310,6 +1318,7 @@ pub(super) fn fork_child_reset_threads(cur: Option<Thread>) {
         for (_, handle) in s.native_joins.drain(..) {
             std::mem::forget(handle);
         }
+        s.sync_others();
     });
     if let Some(mut cur) = cur {
         // The wake pipe is shared with the parent (fork copies the fd

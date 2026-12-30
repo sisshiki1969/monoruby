@@ -2980,6 +2980,9 @@ fn io_region<T>(
         None
     };
     loop {
+        // Asked once per attempt (#3303); a trap handler run below can
+        // start a thread, so that path asks again.
+        let mut others = crate::scheduler::has_other_live_threads();
         // Entry parking (wait for readiness *before* attempting the
         // operation) is kept only for the std streams: their open file
         // description is shared with the parent shell, so the
@@ -2992,7 +2995,7 @@ fn io_region<T>(
         // error — `Errno::ENOTCONN` / `EINVAL` per platform — instead
         // of hanging (ruby/spec: `TCPServer#gets raises
         // Errno::ENOTCONN`).
-        if crate::scheduler::has_other_live_threads()
+        if others
             && !(events & libc::POLLIN != 0 && io.as_io_inner().has_buffered_data())
             && !io.as_io_inner().is_closed()
             && let Ok(fd) = io.as_io_inner().wait_fd_for(events)
@@ -3004,12 +3007,14 @@ fn io_region<T>(
         }
         if crate::codegen::signal_table::PENDING_SIGNALS.load(std::sync::atomic::Ordering::Relaxed)
             != 0
-            && crate::executor::execute_gc(vm, globals).is_none()
         {
-            if let Some(hooks) = &mut hooks {
-                hooks.give_back(io);
+            if crate::executor::execute_gc(vm, globals).is_none() {
+                if let Some(hooks) = &mut hooks {
+                    hooks.give_back(io);
+                }
+                return Err(vm.take_error());
             }
-            return Err(vm.take_error());
+            others = crate::scheduler::has_other_live_threads();
         }
         // Mid-operation would-block emulation. Skipped for the std streams
         // (fds 0-2): their open file description is shared with the parent
@@ -3019,8 +3024,7 @@ fn io_region<T>(
         //
         // With a fiber scheduler to ask, the other fibers are what the
         // operation must not stop, other threads or not.
-        let guard = if (crate::scheduler::has_other_live_threads()
-            || current_scheduler(vm).is_some())
+        let guard = if (others || current_scheduler(vm).is_some())
             && !io.as_io_inner().is_closed()
             && let Ok(fd) = io.as_io_inner().wait_fd_for(events)
             && fd > 2
@@ -3034,7 +3038,7 @@ fn io_region<T>(
         // operation as a wait.
         #[cfg(feature = "prof")]
         let wait = if crate::prof::waits_on()
-            && !crate::scheduler::has_other_live_threads()
+            && !others
             && !(events & libc::POLLIN != 0 && io.as_io_inner().has_buffered_data())
             && !io.as_io_inner().is_closed()
             && poll_single_fd(io, events, 0).is_ok_and(|r| r == 0)
@@ -4704,6 +4708,12 @@ fn pipe_body(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<Value
             return Err(MonorubyErr::errno_with_msg(&globals.store, &err, "pipe(2)"));
         }
     };
+    // Non-blocking, both ends, as in CRuby (#3304). A child that gets
+    // one as a standard stream has the flag cleared before its `exec`
+    // (`stdfd_clear_nonblock` in `spawn.rs`).
+    for fd in fds {
+        crate::builtins::spawn::set_nonblock(fd);
+    }
 
     // Allocate + dispatch #initialize (NOT `new`: a redefined `new` must
     // not be called, but a redefined #initialize must — see
@@ -6888,8 +6898,7 @@ fn io_syswrite(
 }
 
 /// One system call on the descriptor of `io` that waits for `events`:
-/// retried on `EINTR` once the interrupts ran, the thread parked on
-/// `EAGAIN`. The stream's buffers and a fiber scheduler's `io_read` /
+/// retried on `EINTR` once the interrupts ran. The stream's buffers and a fiber scheduler's `io_read` /
 /// `io_write` have no part in it.
 fn raw_fd_call(
     vm: &mut Executor,
@@ -6899,6 +6908,16 @@ fn raw_fd_call(
     func: &str,
     mut call: impl FnMut(i32) -> isize,
 ) -> Result<usize> {
+    // A descriptor that is non-blocking by itself (a pipe, a socket,
+    // `nonblock = true`) answers `EAGAIN`, as in CRuby: `IO::Buffer#read`
+    // is then `-EAGAIN`, which a scheduler's `io_read` hands back, and
+    // the read waits by `io_wait`. What is waited out here is only the
+    // flag the region sets for the sake of the other threads.
+    let own_nonblock = io.as_io_inner().wait_fd_for(events).is_ok_and(|fd| {
+        // SAFETY: reads the flags of a descriptor of this stream.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        flags >= 0 && flags & libc::O_NONBLOCK != 0
+    });
     plain_io_region(vm, globals, io, events, |store| {
         let fd = io.as_io_inner().wait_fd_for(events)?;
         let n = call(fd);
@@ -6908,7 +6927,9 @@ fn raw_fd_call(
         let err = std::io::Error::last_os_error();
         match err.kind() {
             std::io::ErrorKind::Interrupted => Err(MonorubyErr::signal_interrupt()),
-            std::io::ErrorKind::WouldBlock => Err(MonorubyErr::would_block_interrupt()),
+            std::io::ErrorKind::WouldBlock if !own_nonblock => {
+                Err(MonorubyErr::would_block_interrupt())
+            }
             _ => Err(io.as_io_inner().errno_for(store, &err, func)),
         }
     })
