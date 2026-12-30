@@ -2931,10 +2931,11 @@ impl ClassInfoTable {
         m
     }
 
-    /// A builtin exception class named `name` under `Object` but not
-    /// bound to a constant there, as CRuby's `fatal`: its name is not a
-    /// valid constant name, so `Object.const_get` refuses it and
-    /// `Object.constants` does not list it.
+    /// A builtin exception class named `name` but not bound to a constant
+    /// of `Object`, as CRuby's `fatal`: `Object.const_get` does not find
+    /// it and `Object.constants` does not list it. The class is reached
+    /// only as the class of an instance (`e.class`, `ObjectSpace`), so a
+    /// program can bind the name to a class of its own.
     pub(crate) fn define_builtin_unbound_exception_class(
         &mut self,
         name: &str,

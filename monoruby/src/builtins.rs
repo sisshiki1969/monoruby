@@ -197,7 +197,7 @@ pub(crate) fn init_builtins(globals: &mut Globals) {
     data_class::init(globals);
     file::init(globals);
     argf::init(globals);
-    fiddle::init(globals);
+    fiddle::init(globals, kernel.id());
     marshal::init(globals);
     math::init(globals);
     process::init(globals);
@@ -216,7 +216,7 @@ pub(crate) fn init_builtins(globals: &mut Globals) {
     json::init(globals);
     coverage::init(globals);
     crypt::init(globals);
-    prism::init(globals);
+    prism::init(globals, kernel.id());
     object_space::init(globals);
     main_object::init(globals);
     globals.object_class().include_module(kernel).unwrap();

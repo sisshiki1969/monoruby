@@ -35,6 +35,7 @@ pub(super) fn init(globals: &mut Globals) {
         builtin("inspect", inspect, 0).aliases(&["to_s"]),
     );
     globals.define_builtin_func(METHOD_CLASS, "hash", method_hash, 0);
+    kernel::define_own_clone_and_dup(globals, METHOD_CLASS);
     globals.define_builtin(
         METHOD_CLASS,
         builtin_sig("==", METHOD_EQ_SIG).aliases(&["eql?"]),
@@ -57,6 +58,7 @@ pub(super) fn init(globals: &mut Globals) {
         builtin("inspect", uinspect, 0).aliases(&["to_s"]),
     );
     globals.define_builtin_func(UMETHOD_CLASS, "hash", umethod_hash, 0);
+    kernel::define_own_clone_and_dup(globals, UMETHOD_CLASS);
     globals.define_builtin(
         UMETHOD_CLASS,
         builtin_sig("==", UMETHOD_EQ_SIG).aliases(&["eql?"]),
@@ -79,6 +81,11 @@ fn method_eq(
     other: Value,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
+    // The class with a singleton class in it, as CRuby's `CLASS_OF`: a
+    // `clone` of a Method with a singleton method has a singleton class
+    // of its own and is not `==` to its original. (CRuby's `dup` is: it
+    // allocates the copy in the original's singleton class, singleton
+    // methods included, which is not followed here.)
     if self_val.class() != other.class() {
         return Ok(Value::bool(false));
     }

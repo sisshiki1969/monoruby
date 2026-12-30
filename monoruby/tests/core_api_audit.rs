@@ -491,3 +491,110 @@ fn ruby_defined_methods_warm() {
         "##,
     );
 }
+
+/// No constant `FatalError`, `Fiddle` or `Prism` at start (#3283): the
+/// first is the class of monoruby's internal error, bound to no constant
+/// as CRuby's `fatal` is; the other two are libraries that are not loaded
+/// yet. A program is free to define a `FatalError` of its own.
+#[test]
+fn no_toplevel_constants_of_monoruby_s_own() {
+    run_test_once(
+        r##"
+        res = []
+        res << defined?(FatalError) << defined?(Fiddle) << defined?(Prism)
+        res << %i[FatalError Fiddle Prism].map { |c| Object.const_defined?(c) }
+        res << (Object.constants & %i[FatalError Fiddle Prism])
+        class FatalError < StandardError; end
+        res << (begin; raise FatalError, "x"; rescue => e; [e.class.name, e.message, FatalError.superclass.name]; end)
+        res
+        "##,
+    );
+}
+
+/// `Fiddle` and `Prism` come with their libraries, natives included. The
+/// reference Ruby runs without gems (fiddle is a bundled gem) and has
+/// another prism, so this is monoruby's alone.
+#[test]
+fn fiddle_and_prism_are_defined_by_their_libraries() {
+    run_test_no_result_check(
+        r##"
+        raise "Fiddle before require" if defined?(Fiddle)
+        require "fiddle"
+        raise "Fiddle" unless defined?(Fiddle) == "constant" && Fiddle::SIZEOF_VOIDP == 8
+        ptr = Fiddle.malloc(8)
+        Fiddle::Pointer.new(ptr)[0, 8] = "monoruby"
+        raise "read" unless Fiddle::Pointer.new(ptr)[0, 8] == "monoruby"
+        Fiddle.free(ptr)
+        closure = Fiddle::Closure::BlockCaller.new(Fiddle::TYPE_INT, [Fiddle::TYPE_INT]) { |x| x + 1 }
+        f = Fiddle::Function.new(closure, [Fiddle::TYPE_INT], Fiddle::TYPE_INT)
+        raise "closure" unless f.call(41) == 42
+        raise "not a module" unless (Kernel.__fiddle_setup(1) rescue $!.class) == TypeError
+
+        raise "Prism before require" if defined?(Prism)
+        require "prism"
+        raise "Prism" unless defined?(Prism) == "constant" && Prism::AST_VERSION.is_a?(Integer)
+        raise "parse" unless Prism.parse("1 + 2").success? && !Prism.parse("1 +").success?
+        raise "not a module" unless (Kernel.__prism_setup(1) rescue $!.class) == TypeError
+        "##,
+    );
+}
+
+/// `clone` and `dup` are methods of Proc, Method, UnboundMethod and
+/// Binding themselves and take no argument (#3284).
+#[test]
+fn proc_method_binding_clone_and_dup_take_no_argument() {
+    run_test_once(
+        r##"
+        res = []
+        [proc {}, 1.method(:+), 1.method(:+).unbind, binding].each do |o|
+          res << (o.clone(freeze: true) rescue $!.message) << (o.clone(1) rescue $!.message)
+          res << (o.dup(1) rescue $!.message) << (o.dup(freeze: true) rescue $!.message)
+          res << [o.clone.class.name, o.dup.class.name]
+        end
+        [Proc, Method, UnboundMethod, Binding].each do |c|
+          %i[clone dup].each { |m| im = c.instance_method(m); res << [im.owner.name, im.arity, im.parameters] }
+        end
+        res
+        "##,
+    );
+}
+
+/// What the copies are: a `clone` carries the singleton class and the
+/// frozen state, a `dup` neither, both run the copy hooks, and a Proc is
+/// `==` to its copies whether or not it has a singleton class (#3284).
+#[test]
+fn proc_method_binding_copies() {
+    run_test(
+        r##"
+        res = []
+        pr = lambda { |x| x * 2 }
+        def pr.foo = 1
+        res << [pr.clone == pr, pr.dup == pr, pr == pr.clone, pr == pr.dup, pr.clone.eql?(pr), pr.dup.eql?(pr)]
+        res << [pr.clone.singleton_methods, pr.dup.singleton_methods, pr.clone.foo, pr.clone.lambda?, pr.dup.call(3)]
+        h = { pr => 1 }
+        res << [h[pr.dup], h[pr.clone], pr.hash == pr.clone.hash]
+        res << [pr == lambda { |x| x * 2 }, pr.clone == proc {}, pr == 1]
+        res << [pr.clone.frozen?, pr.dup.freeze.clone.frozen?, pr.dup.freeze.dup.frozen?]
+
+        sub = Class.new(Proc) do
+          def initialize_clone(orig, **kw) = ($copies << [:clone, kw, orig.equal?($orig)]; super)
+          def initialize_dup(orig) = ($copies << [:dup, orig.equal?($orig)]; super)
+        end
+        $copies = []
+        $orig = sub.new { 1 }
+        res << [$orig.clone.class == sub, $orig.dup.class == sub, $orig.dup == $orig, $orig == proc { 1 }]
+        res << $copies
+
+        m = 1.method(:+)
+        res << [m.clone == m, m.dup == m, m.clone.call(2), m.dup.call(2), m.unbind.clone == m.unbind, m.unbind.dup.bind_call(1, 2)]
+        def m.foo = 2
+        res << [m.clone == m, m.clone.eql?(m), m.clone.singleton_methods, m.clone.foo, { m => 1 }[m.clone]]
+
+        b = binding
+        def b.foo = 4
+        res << [b.clone.singleton_methods, b.dup.singleton_methods, b.clone == b, b.dup == b]
+        res << [b.clone.local_variable_get(:h) == h, b.dup.local_variable_defined?(:m)]
+        res
+        "##,
+    );
+}

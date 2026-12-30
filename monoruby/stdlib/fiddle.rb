@@ -3,18 +3,22 @@
 #
 # This implementation mirrors CRuby's Fiddle standard library.
 # Low-level primitives (___dlopen, ___dlsym, ___call, ___read, ___write,
-# ___malloc, ___free, …) are provided by the Rust builtin module in
-# src/builtins/fiddle.rs. That primitive set is monoruby's single shared
-# native-call API: gem/ffi_c.rb and the FFI-free bridges (for instance
-# gem/sqlite3/sqlite3_native.rb) call exactly the same functions, so there
-# is one implementation to keep correct and one place that carries the JIT
-# inliners for ___read / ___write.
+# ___malloc, ___free, …) are provided by src/builtins/fiddle.rs:
+# `Kernel.__fiddle_setup` below puts them on the module, which is no
+# constant until this library is required, as in CRuby (a program asks
+# `defined?(Fiddle)` whether it is loaded). That primitive set is
+# monoruby's single shared native-call API: gem/ffi_c.rb and the FFI-free
+# bridges (for instance gem/sqlite3/sqlite3_native.rb) call exactly the
+# same functions, so there is one implementation to keep correct and one
+# place that carries the JIT inliners for ___read / ___write.
 #
 # TYPE_* constants are defined at the top level of Fiddle below,
 # mirrored from Fiddle::Types via const_set.
 # Internal code may also use Fiddle::Types::* directly.
 
 module Fiddle
+  Kernel.__fiddle_setup(self)
+
   # ---------------------------------------------------------------------------
   # Fiddle::Types — authoritative type-code constants.
   #

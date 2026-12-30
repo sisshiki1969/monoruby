@@ -209,8 +209,37 @@ pub(crate) fn node_id_at(source: &[u8], loc: crate::ast::Loc) -> Option<u32> {
     search.spotted.or(search.other)
 }
 
-pub(super) fn init(globals: &mut Globals) {
-    let klass = globals.define_toplevel_module("Prism").id();
+pub(super) fn init(globals: &mut Globals, kernel: ClassId) {
+    globals.define_builtin(
+        kernel,
+        builtin_sig("__prism_setup", PRISM_SETUP_SIG).class_method(),
+    );
+}
+
+/// ### Kernel.__prism_setup(prism) -> nil
+///
+/// Put libprism's serializers and `AST_VERSION` on the module *prism*.
+///
+/// `Prism` is no constant until `require "prism"`, as in CRuby, where a
+/// program asks `defined?(Prism)` whether the library is loaded (#3283):
+/// gem/prism/prism.rb, the stand-in of the gem's C extension, opens the
+/// module and hands it here.
+#[monoruby_builtin]
+fn prism_setup(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    prism: Value,
+) -> Result<Value> {
+    let Some(prism) = prism.is_class_or_module() else {
+        return Err(MonorubyErr::wrong_argument_type(
+            &globals.store,
+            prism,
+            "Module",
+        ));
+    };
+    let klass = prism.id();
     // SAFETY: pm_ast_version returns libprism's constant AST version.
     let ast_version = unsafe { pm_ast_version() };
     globals.set_constant_by_str(klass, "AST_VERSION", Value::integer(ast_version.into()));
@@ -227,6 +256,8 @@ pub(super) fn init(globals: &mut Globals) {
         builtin_sig("__string_query", STRING_QUERY_SIG).module_function(),
     );
     globals.define_builtin_module_func(klass, "__version", version, 0);
+    Globals::class_version_inc();
+    Ok(Value::nil())
 }
 
 /// The `data` argument of the serializers is the options blob
