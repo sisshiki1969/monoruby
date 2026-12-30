@@ -144,6 +144,10 @@ non-blocking な fd への `write(2)` 1 回(`errno` は保存して戻す)だけ
    `globals.signal_disposition(signo)` で分岐:
    - `Handler(handler)` → `arg = Value::integer(signo)`、`#call` を `invoke_method_inner` で
      呼ぶ。`Err` なら `set_error` + `return None`。
+   - `Command(src)` → Ruby のソース文字列。`Executor::eval_trap_command` で評価する
+     (下記「文字列コマンド」)。`Err` なら同様。
+   - `Exit` → `SystemExit`(status 0、メッセージ `"exit"`)を `set_error` して `return None`。
+     `exit` を呼んだのと同じで、`rescue SystemExit` で捕まえられ、`ensure` と `at_exit` が走る。
    - `Ignore{..}` → no-op(防御的。SIG_IGN のシグナルは通常ビットを立てない)。
    - `Default | SystemDefault` → `signo_to_error(signo)`。`Some(err)` なら
      `set_error(err); return None`。マップ外は何もしない。
@@ -210,11 +214,45 @@ non-blocking な fd への `write(2)` 1 回(`errno` は保存して戻す)だけ
 | `""` / `"SIG_IGN"` / `"IGNORE"` | `Ignore{from_nil:false}` | `"IGNORE"` |
 | `"SIG_DFL"` / `"DEFAULT"` | `default_disposition(signo)` | 下記 |
 | `"SYSTEM_DEFAULT"` | `SystemDefault` | `"SYSTEM_DEFAULT"` |
-| その他の String/Symbol | `ArgumentError: unsupported command` | — |
+| `"EXIT"` | `Exit` | `"EXIT"` |
+| その他の String/Symbol | `Command(その String)` | その String 自身(Symbol は名前の frozen な String) |
 | String/Symbol 以外のオブジェクト | `Handler(cmd)` | そのオブジェクト |
 
 `SignalDisposition`(`signal_table.rs`)は `Default` / `SystemDefault`(OS の `SIG_DFL`)/
-`Ignore{from_nil}` / `Handler(Value)` の 4 種。
+`Ignore{from_nil}` / `Handler(Value)` / `Command(Value)` / `Exit` の 6 種。OS レベルでは
+`Handler` / `Command` / `Exit` のどれも monoruby 自身のハンドラを入れる(配送は poll 地点)。
+
+コマンドは CRuby の `trap_handler` と同じく `rb_check_string_type` 相当で読む: String、
+`to_str` で String になるもの、Symbol(名前)の順。予約語との比較は完全一致で、`"exit"` や
+`" EXIT"`、`"IGNORE "` はソースである。
+
+#### 文字列コマンド(#3329)
+
+`Command` の String は、シグナルが届くたびに**その時点の内容**を評価する(`trap` が返すのも
+渡したのと同じオブジェクト)。評価は main スレッドの poll 地点で行い、例外・`throw`・`exit`
+はそこから main スレッドに伝わる。
+
+- `self` は main オブジェクト。**独立したトップレベルの本体**として実行する
+  (`Executor::exec_script`): 中の `def` は Object の private メソッドになり、プログラムの
+  ローカル変数は見えない。ファイル名は `(trap SIGUSR1)`(EXIT 擬似シグナルは `(trap EXIT)`)、
+  行は 1 から。
+- **CRuby との違い**: CRuby は「シグナルがたまたま割り込んだ Ruby フレーム」に書かれた
+  `eval` として評価する(`self` だけは main)。そのためそのフレームのローカル変数を読み書きでき、
+  `__FILE__` / `__LINE__` / `__method__`、定数や `def` の行き先(cref)、バックトレースの
+  位置もそのフレームのものになり、トップレベルで割り込まれたときの `return` はスクリプトを
+  終わらせる。どのフレームになるかはタイミング次第で、monoruby では Ruby で書かれた
+  組み込みメソッドのフレームや、ローカル変数がレジスタに載っているコンパイル済みフレームに
+  当たることが多いので、これには合わせていない。
+
+#### EXIT 擬似シグナル
+
+`trap("EXIT", ...)`(signo 0)は `Globals::exit_trap` に同じ `SignalDisposition` を持つ。
+`Handler` は `call(0)`、`Command` は評価を、`at_exit` ハンドラより前に 1 回だけ行う
+(`Executor::run_at_exit_handlers`)。それ以外(`"EXIT"` を含む)は何もしない。`trap` の
+返り値は、OS のハンドラで区別できないので `"DEFAULT"` / `"IGNORE"` / `nil` のどれを
+設定したあとでも `nil`、`Handler` / `Command` はそのオブジェクト、`"EXIT"` は `"EXIT"`。
+EXIT トラップが上げた例外は報告されて終了ステータスを 1 にするが、後続の `at_exit`
+ハンドラの `$!` にはならない(`$!` は nil になる。CRuby と同じ)。
 
 `"DEFAULT"` に戻したシグナル(と一度も trap していないシグナル)が次の `trap` で何と
 返るかは、そのシグナルの既定が何であるかで決まる(`signal_table::default_disposition`、
@@ -238,8 +276,9 @@ CRuby の `default_handler` に対応。#3315):
 - `signal_handlers: Vec<SignalDisposition>`(signo で添字、0 は未使用)。初期値は
   `initial_disposition(signo)`(上の表と ABRT の例外)、起動時に無視されていたものは `Ignore{from_nil:false}`。
 - `signal_disposition(signo)` / `set_signal_disposition(signo, disp)`(後者は前値を返す)。
-- **GC ルート**: `Globals::mark` が各 `Handler(v)` をマークする(trap ハンドラの Proc は
-  この表からしか到達できないが、将来任意の poll 地点で呼ばれうるため)。
+- **GC ルート**: `Globals::mark` が各 `Handler(v)` / `Command(v)` をマークする
+  (`SignalDisposition::held_value`。trap ハンドラの Proc やコマンドの String は
+  この表からしか到達できないが、将来任意の poll 地点で使われうるため)。`exit_trap` も同様。
 
 ### 名前 ↔ 番号(`SIGNAL_TABLE`)
 

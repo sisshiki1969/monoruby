@@ -1677,7 +1677,7 @@ fn signal_list(
 /// or None if the number does not correspond to a known signal. When
 /// multiple aliases share a number, the value returned is what CRuby uses
 /// (e.g. 6 -> "ABRT", 17 -> "CHLD", 29 -> "IO").
-pub(super) fn signal_number_to_name(num: i64) -> Option<&'static str> {
+pub(crate) fn signal_number_to_name(num: i64) -> Option<&'static str> {
     if num < 0 || num > i32::MAX as i64 {
         return None;
     }
@@ -1805,28 +1805,36 @@ fn signal_signo(
 /// Map a `command` argument to a trap disposition. Mirrors CRuby's
 /// `trap_handler`: `nil` and "IGNORE"/"SIG_IGN"/"" set `SIG_IGN`;
 /// "DEFAULT"/"SIG_DFL" restore monoruby's default; "SYSTEM_DEFAULT"
-/// forces the OS default; any other object is taken as a callable handler
-/// (its `#call` is invoked at delivery — non-callables raise then).
-fn command_disposition(cmd: Value) -> Result<signal_table::SignalDisposition> {
+/// forces the OS default; "EXIT" makes the signal end the process; any
+/// other String (or what converts to one by `to_str`, or a Symbol's
+/// name) is Ruby source, evaluated each time the signal arrives; and any
+/// other object is taken as a callable handler (its `#call` is invoked
+/// at delivery — non-callables raise then). The words are compared
+/// exactly: "exit" and " EXIT" are source.
+fn command_disposition(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    cmd: Value,
+) -> Result<signal_table::SignalDisposition> {
     use signal_table::SignalDisposition;
     if cmd.is_nil() {
         return Ok(SignalDisposition::Ignore { from_nil: true });
     }
-    let name = if let Some(s) = cmd.is_str() {
-        Some(s.to_string())
-    } else {
-        cmd.try_symbol().map(|sym| sym.get_name().to_string())
+    let command = match cmd.check_string_type(vm, globals)? {
+        Some(s) => s,
+        None => match cmd.try_symbol() {
+            Some(sym) => crate::builtins::symbol::symbol_name(globals, sym),
+            // Not a String/Symbol command: treat as a callable handler.
+            None => return Ok(SignalDisposition::Handler(cmd)),
+        },
     };
-    match name.as_deref() {
-        Some("" | "SIG_IGN" | "IGNORE") => Ok(SignalDisposition::Ignore { from_nil: false }),
-        Some("SIG_DFL" | "DEFAULT") => Ok(SignalDisposition::Default),
-        Some("SYSTEM_DEFAULT") => Ok(SignalDisposition::SystemDefault),
-        Some(other) => Err(MonorubyErr::argumenterr(format!(
-            "unsupported command `{other}'"
-        ))),
-        // Not a String/Symbol command: treat as a callable handler.
-        None => Ok(SignalDisposition::Handler(cmd)),
-    }
+    Ok(match command.as_rstring_inner().as_bytes() {
+        b"" | b"SIG_IGN" | b"IGNORE" => SignalDisposition::Ignore { from_nil: false },
+        b"SIG_DFL" | b"DEFAULT" => SignalDisposition::Default,
+        b"SYSTEM_DEFAULT" => SignalDisposition::SystemDefault,
+        b"EXIT" => SignalDisposition::Exit,
+        _ => SignalDisposition::Command(command),
+    })
 }
 
 /// The Ruby-visible value `Signal.trap` returns for the *previous*
@@ -1838,7 +1846,8 @@ fn disposition_to_value(disp: signal_table::SignalDisposition) -> Value {
         SignalDisposition::SystemDefault => Value::string_from_str("SYSTEM_DEFAULT"),
         SignalDisposition::Ignore { from_nil: true } => Value::nil(),
         SignalDisposition::Ignore { from_nil: false } => Value::string_from_str("IGNORE"),
-        SignalDisposition::Handler(v) => v,
+        SignalDisposition::Handler(v) | SignalDisposition::Command(v) => v,
+        SignalDisposition::Exit => Value::string_from_str("EXIT"),
     }
 }
 
@@ -1873,7 +1882,7 @@ pub(super) fn signal_trap(
         // run before the `at_exit` handlers (see run_at_exit_handlers).
         use signal_table::SignalDisposition;
         let new_disp = if let Some(cmd) = arg1 {
-            command_disposition(cmd)?
+            command_disposition(vm, globals, cmd)?
         } else if let Some(bh) = lfp.block() {
             SignalDisposition::Handler(vm.generate_proc(globals, bh, pc)?.into())
         } else {
@@ -1881,12 +1890,13 @@ pub(super) fn signal_trap(
                 "tried to create Proc object without a block",
             ));
         };
-        let prev = globals.exit_trap_handler.take();
-        if let SignalDisposition::Handler(v) = new_disp {
-            globals.exit_trap_handler = Some(v);
-        }
-        // A never-trapped EXIT reports nil (CRuby).
-        return Ok(prev.unwrap_or_default());
+        // There is no OS handler to tell "DEFAULT" from "IGNORE" by, so
+        // a never-trapped EXIT and one set to either of them answer nil
+        // (CRuby); a command and "EXIT" answer themselves.
+        return Ok(match std::mem::replace(&mut globals.exit_trap, new_disp) {
+            prev if prev.is_caught() => disposition_to_value(prev),
+            _ => Value::nil(),
+        });
     }
     if !signal_table::is_trappable(signo) && !signal_table::is_uncatchable(signo) {
         // Ruby-reserved (SEGV/BUS/ILL/FPE/VTALRM) land here.
@@ -1899,7 +1909,7 @@ pub(super) fn signal_trap(
     use signal_table::SignalDisposition;
     // An explicit command argument takes precedence over a block.
     let new_disp = if let Some(cmd) = arg1 {
-        command_disposition(cmd)?
+        command_disposition(vm, globals, cmd)?
     } else if let Some(bh) = lfp.block() {
         SignalDisposition::Handler(vm.generate_proc(globals, bh, pc)?.into())
     } else {
@@ -1926,7 +1936,9 @@ pub(super) fn signal_trap(
     let installed = crate::codegen::CODEGEN.with(|codegen| {
         let codegen = codegen.borrow();
         match new_disp {
-            SignalDisposition::Handler(_) => codegen.install_signal_handler(signo),
+            SignalDisposition::Handler(_)
+            | SignalDisposition::Command(_)
+            | SignalDisposition::Exit => codegen.install_signal_handler(signo),
             SignalDisposition::Ignore { .. } => codegen.install_signal_ignore(signo),
             SignalDisposition::Default => codegen.install_signal_default(signo),
             SignalDisposition::SystemDefault => codegen.install_signal_system_default(signo),

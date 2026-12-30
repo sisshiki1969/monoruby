@@ -1546,28 +1546,57 @@ impl Executor {
                 handler_failed = true;
             }
         }
-        // The `Signal.trap(:EXIT)` handler runs before the at_exit
-        // handlers (CRuby order). Pushing it last makes the LIFO pop
-        // below run it first, with identical error semantics.
-        if let Some(handler) = globals.exit_trap_handler.take() {
-            globals.at_exit_handlers.push(handler);
-        }
         let call = IdentId::get_id("call");
+        // What `Signal.trap(:EXIT)` set runs before the at_exit handlers
+        // (CRuby order), once, with the same error semantics: a handler
+        // is called with the pseudo-signal's number, a String command is
+        // evaluated.
+        use crate::codegen::signal_table::SignalDisposition;
+        let mut exit_trap =
+            match std::mem::replace(&mut globals.exit_trap, SignalDisposition::Default) {
+                trap @ (SignalDisposition::Handler(_) | SignalDisposition::Command(_)) => {
+                    Some(trap)
+                }
+                _ => None,
+            };
         // at_exit handlers run in reverse registration order.
-        while let Some(handler) = globals.at_exit_handlers.pop() {
-            if let Err(err) = self.invoke_method_inner(globals, call, handler, &[], None, None) {
+        loop {
+            let from_trap = exit_trap.is_some();
+            let res = match exit_trap.take() {
+                Some(SignalDisposition::Command(command)) => {
+                    self.eval_trap_command(globals, command, 0)
+                }
+                Some(SignalDisposition::Handler(handler)) => {
+                    let signo = Value::integer(0);
+                    self.invoke_method_inner(globals, call, handler, &[signo], None, None)
+                }
+                _ => match globals.at_exit_handlers.pop() {
+                    Some(handler) => {
+                        self.invoke_method_inner(globals, call, handler, &[], None, None)
+                    }
+                    None => break,
+                },
+            };
+            if let Err(err) = res {
                 if let MonorubyErrKind::SystemExit(status) = err.kind() {
                     status_override = Some(*status as i32);
                     continue;
                 }
                 err.show_error_message_and_all_loc(&globals.store);
+                handler_failed = true;
                 // Expose the exception as `$!` to the remaining
                 // handlers (mirrors CRuby, and is what the
-                // `$!.message` at_exit specs rely on).
-                self.set_error(err);
-                let err_val = self.take_ex_obj(globals);
-                self.set_errinfo(err_val);
-                handler_failed = true;
+                // `$!.message` at_exit specs rely on). Not the one the
+                // EXIT trap raised: after that one the at_exit handlers
+                // see no `$!` at all, not even the exception the program
+                // ended with (CRuby).
+                if from_trap {
+                    self.set_errinfo(Value::nil());
+                } else {
+                    self.set_error(err);
+                    let err_val = self.take_ex_obj(globals);
+                    self.set_errinfo(err_val);
+                }
             }
         }
         status_override.or(if handler_failed { Some(1) } else { None })

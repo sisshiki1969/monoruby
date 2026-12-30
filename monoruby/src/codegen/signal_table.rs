@@ -488,6 +488,32 @@ pub(crate) enum SignalDisposition {
     /// point. May be a `Proc`, `Method`, or any callable — non-callables
     /// raise `NoMethodError` at delivery, matching CRuby.
     Handler(Value),
+    /// A String of Ruby source (any String command that is not one of
+    /// the reserved words), evaluated at the poll point each time the
+    /// signal arrives (`Executor::eval_trap_command`). Reported back as
+    /// the String itself.
+    Command(Value),
+    /// `"EXIT"`: the signal ends the process, by a `SystemExit` raised
+    /// in the main thread at the poll point (so `ensure` clauses and the
+    /// `at_exit` handlers run, and the status is 0). Reported as
+    /// `"EXIT"`.
+    Exit,
+}
+
+impl SignalDisposition {
+    /// The Ruby object this disposition keeps alive, for the collector.
+    pub(crate) fn held_value(&self) -> Option<Value> {
+        match self {
+            Self::Handler(v) | Self::Command(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Whether signals with this disposition are caught by the
+    /// interpreter's own handler and dealt with at a poll point.
+    pub(crate) fn is_caught(&self) -> bool {
+        matches!(self, Self::Handler(_) | Self::Command(_) | Self::Exit)
+    }
 }
 
 /// Convert a pending signo into the Ruby error the poll point should

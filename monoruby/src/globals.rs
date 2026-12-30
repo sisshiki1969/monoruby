@@ -710,10 +710,12 @@ pub struct Globals {
     /// signal runs a Ruby `Proc`, is ignored, or lowers to the default
     /// exception. See doc/signal.md A7.
     pub(crate) signal_handlers: Vec<crate::codegen::signal_table::SignalDisposition>,
-    /// The `Signal.trap(:EXIT, ...)` handler, if any. EXIT is a
-    /// pseudo-signal: the handler is not a signal disposition but an
-    /// exit hook, run *before* the `at_exit` handlers (CRuby order).
-    pub(crate) exit_trap_handler: Option<Value>,
+    /// What `Signal.trap(:EXIT, ...)` set, `Default` when nothing. EXIT
+    /// is a pseudo-signal: a `Handler` or a `Command` here is not a
+    /// signal disposition but an exit hook, run *before* the `at_exit`
+    /// handlers (CRuby order); the other kinds do nothing and are kept
+    /// only for what the next `trap` answers.
+    pub(crate) exit_trap: crate::codegen::signal_table::SignalDisposition,
     /// `Kernel#at_exit` handler Procs, run in LIFO order at program
     /// termination. Held here as GC roots: they are reachable only from
     /// this table yet must survive until the program exits.
@@ -1038,7 +1040,7 @@ impl alloc::GC<RValue> for Globals {
         // Trap handler Procs are GC roots: they are reachable only from
         // this table, yet may be invoked at any future poll point.
         for disp in &self.signal_handlers {
-            if let crate::codegen::signal_table::SignalDisposition::Handler(v) = disp {
+            if let Some(v) = disp.held_value() {
                 v.mark(alloc);
             }
         }
@@ -1048,7 +1050,7 @@ impl alloc::GC<RValue> for Globals {
         for v in &self.at_exit_handlers {
             v.mark(alloc);
         }
-        if let Some(v) = &self.exit_trap_handler {
+        if let Some(v) = self.exit_trap.held_value() {
             v.mark(alloc);
         }
         self.finalizers.mark(alloc);
@@ -1343,7 +1345,7 @@ impl Globals {
             },
             invokers,
             enum_block_arity: Vec::new(),
-            exit_trap_handler: None,
+            exit_trap: crate::codegen::signal_table::SignalDisposition::Default,
             at_exit_handlers: Vec::new(),
             finalizers: Default::default(),
             object_ids: Default::default(),
