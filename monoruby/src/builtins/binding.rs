@@ -72,7 +72,7 @@ fn source_location(
                 let bc_index = pc - top_pc;
                 if bc_index.to_usize() < iseq_info.sourcemap.len() {
                     let loc = iseq_info.sourcemap[bc_index.to_usize()];
-                    let file_name = crate::globals::source_path_value(&iseq_info.sourceinfo);
+                    let file_name = crate::globals::source_path_fstring(&iseq_info.sourceinfo);
                     let line = Value::integer(iseq_info.sourceinfo.get_line(&loc) as i64);
                     return Ok(Value::array2(file_name, line));
                 }
@@ -85,12 +85,11 @@ fn source_location(
     // which CRuby makes before there is a script, at `<main>`, line 0.
     if binding.pc.is_none() {
         if !globals.store.is_method_binding_scope(fid) {
-            let mut main = Value::string_usascii_from_str("<main>");
-            main.set_frozen();
+            let main = crate::value::rvalue::fstring::fstr(b"<main>", crate::value::Encoding::UsAscii);
             return Ok(Value::array2(main, Value::integer(0)));
         }
         let iseq = globals.store.iseq(fid);
-        let file_name = crate::globals::source_path_value(&iseq.sourceinfo);
+        let file_name = crate::globals::source_path_fstring(&iseq.sourceinfo);
         let line = Value::integer(iseq.sourceinfo.get_line(&iseq.loc) as i64);
         return Ok(Value::array2(file_name, line));
     }
@@ -102,7 +101,7 @@ fn source_location(
         binding.outer_fid()
     };
     let iseq = globals.store.iseq(fid);
-    let file_name = crate::globals::source_path_value(&iseq.sourceinfo);
+    let file_name = crate::globals::source_path_fstring(&iseq.sourceinfo);
     let line = Value::integer(iseq.sourceinfo.get_line(&iseq.loc) as i64);
     Ok(Value::array2(file_name, line))
 }

@@ -2487,7 +2487,7 @@ fn const_source_location(
     match result {
         // Constant found and recorded by user code.
         Some(Some(ConstLoc { source, line })) => Ok(Value::array2(
-            crate::globals::source_path_value(&source),
+            crate::globals::source_path_fstring(&source),
             Value::integer(line),
         )),
         // Constant found but has no recorded location (defined in

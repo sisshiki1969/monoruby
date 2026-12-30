@@ -485,3 +485,34 @@ fn method_proc_bindings_have_the_standing_visibility_of_the_scope() {
         "#,
     );
 }
+
+// The file name of a source location is the String the iseq holds in
+// CRuby: frozen, an fstring, and one object whoever hands it out (#3328).
+#[test]
+fn source_locations_share_one_frozen_file_name() {
+    run_test_once(
+        r#"
+        def sl_foo = 1
+        pr = proc {}
+        SL_X = 1
+        class SlK; attr_reader :a; define_method(:b) {}; end
+        m = method(:sl_foo)
+        tp_path = nil
+        TracePoint.new(:call) { |tp| tp_path ||= tp.path }.enable { sl_foo }
+        names = [
+          m.source_location[0], m.unbind.source_location[0], pr.source_location[0],
+          lambda {}.source_location[0], m.to_proc.source_location[0],
+          binding.source_location[0], m.to_proc.binding.source_location[0],
+          Object.const_source_location(:SL_X)[0], caller_locations(0, 1)[0].path, tp_path,
+          SlK.instance_method(:a).source_location[0], SlK.instance_method(:b).source_location[0],
+        ]
+        other = (eval("def sl_ev = 1", nil, "sl_ev.rb", 5); method(:sl_ev).source_location[0])
+        main = TOPLEVEL_BINDING.source_location[0]
+        [names.map(&:frozen?), names.map { |n| n.equal?(names[0]) }, names.map { |n| n.equal?(-n) },
+         [other, other.frozen?, other.equal?(names[0]), other.equal?(-"sl_ev.rb")],
+         [main.frozen?, main.equal?(-main)],
+         m.source_location.frozen?, m.source_location.equal?(m.source_location),
+         (m.source_location[0] << "x" rescue $!.class)]
+        "#,
+    );
+}

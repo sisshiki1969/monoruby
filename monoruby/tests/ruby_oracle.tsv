@@ -5061,6 +5061,7 @@
 956da81de1e7eb541fb4e466c59a5baa	ArgumentError	class Float; def <=>(o); :OVERRIDDEN; end; end\n        begin\n          
 95787bf35c6820752249cd43584c20cc	[[39, 78], [[[40, 10], [41, 20]], 2], [[:qux, [39]], [:qux, [40]]], [:zz, 40], [59.5, 58.5], [2, 12], [50, 50, 49]]	class Cap\n          def method_missing(name, *a, &b) = b ? b : name\n   
 958801182970b5dfab163fab5d8365b6	[:x, :y, :z]	def m(x, y); z = 3; local_variables.sort; end; m(1, 2)
+95919ffe98197ad1812374395d7c6183	[[true, true, true, true, true, true, true, true, true, true, true, true], [true, true, true, true, true, true, true, true, true, true, true, true], [true, true, true, true, true, true, true, true, true, true, true, true], ["sl_ev.rb", true, false, true], [true, true], false, false, FrozenError]	def sl_foo = 1\n        pr = proc {}\n        SL_X = 1\n        class SlK;
 95a3dead7a2937d2986a83dfca6ae8fd	:OVERRIDDEN	class Integer; def ==(o); :OVERRIDDEN; end; end; 3 == 4
 95b4760e2f5808caa8e9af258ad11a5a	[[".", "..", "a"], true, true, true]	base = "/tmp/monoruby_dir_inst_#{Process.pid}_#{rand(100000)}"\n    
 95c0582a47926be0a7c2f8735c3c9357	[true, false, nil]	File.write('/tmp/monoruby_autoload_no_const.rb', "# defines nothing
