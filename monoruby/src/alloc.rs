@@ -3758,6 +3758,43 @@ mod malloc_trigger_tests {
         drop(kept);
     }
 
+    /// A parse notes what it left on its result, source text included,
+    /// for the compile that takes it. Inside another scope the figure
+    /// is that scope's, and the result carries none.
+    #[test]
+    fn a_parse_hands_its_figure_to_its_result() {
+        let source = "def f(a) = [a, 1, 2, 3].map { |x| x * 2 }\n".repeat(50);
+        let parsed = crate::parser::parse_program(source.clone(), "figure.rb").unwrap();
+        assert!(
+            parsed.metadata >= source.len() as isize,
+            "{}",
+            parsed.metadata
+        );
+        let before = thread_metadata_net();
+        let nested = {
+            let _outer = MetadataScope::new();
+            crate::parser::parse_program(source.clone(), "figure.rb").unwrap()
+        };
+        assert_eq!(nested.metadata, 0);
+        assert!(thread_metadata_net() - before >= source.len() as isize);
+        // A buffer too large to be in the amount weighs nothing.
+        assert_eq!(tracked_bytes(1024), 1024);
+        assert_eq!(tracked_bytes(MALLOC_TRACK_LIMIT), 0);
+    }
+
+    /// The line `MONORUBY_STORE_STATS` ends with.
+    #[test]
+    fn the_malloc_trigger_report_names_its_three_figures() {
+        let report = malloc_trigger_report();
+        assert!(report.starts_with("malloc trigger: "), "{report}");
+        assert!(report.contains(" MB live, "), "{report}");
+        assert!(
+            report.contains(" MB of it counted as metadata, "),
+            "{report}"
+        );
+        assert!(report.ends_with(" MB\n"), "{report}");
+    }
+
     /// Compiling code is what makes metadata: every `eval` leaves a body
     /// behind, and the count follows it. Objects the program makes are
     /// not in it.
