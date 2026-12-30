@@ -1195,9 +1195,11 @@ impl Executor {
         self.block_scope = scope.as_value();
         if let Some(func_id) = data.func_id()
             && let Some(iseq) = globals.store[func_id].is_iseq()
-            && globals.store[iseq].late_toggle.is_some()
+            && (globals.store[iseq].late_toggle.is_some()
+                || globals.store[iseq].standing_toggle().is_some())
         {
             globals.store[iseq].late_toggle = None;
+            globals.store[iseq].set_standing_toggle(None);
         }
         let mark = self.jit_helper_cfp;
         let res = (globals.invokers.block_with_self)(

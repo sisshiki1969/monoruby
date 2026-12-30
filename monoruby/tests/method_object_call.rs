@@ -441,3 +441,47 @@ fn method_proc_bindings_are_separate() {
         "#,
     );
 }
+
+// `TOPLEVEL_BINDING` is made before there is a script: it is at `<main>`,
+// line 0, and stays there whatever it evaluates (#3322). A Binding made
+// at a call site is where that call is.
+#[test]
+fn the_toplevel_binding_is_at_main() {
+    run_test_once(
+        r#"
+        before = TOPLEVEL_BINDING.source_location
+        TOPLEVEL_BINDING.eval("mpb_toplevel_local = 1")
+        l = TOPLEVEL_BINDING.source_location
+        line = __LINE__
+        here = binding
+        [before, l, TOPLEVEL_BINDING.dup.source_location, l[0].encoding.to_s, l[0].frozen?,
+         here.source_location[1] - line, here.dup.source_location[1] - line,
+         proc { binding }.call.source_location[1] - line]
+        "#,
+    );
+}
+
+// The scope is the one the `def` ran in as it stands, not a copy: its
+// last `private` or `module_function` counts.
+#[test]
+fn method_proc_bindings_have_the_standing_visibility_of_the_scope() {
+    run_test_once(
+        r#"
+        vis = ->(m, n) do
+          if m.private_method_defined?(n, false) then :private
+          elsif m.protected_method_defined?(n, false) then :protected
+          elsif m.public_method_defined?(n, false) then :public
+          end
+        end
+        class MpbStand1; def a = 1; private; def b = 2; end
+        class MpbStand2; private; def a = 1; public; end
+        module MpbStand3; def self.a = 1; module_function; end
+        res = [MpbStand1, MpbStand2].map do |c|
+          c.new.method(:a).to_proc.binding.eval("def x = 1")
+          vis[c, :x]
+        end
+        MpbStand3.method(:a).to_proc.binding.eval("def x = 1")
+        res << [MpbStand3.singleton_methods.sort, vis[MpbStand3, :x]]
+        "#,
+    );
+}

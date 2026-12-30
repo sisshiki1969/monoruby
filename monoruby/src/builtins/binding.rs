@@ -79,13 +79,27 @@ fn source_location(
             }
         }
     }
+    // A Binding that was not made at a call site says where the scope it
+    // was made over is, whatever it has evaluated since: the binding of
+    // a `Method#to_proc` proc at its method, and `TOPLEVEL_BINDING`,
+    // which CRuby makes before there is a script, at `<main>`, line 0.
+    if binding.pc.is_none() {
+        if !globals.store.is_method_binding_scope(fid) {
+            let mut main = Value::string_usascii_from_str("<main>");
+            main.set_frozen();
+            return Ok(Value::array2(main, Value::integer(0)));
+        }
+        let iseq = globals.store.iseq(fid);
+        let file_name = crate::globals::source_path_value(&iseq.sourceinfo);
+        let line = Value::integer(iseq.sourceinfo.get_line(&iseq.loc) as i64);
+        return Ok(Value::array2(file_name, line));
+    }
     // pc is not within outer_fid's ISeq (e.g. block captured as &param).
-    // Fall back to the outer_lfp's ISeq start position. The binding of a
-    // `Method#to_proc` proc stays where its method is, whatever it has
-    // evaluated since.
-    let fid = match binding.func_id() {
-        Some(fid) if !globals.store.is_method_binding_scope(binding.outer_fid()) => fid,
-        _ => binding.outer_fid(),
+    // Fall back to the outer_lfp's ISeq start position.
+    let fid = if let Some(fid) = binding.func_id() {
+        fid
+    } else {
+        binding.outer_fid()
     };
     let iseq = globals.store.iseq(fid);
     let file_name = crate::globals::source_path_value(&iseq.sourceinfo);

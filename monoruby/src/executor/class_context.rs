@@ -34,7 +34,7 @@ enum ScopeKind {
 /// ([`Lfp::scope_word`]), so it lives as long as the frame does and moves
 /// to the heap with it. The class is not in it: a frame entered by
 /// `class_eval` or `instance_eval` has it as its `self`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ScopeWord {
     kind: ScopeKind,
     visibility: Visibility,
@@ -59,11 +59,22 @@ impl ScopeWord {
     /// The body of an `eval` without a Binding called in *scope*: a
     /// `private` or `module_function` in it ends with it, as CRuby's
     /// `vm_cref_dup` has it.
+    ///
+    /// The copy CRuby makes is of the cref the frame runs under, default
+    /// visibility included, and a method body runs under the cref its
+    /// `def` ran under, as that stands now. A plain `def` in a method body
+    /// does not read that visibility (it is public there); one in an
+    /// `eval` body does, so in a method defined at the toplevel, or in a
+    /// class body that went on to say `private`, it makes a private
+    /// method (#3321).
     pub(crate) fn eval_in(scope: &DefScope) -> Self {
+        let (visibility, module_function) = scope
+            .cref_default
+            .unwrap_or((scope.visibility, scope.module_function));
         Self {
             kind: ScopeKind::Inherit,
-            visibility: scope.visibility,
-            module_function: scope.module_function,
+            visibility,
+            module_function,
         }
     }
 
@@ -120,12 +131,21 @@ pub(crate) struct DefScope {
     /// The frame a bare `private` acts on; `None` in a method body, which
     /// has no toggle of its own.
     home: Option<Lfp>,
+    /// The body the method of a method scope was defined in
+    /// (`MethodCref::home`), for the methods it defines in turn: CRuby's
+    /// nested `def` shares the cref of the method it is in.
+    cref_home: Option<FuncId>,
+    /// In the body of a method, with nothing in between that has a
+    /// visibility of its own: the default visibility and the
+    /// `module_function` flag of the scope its `def` ran in, as they
+    /// stand now ([`ScopeWord::eval_in`]).
+    cref_default: Option<(Visibility, bool)>,
 }
 
 impl DefScope {
     /// The body whose default visibility this is.
     pub(crate) fn home_func(&self) -> Option<FuncId> {
-        self.home.map(|home| home.func_id())
+        self.home.map(|home| home.func_id()).or(self.cref_home)
     }
 }
 
@@ -147,6 +167,9 @@ impl Executor {
         let mut lfp = lfp;
         // The innermost frame with a word has the visibility.
         let mut toggle: Option<(Lfp, ScopeWord)> = None;
+        let mut cref_home = None;
+        let mut cref_default = None;
+        let mut standing_module_function = false;
         let (context, default) = loop {
             // SAFETY: a frame that is running, or one that a running or a
             // heap frame is written in: on the stack only while it runs.
@@ -190,6 +213,8 @@ impl Executor {
                     Some(Visibility::Public),
                 )
             } else if info.is_method() {
+                cref_home = Self::method_cref(&globals.store, lfp).and_then(|cref| cref.home);
+                cref_default = cref_home.map(|home| Self::standing_default(&globals.store, home));
                 (
                     DefinitionContext::Class(Self::method_definee(globals, lfp)),
                     None,
@@ -197,13 +222,14 @@ impl Executor {
             } else if Self::stands_for_method(&globals.store, fid) {
                 // The binding of a `Method#to_proc` proc: CRuby hands it
                 // the cref the `def` ran under, default visibility
-                // included, which is private for a `def` at the toplevel.
-                let at_toplevel = Self::method_cref(&globals.store, lfp)
-                    .and_then(|cref| cref.home)
-                    .is_some_and(|home| globals.store[home].is_toplevel());
+                // included: private for a `def` at the toplevel, or in a
+                // class body that went on to say `private`.
+                cref_home = Self::method_cref(&globals.store, lfp).and_then(|cref| cref.home);
+                let standing = cref_home.map(|home| Self::standing_default(&globals.store, home));
+                standing_module_function = standing.is_some_and(|(_, mf)| mf);
                 (
                     DefinitionContext::Class(Self::method_definee(globals, lfp)),
-                    at_toplevel.then_some(Visibility::Private),
+                    standing.map(|(visibility, _)| visibility),
                 )
             } else if info.is_iseq().is_some() {
                 // The toplevel: Object, or the module of a wrapped `load`.
@@ -221,12 +247,16 @@ impl Executor {
                 visibility: word.visibility,
                 module_function: word.module_function,
                 home: Some(home),
+                cref_home,
+                cref_default: None,
             },
             None => DefScope {
                 context,
                 visibility: default.unwrap_or(Visibility::Public),
-                module_function: false,
+                module_function: standing_module_function,
                 home: default.is_some().then_some(lfp),
+                cref_home,
+                cref_default,
             },
         }
     }
@@ -239,6 +269,20 @@ impl Executor {
         store[fid]
             .is_iseq()
             .is_some_and(|iseq| store[iseq].cref().is_some())
+    }
+
+    /// The default visibility and the `module_function` flag of the body
+    /// *home*, which a method was defined in, as they stand now: what its
+    /// last bare `private` (or the like) said, and before any, private for
+    /// a toplevel (the main script's or a loaded file's) and public
+    /// otherwise. CRuby reads them from the cref the method shares with
+    /// that body.
+    fn standing_default(store: &Store, home: FuncId) -> (Visibility, bool) {
+        match store[home].is_iseq().and_then(|iseq| store[iseq].standing_toggle()) {
+            Some(word) => (word.visibility, word.module_function),
+            None if store[home].is_toplevel() => (Visibility::Private, false),
+            None => (Visibility::Public, false),
+        }
     }
 
     /// The definee of a plain `def` in the body of the method whose frame
@@ -360,14 +404,13 @@ impl Executor {
                         // The body has been left; a Proc or a Binding of it
                         // may still define something.
                         if let Some(iseq) = globals.store[home].is_iseq() {
-                            globals.store[iseq].late_toggle = Some((
-                                class_id,
-                                ScopeWord {
-                                    kind: ScopeKind::Inherit,
-                                    visibility,
-                                    module_function,
-                                },
-                            ));
+                            let word = ScopeWord {
+                                kind: ScopeKind::Inherit,
+                                visibility,
+                                module_function,
+                            };
+                            globals.store[iseq].late_toggle = Some((class_id, word));
+                            globals.store[iseq].set_standing_toggle(Some(word));
                         }
                         return Ok(());
                     };
@@ -386,15 +429,17 @@ impl Executor {
             }
             (None, DefinitionContext::Receiver(_)) => return Ok(()),
         };
-        if let Some(iseq) = globals.store[home.func_id()].is_iseq() {
-            globals.store[iseq].late_toggle = None;
-        }
         let kind = home.scope_word().map_or(ScopeKind::Inherit, |w| w.kind);
-        home.set_scope_word(ScopeWord {
+        let word = ScopeWord {
             kind,
             visibility,
             module_function,
-        });
+        };
+        if let Some(iseq) = globals.store[home.func_id()].is_iseq() {
+            globals.store[iseq].late_toggle = None;
+            globals.store[iseq].set_standing_toggle(Some(word));
+        }
+        home.set_scope_word(word);
         Ok(())
     }
 
