@@ -1156,10 +1156,8 @@ unsafe fn run_exec_dup2(pairs: &mut [Dup2Pair]) -> std::result::Result<(), (u8, 
 unsafe fn reset_child_signals() {
     // SAFETY: plain signal calls with libc's own dispositions.
     unsafe {
+        // (`SIGKILL` and `SIGSTOP` are never handled or ignored: refused.)
         for sig in 1..32 {
-            if sig == libc::SIGKILL || sig == libc::SIGSTOP {
-                continue;
-            }
             let mut old: libc::sigaction = std::mem::zeroed();
             let ignored = libc::sigaction(sig, std::ptr::null(), &mut old) == 0
                 && old.sa_sigaction == libc::SIG_IGN;

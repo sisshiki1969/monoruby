@@ -2052,9 +2052,7 @@ impl Codegen {
         // of killing the process. The recorded disposition (globals.rs)
         // is `Ignore { from_nil: true }`, which is what
         // `Signal.trap("PIPE", ...)` reports as nil.
-        if !Self::install_sigpipe_noop() {
-            panic!("Failed to set signal handler for SIGPIPE");
-        }
+        assert!(Self::install_sigpipe_noop(), "sigaction(SIGPIPE) failed");
 
         #[cfg(feature = "perf")]
         codegen.perf_info(pair, "monoruby-vm");
