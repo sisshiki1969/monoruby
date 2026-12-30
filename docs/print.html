@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-cbac294b.js";
+            window.path_to_searchindex_js = "searchindex-cf05c005.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -12840,10 +12840,11 @@ frozen 検査（<code>FrozenError</code>）の後 <code>Array::set_index</code> 
 <p>ネイティブ関数の生成器は <code>builtins/array.rs::init</code> で登録する。
 <code>[]</code> と <code>slice</code> は Ruby の組み込みメソッドを読み込んでから
 <code>init_recv_escape_ruby</code> で共通の <code>FuncId</code> に生成器を登録する。
-<code>builtins::init_native_reflection</code> でこの <code>FuncId</code> に印を付けるので、
-<code>Method</code> などは可変長の C メソッドと同じ引数情報とソース位置を返す。
-実行時の引数検査は Ruby の定義に従う。ユーザーが同じ名前で再定義した
-メソッドにはこの印は付かない。</p>
+<code>Method</code> などが返す引数情報とソース位置は Ruby の定義のもの
+（<code>arity</code> は -2、<code>parameters</code> は <code>[[:req, :index], [:opt, :length]]</code>、
+<code>source_location</code> は <code>&lt;internal:array&gt;</code>）で、CRuby の C メソッドの答え
+（-1、<code>[[:rest]]</code>、nil）には合わせない。Ruby で書いた他の組み込み
+メソッドと同じ扱いである。</p>
 <div class="table-wrapper">
 <table>
 <thead>
