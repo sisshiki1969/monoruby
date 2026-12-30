@@ -30,7 +30,9 @@ pub(crate) struct AncestryTable {
     units: HashMap<u64, Vec<AncestryDep>>,
 }
 
-pub(crate) static ANCESTRY: vm::VmField<RefCell<AncestryTable>> = vm::VmField::new(vm::ancestry);
+vm::vm_field! {
+    static ANCESTRY(AncestryField): RefCell<AncestryTable> = |vm| vm::ancestry(vm);
+}
 
 /// The compile-time `is_a?` answer for one class: walk its raw superclass
 /// chain (ICLASS entries included, so included / prepended modules are
