@@ -28,6 +28,10 @@ class IO
   # An opaque terminal attribute set (`struct termios`), obtained from
   # `IO#console_mode` and applied with `IO#console_mode=`.
   class ConsoleMode
+    # The version of the io-console gem CRuby 4.0 ships, whose
+    # `console.c` this file follows.
+    VERSION = "0.8.2"
+
     class << self
       undef_method :new
 

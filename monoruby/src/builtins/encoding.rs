@@ -711,29 +711,9 @@ pub(super) fn init_encoding(globals: &mut Globals) {
     );
     globals.store[converter.id()].set_alloc_func(converter_alloc);
     globals.set_constant_by_str(enc.id(), "Converter", converter.get());
-    // Mirror CRuby's Encoding::Converter::* flag constants. monoruby
-    // doesn't implement the underlying behaviour (decorators / output
-    // pacing) — exposing the integers is enough for spec setup like
-    // `Encoding::Converter.new(src, dst, INVALID_REPLACE | UNDEF_REPLACE)`
-    // not to NameError on constant lookup.
-    for (name, val) in [
-        ("INVALID_MASK", 0x0000_000fi64),
-        ("INVALID_REPLACE", 0x0000_0002),
-        ("UNDEF_MASK", 0x0000_00f0),
-        ("UNDEF_REPLACE", 0x0000_0020),
-        ("UNDEF_HEX_CHARREF", 0x0000_0030),
-        ("PARTIAL_INPUT", 0x0002_0000),
-        ("AFTER_OUTPUT", 0x0004_0000),
-        ("UNIVERSAL_NEWLINE_DECORATOR", ECONV_UNIVERSAL_NEWLINE),
-        ("CRLF_NEWLINE_DECORATOR", ECONV_CRLF_NEWLINE),
-        ("CR_NEWLINE_DECORATOR", ECONV_CR_NEWLINE),
-        ("LF_NEWLINE_DECORATOR", ECONV_LF_NEWLINE),
-        ("XML_TEXT_DECORATOR", ECONV_XML_TEXT),
-        ("XML_ATTR_CONTENT_DECORATOR", ECONV_XML_ATTR_CONTENT),
-        ("XML_ATTR_QUOTE_DECORATOR", ECONV_XML_ATTR_QUOTE),
-    ] {
-        globals.set_constant_by_str(converter.id(), name, Value::integer(val));
-    }
+    // (The flag constants, INVALID_REPLACE and the rest, are defined in
+    //  `builtins/encoding.rb`, with the values of `ECONV_*` in
+    //  `value/rvalue/string/transcode.rs`.)
     // 2..3 positional args: (src, dst, opts?). `opts` accepts an
     // Integer flag mask or an option Hash; both are tolerated and
     // ignored beyond construction-time validation.
@@ -6670,14 +6650,14 @@ fn dynamic_alias_object(globals: &Globals, name: &str) -> Option<Value> {
     // The names are ASCII and the comparison is case-insensitive, as
     // every encoding-name lookup is; unlike the rest of them these are
     // whole names, so the `-` / `_` folding does not apply.
-    let gvar = |n: &str| globals.get_gvar(IdentId::get_id(n)).filter(|v| !v.is_nil());
+    let gvar = |id: IdentId| globals.get_gvar(id).filter(|v| !v.is_nil());
     if name.eq_ignore_ascii_case("locale") {
         Some(locale_encoding_value(globals))
     } else if name.eq_ignore_ascii_case("external") || name.eq_ignore_ascii_case("filesystem") {
-        // `$DEFAULT_EXTERNAL` is seeded at startup and can never be
-        // unset again, so the fallback only covers a `Globals` that
-        // `init_default_external` never ran on.
-        Some(gvar("$DEFAULT_EXTERNAL").unwrap_or_else(|| {
+        // The default external encoding is seeded at startup and can
+        // never be unset again, so the fallback only covers a `Globals`
+        // that `init_default_external` never ran on.
+        Some(gvar(IdentId::GVAR_DEFAULT_EXTERNAL).unwrap_or_else(|| {
             let enc_class = encoding_class(globals);
             globals
                 .store
@@ -6685,7 +6665,7 @@ fn dynamic_alias_object(globals: &Globals, name: &str) -> Option<Value> {
                 .unwrap_or(Value::nil())
         }))
     } else if name.eq_ignore_ascii_case("internal") {
-        gvar("$DEFAULT_INTERNAL")
+        gvar(IdentId::GVAR_DEFAULT_INTERNAL)
     } else {
         None
     }

@@ -168,8 +168,10 @@ class Numeric
     __Complex(self, 0)
   end
 
-  def to_r
-    __Rational(self)
+  # `num_cmp`: a Numeric that defines no order of its own is comparable
+  # with itself only. (Kernel's `<=>` would also answer 0 for `==`.)
+  def <=>(other)
+    equal?(other) ? 0 : nil
   end
 
   def ceil(ndigits = 0)

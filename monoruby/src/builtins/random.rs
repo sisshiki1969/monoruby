@@ -50,7 +50,19 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(klass, builtin_sig("random_number", RAND_SIG));
     globals.define_builtin(base, builtin_sig("bytes", INSTANCE_BYTES_SIG));
     globals.define_builtin_func(base, "seed", inst_seed, 0);
+    // `state` and `left`: the generator as CRuby's debugging accessors
+    // show it (random.c, `rand_mt_state` / `rand_mt_left`), private, on
+    // an instance and, for the default generator, on the class.
     globals.define_builtin(klass, builtin("state", inst_state, 0).private());
+    globals.define_builtin(klass, builtin("left", inst_left, 0).private());
+    globals.define_builtin(
+        klass,
+        builtin("state", default_state, 0).class_method().private(),
+    );
+    globals.define_builtin(
+        klass,
+        builtin("left", default_left, 0).class_method().private(),
+    );
     globals.define_builtin(klass, builtin_sig("==", INST_EQ_SIG));
     // CRuby keeps both halves of the Marshal protocol private on Random.
     globals.define_builtin(klass, builtin("marshal_dump", marshal_dump, 0).private());
@@ -79,17 +91,23 @@ fn marshal_dump(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePt
     let self_ = lfp.self_val();
     let (mt, _) = load_mt(globals, self_);
     let (seed, _) = load_state(globals, self_);
+    Ok(Value::array_from_vec(vec![mt_state(&mt), mt_left(&mt), seed]))
+}
+
+/// The 624 state words of a generator packed least-significant-word-first
+/// into one Integer (CRuby's `rand_mt_state`).
+fn mt_state(mt: &Mt) -> Value {
     let mut bytes = Vec::with_capacity(MT_WORDS * 4);
     for w in mt.words() {
         bytes.extend_from_slice(&w.to_le_bytes());
     }
-    let state = num::BigInt::from_bytes_le(num::bigint::Sign::Plus, &bytes);
-    let left = (MT_WORDS + 1 - mt.index()) as i64;
-    Ok(Value::array_from_vec(vec![
-        Value::bigint(state),
-        Value::integer(left),
-        seed,
-    ]))
+    Value::bigint(num::BigInt::from_bytes_le(num::bigint::Sign::Plus, &bytes))
+}
+
+/// The count of words left in the generator's current block (CRuby's
+/// `rand_mt_left`).
+fn mt_left(mt: &Mt) -> Value {
+    Value::integer((MT_WORDS + 1 - mt.index()) as i64)
 }
 
 ///
@@ -389,15 +407,43 @@ fn inst_seed(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
     Ok(seed)
 }
 
-/// Private `state` accessor used by ruby/spec to compare two PRNGs.
-/// Returns an Integer digest of the current MT state.
+///
+/// ### Random#state
+///
+/// Private: the generator's state table as one Integer, the first
+/// element of what `marshal_dump` writes.
 #[monoruby_builtin]
 fn inst_state(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    use std::hash::{Hash, Hasher};
     let (mt, _) = load_mt(globals, lfp.self_val());
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    mt.hash(&mut h);
-    Ok(Value::integer(h.finish() as i64))
+    Ok(mt_state(&mt))
+}
+
+///
+/// ### Random#left
+///
+/// Private: how many words of the current block are left to draw.
+#[monoruby_builtin]
+fn inst_left(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let (mt, _) = load_mt(globals, lfp.self_val());
+    Ok(mt_left(&mt))
+}
+
+///
+/// ### Random.state
+///
+/// Private: `Random#state` of the default generator.
+#[monoruby_builtin]
+fn default_state(_: &mut Executor, globals: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(globals.random_with_mt(|mt, _| mt_state(mt)))
+}
+
+///
+/// ### Random.left
+///
+/// Private: `Random#left` of the default generator.
+#[monoruby_builtin]
+fn default_left(_: &mut Executor, globals: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(globals.random_with_mt(|mt, _| mt_left(mt)))
 }
 
 ///

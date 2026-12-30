@@ -2,6 +2,26 @@ class IO
   class Buffer
     include Comparable
 
+    # The flags of a buffer (`IO::Buffer.new(size, flags)`, `#external?`
+    # and its relatives): CRuby's `enum rb_io_buffer_flags`. The core
+    # reads the same bits (`BUF_*` in `value/rvalue/io_buffer.rs`).
+    EXTERNAL = 1
+    INTERNAL = 2
+    MAPPED = 4
+    SHARED = 8
+    LOCKED = 32
+    PRIVATE = 64
+    READONLY = 128
+
+    # Byte orders (`enum rb_io_buffer_endian`). HOST_ENDIAN, the one of
+    # the two this machine has, and PAGE_SIZE are the core's.
+    LITTLE_ENDIAN = 4
+    BIG_ENDIAN = 8
+    NETWORK_ENDIAN = BIG_ENDIAN
+
+    # The size `IO::Buffer.new` takes when it is given none.
+    DEFAULT_SIZE = 65536
+
     # Error hierarchy (CRuby io_buffer.c). The Buffer class itself is
     # native; only the exception constants live here.
     class AllocationError < RuntimeError; end

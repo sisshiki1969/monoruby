@@ -91,10 +91,7 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     globals.store[COMPLEX_CLASS].clear_alloc_func();
     globals.define_builtin(COMPLEX_CLASS, builtin_sig("eql?", EQL__SIG));
     globals.define_builtin(COMPLEX_CLASS, builtin_sig("coerce", COERCE_SIG));
-
-    // Complex::I = Complex(0, 1)
-    let i_const = Value::complex(Real::from(0), Real::from(1));
-    globals.set_constant_by_str(COMPLEX_CLASS, "I", i_const);
+    // `Complex::I` is defined in `builtins/complex.rb`.
 }
 
 /// `Complex#==` following CRuby's `nucomp_eqeq_p` protocol:

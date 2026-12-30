@@ -1,4 +1,7 @@
 class Complex
+  # The imaginary unit.
+  I = Complex(0, 1)
+
   # The component denominators are positive integers. CRuby computes
   # their least common multiple internally, bypassing Integer#lcm (#3263).
   def Parts.__gcd(a, b)
@@ -51,5 +54,11 @@ class Complex
   class << self
     undef_method :allocate
     undef_method :new
+
+    # `Complex()` under the name CRuby's own C calls it by
+    # (`nucomp_s_convert`). It takes no `exception:`.
+    private def convert(*args)
+      __Complex(*args)
+    end
   end
 end

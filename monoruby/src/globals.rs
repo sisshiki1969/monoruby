@@ -1565,21 +1565,22 @@ impl Globals {
             .unwrap_or_default();
         let ruby_description =
             format!("{pcg_name} {pcg_version} (like ruby {ruby_version}){revision} [{platform}]");
-        let mut ruby_description = Value::string(ruby_description);
-        let mut ruby_engine = Value::string_from_str("ruby");
-        let mut ruby_version_val = Value::string_from_str(&ruby_version);
-        let mut ruby_engine_version = Value::string_from_str(&ruby_version);
-        let mut ruby_platform = Value::string_from_str(platform);
+        // US-ASCII strings, as CRuby's (`rb_usascii_str_new_static`).
+        let mut ruby_description = Value::string_usascii(ruby_description);
+        let mut ruby_engine = Value::string_usascii_from_str("ruby");
+        let mut ruby_version_val = Value::string_usascii_from_str(&ruby_version);
+        let mut ruby_engine_version = Value::string_usascii_from_str(&ruby_version);
+        let mut ruby_platform = Value::string_usascii_from_str(platform);
         // The release date of the pinned CRuby, written next to its
         // `.ruby-version` by `bin/vendor-ruby-stdlib`, so it moves with
         // `RUBY_VERSION`. CRuby's copyright line ends in the release year.
         let release_date = RUBY_RELEASE_DATE.trim();
-        let mut ruby_copyright = Value::string(format!(
+        let mut ruby_copyright = Value::string_usascii(format!(
             "ruby - Copyright (C) 1993-{} Yukihiro Matsumoto",
             &release_date[..4]
         ));
-        let mut ruby_release_date = Value::string_from_str(release_date);
-        let mut ruby_revision = Value::string_from_str(git_revision.unwrap_or("monoruby"));
+        let mut ruby_release_date = Value::string_usascii_from_str(release_date);
+        let mut ruby_revision = Value::string_usascii_from_str(git_revision.unwrap_or("monoruby"));
         let ruby_patchlevel = Value::integer(0);
 
         for v in [
@@ -1605,22 +1606,10 @@ impl Globals {
         globals.set_constant_by_str(OBJECT_CLASS, "RUBY_REVISION", ruby_revision);
         globals.set_constant_by_str(OBJECT_CLASS, "RUBY_PATCHLEVEL", ruby_patchlevel);
 
-        // Ruby 4.0+ exposes a `Ruby` module mirroring every RUBY_*
-        // constant under a non-prefixed name. The mirror constants
-        // must share *object identity* with the top-level ones — the
-        // spec uses `equal?`. (This was introduced in 4.0; for older
-        // Rubies the module simply doesn't exist.)
-        let ruby_mod = globals.define_toplevel_module("Ruby");
-        let ruby_mod_id = ruby_mod.id();
-        globals.set_constant_by_str(ruby_mod_id, "VERSION", ruby_version_val);
-        globals.set_constant_by_str(ruby_mod_id, "PATCHLEVEL", ruby_patchlevel);
-        globals.set_constant_by_str(ruby_mod_id, "DESCRIPTION", ruby_description);
-        globals.set_constant_by_str(ruby_mod_id, "ENGINE", ruby_engine);
-        globals.set_constant_by_str(ruby_mod_id, "ENGINE_VERSION", ruby_engine_version);
-        globals.set_constant_by_str(ruby_mod_id, "PLATFORM", ruby_platform);
-        globals.set_constant_by_str(ruby_mod_id, "COPYRIGHT", ruby_copyright);
-        globals.set_constant_by_str(ruby_mod_id, "RELEASE_DATE", ruby_release_date);
-        globals.set_constant_by_str(ruby_mod_id, "REVISION", ruby_revision);
+        // Ruby 4.0's `Ruby` module, which has every RUBY_* constant
+        // under its name without the prefix: `builtins/startup.rb`
+        // defines those, as the same objects.
+        globals.define_toplevel_module("Ruby");
 
         globals
     }

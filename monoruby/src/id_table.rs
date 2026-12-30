@@ -817,8 +817,10 @@ impl IdentifierTable {
         table.set_id("/ecopts", IdentId::_IO_ECOPTS);
         table.set_id("coerce", IdentId::COERCE);
         table.set_id("/receiver", IdentId::_RECEIVER);
-        table.set_id("$DEFAULT_EXTERNAL", IdentId::GVAR_DEFAULT_EXTERNAL);
-        table.set_id("$DEFAULT_INTERNAL", IdentId::GVAR_DEFAULT_INTERNAL);
+        // The interpreter's own entries of the gvar table: named without
+        // the `$`, so that no program reads, writes or lists them.
+        table.set_id("/default_external", IdentId::GVAR_DEFAULT_EXTERNAL);
+        table.set_id("/default_internal", IdentId::GVAR_DEFAULT_INTERNAL);
         table.set_id("const_missing", IdentId::CONST_MISSING);
         table.set_id("/ivar_order", IdentId::IVAR_ORDER);
         table.set_id("send", IdentId::SEND);

@@ -1,3 +1,9 @@
+# The namespace of `unicode_normalize/normalize`, which CRuby makes at
+# start and fills when the file is loaded. `String#unicode_normalize`
+# does not need it here (it is native).
+module UnicodeNormalize
+end
+
 class String
   # CRuby's String is Comparable, and `between?` / `clamp` come from it —
   # they were simply missing here. The ordering operators stay native

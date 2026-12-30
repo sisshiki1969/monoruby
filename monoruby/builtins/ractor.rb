@@ -231,6 +231,19 @@ class Ractor
       current.equal?(main)
     end
 
+    # CRuby's hook for a `require` made inside a ractor, which the main
+    # ractor runs on its behalf. Every ractor here loads into the one
+    # interpreter, so it is `require`.
+    def _require(feature)
+      require(feature)
+    end
+
+    # What CRuby calls when the first Ractor is made, to route `require`
+    # through `_require` from then on. Nothing to route here.
+    private def _activated
+      ::Kernel
+    end
+
     # Live (unfinished) ractors, the main one included.
     def count
       @__count + 1

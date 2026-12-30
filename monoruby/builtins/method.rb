@@ -32,4 +32,10 @@ class Method
     end
     pr.curry(arity)
   end
+
+  # The Ruby::Box the method was defined in. There are no boxes (as in a
+  # CRuby started without `RUBY_BOX=1`), so none.
+  def box
+    nil
+  end
 end

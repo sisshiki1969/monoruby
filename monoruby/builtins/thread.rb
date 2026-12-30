@@ -19,12 +19,31 @@ class Thread
   # asynchronous interruption — #raise / #kill — is not implemented yet,
   # so there is nothing to mask).
 
-  def self.each_caller_location(&block)
+  # each_caller_location(start = 1, length = nil) { |loc| ... } -> nil
+  # each_caller_location(range) { |loc| ... } -> nil
+  #
+  # The frames `caller_locations` answers for the same arguments, one at
+  # a time.
+  def self.each_caller_location(start = 1, length = nil, **kw, &block)
+    unless kw.empty?
+      Kernel.raise ArgumentError,
+        "unknown keyword#{'s' if kw.size > 1}: #{kw.keys.map { |k| k.inspect }.join(', ')}"
+    end
+    if start.is_a?(::Range) && length.nil?
+      # From the caller's own frame on, which is level 0 of its range.
+      locs = caller_locations(1)
+      locs = locs[start] if locs
+    else
+      start = __num2long(start)
+      Kernel.raise ArgumentError, "negative level (#{start})" if start < 0
+      # One more level: this method's own frame.
+      locs = length.nil? ? caller_locations(start + 1) : caller_locations(start + 1, length)
+    end
+    return nil if locs.nil? || locs.empty?
+    # Only now, as in CRuby, where the missing block is found by the
+    # first frame handed to it.
     Kernel.raise LocalJumpError, "no block given" unless block
-    # Skip this method's own frame so the yielded locations match
-    # `caller_locations` as seen by our caller.
-    locs = caller_locations(2)
-    locs.each(&block) if locs
+    locs.each(&block)
     nil
   end
 

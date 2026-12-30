@@ -137,38 +137,10 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(IO_CLASS, builtin_sig("wait_readable", IO_WAIT_READABLE_SIG));
     globals.define_builtin(IO_CLASS, builtin_sig("wait_writable", IO_WAIT_WRITABLE_SIG));
     globals.define_builtin(IO_CLASS, builtin_sig("wait_priority", IO_WAIT_PRIORITY_SIG));
-    // IO::READABLE / WRITABLE / PRIORITY event masks (same values as POSIX
-    // POLLIN / POLLOUT / POLLPRI; these are the constants ruby/spec's
-    // `library/io-wait` expects).
-    globals.set_constant_by_str(IO_CLASS, "READABLE", Value::integer(1));
-    globals.set_constant_by_str(IO_CLASS, "PRIORITY", Value::integer(2));
-    globals.set_constant_by_str(IO_CLASS, "WRITABLE", Value::integer(4));
-    // POSIX `open(2)` mode flags (used by File.open / IO#reopen mode
-    // forms and propagated to StringIO#reopen via ruby/spec). Values
-    // come from `libc::O_*`; they must compare with `File::WRONLY`
-    // etc. (File inherits IO so the same constants resolve).
-    globals.set_constant_by_str(IO_CLASS, "RDONLY", Value::integer(libc::O_RDONLY as i64));
-    globals.set_constant_by_str(IO_CLASS, "WRONLY", Value::integer(libc::O_WRONLY as i64));
-    globals.set_constant_by_str(IO_CLASS, "RDWR", Value::integer(libc::O_RDWR as i64));
-    globals.set_constant_by_str(IO_CLASS, "APPEND", Value::integer(libc::O_APPEND as i64));
-    globals.set_constant_by_str(IO_CLASS, "CREAT", Value::integer(libc::O_CREAT as i64));
-    globals.set_constant_by_str(IO_CLASS, "EXCL", Value::integer(libc::O_EXCL as i64));
-    globals.set_constant_by_str(IO_CLASS, "TRUNC", Value::integer(libc::O_TRUNC as i64));
-    globals.set_constant_by_str(IO_CLASS, "NOCTTY", Value::integer(libc::O_NOCTTY as i64));
-    globals.set_constant_by_str(IO_CLASS, "NONBLOCK", Value::integer(libc::O_NONBLOCK as i64));
-    globals.set_constant_by_str(IO_CLASS, "SYNC", Value::integer(libc::O_SYNC as i64));
-    globals.set_constant_by_str(IO_CLASS, "DSYNC", Value::integer(libc::O_DSYNC as i64));
-    globals.set_constant_by_str(IO_CLASS, "NOFOLLOW", Value::integer(libc::O_NOFOLLOW as i64));
-    // Linux-only bits — absent from Darwin's open(2) (and from CRuby
-    // on Darwin, which defines these constants only `#ifdef O_*`).
-    #[cfg(target_os = "linux")]
-    {
-        globals.set_constant_by_str(IO_CLASS, "RSYNC", Value::integer(libc::O_RSYNC as i64));
-        globals.set_constant_by_str(IO_CLASS, "DIRECT", Value::integer(libc::O_DIRECT as i64));
-        globals.set_constant_by_str(IO_CLASS, "NOATIME", Value::integer(libc::O_NOATIME as i64));
-        // `O_TMPFILE`: an unnamed file in the directory opened (#2396).
-        globals.set_constant_by_str(IO_CLASS, "TMPFILE", Value::integer(libc::O_TMPFILE as i64));
-    }
+    // (IO::READABLE / PRIORITY / WRITABLE, the event masks of `IO#wait`,
+    //  are defined in `builtins/io.rb`.)
+    // (The `open(2)` flags, RDONLY and the rest, are File::Constants',
+    //  which IO includes: `builtins/file.rb`.)
     // (IO::SEEK_SET / SEEK_CUR / SEEK_END are already defined elsewhere
     //  in startup; do not re-define here.)
     let stdin = Value::new_io_stdin();
@@ -1311,7 +1283,7 @@ fn class_read_validate_encs(
         return Ok(());
     }
     // Each default is asked for only when it is the answer: reading
-    // `$DEFAULT_EXTERNAL` / `$DEFAULT_INTERNAL` means interning the name
+    // its entry of the global variable table means interning the name
     // first, which is most of what a reader that names its encodings
     // would pay here.
     let int = match names {

@@ -22,7 +22,7 @@ pub(super) fn init(globals: &mut Globals) {
     // effect for the receiver class.
     globals.define_builtin(
         MODULE_CLASS,
-        builtin_sig("initialize", MODULE_INITIALIZE_SIG).private(),
+        builtin("initialize", module_initialize, 0).private(),
     );
     globals.define_builtin_class_func(MODULE_CLASS, "nesting", module_nesting, 0);
     globals.define_builtin(
@@ -101,7 +101,8 @@ pub(super) fn init(globals: &mut Globals) {
         );
     }
     globals.define_builtin_func(MODULE_CLASS, "ancestors", ancestors, 0);
-    globals.define_builtin_func(MODULE_CLASS, "subclasses", subclasses, 0);
+    // `Class#subclasses`: a module has none, and no such method.
+    globals.define_builtin_func(CLASS_CLASS, "subclasses", subclasses, 0);
     globals.define_builtin(
         MODULE_CLASS,
         builtin_sig("const_defined?", CONST_DEFINED_SIG),
@@ -294,7 +295,7 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         REFINEMENT_CLASS,
-        builtin_sig("import_methods", IMPORT_METHODS_SIG),
+        builtin_sig("import_methods", IMPORT_METHODS_SIG).private(),
     );
     // hook methods (no-op by default, overridden by startup.rb)
     globals.define_builtin(
@@ -388,15 +389,14 @@ fn module_new(
 ///
 /// Default `Module#initialize` — called by `Module.new` (and subclasses
 /// that don't override it). Yields the new module to the given block if
-/// one is present.
+/// one is present. It takes no argument: `Module.new(1)` is an
+/// ArgumentError, raised here.
 #[monoruby_builtin]
 fn module_initialize(
     vm: &mut Executor,
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    #[rest] _rest: Array,
-    #[kw_rest] _kw_rest: Option<Value>,
 ) -> Result<Value> {
     if let Some(bh) = lfp.block() {
         let module = lfp.self_val().as_class();
@@ -1641,8 +1641,9 @@ fn ancestors(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
 ///
 /// Returns an array of the immediate (direct) subclasses of the receiver. Does
 /// not include modules included via `include`/`prepend`, nor singleton classes.
+/// Defined on `Class` (`init`), though it lives in this file.
 ///
-/// [https://docs.ruby-lang.org/ja/latest/method/Module/i/subclasses.html]
+/// [https://docs.ruby-lang.org/ja/latest/method/Class/i/subclasses.html]
 #[monoruby_builtin]
 fn subclasses(
     _vm: &mut Executor,

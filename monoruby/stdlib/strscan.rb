@@ -35,6 +35,12 @@ class StringScanner
   deprecate_constant :Id
 
   class Error < StandardError; end
+  # The name the class once had at the top level, which the extension
+  # still defines, deprecated.
+  unless ::Object.const_defined?(:ScanError, false)
+    ::Object.const_set(:ScanError, Error)
+    ::Object.deprecate_constant(:ScanError)
+  end
 
   def self.must_C_version
     self
@@ -219,10 +225,24 @@ class StringScanner
   private_constant :INTEGER_RE
 
   def scan_integer(base: 10)
-    re = INTEGER_RE[base]
-    unless re
+    unless INTEGER_RE[base]
       raise ArgumentError, "Unsupported integer base: #{base.inspect}, expected 10 or 16"
     end
+    _scan_integer(base)
+  end
+
+  # The two halves of `scan_integer` under the names of the C functions
+  # the gem's `strscan/strscan.rb` dispatches to.
+  private def scan_base10_integer
+    _scan_integer(10)
+  end
+
+  private def scan_base16_integer
+    _scan_integer(16)
+  end
+
+  private def _scan_integer(base)
+    re = INTEGER_RE[base]
     _clear_match
     unless @__str.encoding.ascii_compatible?
       raise Encoding::CompatibilityError, "ASCII incompatible encoding: #{@__str.encoding}"

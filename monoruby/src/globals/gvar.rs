@@ -1427,6 +1427,32 @@ pub fn init_builtin_gvars(globals: &mut Globals) {
     globals.define_hooked_variable(IdentId::get_id("$-a"), get_cli_flag::<0>, None);
     globals.define_hooked_variable(IdentId::get_id("$-l"), get_cli_flag::<1>, None);
     globals.define_hooked_variable(IdentId::get_id("$-p"), get_cli_flag::<2>, None);
+
+    // `$-W`: the level `-W` set, read off `$VERBOSE` (nil 0, false 1,
+    // true 2). Read-only.
+    fn get_verbose_level(_: &mut Executor, globals: &mut Globals, _: IdentId) -> Option<Value> {
+        let verbose = globals.get_gvar(IdentId::GVAR_VERBOSE).unwrap_or_default();
+        Some(Value::integer(if verbose.is_nil() {
+            0
+        } else if verbose.as_bool() {
+            2
+        } else {
+            1
+        }))
+    }
+    globals.define_hooked_variable(IdentId::get_id("$-W"), get_verbose_level, None);
+
+    // `$-i`: `ARGF.inplace_mode`, read and written (`-i[ext]`).
+    fn get_inplace(_: &mut Executor, globals: &mut Globals, _: IdentId) -> Option<Value> {
+        crate::builtins::argf::inplace_get(globals.argf?).ok()
+    }
+    fn set_inplace(_: &mut Executor, globals: &mut Globals, _: IdentId, val: Value) -> Result<()> {
+        match globals.argf {
+            Some(argf) => crate::builtins::argf::inplace_set(globals, argf, val),
+            None => Ok(()),
+        }
+    }
+    globals.define_hooked_variable(IdentId::get_id("$-i"), get_inplace, Some(set_inplace));
 }
 
 /// Backing store for the `$-a` / `$-l` / `$-p` command-line flag
