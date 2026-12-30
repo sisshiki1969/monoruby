@@ -53,6 +53,7 @@ mod builtins;
 mod bytecode;
 mod bytecodegen;
 mod codegen;
+mod core_dump;
 mod coverage;
 mod environ;
 mod executor;

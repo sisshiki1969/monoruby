@@ -96,6 +96,10 @@ const MAX_PAGES: usize   = 1 << 18;                       // 262144
   (`reserve_arena`、`MAP_NORESERVE` の `mmap`)。OS が断れば `MIN_ARENA_PAGES`(1024
   ページ)まで半分ずつ減らす。実 RSS はページを使うぶんだけ増える
   (予約は仮想アドレス空間)。ページは 256KB 境界に整列。
+- 予約のうちまだ配っていない部分は、コアダンプから外す(Linux の
+  `MADV_DONTDUMP`、`core_dump.rs`)。`new_page` が進むにつれて 16MiB 単位で
+  ダンプに戻すので、使ったページは必ず入る。JIT の領域(コード 2GiB、
+  データ 1GiB)も同じ。外さないとコアは 73GB になる(#3337)。
 - ページからポインタへの逆引きは**アドレスマスク**で O(1):
   `get_page(ptr) = ptr & !(ALLOC_SIZE - 1)`(`alloc.rs`)。これにより任意の
   `*const RValue` から所属ページ(とマークビット)を即座に求められる。

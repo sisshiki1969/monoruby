@@ -93,6 +93,7 @@ mod copy_hooks_nan_sign_read_encoding;
 mod copy_propagation;
 mod core_4_0_gaps;
 mod core_api_audit;
+mod core_dump_size;
 mod core_gaps;
 mod coverage_module;
 mod count_num2long;

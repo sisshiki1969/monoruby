@@ -1112,6 +1112,8 @@ pub struct Allocator<T: GCBox> {
     /// Pages in the arena reservation (`MAX_PAGES`, or less where the
     /// system refused that much). `new_page` never hands out one past it.
     arena_pages: usize,
+    /// The part of the arena a core dump leaves out.
+    arena_dump: crate::core_dump::Reservation,
     /// Current page.
     current_page: PageRef<T>,
     /// Topmost page.
@@ -1637,6 +1639,11 @@ impl<T: GCBox> Allocator<T> {
         Allocator {
             arena_base: ptr,
             arena_pages,
+            arena_dump: crate::core_dump::Reservation::new(
+                ptr.as_ptr() as usize,
+                ALLOC_SIZE * arena_pages,
+                crate::core_dump::CHUNK,
+            ),
             current_page: ptr,
             head_page: ptr,
             pages: vec![],
@@ -1703,6 +1710,8 @@ impl<T: GCBox> Allocator<T> {
         let ptr = unsafe { (self.head_page.as_ptr() as *mut u8).add(ALLOC_SIZE) } as _;
         let ptr = std::ptr::NonNull::new(ptr).unwrap();
         self.head_page = ptr;
+        self.arena_dump
+            .used_up_to(ptr.as_ptr() as usize + ALLOC_SIZE);
         ptr
     }
 

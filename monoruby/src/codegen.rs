@@ -392,27 +392,70 @@ pub(crate) const VERSION_IMM_SENTINEL: i32 = 0x8000_0000u32 as i32;
 /// last did (`gvl.rs`), so a handoff between threads that only run code
 /// already seen (puma's reactor and worker, once warm) skips the `cpuid`,
 /// which exits to the hypervisor in a VM.
-pub struct Jit(JitMemory);
+pub struct Jit {
+    mem: JitMemory,
+    /// The parts of the two code pages a core dump leaves out.
+    code_dump: [crate::core_dump::Reservation; 2],
+}
 
 impl Jit {
+    pub(crate) fn new(mut mem: JitMemory) -> Self {
+        use crate::core_dump::{CHUNK, Reservation};
+        let [(base0, _), (base1, _)] = Self::extents(&mut mem);
+        // monoasm lays the two code pages out back to back and, except on
+        // macOS (where nothing is marked), the data page after them. The
+        // data page's position is not to be had, so a fixed part of it
+        // stays in the dump: far more than the constants of any program.
+        let page_len = base1 - base0;
+        #[cfg(target_os = "linux")]
+        Reservation::new(base1 + page_len, page_len, 4 * CHUNK);
+        Jit {
+            mem,
+            code_dump: [base0, base1].map(|base| Reservation::new(base, page_len, CHUNK)),
+        }
+    }
+
+    /// The base of each code page and how much of it is written.
+    fn extents(mem: &mut JitMemory) -> [(usize, usize); 2] {
+        let cur = mem.get_page();
+        let extents = [0, 1].map(|page| {
+            mem.select_page(page);
+            let base = mem.as_slice().as_ptr() as usize;
+            let pos = mem.get_current_address().as_ptr() as usize;
+            (base, pos - base)
+        });
+        mem.select_page(cur);
+        extents
+    }
+
+    /// The code tails were mapped afresh (in a forked child): take them
+    /// out of the core dump again.
+    pub(crate) fn code_tails_remapped(&self) {
+        self.code_dump.iter().for_each(|r| r.exclude_rest());
+    }
+
     pub(crate) fn finalize(&mut self) {
-        self.0.finalize();
+        self.mem.finalize();
+        let extents = Self::extents(&mut self.mem);
+        for (dump, (base, used)) in self.code_dump.iter_mut().zip(extents) {
+            dump.used_up_to(base + used);
+        }
         code_published();
     }
 
     pub(crate) fn set_executable(&mut self) {
-        self.0.set_executable();
+        self.mem.set_executable();
         code_published();
     }
 
     pub(crate) fn mark_dirty(&mut self, ptr: *const u8, len: usize) {
-        self.0.mark_dirty(ptr, len);
+        self.mem.mark_dirty(ptr, len);
         code_published();
     }
 
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn apply_jmp_patch_address(&mut self, patch_point: CodePtr, jmp_dest: &DestLabel) {
-        self.0.apply_jmp_patch_address(patch_point, jmp_dest);
+        self.mem.apply_jmp_patch_address(patch_point, jmp_dest);
         code_published();
     }
 }
@@ -420,13 +463,13 @@ impl Jit {
 impl std::ops::Deref for Jit {
     type Target = JitMemory;
     fn deref(&self) -> &JitMemory {
-        &self.0
+        &self.mem
     }
 }
 
 impl std::ops::DerefMut for Jit {
     fn deref_mut(&mut self) -> &mut JitMemory {
-        &mut self.0
+        &mut self.mem
     }
 }
 
@@ -706,16 +749,7 @@ impl JitModule {
     /// `fork::JitInheritance`. Only reads the cursors: no write mode is
     /// entered (the forking thread returns into code in these pages).
     pub(crate) fn code_page_extents(&mut self) -> [(usize, usize); 2] {
-        let cur = self.jit.get_page();
-        let mut extents = [(0, 0); 2];
-        for (page, extent) in extents.iter_mut().enumerate() {
-            self.jit.select_page(page);
-            let base = self.jit.as_slice().as_ptr() as usize;
-            let pos = self.jit.get_current_address().as_ptr() as usize;
-            *extent = (base, pos - base);
-        }
-        self.jit.select_page(cur);
-        extents
+        Jit::extents(&mut self.jit.mem)
     }
 
     pub(crate) fn get_wrapper_info(

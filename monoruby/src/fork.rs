@@ -237,6 +237,12 @@ impl JitInheritance {
                 tail_lost(start, len);
             }
         }
+        // `prepare` could borrow the JIT, and nothing has since.
+        let _ = crate::codegen::CODEGEN.try_with(|c| {
+            if let Ok(c) = c.try_borrow() {
+                c.jit.code_tails_remapped();
+            }
+        });
         code_pages_executable_in_child();
     }
 }
