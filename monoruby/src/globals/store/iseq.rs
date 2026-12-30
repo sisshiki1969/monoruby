@@ -1334,7 +1334,8 @@ impl ISeqInfo {
         Option<BcIndex>,
         Option<SlotId>,
     )> {
-        self.rare.exception_map
+        self.rare
+            .exception_map
             .iter()
             .map(|entry| {
                 let start = entry.range.start;

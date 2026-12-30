@@ -70,7 +70,7 @@ CRuby の `lib/coverage.rb` は `RubyVM::InstructionSequence.compile_file` の `
 - `in` 節のガード（`in x if c`）に `:line` を出していた（prism はどこにある `if` にも改行フラグを付ける）。CRuby はガードをパターンと一緒にコンパイルし、行にしない。ただしパターンが値だけ（`in String unless s.empty?` の `String` など、CRuby の単純パターンのノード）のときは、その文の行を数える（`trace_lines.rs` の `is_value_pattern`）。
 - リテラル条件の `if` / `unless`（`if false`、`x unless true`、`if nil`）は、取る側の腕だけをコンパイルする。CRuby は `pm_compile_branch_condition` でジャンプにし、通らない腕は到達不能として消すので、その行は数えない。
 - 値を使わない文のうち、インスタンス変数の読み出しと、リテラルだけの配列リテラルは命令を出さない（CRuby と同じく行にならない）。
-- `ensure` 本体の例外経路のコピーは、CRuby では別の iseq になる。monoruby では同じ命令列の中にあるので、その範囲（再 raise まで）を `ISeqInfo::detached` に記録し、行の規則はそこで状態を退避して新しく始め、抜けたら戻す。以前は例外経路のコピーが行を取り、通常経路の `ensure` 本体の行に `:line` が出ていなかった。
+- `ensure` 本体の例外経路のコピーは、CRuby では別の iseq になる。monoruby では同じ命令列の中にあるので、その範囲（再 raise まで）を `ISeqRare::detached`（`ISeqInfo::rare`） に記録し、行の規則はそこで状態を退避して新しく始め、抜けたら戻す。以前は例外経路のコピーが行を取り、通常経路の `ensure` 本体の行に `:line` が出ていなかった。
 
 ## 3. コスト
 

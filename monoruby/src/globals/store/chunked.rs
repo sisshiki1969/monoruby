@@ -110,7 +110,10 @@ mod tests {
         assert_eq!(v.get(10), None);
         assert_eq!(v.get(100), None);
         v[5] = 1;
-        assert_eq!(v.iter().copied().collect::<Vec<_>>(), [0, 3, 6, 9, 12, 1, 18, 21, 24, 27]);
+        assert_eq!(
+            v.iter().copied().collect::<Vec<_>>(),
+            [0, 3, 6, 9, 12, 1, 18, 21, 24, 27]
+        );
         v.iter_mut().for_each(|x| *x += 1);
         assert_eq!(v[5], 2);
         assert_eq!(v.iter().count(), 10);

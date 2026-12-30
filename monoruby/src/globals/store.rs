@@ -2918,6 +2918,40 @@ impl ClassInfoTable {
 mod tests {
     use crate::Globals;
 
+    #[test]
+    fn the_per_body_and_per_site_records_stay_small() {
+        // One of each for every body and every call site of the program:
+        // 46,000 and 165,000 on a Rails application. A field added inline
+        // costs that many times its size; one few of them use belongs in
+        // `ISeqRare` / `ISeqJitState` / `CallSiteCold`.
+        assert!(size_of::<super::CallSiteInfo>() <= 64);
+        assert!(size_of::<super::ISeqInfo>() <= 512);
+    }
+
+    #[test]
+    fn a_body_that_never_ran_has_no_jit_state_and_no_handlers() {
+        let mut globals = Globals::new_test();
+        globals
+            .run(
+                "def never_called(x) = x + 1\n\
+                 def rescuing = (yield rescue nil)\n\
+                 rescuing { 1 }\n",
+                std::path::Path::new("test.rb"),
+            )
+            .expect("run");
+        let store = &globals.store;
+        let by_name = |name: &str| store.iseqs.iter().find(|i| i.name() == name).unwrap();
+        let plain = by_name("never_called");
+        assert!(!plain.has_jit_state());
+        assert!(!plain.rare.is_allocated());
+        assert!(!plain.has_jit_code());
+        assert!(!plain.depends_on_bop(crate::INTEGER_CLASS, crate::IdentId::_ADD));
+        // A body with a handler has the table for it.
+        assert!(by_name("rescuing").rare.is_allocated());
+        // The twins and the PMC of a call site are allocated on demand too.
+        assert!(store.callsite_info.iter().any(|c| !c.has_cold()));
+    }
+
     ///
     /// The report is only printed behind `MONORUBY_STORE_STATS`, so
     /// nothing else would notice it panicking or going stale — and it is

@@ -126,7 +126,11 @@ impl Store {
         let splat_pos = cs.splat_pos().iter().map(|p| p - 1).collect();
         let block_arg = cs.block_arg;
         let (kw_pos, hash_splat_pos, kw_order) = if cs.forwarding {
-            (cs.kw_pos, cs.hash_splat_pos().to_vec(), cs.kw_order().to_vec())
+            (
+                cs.kw_pos,
+                cs.hash_splat_pos().to_vec(),
+                cs.kw_order().to_vec(),
+            )
         } else {
             (SlotId(0), vec![], vec![])
         };
@@ -202,7 +206,9 @@ impl Store {
             cs.vcall,
         );
         self.callsite_info[twin.0 as usize].cold_mut().lead = Some((name, style));
-        self.callsite_info[callid.0 as usize].cold_mut().missing_twin = Some(twin);
+        self.callsite_info[callid.0 as usize]
+            .cold_mut()
+            .missing_twin = Some(twin);
     }
 
     ///
@@ -298,7 +304,10 @@ impl Store {
 
     /// The names this `send` site has been interpreted with, each with its
     /// direct-call twin and how often it came, most frequent first.
-    pub(crate) fn send_twins_by_count(&self, callid: CallSiteId) -> Vec<(IdentId, CallSiteId, u32)> {
+    pub(crate) fn send_twins_by_count(
+        &self,
+        callid: CallSiteId,
+    ) -> Vec<(IdentId, CallSiteId, u32)> {
         let cs = &self[callid];
         let mut v: Vec<_> = cs
             .send_twins()
@@ -324,7 +333,9 @@ impl Store {
     /// Attach the `initialize` twin of a `recv.new(args)` site — see
     /// [`CallSiteInfo::class_new_init`].
     pub(crate) fn set_class_new_init(&mut self, callid: CallSiteId, init: CallSiteId) {
-        self.callsite_info[callid.0 as usize].cold_mut().class_new_init = Some(init);
+        self.callsite_info[callid.0 as usize]
+            .cold_mut()
+            .class_new_init = Some(init);
     }
 
     /// Attach the expanded twin of a `yield [e1, .., en]` site — see
@@ -333,11 +344,15 @@ impl Store {
     /// [`CallSiteInfo::yield_scalar`].
     pub(crate) fn set_yield_scalar(&mut self, callid: CallSiteId, twin: CallSiteId) {
         self.callsite_info[twin.0 as usize].no_expand = true;
-        self.callsite_info[callid.0 as usize].cold_mut().yield_scalar = Some(twin);
+        self.callsite_info[callid.0 as usize]
+            .cold_mut()
+            .yield_scalar = Some(twin);
     }
 
     pub(crate) fn set_yield_expanded(&mut self, callid: CallSiteId, expanded: CallSiteId) {
-        self.callsite_info[callid.0 as usize].cold_mut().yield_expanded = Some(expanded);
+        self.callsite_info[callid.0 as usize]
+            .cold_mut()
+            .yield_expanded = Some(expanded);
     }
 
     /// Mark a `[e1, .., en].min` / `.max` site — see
@@ -403,14 +418,17 @@ impl Store {
             false,
             false,
         );
-        self.callsite_info[callid.0 as usize].cold_mut().symbol_twins.insert(
-            0,
-            SymbolTwin {
-                symbol,
-                twin,
-                class,
-            },
-        );
+        self.callsite_info[callid.0 as usize]
+            .cold_mut()
+            .symbol_twins
+            .insert(
+                0,
+                SymbolTwin {
+                    symbol,
+                    twin,
+                    class,
+                },
+            );
     }
 
     /// The [`SymbolTwin`] of the `yield` site *callid* for *symbol*.
@@ -655,7 +673,6 @@ impl PolyCacheInner {
             self.overflow += 1;
         }
     }
-
 }
 
 impl PolyCache {
@@ -1156,9 +1173,13 @@ impl CallSiteInfo {
         caller: ClassId,
         version: u32,
     ) -> Option<FuncId> {
-        self.cold()?.protected_targets.as_ref()?.iter().find_map(|t| {
-            (t.version == version && t.recv.id() == recv && t.caller == caller).then_some(t.fid)
-        })
+        self.cold()?
+            .protected_targets
+            .as_ref()?
+            .iter()
+            .find_map(|t| {
+                (t.version == version && t.recv.id() == recv && t.caller == caller).then_some(t.fid)
+            })
     }
 
     /// Note such a resolution.
