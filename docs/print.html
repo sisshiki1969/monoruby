@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-6b92c400.js";
+            window.path_to_searchindex_js = "searchindex-1cdd27b6.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -13387,6 +13387,31 @@ Method に渡すことがあるからである（<code>h.each.find(&amp;-&gt;(k,
 実行時の問い合わせは残らない（1 呼び出しあたり +7〜18 命令）。ループを
 2 本に分ける形は計測で遅かった（+24 命令）。<code>Hash#any?</code>、<code>Struct#each_pair</code>、<code>ENV.each</code> も同じ問い合わせを
 する。</li>
+<li>問い合わせの答えは「CRuby でそのブロックがどう渡っているか」で決まるので、
+monoruby がブロックのまま運んでいても CRuby では Proc になっている場合は
+Proc の規則で答える（#3280）。該当するのは 3 つ。(1) ブロックの <code>&amp;b</code>
+引数（<code>define_method(:each) { |&amp;b| h.each(&amp;b) }</code>）。CRuby はブロックに
+入った時点で Proc にする。(2) <code>Enumerator::Chain#each</code> にブロックを書いた
+メソッドのフレーム。CRuby の <code>rb_block_proc</code> はフレームをヒープへ移し、
+そのフレームが持つブロックも Proc にする（<code>vm_make_env_each</code>）。monoruby
+はフレームを移さない（#2615）ので、<code>Kernel#__block_object?</code> がそのフレーム
+の <code>Meta</code> に印を付ける（<code>Lfp::set_block_made_proc</code>）。(3)
+<code>Enumerator::Lazy</code> のメソッドにブロックを書いた場合。<code>lazy.rb</code> の
+<code># monoruby-block-procs: true</code> が「このファイルのメソッドが作る Proc は
+CRuby でも作られる」ことを示す（<code>SourceInfo::block_procs</code>）。問い合わせは
+ブロックが通ってきたフレームを辿り、(1) か (2) を見つけたら Proc の規則に
+切り替える（<code>kernel::handed_on_as_proc</code>）。</li>
+<li><code>Enumerable#all?</code> / <code>any?</code> / <code>none?</code> / <code>one?</code>（と <code>Hash#all?</code>）は、自分に
+渡されたブロックが 2 値を受け取るものなら（同じ問い合わせ）、<code>each</code> に
+渡す内部ブロックも値を 1 つずつ受け取ってそのまま渡す（<code>__each_values</code>、
+CRuby の <code>ENUM_BLOCK_CALL</code>、#3276）。リテラルブロックでは JIT が問い合わせ
+を false に畳むので、従来の経路のままになる。</li>
+<li><code>map</code> の内部ブロックを Proc として見たときの <code>arity</code> / <code>parameters</code> は、
+<code>map</code> に渡されたブロックの必須数と最大数を proc の規則で読んだもの
+（<code>-&gt;(k, v, w = 7) { }</code> なら <code>2</code> と <code>[[:req], [:req]]</code>、#3277）。</li>
+<li><code>Enumerator::Chain#each</code> は、Proc・lambda・Symbol がオブジェクトとして
+渡されたとき（<code>each(&amp;l)</code>）はそれをそのまま各メンバーに渡す（#3278）。
+ブロックが書かれたときだけ、従来どおり自分のブロックから呼ぶ。</li>
 <li><code>select</code> / <code>filter</code> は <code>Table.__copy</code> で生きているペアだけを詰めたコピーを
 作る。元の Hash がブロック内で変更されても、渡すペアは変わらない。
 ブロックの戻り値を真偽値で記録し、<code>Table.__retain</code> で一度に詰める。
