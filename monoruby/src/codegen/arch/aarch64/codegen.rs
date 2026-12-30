@@ -214,6 +214,9 @@ impl Codegen {
     /// flonum-encode when the exponent is in range, else heap-allocate a
     /// `Float`. Mirrors x86 `gen_f64_to_val`. Called via `bl` from `FprToStack`.
     ///
+    /// Destroys x1 (rcx), x9 and D0/D1; every other abstract GP and the whole
+    /// FP pool survive, on the heap path too.
+    ///
     /// `and`/`orr` have no immediate form and there is no `ror` in the
     /// `monoasm_arm64!` macro, so the bit-twiddling uses shift + register-logical
     /// ops (rotate = `lsl`/`lsr`/`orr`; clear-low-2 = `lsr #2; lsl #2`).
@@ -250,25 +253,42 @@ impl Codegen {
             ret;
             heap:
             // Heap-allocate. Save the caller-saved FP pool (D2-D7); D8-D15 are
-            // AAPCS64 callee-saved and preserved by float_heap. D0 still holds
-            // the f64 argument that float_heap reads.
+            // AAPCS64 callee-saved and preserved by float_heap. The abstract
+            // scratch GPs x2-x8 (rdx, rsi, rdi, r8-r11) are saved as well:
+            // the code around a boxing may hold a value in them (`Array#<<`
+            // loads its receiver into rdi before it boxes the argument).
+            // D0 still holds the f64 argument that float_heap reads.
             str x30, [sp, #(-16)]!;
-            sub sp, sp, #(48);
-            str d2, [sp];
-            str d3, [sp, #(8)];
-            str d4, [sp, #(16)];
-            str d5, [sp, #(24)];
-            str d6, [sp, #(32)];
-            str d7, [sp, #(40)];
+            sub sp, sp, #(112);
+            str x2, [sp, #(0)];
+            str x3, [sp, #(8)];
+            str x4, [sp, #(16)];
+            str x5, [sp, #(24)];
+            str x6, [sp, #(32)];
+            str x7, [sp, #(40)];
+            str x8, [sp, #(48)];
+            str d2, [sp, #(56)];
+            str d3, [sp, #(64)];
+            str d4, [sp, #(72)];
+            str d5, [sp, #(80)];
+            str d6, [sp, #(88)];
+            str d7, [sp, #(96)];
             mov x9, (Value::float_heap as *const () as u64);
             blr x9;                  // x0 = Value::float_heap(d0)
-            ldr d2, [sp];
-            ldr d3, [sp, #(8)];
-            ldr d4, [sp, #(16)];
-            ldr d5, [sp, #(24)];
-            ldr d6, [sp, #(32)];
-            ldr d7, [sp, #(40)];
-            add sp, sp, #(48);
+            ldr x2, [sp, #(0)];
+            ldr x3, [sp, #(8)];
+            ldr x4, [sp, #(16)];
+            ldr x5, [sp, #(24)];
+            ldr x6, [sp, #(32)];
+            ldr x7, [sp, #(40)];
+            ldr x8, [sp, #(48)];
+            ldr d2, [sp, #(56)];
+            ldr d3, [sp, #(64)];
+            ldr d4, [sp, #(72)];
+            ldr d5, [sp, #(80)];
+            ldr d6, [sp, #(88)];
+            ldr d7, [sp, #(96)];
+            add sp, sp, #(112);
             ldr x30, [sp], #(16);
             ret;
         );
