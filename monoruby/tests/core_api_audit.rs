@@ -426,6 +426,38 @@ fn ractor_require_hooks() {
     );
 }
 
+/// Constants defined in `builtins/*.rb` rather than by the core:
+/// `Complex::I`, `IO::READABLE` and its relatives, IO::Buffer's flags and
+/// byte orders, Encoding::Converter's flags, and the `Ruby` module's
+/// names for the `RUBY_*` constants (the same objects). The core's own
+/// numbers for the IO::Buffer and Converter flags are the same ones: a
+/// buffer and a converter made with them behave as CRuby's. Float's and
+/// Math's constants are the core's; their bits are compared too.
+#[test]
+fn constants_defined_in_ruby() {
+    run_test_once(
+        r##"
+        res = []
+        bits = ->(f) { [f].pack("G").unpack1("H*") }
+        res << %i[RADIX MANT_DIG DIG MIN_EXP MAX_EXP MIN_10_EXP MAX_10_EXP].map { |c| Float.const_get(c) }
+        res << %i[MIN MAX EPSILON INFINITY NAN].map { |c| bits[Float.const_get(c)] }
+        res << [bits[Math::PI], bits[Math::E], Math.constants.sort, Float.constants.sort]
+        res << [Complex::I, Complex::I.real.class, Complex::I.imaginary.class, Complex::I.frozen?, Complex::I * Complex::I]
+        res << [IO::READABLE, IO::PRIORITY, IO::WRITABLE]
+        res << %i[EXTERNAL INTERNAL MAPPED SHARED LOCKED PRIVATE READONLY LITTLE_ENDIAN BIG_ENDIAN NETWORK_ENDIAN DEFAULT_SIZE].map { |c| IO::Buffer.const_get(c) }
+        res << [IO::Buffer::HOST_ENDIAN == ([1].pack("s") == [1].pack("v") ? IO::Buffer::LITTLE_ENDIAN : IO::Buffer::BIG_ENDIAN), IO::Buffer::PAGE_SIZE > 0]
+        b = IO::Buffer.new(8)
+        res << [b.internal?, b.external?, b.mapped?, b.locked?, b.readonly?, IO::Buffer.for("ab".freeze).readonly?]
+        res << Encoding::Converter.constants.sort.map { |c| [c, Encoding::Converter.const_get(c)] }.select { |_, v| v.is_a?(Integer) }
+        ec = Encoding::Converter.new("UTF-8", "ISO-8859-1", Encoding::Converter::UNDEF_REPLACE | Encoding::Converter::XML_TEXT_DECORATOR)
+        res << ec.convert("a<b\u3042")
+        res << Ruby.constants.sort.reject { |c| c == :Box }
+        res << %i[VERSION PATCHLEVEL DESCRIPTION ENGINE ENGINE_VERSION PLATFORM COPYRIGHT RELEASE_DATE REVISION].map { |c| Ruby.const_get(c).equal?(Object.const_get(:"RUBY_#{c}")) }
+        res
+        "##,
+    );
+}
+
 /// The Ruby-defined ones again, warm: `SystemCallError.===` through
 /// `rescue`, `Numeric#<=>`, `Thread.each_caller_location`.
 #[test]

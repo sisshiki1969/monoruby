@@ -26,6 +26,19 @@ require_relative 'thread'
 # own `autoload :Pathname, "pathname"` does nothing (#3257).
 Object.__core_autoload :Ractor, "#{__dir__}/ractor.rb"
 Ruby.__core_autoload :Box, "#{__dir__}/box.rb"
+# Every RUBY_* constant under its name in the Ruby module (Ruby 4.0):
+# the same objects, not copies.
+module Ruby
+  VERSION = RUBY_VERSION
+  PATCHLEVEL = RUBY_PATCHLEVEL
+  DESCRIPTION = RUBY_DESCRIPTION
+  ENGINE = RUBY_ENGINE
+  ENGINE_VERSION = RUBY_ENGINE_VERSION
+  PLATFORM = RUBY_PLATFORM
+  COPYRIGHT = RUBY_COPYRIGHT
+  RELEASE_DATE = RUBY_RELEASE_DATE
+  REVISION = RUBY_REVISION
+end
 require_relative 'boolean'
 require_relative 'marshal'
 require_relative 'gc'

@@ -1,4 +1,7 @@
 class Complex
+  # The imaginary unit.
+  I = Complex(0, 1)
+
   # The component denominators are positive integers. CRuby computes
   # their least common multiple internally, bypassing Integer#lcm (#3263).
   def Parts.__gcd(a, b)

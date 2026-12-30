@@ -137,12 +137,8 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(IO_CLASS, builtin_sig("wait_readable", IO_WAIT_READABLE_SIG));
     globals.define_builtin(IO_CLASS, builtin_sig("wait_writable", IO_WAIT_WRITABLE_SIG));
     globals.define_builtin(IO_CLASS, builtin_sig("wait_priority", IO_WAIT_PRIORITY_SIG));
-    // IO::READABLE / WRITABLE / PRIORITY event masks (same values as POSIX
-    // POLLIN / POLLOUT / POLLPRI; these are the constants ruby/spec's
-    // `library/io-wait` expects).
-    globals.set_constant_by_str(IO_CLASS, "READABLE", Value::integer(1));
-    globals.set_constant_by_str(IO_CLASS, "PRIORITY", Value::integer(2));
-    globals.set_constant_by_str(IO_CLASS, "WRITABLE", Value::integer(4));
+    // (IO::READABLE / PRIORITY / WRITABLE, the event masks of `IO#wait`,
+    //  are defined in `builtins/io.rb`.)
     // (The `open(2)` flags, RDONLY and the rest, are File::Constants',
     //  which IO includes: `builtins/file.rb`.)
     // (IO::SEEK_SET / SEEK_CUR / SEEK_END are already defined elsewhere

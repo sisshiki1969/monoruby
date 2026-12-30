@@ -711,29 +711,9 @@ pub(super) fn init_encoding(globals: &mut Globals) {
     );
     globals.store[converter.id()].set_alloc_func(converter_alloc);
     globals.set_constant_by_str(enc.id(), "Converter", converter.get());
-    // Mirror CRuby's Encoding::Converter::* flag constants. monoruby
-    // doesn't implement the underlying behaviour (decorators / output
-    // pacing) — exposing the integers is enough for spec setup like
-    // `Encoding::Converter.new(src, dst, INVALID_REPLACE | UNDEF_REPLACE)`
-    // not to NameError on constant lookup.
-    for (name, val) in [
-        ("INVALID_MASK", 0x0000_000fi64),
-        ("INVALID_REPLACE", 0x0000_0002),
-        ("UNDEF_MASK", 0x0000_00f0),
-        ("UNDEF_REPLACE", 0x0000_0020),
-        ("UNDEF_HEX_CHARREF", 0x0000_0030),
-        ("PARTIAL_INPUT", 0x0002_0000),
-        ("AFTER_OUTPUT", 0x0004_0000),
-        ("UNIVERSAL_NEWLINE_DECORATOR", ECONV_UNIVERSAL_NEWLINE),
-        ("CRLF_NEWLINE_DECORATOR", ECONV_CRLF_NEWLINE),
-        ("CR_NEWLINE_DECORATOR", ECONV_CR_NEWLINE),
-        ("LF_NEWLINE_DECORATOR", ECONV_LF_NEWLINE),
-        ("XML_TEXT_DECORATOR", ECONV_XML_TEXT),
-        ("XML_ATTR_CONTENT_DECORATOR", ECONV_XML_ATTR_CONTENT),
-        ("XML_ATTR_QUOTE_DECORATOR", ECONV_XML_ATTR_QUOTE),
-    ] {
-        globals.set_constant_by_str(converter.id(), name, Value::integer(val));
-    }
+    // (The flag constants, INVALID_REPLACE and the rest, are defined in
+    //  `builtins/encoding.rb`, with the values of `ECONV_*` in
+    //  `value/rvalue/string/transcode.rs`.)
     // 2..3 positional args: (src, dst, opts?). `opts` accepts an
     // Integer flag mask or an option Hash; both are tolerated and
     // ignored beyond construction-time validation.
