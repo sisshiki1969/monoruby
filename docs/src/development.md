@@ -55,6 +55,7 @@ run time with `--no-jit`. (The old `jit` / `jit_x86` build cfgs and the
 | `phys-table` | Move the physical FP placement *policy* out of the resolver into an explicit table-backed function. Byte-identical to the formula it replaces |
 | `fixpoint-join` | Record a loop's back edge as the join with the previously recorded one, so recorded back edges only ever climb |
 | `mimalloc` | Route the global allocator's delegation to mimalloc instead of glibc, changing exactly one variable for an A/B |
+| `mimalloc-no-thp` | `mimalloc`, built without its `madvise(MADV_HUGEPAGE)`: about 20 MB less resident memory per process where the THP mode is `madvise`, a few percent more time on a large heap. In the default set |
 
 All but `stress-spill-pool` are experiments, off until an A/B justifies them.
 
