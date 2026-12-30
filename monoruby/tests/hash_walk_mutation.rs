@@ -146,7 +146,7 @@ fn filter_keeps_identity_and_uses_the_hash_size_and_method_name() {
         r = e.each { |k, v| v < 3 }
         m = h.method(:filter)
         [before, e.size, {a: 1}.filter.inspect, m == h.method(:select), m.original_name,
-         m.arity, m.parameters, m.source_location.nil?, r.class, r.compare_by_identity?,
+         m.arity, m.parameters, r.class, r.compare_by_identity?,
          r.default_proc, r.size, r[a], r[b]]
         "#,
     );

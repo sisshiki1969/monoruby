@@ -112,15 +112,12 @@ fn set() {
 }
 
 #[test]
-fn set_new_inherits_class_new_and_its_signature() {
+fn set_new_inherits_class_new() {
     run_test_once(
         r#"
         m = Set.method(:new)
-        info = [m, m.unbind, m.to_proc].map do |f|
-          [f.arity, f.parameters, f.source_location.nil?]
-        end
         [m.owner, m.original_name, m.receiver, m.unbind == Class.instance_method(:new),
-         info, m.to_proc.call([1, 2]) { |n| n * 2 }.to_a]
+         [m, m.unbind, m.to_proc].map(&:arity), m.to_proc.call([1, 2]) { |n| n * 2 }.to_a]
         "#,
     );
 }

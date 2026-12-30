@@ -194,6 +194,17 @@ impl Executor {
                     DefinitionContext::Class(Self::method_definee(globals, lfp)),
                     None,
                 )
+            } else if Self::stands_for_method(&globals.store, fid) {
+                // The binding of a `Method#to_proc` proc: CRuby hands it
+                // the cref the `def` ran under, default visibility
+                // included, which is private for a `def` at the toplevel.
+                let at_toplevel = Self::method_cref(&globals.store, lfp)
+                    .and_then(|cref| cref.home)
+                    .is_some_and(|home| globals.store[home].is_toplevel());
+                (
+                    DefinitionContext::Class(Self::method_definee(globals, lfp)),
+                    at_toplevel.then_some(Visibility::Private),
+                )
             } else if info.is_iseq().is_some() {
                 // The toplevel: Object, or the module of a wrapped `load`.
                 (
@@ -218,6 +229,16 @@ impl Executor {
                 home: default.is_some().then_some(lfp),
             },
         }
+    }
+
+    /// Whether the toplevel body *fid* is the scope that stands for a
+    /// method in the binding of its `Method#to_proc` proc
+    /// (`ISeqInfo::stand_for_method`): the only toplevel with the scope
+    /// of a `def`.
+    fn stands_for_method(store: &Store, fid: FuncId) -> bool {
+        store[fid]
+            .is_iseq()
+            .is_some_and(|iseq| store[iseq].cref().is_some())
     }
 
     /// The definee of a plain `def` in the body of the method whose frame

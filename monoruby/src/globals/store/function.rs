@@ -988,9 +988,6 @@ struct FuncExt {
     /// `respond_to?` and `method_defined?` answer false for it, and it
     /// reports no parameters.
     not_implemented: bool,
-    /// A Ruby builtin that retains its C method's signature and has no
-    /// public source location. This never changes the argument binder.
-    native_reflection: bool,
     /// Where an `attr_reader` / `attr_writer` / `attr_accessor` call
     /// that defined this method was written.
     ///
@@ -1164,7 +1161,6 @@ impl FuncInfo {
                 effect,
                 ruby2_keywords: false,
                 not_implemented: false,
-                native_reflection: false,
                 def_site: None,
                 #[cfg(feature = "perf")]
                 wrapper: None,
@@ -1571,13 +1567,7 @@ impl FuncInfo {
     pub(super) fn copy_method_flags(&mut self, original: &FuncInfo) {
         self.ext.ruby2_keywords = original.ext.ruby2_keywords;
         self.ext.module_function = original.ext.module_function;
-        self.ext.native_reflection = original.ext.native_reflection;
         self.ext.other_names = original.ext.other_names.clone();
-    }
-
-    pub(crate) fn set_native_reflection(&mut self) {
-        debug_assert!(self.meta().is_internal_builtin());
-        self.ext.native_reflection = true;
     }
 
     /// See `FuncExt::not_implemented`.
@@ -1780,8 +1770,7 @@ impl FuncInfo {
     pub(crate) fn native_fixed_arity(&self) -> Option<Option<usize>> {
         // Ruby-level bodies (an iseq, or the proc behind a
         // `define_method`) report their own parameters.
-        if (matches!(self.kind, FuncKind::ISeq(_) | FuncKind::Proc(_))
-            && !self.ext.native_reflection)
+        if matches!(self.kind, FuncKind::ISeq(_) | FuncKind::Proc(_))
             || self.meta().func_id() == SYMBOL_TO_PROC_BODY_FUNCID
         {
             return None;
@@ -2034,16 +2023,6 @@ impl FuncInfo {
 }
 
 impl Store {
-    /// The bytecode exposed by Method and Proc reflection. Execution and
-    /// stack inspection still use the real body of a Ruby builtin.
-    pub(crate) fn reflection_iseq(&self, func_id: FuncId) -> Option<ISeqId> {
-        if self[func_id].ext.native_reflection {
-            None
-        } else {
-            self.resolve_iseq(func_id)
-        }
-    }
-
     ///
     /// Resolve `func_id` to its underlying iseq, following one level of
     /// `define_method`-from-proc indirection.

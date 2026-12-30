@@ -265,8 +265,7 @@ fn nonzero_uses_numeric_and_observes_override_after_warmup() {
         class Integer
           def zero? = self == 9
         end
-        [values, m.owner, m.arity, m.parameters, m.source_location.nil?,
-         nz(9), nz(0), nz(2**76), m.call]
+        [values, m.owner, m.arity, m.parameters, nz(9), nz(0), nz(2**76), m.call]
         "#,
     );
 }

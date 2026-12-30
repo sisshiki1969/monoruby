@@ -2133,7 +2133,7 @@ fn bytes_keeps_a_live_index_and_returns_the_receiver() {
         read = []
         a.bytes { |b| read << b; a.clear }
         [scan(s), read, "α".bytes, "".bytes, "".bytes { raise },
-         "ab".bytes { |b| break b }, m.arity, m.parameters, m.source_location.nil?]
+         "ab".bytes { |b| break b }, m.arity, m.parameters]
         "#,
     );
 }

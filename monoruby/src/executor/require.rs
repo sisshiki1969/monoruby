@@ -504,7 +504,7 @@ impl Executor {
             .any(|func_id| {
                 // An attribute method has no iseq: the `attr_*` call that
                 // defined it stands in.
-                let source = match store.reflection_iseq(func_id) {
+                let source = match store.resolve_iseq(func_id) {
                     Some(iseq) => Some(&store[iseq].sourceinfo),
                     None => store[func_id].def_site().map(|(source, _)| source),
                 };

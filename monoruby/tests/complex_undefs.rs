@@ -98,7 +98,7 @@ fn fractions_ignore_integer_lcm_override() {
 }
 
 #[test]
-fn fraction_methods_keep_their_native_signatures() {
+fn fraction_methods_are_complexs_own() {
     run_test_once(
         r#"
         c = Complex(Rational(1, 3), Rational(-1, 2))
@@ -106,7 +106,7 @@ fn fraction_methods_keep_their_native_signatures() {
           u = Complex.instance_method(name)
           m = c.method(name)
           f = m.to_proc
-          info = [u, m, f].map { |a| [a.arity, a.parameters, a.source_location.nil?] }
+          info = [u, m, f].map { |a| [a.arity, a.parameters] }
           [info, u.owner, m.original_name, u.bind(c) == m, f.call]
         end
         "#,

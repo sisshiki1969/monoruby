@@ -1029,7 +1029,7 @@ fn map_and_collect_are_inherited_from_enumerable() {
           m = r.method(name)
           u = Range.instance_method(name)
           [m.owner, u.owner, Range.instance_methods(false).include?(name),
-           m.super_method, m.original_name, m.arity, u.parameters, u.source_location.nil?]
+           m.super_method, m.original_name, m.arity, u.parameters]
         end
         "#,
     );

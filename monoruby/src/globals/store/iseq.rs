@@ -681,6 +681,27 @@ pub(crate) struct MethodCref {
     pub(crate) home: Option<FuncId>,
 }
 
+/// Where a method body is and what it is written in
+/// ([`ISeqInfo::method_scope`]).
+pub(crate) struct MethodScope {
+    sourceinfo: SourceInfoRef,
+    loc: Loc,
+    in_singleton_lexical: bool,
+    lexical_context: Vec<ClassId>,
+    cref: Option<(ClassId, MethodCref)>,
+    other_crefs: Option<Box<HashMap<ClassId, MethodCref>>>,
+}
+
+impl MethodScope {
+    /// Keep the place only: no constant scopes, no definee.
+    pub(crate) fn forget_scopes(&mut self) {
+        self.in_singleton_lexical = false;
+        self.lexical_context.clear();
+        self.cref = None;
+        self.other_crefs = None;
+    }
+}
+
 impl ISeqInfo {
     /// The scope of the first `def` of this method.
     pub(crate) fn cref(&self) -> Option<MethodCref> {
@@ -703,6 +724,39 @@ impl ISeqInfo {
                 self.cref
                     .and_then(|(first, cref)| (first == owner).then_some(cref))
             })
+    }
+
+    ///
+    /// Make this empty toplevel body the scope that stands for the body
+    /// *method* in the binding of a `Method#to_proc` proc
+    /// (`builtins::proc::method_binding_scope`): it is where the method
+    /// is, has the method's constant scopes, and a `def` under it goes
+    /// where one in the method goes. It is never run.
+    ///
+    pub(crate) fn stand_for_method(&mut self, method: &MethodScope) {
+        self.sourceinfo = method.sourceinfo.clone();
+        self.loc = method.loc;
+        self.in_singleton_lexical = method.in_singleton_lexical;
+        self.set_lexical_context(method.lexical_context.clone());
+        self.cref = method.cref;
+        self.other_crefs = method.other_crefs.clone();
+    }
+
+    /// What [`Self::stand_for_method`] takes over of this method body.
+    pub(crate) fn method_scope(&self) -> MethodScope {
+        MethodScope {
+            sourceinfo: self.sourceinfo.clone(),
+            loc: self.loc,
+            in_singleton_lexical: self.in_singleton_lexical,
+            lexical_context: self.lexical_context.clone(),
+            cref: self.cref,
+            other_crefs: self.other_crefs.clone(),
+        }
+    }
+
+    /// Name this body *name*: the label of its frames.
+    pub(crate) fn set_name(&mut self, name: IdentId) {
+        self.name = Some(name);
     }
 
     /// The `def` of this method ran in the scope *cref*, and made a method

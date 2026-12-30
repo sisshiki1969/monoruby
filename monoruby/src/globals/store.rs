@@ -297,9 +297,11 @@ pub struct Store {
     /// `TOPLEVEL_BINDING` gets when it is read while no main script
     /// frame is running (during a `-r` require, or from a thread).
     empty_toplevel_fid: Option<FuncId>,
-    /// Empty Ruby scope used by a native Method#to_proc binding. Only
-    /// bytecode is shared, never the receiver or the local variables.
-    pub(crate) method_binding_fid: Option<FuncId>,
+    /// The empty Ruby scopes the bindings of `Method#to_proc` procs are
+    /// made of (`builtins::proc::method_binding_scope`), by the body of
+    /// the method; `None` is the one of every method without a body.
+    /// Only bytecode is shared, never the receiver or the local variables.
+    pub(crate) method_binding_fids: HashMap<Option<ISeqId>, FuncId>,
     /// The encoding `#inspect` renders into when that is not UTF-8 —
     /// CRuby's `rb_str_inspect` `resenc`, which is
     /// `Encoding.default_internal` if one is set and `default_external`
@@ -667,7 +669,7 @@ impl Store {
             refinements: RefinementTable::new(),
             main_script_fid: None,
             empty_toplevel_fid: None,
-            method_binding_fid: None,
+            method_binding_fids: HashMap::default(),
             inspect_escape: None,
         }
     }
@@ -1550,6 +1552,12 @@ impl Store {
     fn next_iseq_id(&mut self) -> ISeqId {
         let id = self.iseqs.len();
         ISeqId::new(id)
+    }
+
+    /// Whether *fid* is one of the empty scopes the bindings of
+    /// `Method#to_proc` procs are made of.
+    pub(crate) fn is_method_binding_scope(&self, fid: FuncId) -> bool {
+        self.method_binding_fids.values().any(|scope| *scope == fid)
     }
 
     pub(crate) fn new_main(&mut self, result: ParseResult) -> Result<(FuncId, CompileInfo)> {

@@ -316,21 +316,128 @@ fn a_wrong_number_of_arguments_through_send() {
     );
 }
 
+// The binding of a `Method#to_proc` proc is no frame of the method: the
+// method's receiver, no local variables (its parameters included), and
+// the same for a method written in Ruby, in Rust, or by the program
+// (#3318). `Array#first` and `Integer#times` are bodies of the core that
+// nothing has called yet (#3317).
 #[test]
-fn native_method_proc_bindings_hide_builtin_locals() {
+fn method_proc_bindings_have_no_local_variables() {
     run_test_once(
         r#"
+        class MpbUser
+          def plain(a, k: 1) = (b = a)
+          define_method(:blocky) { |q| r = q }
+          attr_reader :attr
+          def self.single(z) = z
+          alias_method :other, :plain
+        end
+        def mpb_top(a) = (t = a)
+        u = MpbUser.new
         c = Complex(2, 5)
-        [Set.method(:new), c.method(:numerator), c.method(:denominator),
+        [u.method(:plain), u.method(:blocky), u.method(:attr), u.method(:other),
+         MpbUser.method(:single), method(:mpb_top), MpbUser.instance_method(:plain).bind(u),
+         [1, 2].method(:first), 3.method(:times), Set.method(:new), c.method(:numerator),
          "ab".method(:bytes), (1..3).method(:collect), 1.method(:nonzero?),
-         {a: 1}.method(:select), [].method(:size)].map do |m|
+         {a: 1}.method(:select), [].method(:size), [1, 2].method(:[])].map do |m|
           f = m.to_proc
           b = f.binding
-          info = [m.name, f.arity, f.parameters, f.source_location.nil?,
-                  b.receiver.equal?(m.receiver), b.local_variables, b.source_location]
+          info = [m.name, b.receiver.equal?(m.receiver), b.local_variables,
+                  b.local_variable_defined?(:a), b.eval("self").equal?(m.receiver),
+                  b.eval("__method__"), (b.eval("a") rescue $!.class)]
           b.local_variable_set(:temp, 42)
-          [info, f.binding.local_variables]
+          [info, b.local_variables, b.eval("temp"), f.binding.local_variables]
         end
+        "#,
+    );
+}
+
+// Where such a binding says it is: at the method, if a `def` or a block
+// made it, and nowhere (`(binding)`) if nothing of the program did. It
+// stays there whatever the binding evaluates.
+#[test]
+fn method_proc_bindings_are_where_the_method_is() {
+    run_test_once(
+        r#"
+        class MpbPlace
+          def plain(a) = a
+          define_method(:blocky) { |q| q }
+          attr_reader :attr
+          alias_method :other, :plain
+        end
+        u = MpbPlace.new
+        line = __LINE__
+        [:plain, :blocky, :attr, :other].map { |n| u.method(n) }.push([].method(:size)).map do |m|
+          b = m.to_proc.binding
+          place = -> { l = b.source_location; l[0] == __FILE__ ? l[1] - line : l }
+          before = place.()
+          b.eval("x = 1")
+          [m.name, before, place.(), b.eval("__FILE__") == __FILE__,
+           (b.eval("raise 'x'") rescue $!.backtrace_locations[0].label)]
+        end
+        "#,
+    );
+}
+
+// The code such a binding evaluates sees the constants the method's body
+// sees, and a `def` in it goes where one in the method's body goes. A
+// method that is no `def` (a block, an attribute, a native function) has
+// the toplevel's scope.
+#[test]
+fn method_proc_bindings_have_the_methods_scope() {
+    run_test_once(
+        r#"
+        module MpbScope
+          X = :mx
+          class C
+            Y = :cy
+            def plain(a) = a
+            def self.single(z) = z
+            define_method(:blocky) { |q| q }
+            attr_reader :attr
+          end
+        end
+        MpbAnon = Class.new { def anon = 1 }
+        def mpb_scope_top = 1
+        c = MpbScope::C.new
+        where = lambda do |name|
+          [Object, MpbScope::C, MpbAnon, Array].filter_map do |k|
+            if k.public_instance_methods(false).include?(name) then [k, :public]
+            elsif k.private_instance_methods(false).include?(name) then [k, :private]
+            end
+          end
+        end
+        [c.method(:plain), MpbScope::C.method(:single), c.method(:blocky), c.method(:attr),
+         MpbAnon.new.method(:anon), method(:mpb_scope_top), [1].method(:size)].each_with_index.map do |m, i|
+          b = m.to_proc.binding
+          name = :"mpb_made_#{i}"
+          b.eval("def #{name} = 1")
+          [m.name, (b.eval("[X, Y]") rescue $!.class), b.eval("Module.nesting"), where.(name)]
+        end
+        "#,
+    );
+}
+
+// Each binding has variables of its own, and a copy shares them.
+#[test]
+fn method_proc_bindings_are_separate() {
+    run_test_once(
+        r#"
+        f = "ab".method(:bytes).to_proc
+        b = f.binding
+        c = b.dup
+        b.local_variable_set(:q, 1)
+        other = f.binding
+        res = [b.local_variables, c.local_variables, other.local_variables,
+               b.local_variable_get(:q),
+               (begin; b.eval("yield"); rescue SyntaxError; $!.class; end),
+               b.eval("defined?(super)"), b.eval("block_given?")]
+        200.times do |i|
+          x = [i].method(:first).to_proc.binding
+          x.local_variable_set(:v, i)
+          raise unless x.eval("v") == i && x.receiver == [i]
+        end
+        res
         "#,
     );
 }
