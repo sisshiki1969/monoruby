@@ -516,3 +516,18 @@ fn source_locations_share_one_frozen_file_name() {
         "#,
     );
 }
+
+// A Binding whose place is not a call site of its frame — the Proc of a
+// block a method was given, `binding` called through `send` — has the
+// same file name object as the others.
+#[test]
+fn bindings_of_passed_blocks_share_the_file_name() {
+    run_test_once(
+        r#"
+        def sl_given(&b) = b.binding
+        def sl_sent = send(:binding)
+        names = [sl_given { }.source_location[0], sl_sent.source_location[0], binding.source_location[0]]
+        [names.map(&:frozen?), names.map { |n| n.equal?(names[2]) }]
+        "#,
+    );
+}

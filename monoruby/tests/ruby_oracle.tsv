@@ -1690,6 +1690,7 @@
 30776c327427182563f43447a37fc8b5	[[1, nil, 1, 2], [101, 7, 51, 4], 40]	class CNVer; def initialize(a); @a = a; end; def a = @a; end\n        cl
 307ffeaec26262f2c4e844452244ee79	[[:destination_buffer_full, :finished, :finished, [122, 122], [164, 162, 97]], [:destination_buffer_full, :source_buffer_empty, :finished, [], [164, 162, 97, 122, 122]]]	r = []\n            [false, true].each do |partial|\n              ec
 3087bc30e1d4101f476507121c46209c	[["ArgumentError", "string contains null byte"], ["#<MatchData: B0C0>", "ASCII-8BIT"]]	u = ->(s) { s.encode("UTF-16LE") }\n        [u["abc"], u["a\\u3042\\u3043c
+308a22233b6a7c21342656216e19ed1c	[[true, true, true], [true, true, true]]	def sl_given(&b) = b.binding\n        def sl_sent = send(:binding)\n     
 308b0e3069363f729a784cb6ad223bb3	[1, 2]	klass = Data.define(:a, :b)\n            inst = klass.new(1, 2)\n    
 308d743d0eaf8486a365eb00bdb9888f	[[0, 2800], 20200, 20200, [true, true]]	__a = [];__a << (\n            def untouched\n              secret = 7\n           
 309f46ec3a25cca6d804a7328ce5c8e5	["[]", "[1, 2, 2, 2]", "nil", "nil", "nil", "2"]	t = ->(&b) { begin; b.call.inspect.gsub(/0x\\h+/, "0x"); rescue Exception => e
