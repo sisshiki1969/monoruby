@@ -148,6 +148,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # build.rs is host-Ruby independent, so this job needs no ruby.
       - run: cargo check -p monoruby --all-features
+      # `mimalloc` is on in every other build here, so the system-allocator
+      # half of `RurubyAlloc` is compiled by this one alone (#3295).
+      - run: cargo check -p monoruby --no-default-features --features bundled-sqlite3,bundled-zlib,bundled-zstd
 
   darwin:
     # checks: write lets the in-step heartbeat publish a `darwin-heartbeat`
