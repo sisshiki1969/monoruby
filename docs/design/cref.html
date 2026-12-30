@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-ab558a98.js";
+            window.path_to_searchindex_js = "../searchindex-3dec3289.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -357,7 +357,7 @@ capturing the environment that has the cref (#2688).</p>
 <tr><td>block</td><td>that of its <code>outer</code></td><td>that of its <code>outer</code></td></tr>
 <tr><td>block of <code>class_eval</code>, <code>class_exec</code>, <code>Class.new</code>, <code>refine</code>, …; body of <code>class_eval "…"</code></td><td>its <code>self</code></td><td>public</td></tr>
 <tr><td>block of <code>instance_eval</code>, <code>instance_exec</code>; body of <code>instance_eval "…"</code></td><td>the singleton class of its <code>self</code>, made when something is defined</td><td>public</td></tr>
-<tr><td>body of <code>eval "…"</code> without a Binding</td><td>that of its <code>outer</code></td><td>starts as that of its <code>outer</code>, its own from there on</td></tr>
+<tr><td>body of <code>eval "…"</code> without a Binding</td><td>that of its <code>outer</code></td><td>starts as that of its <code>outer</code> (in a method: as that of the scope the method’s <code>def</code> ran in, below), its own from there on</td></tr>
 <tr><td>body of <code>eval "…", binding</code></td><td>that of its <code>outer</code>, the Binding’s frame</td><td>the same, shared</td></tr>
 <tr><td>class body</td><td>its <code>self</code></td><td>public</td></tr>
 <tr><td>method</td><td>the definee its own <code>def</code> had (below)</td><td>public, no toggle</td></tr>
@@ -367,6 +367,25 @@ capturing the environment that has the cref (#2688).</p>
 </div>
 <p>A <code>define_method</code>’d body is a block here: a <code>def</code> in it goes where the
 block was written, not to the class the method is on.</p>
+<p>A method body has no toggle, and a <code>def</code> written in it is public. But in
+CRuby the method runs under the cref its <code>def</code> ran under — the very one,
+shared with the class body or toplevel — and two things read its default
+visibility: an <code>eval</code> without a Binding called in the method, whose copy
+of the cref starts with it, and the Binding of a <code>Method#to_proc</code> proc,
+which is handed that cref. So</p>
+<pre><code class="language-ruby">def top = eval("def x = 1")          # at the toplevel: x is private
+class C
+  def a = eval("def y = 1")
+  private                            # y is private: what the body said last
+end
+</code></pre>
+<p>The frame of that body is usually gone when the method runs, so the last
+word of a body’s run is also kept on its iseq (<code>ISeqInfo::standing_toggle</code>,
+written by every bare <code>private</code> / <code>public</code> / <code>module_function</code>, forgotten
+when the body runs again), and <code>Executor::standing_default</code> answers from
+it: before any toggle, private for a toplevel and public otherwise. A
+method defined by a method has the home of the outer one
+(<code>DefScope::home_func</code>), as CRuby’s nested <code>def</code> shares the cref (#3321).</p>
 <h3 id="scopeword"><a class="header" href="#scopeword"><code>ScopeWord</code></a></h3>
 <p>What the code of a frame does not tell is how the frame was entered, and
 which of <code>private</code> / <code>module_function</code> ran in it. That is the <code>ScopeWord</code>:
