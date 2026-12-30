@@ -523,7 +523,7 @@ fn dump_objects() {
           of.("abc")["embedded"], of.([1])["embedded"], of.(o)["embedded"], of.((1..99).to_a)["embedded"],
           of.(grown)["capacity"] >= 2000, of.(view)["shared"], of.(view)["bytesize"], of.((1..99).to_a[5..])["shared"],
         ]
-        GC.start; GC.start; GC.start; GC.start
+        6.times { GC.start }
         res << of.(o)["flags"]["old"]
         "##,
     );

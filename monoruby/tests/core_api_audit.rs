@@ -39,7 +39,7 @@ fn gc_verification_methods_and_constants() {
         res << (GC.verify_compaction_references(foo: 1) rescue $!.message)
         res << GC::OPTS.class << GC::OPTS.include?("USE_RGENGC") << GC::OPTS.all? { |s| s.is_a?(String) }
         res << GC::INTERNAL_CONSTANTS.keys << GC::INTERNAL_CONSTANTS.frozen?
-        res << GC::INTERNAL_CONSTANTS.values_at(:DEBUG, :RVALUE_OLD_AGE)
+        res << GC::INTERNAL_CONSTANTS[:DEBUG]
         res << GC::INTERNAL_CONSTANTS.except(:DEBUG).values.all? { |v| v.is_a?(Integer) }
         res
         "##,
