@@ -971,6 +971,11 @@ pub enum ExtEnc {
     Fixed,
 }
 
+/// A bit of [`IoInner::capi_fmode`] that is monoruby's own, no FMODE bit:
+/// the stream has an `IO#timeout`. (A cell of the heap has no room for
+/// another field in `IoInner`.)
+const HAS_TIMEOUT: i32 = 1 << 30;
+
 /// CRuby's `FMODE_PREP`: `fptr` is one of the three streams the process
 /// was started with. Kept in [`IoInner::capi_fmode`] with the other
 /// `fptr->mode` bits this struct does not model itself.
@@ -1017,7 +1022,7 @@ pub struct IoInner {
     /// The FMODE bits a C extension keeps in `fptr->mode` that this
     /// struct does not model itself (`FMODE_DUPLEX`, the socket
     /// extension's `FMODE_NOREVLOOKUP` / `FMODE_UNIX` …); ext.rs's
-    /// `io_state` / `io_update`.
+    /// `io_state` / `io_update`. [`HAS_TIMEOUT`] is not one of them.
     capi_fmode: i32,
 }
 
@@ -1171,6 +1176,21 @@ impl IoInner {
         }
     }
 
+    /// Whether the stream has an `IO#timeout`, whose value is in a hidden
+    /// instance variable. `#dup` copies it; a reopened stream keeps its own.
+    #[inline]
+    pub(crate) fn has_timeout(&self) -> bool {
+        self.capi_fmode & HAS_TIMEOUT != 0
+    }
+
+    pub(crate) fn set_has_timeout(&mut self, has_timeout: bool) {
+        if has_timeout {
+            self.capi_fmode |= HAS_TIMEOUT;
+        } else {
+            self.capi_fmode &= !HAS_TIMEOUT;
+        }
+    }
+
     /// Whether this is one of the three streams the process was started
     /// with, whose C `FILE *` has to be kept: CRuby's `FMODE_PREP`, which
     /// makes `IO#reopen(path, mode)` refuse to drop an access mode the
@@ -1208,11 +1228,11 @@ impl IoInner {
     }
 
     pub(crate) fn capi_fmode(&self) -> i32 {
-        self.capi_fmode
+        self.capi_fmode & !HAS_TIMEOUT
     }
 
     pub(crate) fn set_capi_fmode(&mut self, mode: i32) {
-        self.capi_fmode = mode;
+        self.capi_fmode = mode & !HAS_TIMEOUT | self.capi_fmode & HAS_TIMEOUT;
     }
 
     pub fn kind(&self) -> &IoKind {
@@ -1611,6 +1631,7 @@ impl IoInner {
         self.binmode = other.binmode;
         self.newline = other.newline;
         self.signal_on_epipe = other.signal_on_epipe;
+        self.set_has_timeout(other.has_timeout());
     }
 
     /// Replace the underlying stream while keeping the per-object state

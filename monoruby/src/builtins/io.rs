@@ -134,6 +134,12 @@ pub(super) fn init(globals: &mut Globals) {
             .class_method()
             .private(),
     );
+    globals.define_builtin(
+        IO_CLASS,
+        builtin_sig("__wait", IO_WAIT_MASK_SIG)
+            .class_method()
+            .private(),
+    );
     globals.define_builtin_func(IO_CLASS, "timeout", io_timeout, 0);
     globals.define_builtin(IO_CLASS, builtin_sig("timeout=", IO_SET_TIMEOUT_SIG));
     globals.define_builtin(IO_CLASS, builtin_sig("wait_readable", IO_WAIT_READABLE_SIG));
@@ -1850,7 +1856,7 @@ pub(crate) fn write_error_str(vm: &mut Executor, globals: &mut Globals, msg: Val
         let mut io = stderr;
         // A write(2) of its own in CRuby, which no fiber scheduler's
         // `io_write` sees.
-        plain_io_region(vm, globals, stderr, libc::POLLOUT, |store| {
+        plain_io_region(vm, globals, stderr, libc::POLLOUT, Limit::Never, |store| {
             io.as_io_inner_mut().write(&bytes, &mut done, store)
         })?;
         return Ok(());
@@ -2785,7 +2791,8 @@ fn errnoify(globals: &Globals, mut err: MonorubyErr) -> MonorubyErr {
 /// (CRuby's rb_io_maybe_wait) parks the fiber instead of the thread.
 /// `Ok(true)`: the scheduler says the fd is ready, retry the operation;
 /// `Ok(false)`: no scheduler to ask, the caller waits itself; a falsy
-/// answer from the scheduler is `IO::TimeoutError`.
+/// answer from the scheduler is `IO::TimeoutError`, in the words of
+/// `limit`. (The scheduler is not told of `IO#timeout`, as in CRuby.)
 ///
 /// A wait for room is handed over with the IO of the write side
 /// ([`write_side_io`]).
@@ -2794,6 +2801,7 @@ pub(crate) fn scheduler_wait_fd(
     globals: &mut Globals,
     io: Value,
     events: i16,
+    limit: Limit,
 ) -> Result<bool> {
     let mut mask: i64 = 0;
     if events & libc::POLLIN as i16 != 0 {
@@ -2811,15 +2819,61 @@ pub(crate) fn scheduler_wait_fd(
     if res.as_bool() {
         return Ok(true);
     }
-    let cid = io_wait_class(globals, "TimeoutError")
-        .ok_or_else(|| MonorubyErr::ioerr("IO::TimeoutError not defined"))?;
-    Err(MonorubyErr::new(MonorubyErrKind::Other(cid), "IO timeout".to_string()))
+    Err(limit.error(globals))
+}
+
+/// What `IO#timeout` means to an operation that waits for the descriptor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Limit {
+    /// Nothing: it waits for as long as it takes (`IO#readpartial`,
+    /// `IO#sysread`, `IO.copy_stream` between descriptors).
+    Never,
+    /// Every wait of a read or a write ends after that time.
+    Call,
+    /// Likewise for writing out what is buffered (`IO#flush`), which has a
+    /// message of its own.
+    Flush,
+}
+
+impl Limit {
+    /// How long a wait of `io` for `events` may take. The timeout of a
+    /// two-way `popen` is its reading side's, as in CRuby, where the other
+    /// side is an IO of its own.
+    #[inline]
+    fn of(
+        self,
+        vm: &mut Executor,
+        globals: &mut Globals,
+        io: Value,
+        events: i16,
+    ) -> Result<Option<std::time::Duration>> {
+        let inner = io.as_io_inner();
+        if !inner.has_timeout()
+            || self == Limit::Never
+            || events & libc::POLLOUT != 0 && inner.tied_write_fd().is_some()
+        {
+            return Ok(None);
+        }
+        stream_timeout(vm, globals, io)
+    }
+
+    #[cold]
+    fn error(self, globals: &Globals) -> MonorubyErr {
+        let msg = match self {
+            Limit::Flush => "Timed out waiting for IO to become writable!",
+            Limit::Never | Limit::Call => "Blocking operation timed out!",
+        };
+        match io_wait_class(globals, "TimeoutError") {
+            Some(class) => MonorubyErr::new(MonorubyErrKind::Other(class), msg.to_string()),
+            None => MonorubyErr::ioerr(msg),
+        }
+    }
 }
 
 /// Write out what `io` still buffers, waiting for room when the descriptor
 /// is full (CRuby's `io_fflush`).
 fn flush_pending(vm: &mut Executor, globals: &mut Globals, mut io: Value) -> Result<()> {
-    blocking_io_region(vm, globals, io, libc::POLLOUT, |store| {
+    flush_region(vm, globals, io, |store| {
         io.as_io_inner_mut().flush(store)
     })
 }
@@ -2862,7 +2916,28 @@ pub(crate) fn blocking_io_region<T>(
     events: i16,
     f: impl FnMut(&Store) -> Result<T>,
 ) -> Result<T> {
-    io_region(vm, globals, io, events, true, f)
+    io_region(vm, globals, io, events, true, Limit::Call, f)
+}
+
+/// [`blocking_io_region`] for writing out what `io` has buffered.
+fn flush_region<T>(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    io: Value,
+    f: impl FnMut(&Store) -> Result<T>,
+) -> Result<T> {
+    io_region(vm, globals, io, libc::POLLOUT, true, Limit::Flush, f)
+}
+
+/// [`blocking_io_region`] for `IO#readpartial` and `IO#sysread`, which
+/// `IO#timeout` does not bound.
+fn partial_read_region<T>(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    io: Value,
+    f: impl FnMut(&Store) -> Result<T>,
+) -> Result<T> {
+    io_region(vm, globals, io, libc::POLLIN, true, Limit::Never, f)
 }
 
 /// [`blocking_io_region`] for an operation CRuby does not hand to a fiber
@@ -2873,9 +2948,10 @@ fn plain_io_region<T>(
     globals: &mut Globals,
     io: Value,
     events: i16,
+    limit: Limit,
     f: impl FnMut(&Store) -> Result<T>,
 ) -> Result<T> {
-    io_region(vm, globals, io, events, false, f)
+    io_region(vm, globals, io, events, false, limit, f)
 }
 
 /// What a [`blocking_io_region`] keeps while a fiber scheduler does its
@@ -2966,6 +3042,7 @@ fn io_region<T>(
     io: Value,
     events: i16,
     hooked: bool,
+    limit: Limit,
     mut f: impl FnMut(&Store) -> Result<T>,
 ) -> Result<T> {
     if events & libc::POLLIN != 0 {
@@ -2979,6 +3056,9 @@ fn io_region<T>(
     } else {
         None
     };
+    // `IO#timeout` bounds each wait, not the whole operation.
+    let timeout = limit.of(vm, globals, io, events)?;
+    let mut deadline = None;
     loop {
         // Asked once per attempt (#3303); a trap handler run below can
         // start a thread, so that path asks again.
@@ -2995,14 +3075,20 @@ fn io_region<T>(
         // error — `Errno::ENOTCONN` / `EINVAL` per platform — instead
         // of hanging (ruby/spec: `TCPServer#gets raises
         // Errno::ENOTCONN`).
-        if others
+        //
+        // With a timeout the wait is what the time is measured by, other
+        // threads or not.
+        if (others || timeout.is_some())
             && !(events & libc::POLLIN != 0 && io.as_io_inner().has_buffered_data())
             && !io.as_io_inner().is_closed()
             && let Ok(fd) = io.as_io_inner().wait_fd_for(events)
             && (0..=2).contains(&fd)
             && poll_single_fd(io, events, 0)? == 0
         {
-            crate::scheduler::wait_fd(vm, globals, fd, events, None)?;
+            match timeout {
+                None => crate::scheduler::wait_fd(vm, globals, fd, events, None)?,
+                Some(dur) => wait_limited(vm, globals, io, events, dur, limit, &mut deadline)?,
+            }
             continue;
         }
         if crate::codegen::signal_table::PENDING_SIGNALS.load(std::sync::atomic::Ordering::Relaxed)
@@ -3024,7 +3110,7 @@ fn io_region<T>(
         //
         // With a fiber scheduler to ask, the other fibers are what the
         // operation must not stop, other threads or not.
-        let guard = if (others || current_scheduler(vm).is_some())
+        let guard = if (others || timeout.is_some() || current_scheduler(vm).is_some())
             && !io.as_io_inner().is_closed()
             && let Ok(fd) = io.as_io_inner().wait_fd_for(events)
             && fd > 2
@@ -3073,7 +3159,7 @@ fn io_region<T>(
             }
             Err(err) if err.is_would_block_interrupt() => {
                 let fd = io.as_io_inner().wait_fd_for(events)?;
-                if scheduler_wait_fd(vm, globals, io, events)? {
+                if scheduler_wait_fd(vm, globals, io, events, limit)? {
                     // The side of a duplex pipe that was waited for can
                     // have been closed: a closed stream to the operation,
                     // not one that was never open for it.
@@ -3085,12 +3171,46 @@ fn io_region<T>(
                     }
                     continue;
                 }
-                crate::scheduler::wait_fd(vm, globals, fd, events, None)?;
+                match timeout {
+                    None => crate::scheduler::wait_fd(vm, globals, fd, events, None)?,
+                    Some(dur) => wait_limited(vm, globals, io, events, dur, limit, &mut deadline)?,
+                }
             }
             Err(err) => return Err(errnoify(globals, err)),
             res => return res,
         }
     }
+}
+
+/// The wait of an [`io_region`] on a stream with a timeout (`dur`), whose
+/// descriptor was just found not ready: IO::TimeoutError when the time is
+/// up. The operation is tried again after it whether the descriptor is ready
+/// or not (macOS's poll(2) does not tell the end of a FIFO), so `deadline`
+/// stays until it is.
+#[cold]
+fn wait_limited(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    io: Value,
+    events: i16,
+    dur: std::time::Duration,
+    limit: Limit,
+    deadline: &mut Option<std::time::Instant>,
+) -> Result<()> {
+    let now = std::time::Instant::now();
+    if deadline.is_none() {
+        // An enormous timeout is no deadline.
+        *deadline = now.checked_add(dur);
+    }
+    if deadline.is_some_and(|dl| now >= dl) {
+        return Err(limit.error(globals));
+    }
+    let fd = io.as_io_inner().wait_fd_for(events)?;
+    crate::scheduler::wait_fd(vm, globals, fd, events, *deadline)?;
+    if poll_single_fd(io, events, 0)? != 0 {
+        *deadline = None;
+    }
+    Ok(())
 }
 
 /// Shared body of `IO#gets` / `IO#readline`: read one line per the parsed
@@ -3758,7 +3878,7 @@ fn flush_for_close(
     if !io.as_io_inner_mut().owes_write() {
         return Ok(None);
     }
-    blocking_io_region(vm, globals, io, libc::POLLOUT, |store| {
+    flush_region(vm, globals, io, |store| {
         let inner = io.as_io_inner_mut();
         match inner.flush_on_close(store) {
             Ok(()) => Ok(None),
@@ -3943,7 +4063,7 @@ fn seek(
     let offset = arg0.num2long(vm, globals)?;
     let whence = parse_whence(vm, globals, arg1)?;
     let mut self_ = lfp.self_val();
-    flush_for_scheduler(vm, globals, self_)?;
+    flush_buffered(vm, globals, self_)?;
     self_.as_io_inner_mut().clear_pushback();
     self_
         .as_io_inner_mut()
@@ -5454,7 +5574,7 @@ fn io_initialize_copy(
     *self_.as_io_inner_mut() = IoInner::closed(None);
     let mut orig = other;
     if orig.as_io_inner().is_writable() {
-        blocking_io_region(vm, globals, other, libc::POLLOUT, |store| {
+        flush_region(vm, globals, other, |store| {
             orig.as_io_inner_mut().flush(store)
         })?;
     }
@@ -5589,11 +5709,14 @@ fn io_reopen_io(
     // Flush both write sides before re-pointing the descriptor.
     if self_.as_io_inner().is_writable() {
         self_.as_io_inner_mut().end_write_conversion();
-        self_.as_io_inner_mut().flush(&globals.store)?;
+        flush_buffered(vm, globals, self_)?;
     }
     if other.as_io_inner().is_writable() {
-        other.as_io_inner_mut().flush(&globals.store)?;
+        flush_buffered(vm, globals, other)?;
     }
+    // The wait for room may have seen them closed.
+    ensure_io_open(other)?;
+    ensure_io_open(self_)?;
     let fd1 = self_.as_io_inner().fileno()?;
     let fd2 = other.as_io_inner().fileno()?;
     if fd1 != fd2 {
@@ -5903,7 +6026,7 @@ fn io_reopen_path(
     if was_open {
         if self_.as_io_inner().is_writable() {
             self_.as_io_inner_mut().end_write_conversion();
-            self_.as_io_inner_mut().flush(&globals.store)?;
+            flush_buffered(vm, globals, self_)?;
         }
         let fd1 = self_.as_io_inner().fileno()?;
         let tmpfd = std::os::fd::AsRawFd::as_raw_fd(&file);
@@ -6213,7 +6336,7 @@ fn io_advise(
 fn io_pos(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     ensure_io_open(lfp.self_val())?;
     let mut self_ = lfp.self_val();
-    flush_for_scheduler(vm, globals, self_)?;
+    flush_buffered(vm, globals, self_)?;
     let pos = self_
         .as_io_inner_mut()
         .tell_for(&globals.store, "rb_io_tell")?;
@@ -6238,7 +6361,7 @@ fn io_pos_set(
     ensure_io_open(lfp.self_val())?;
     let n = arg0.num2long(vm, globals)?;
     let mut self_ = lfp.self_val();
-    flush_for_scheduler(vm, globals, self_)?;
+    flush_buffered(vm, globals, self_)?;
     self_.as_io_inner_mut().clear_pushback();
     self_
         .as_io_inner_mut()
@@ -6257,7 +6380,7 @@ fn io_pos_set(
 fn io_rewind(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     ensure_io_open(lfp.self_val())?;
     let mut self_ = lfp.self_val();
-    flush_for_scheduler(vm, globals, self_)?;
+    flush_buffered(vm, globals, self_)?;
     self_.as_io_inner_mut().clear_pushback();
     self_
         .as_io_inner_mut()
@@ -6741,7 +6864,7 @@ fn io_path(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/i/fsync.html]
 #[monoruby_builtin]
 fn io_fsync(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    flush_for_scheduler(vm, globals, lfp.self_val())?;
+    flush_buffered(vm, globals, lfp.self_val())?;
     let ret = lfp.self_val().as_io_inner_mut().fsync(false, &globals.store)?;
     Ok(Value::integer(ret as i64))
 }
@@ -6758,7 +6881,7 @@ fn io_fdatasync(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    flush_for_scheduler(vm, globals, lfp.self_val())?;
+    flush_buffered(vm, globals, lfp.self_val())?;
     let ret = lfp.self_val().as_io_inner_mut().fsync(true, &globals.store)?;
     Ok(Value::integer(ret as i64))
 }
@@ -6864,7 +6987,7 @@ fn io_syswrite(
             "rb_io_syswrite",
         );
     }
-    let written = plain_io_region(vm, globals, self_, libc::POLLOUT, |store| {
+    let written = plain_io_region(vm, globals, self_, libc::POLLOUT, Limit::Call, |store| {
         let fd = self_.as_io_inner().wait_fd_for(libc::POLLOUT)?;
         loop {
             // SAFETY: fd is a valid file descriptor, bytes is a valid buffer.
@@ -6918,7 +7041,7 @@ fn raw_fd_call(
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         flags >= 0 && flags & libc::O_NONBLOCK != 0
     });
-    plain_io_region(vm, globals, io, events, |store| {
+    plain_io_region(vm, globals, io, events, Limit::Never, |store| {
         let fd = io.as_io_inner().wait_fd_for(events)?;
         let n = call(fd);
         if n >= 0 {
@@ -7260,7 +7383,7 @@ fn io_sysread(
         if let Some(b) = buffer {
             vm.temp_push(b);
         }
-        blocking_io_region(vm, globals, lfp.self_val(), libc::POLLIN, |_store| {
+        partial_read_region(vm, globals, lfp.self_val(), |_store| {
             lfp.self_val().as_io_inner_mut().sysread(maxlen as usize)
         })
     })?;
@@ -7329,8 +7452,10 @@ fn io_readpartial(
         if let Some(b) = buffer {
             vm.temp_push(b);
         }
-        blocking_io_region(vm, globals, lfp.self_val(), libc::POLLIN, |store| {
-            lfp.self_val().as_io_inner_mut().readpartial(maxlen as usize, store)
+        partial_read_region(vm, globals, lfp.self_val(), |store| {
+            lfp.self_val()
+                .as_io_inner_mut()
+                .readpartial(maxlen as usize, store)
         })
     })?;
     if buf.is_empty() {
@@ -7519,6 +7644,11 @@ fn io_write_nonblock(
     let exception = nonblock_exception_kw(&globals.store, exception_)?;
     if lfp.self_val().as_io_inner().is_closed() {
         return Err(lfp.self_val().as_io_inner().closed_error());
+    }
+    // CRuby's `io_fflush`, which waits: what is written here must not
+    // overtake what is buffered.
+    if lfp.self_val().as_io_inner().is_writable() {
+        flush_buffered(vm, globals, lfp.self_val())?;
     }
     let outcome = lfp
         .self_val()
@@ -7772,6 +7902,119 @@ fn select_once(
     res
 }
 
+/// Wait until select(2) finds one of the descriptors of `fds` ready, which
+/// `ready` then holds per list; `false` when `timeout` passes first (`None`:
+/// there is no end to the wait). `check` is asked before every look at the
+/// descriptors but the first, and its error ends the wait.
+///
+/// The thread does not block in select(2): other threads want to run
+/// meanwhile, and on the main thread a signal must end the wait even when
+/// it arrives just before the syscall, where it interrupts nothing (#2816)
+/// — which only the scheduler's park sees to. So ask select(2) with a zero
+/// timeout, and sleep on the scheduler's fd poller in between.
+///
+/// select(2) stays the judge of what is ready, as in CRuby. The poller is
+/// poll(2), which reports a hangup or an error whatever was asked, and
+/// which of those make a descriptor readable, writable or exceptional
+/// differs between select(2) and poll(2) and from one system to the next (a
+/// closed pipe in the error list, the read end of a finished pipe in the
+/// write list, `POLLPRI` for any data in a pipe on macOS).
+fn wait_by_select(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    fds: &SelectFds,
+    ready: &mut [FdSet; 3],
+    timeout: Option<std::time::Duration>,
+    check: impl Fn() -> Result<()>,
+) -> Result<bool> {
+    let nfds = fds.nfds();
+    // Whether select(2) finds anything ready right now. An
+    // interrupted call found nothing; the interrupt is delivered
+    // when the thread parks.
+    let mut probe = |globals: &Globals| -> Result<bool> {
+        let mut zero = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        match select_once(fds, nfds, ready, &mut zero) {
+            Ok(n) => Ok(n > 0),
+            Err(err) if err.raw_os_error() == Some(libc::EINTR) => Ok(false),
+            Err(err) => Err(MonorubyErr::errno_plain(&globals.store, &err)),
+        }
+    };
+    if probe(globals)? {
+        return Ok(true);
+    }
+    // An enormous timeout (e.g. select(..., 2**62)) must not
+    // overflow Instant arithmetic: treat it as "no deadline".
+    let deadline = timeout.and_then(|dur| std::time::Instant::now().checked_add(dur));
+    // What the poller waits on. An entry leaves once poll(2)
+    // reports something for it that select(2) does not count as
+    // ready: a wait on it would return at once, every time. From
+    // then on select(2) is asked again at intervals, since
+    // nothing reports a change of that descriptor any more.
+    const REPROBE: std::time::Duration = std::time::Duration::from_millis(100);
+    let mut dropped = false;
+    //
+    // A descriptor has one entry, whatever lists it is on: macOS's poll(2)
+    // reports nothing for the first of two entries of one descriptor, and
+    // the wait would not end.
+    let mut waits: Vec<libc::pollfd> = vec![];
+    for (list, events) in [
+        (&fds.read, libc::POLLIN),
+        (&fds.write, libc::POLLOUT),
+        (&fds.error, libc::POLLPRI),
+    ] {
+        for &fd in list {
+            match waits.iter_mut().find(|w| w.fd == fd) {
+                Some(w) => w.events |= events,
+                None => waits.push(libc::pollfd {
+                    fd,
+                    events,
+                    revents: 0,
+                }),
+            }
+        }
+    }
+    loop {
+        let now = std::time::Instant::now();
+        if let Some(dl) = deadline
+            && now >= dl
+        {
+            return Ok(false);
+        }
+        // SAFETY: `waits` is a valid array of its length; zero
+        // timeout.
+        let reported = unsafe { libc::poll(waits.as_mut_ptr(), waits.len() as libc::nfds_t, 0) };
+        if reported > 0 {
+            // Either something became ready since the probe, or
+            // poll(2) reports what select(2) does not count. The
+            // probe that follows tells which.
+            if probe(globals)? {
+                return Ok(true);
+            }
+            waits.retain(|w| w.revents == 0);
+            dropped = true;
+        }
+        let until = match (dropped, deadline) {
+            (false, dl) => dl,
+            (true, Some(dl)) => Some(dl.min(now + REPROBE)),
+            (true, None) => Some(now + REPROBE),
+        };
+        if waits.is_empty() {
+            let dur = until.map(|dl| dl.saturating_duration_since(now));
+            crate::scheduler::sleep(vm, globals, dur)?;
+        } else {
+            let pairs: Vec<(i32, i16)> = waits.iter().map(|w| (w.fd, w.events)).collect();
+            crate::scheduler::wait_fds(vm, globals, &pairs, until)?;
+        }
+        check()?;
+        if probe(globals)? {
+            return Ok(true);
+        }
+    }
+}
+
 /// The Array given as one of `IO.select`'s lists; `nil` is no list.
 fn select_list(globals: &Globals, arg: Value) -> Result<Option<Array>> {
     if arg.is_nil() {
@@ -7962,104 +8205,14 @@ fn io_select(
 
     // The descriptors found ready, per list.
     let mut ready: [FdSet; 3] = Default::default();
-    let nfds = fds.nfds();
-
-    // The thread does not block in select(2): other threads want to
-    // run meanwhile, and on the main thread a signal must end the
-    // wait even when it arrives just before the syscall, where it
-    // interrupts nothing (#2816) — which only the scheduler's park
-    // sees to. So ask select(2) with a zero timeout, and sleep on
-    // the scheduler's fd poller in between.
-    //
-    // select(2) stays the judge of what is ready, as in CRuby. The
-    // poller is poll(2), which reports a hangup or an error whatever
-    // was asked, and which of those make a descriptor readable,
-    // writable or exceptional differs between select(2) and poll(2)
-    // and from one system to the next (a closed pipe in the error
-    // list, the read end of a finished pipe in the write list,
-    // `POLLPRI` together with `POLLHUP` on macOS).
-    //
-    // Whether select(2) finds anything ready right now. An
-    // interrupted call found nothing; the interrupt is delivered
-    // when the thread parks.
-    let mut probe = |globals: &Globals| -> Result<bool> {
-        let mut zero = libc::timeval {
-            tv_sec: 0,
-            tv_usec: 0,
-        };
-        match select_once(&fds, nfds, &mut ready, &mut zero) {
-            Ok(n) => Ok(n > 0),
-            Err(err) if err.raw_os_error() == Some(libc::EINTR) => Ok(false),
-            Err(err) => Err(MonorubyErr::errno_plain(&globals.store, &err)),
-        }
-    };
-    if !(probe(globals)? || fds.has_pending) {
-        // An enormous timeout (e.g. select(..., 2**62)) must not
-        // overflow Instant arithmetic: treat it as "no deadline".
-        let deadline = timeout.and_then(|tv| {
-            std::time::Instant::now().checked_add(std::time::Duration::new(
-                tv.tv_sec.max(0) as u64,
-                (tv.tv_usec.clamp(0, 999_999) as u32) * 1000,
-            ))
-        });
-        // What the poller waits on. An entry leaves once poll(2)
-        // reports something for it that select(2) does not count as
-        // ready: a wait on it would return at once, every time. From
-        // then on select(2) is asked again at intervals, since
-        // nothing reports a change of that descriptor any more.
-        const REPROBE: std::time::Duration = std::time::Duration::from_millis(100);
-        let mut dropped = false;
-        let mut waits: Vec<libc::pollfd> = [
-            (&fds.read, libc::POLLIN),
-            (&fds.write, libc::POLLOUT),
-            (&fds.error, libc::POLLPRI),
-        ]
-        .into_iter()
-        .flat_map(|(list, events)| {
-            list.iter().map(move |&fd| libc::pollfd {
-                fd,
-                events,
-                revents: 0,
-            })
-        })
-        .collect();
-        loop {
-            let now = std::time::Instant::now();
-            if let Some(dl) = deadline
-                && now >= dl
-            {
-                return Ok(Value::nil());
-            }
-            // SAFETY: `waits` is a valid array of its length; zero
-            // timeout.
-            let reported =
-                unsafe { libc::poll(waits.as_mut_ptr(), waits.len() as libc::nfds_t, 0) };
-            if reported > 0 {
-                // Either something became ready since the probe, or
-                // poll(2) reports what select(2) does not count. The
-                // probe that follows tells which.
-                if probe(globals)? {
-                    break;
-                }
-                waits.retain(|w| w.revents == 0);
-                dropped = true;
-            }
-            let until = match (dropped, deadline) {
-                (false, dl) => dl,
-                (true, Some(dl)) => Some(dl.min(now + REPROBE)),
-                (true, None) => Some(now + REPROBE),
-            };
-            if waits.is_empty() {
-                let dur = until.map(|dl| dl.saturating_duration_since(now));
-                crate::scheduler::sleep(vm, globals, dur)?;
-            } else {
-                let pairs: Vec<(i32, i16)> = waits.iter().map(|w| (w.fd, w.events)).collect();
-                crate::scheduler::wait_fds(vm, globals, &pairs, until)?;
-            }
-            if probe(globals)? {
-                break;
-            }
-        }
+    let timeout = timeout.map(|tv| {
+        std::time::Duration::new(
+            tv.tv_sec.max(0) as u64,
+            (tv.tv_usec.clamp(0, 999_999) as u32) * 1000,
+        )
+    });
+    if !wait_by_select(vm, globals, &fds, &mut ready, timeout, || Ok(()))? && !fds.has_pending {
+        return Ok(Value::nil());
     }
 
     select_result(
@@ -8846,33 +8999,6 @@ fn internal_encoding(
     Ok(read_io_encoding(globals, lfp.self_val(), true))
 }
 
-///
-
-/// Parse the optional timeout argument shared by `IO#wait`, `#wait_readable`,
-/// `#wait_writable`, and `#wait_priority`. `nil` / missing means block
-/// indefinitely; a numeric value is converted to a `poll(2)` millisecond
-/// timeout (capped at `i32::MAX`).
-fn parse_wait_timeout(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    arg: Option<Value>,
-) -> Result<i32> {
-    let Some(v) = arg else {
-        return Ok(-1);
-    };
-    if v.is_nil() {
-        return Ok(-1);
-    }
-    let f = super::kernel::time_interval(vm, globals, v)?.as_secs_f64();
-    let ms = (f * 1000.0).ceil();
-    let capped = if ms > i32::MAX as f64 {
-        i32::MAX
-    } else {
-        ms as i32
-    };
-    Ok(capped)
-}
-
 fn io_timeout_ivar() -> IdentId {
     IdentId::get_id("/timeout")
 }
@@ -8882,10 +9008,11 @@ fn io_timeout_ivar() -> IdentId {
 ///
 /// - timeout -> duration or nil
 ///
-/// The bound on a wait for the stream, honored where a C extension waits
-/// with the IO's own timeout (`rb_io_wait` with `RUBY_IO_TIMEOUT_DEFAULT`:
-/// the socket extension's accept / connect / recv); the interpreter's own
-/// reads and writes do not consult it.
+/// The bound on a wait for the stream: of `IO#wait` and its relatives
+/// called without one, of the waits of reads and writes ([`Limit`]), and of
+/// a C extension that waits with the IO's own timeout (`rb_io_wait` with
+/// `RUBY_IO_TIMEOUT_DEFAULT`: the socket extension's accept / connect /
+/// recv).
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/i/timeout.html]
 #[monoruby_builtin]
@@ -8911,9 +9038,12 @@ fn io_set_timeout(
 ) -> Result<Value> {
     lfp.self_val().as_io_inner().check_initialized()?;
     if !t.is_nil() {
-        parse_wait_timeout(vm, globals, Some(t))?;
+        super::kernel::time_interval(vm, globals, t)?;
     }
     globals.store.set_ivar(lfp.self_val(), io_timeout_ivar(), t)?;
+    lfp.self_val()
+        .as_io_inner_mut()
+        .set_has_timeout(!t.is_nil());
     Ok(t)
 }
 
@@ -8931,10 +9061,36 @@ fn ensure_io_open(self_val: Value) -> Result<()> {
     Ok(())
 }
 
-/// The fd wait of the `IO#wait*` family, with the given `events` mask
-/// (mixing `POLLIN`/`POLLPRI`/`POLLOUT`) and a timeout in milliseconds
-/// (negative: none). Returns the ready revents, 0 on timeout. Closed /
-/// invalid fds raise `IOError: closed stream`.
+/// The descriptors a wait of the `IO#wait*` family for `events` (a mask of
+/// `IO::READABLE` 1, `IO::PRIORITY` 2, `IO::WRITABLE` 4) looks at, each with
+/// its part of the mask.
+///
+/// It is one, except for a two-way `popen`, which is written to through a
+/// pipe of its own. CRuby looks at the reading side there whatever was
+/// asked, so its wait for `IO::WRITABLE` never ends (and `#wait_writable`
+/// is an IOError); here the writing side answers for that event.
+fn wait_sides(io: Value, events: i32) -> Result<Vec<(i32, i32)>> {
+    ensure_io_open(io)?;
+    let inner = io.as_io_inner();
+    let mut sides = vec![];
+    match inner.tied_write_fd() {
+        Some(writer) if events & 4 != 0 => {
+            if events != 4 {
+                sides.push((inner.fileno()?, events & !4));
+            }
+            sides.push((writer, 4));
+        }
+        _ => sides.push((inner.fileno()?, events)),
+    }
+    Ok(sides)
+}
+
+/// The fd wait of the `IO#wait*` family (CRuby's `rb_io_wait` without a
+/// fiber scheduler): the mask of the events that are ready, 0 once `timeout`
+/// has passed. A closed stream is an IOError.
+///
+/// The mask is not cut down to `events`: the end of a pipe is readable to
+/// who waits for `IO::WRITABLE`, and a broken one readable and writable.
 ///
 /// It parks on the fd with the GVL released (deadline-bounded) instead
 /// of issuing a poll(2) under the GVL. A plain poll freezes every other
@@ -8943,35 +9099,123 @@ fn ensure_io_open(self_val: Value) -> Result<()> {
 /// spec's in-process server thread); and on the main thread, lone or
 /// not, only the park ends on a signal that arrives just before the
 /// syscall (#2816).
-fn wait_single_fd_events(
+fn wait_io_events(
     vm: &mut Executor,
     globals: &mut Globals,
-    self_val: Value,
-    events: i16,
-    timeout_ms: i32,
-) -> Result<i16> {
-    let deadline = if timeout_ms >= 0 {
-        Some(std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64))
+    io: Value,
+    events: i32,
+    timeout: Option<std::time::Duration>,
+) -> Result<i32> {
+    // CRuby asks poll(2) on Linux and select(2) on macOS, and they answer
+    // differently for a hangup or an error; macOS's poll(2) also reports
+    // `POLLPRI` for any data in a pipe (#3324).
+    if cfg!(target_os = "macos") {
+        wait_io_events_by_select(vm, globals, io, events, timeout)
     } else {
-        None
-    };
+        wait_io_events_by_poll(vm, globals, io, events, timeout)
+    }
+}
+
+/// [`wait_io_events`] with poll(2) as the judge of what is ready.
+fn wait_io_events_by_poll(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    io: Value,
+    events: i32,
+    timeout: Option<std::time::Duration>,
+) -> Result<i32> {
+    // An enormous timeout is no deadline.
+    let deadline = timeout.and_then(|dur| std::time::Instant::now().checked_add(dur));
     loop {
-        // Zero-timeout probe; also raises IOError once the stream is
-        // closed (including by another thread while we were parked).
-        let revents = poll_single_fd(self_val, events, 0)?;
-        if revents != 0 {
-            return Ok(revents);
+        // The sides are asked for every time: the stream may have been
+        // closed, or lost its writing side, while the thread was parked.
+        let mut fds: Vec<libc::pollfd> = wait_sides(io, events)?
+            .into_iter()
+            .map(|(fd, events)| libc::pollfd {
+                fd,
+                events: poll_events_of(events),
+                revents: 0,
+            })
+            .collect();
+        // SAFETY: `fds` is a valid array of its length; zero timeout.
+        let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 0) };
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINTR) {
+                return Err(MonorubyErr::errno_plain(&globals.store, &err));
+            }
+        } else if ret > 0 {
+            let mut mask = 0;
+            let writer = io.as_io_inner().tied_write_fd();
+            for pfd in &fds {
+                if pfd.revents & libc::POLLNVAL != 0 {
+                    let err = std::io::Error::from_raw_os_error(libc::EBADF);
+                    return Err(MonorubyErr::errno_plain(&globals.store, &err));
+                }
+                let ready = wait_events_of(pfd.revents);
+                // A broken writing side does not make the stream readable.
+                mask |= if Some(pfd.fd) == writer {
+                    ready & 4
+                } else {
+                    ready
+                };
+            }
+            return Ok(mask);
         }
         if let Some(dl) = deadline
             && std::time::Instant::now() >= dl
         {
             return Ok(0);
         }
-        let fd = self_val.as_io_inner().wait_fd_for(events)?;
-        crate::scheduler::wait_fd(vm, globals, fd, events, deadline)?;
+        let pairs: Vec<(i32, i16)> = fds.iter().map(|pfd| (pfd.fd, pfd.events)).collect();
+        crate::scheduler::wait_io_fds(vm, globals, &pairs, deadline)?;
     }
 }
 
+/// [`wait_io_events`] with select(2) as the judge of what is ready.
+fn wait_io_events_by_select(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    io: Value,
+    events: i32,
+    timeout: Option<std::time::Duration>,
+) -> Result<i32> {
+    let sides = wait_sides(io, events)?;
+    let mut fds = SelectFds::default();
+    let mut ready: [FdSet; 3] = Default::default();
+    for &(fd, events) in &sides {
+        for (list, event) in [(&mut fds.read, 1), (&mut fds.write, 4), (&mut fds.error, 2)] {
+            if events & event != 0 {
+                list.push(fd);
+            }
+        }
+    }
+    // The descriptor may be waited for with a sleep, which its close does
+    // not end.
+    let check = || {
+        if io.as_io_inner().is_closed() {
+            return Err(MonorubyErr::ioerr("stream closed in another thread"));
+        }
+        Ok(())
+    };
+    if !wait_by_select(vm, globals, &fds, &mut ready, timeout, check)? {
+        return Ok(0);
+    }
+    let [read, write, error] = &ready;
+    let mut mask = 0;
+    for (fd, _) in sides {
+        for (set, event) in [(read, 1), (write, 4), (error, 2)] {
+            if set.is_set(fd) {
+                mask |= event;
+            }
+        }
+    }
+    Ok(mask)
+}
+
+/// Poll `self_val`'s descriptor for `events`, waiting up to `timeout_ms`
+/// (negative: without end). Returns the ready revents, 0 on a timeout or an
+/// interrupted call.
 fn poll_single_fd(self_val: Value, events: i16, timeout_ms: i32) -> Result<i16> {
     if self_val.as_io_inner().is_closed() {
         return Err(self_val.as_io_inner().closed_error());
@@ -9002,7 +9246,7 @@ fn poll_single_fd(self_val: Value, events: i16, timeout_ms: i32) -> Result<i16> 
 /// `:w`, `:write`, `:writable`, `:rw`, `:read_write`,
 /// `:readable_writable`) into the corresponding
 /// `IO::READABLE`/`WRITABLE` event bits (CRuby's `wait_mode_sym`).
-fn mode_symbol_to_events(name: &str) -> Option<i64> {
+fn mode_symbol_to_events(name: &str) -> Option<i32> {
     match name {
         "r" | "read" | "readable" => Some(1),
         "w" | "write" | "writable" => Some(4),
@@ -9011,20 +9255,40 @@ fn mode_symbol_to_events(name: &str) -> Option<i64> {
     }
 }
 
-/// `IO::READABLE` / `WRITABLE` / `PRIORITY` bits of `events` as poll(2)
-/// flags.
-fn poll_events_of(events: i64) -> i16 {
-    let mut poll_events: i16 = 0;
-    if events & 1 != 0 {
-        poll_events |= libc::POLLIN as i16;
+/// The poll(2) events of an `IO#wait` mask. The bits are poll(2)'s own on
+/// Linux, and CRuby hands the mask over as it is there, unknown ones
+/// included.
+fn poll_events_of(events: i32) -> i16 {
+    if cfg!(target_os = "linux") {
+        return events as i16;
     }
-    if events & 2 != 0 {
-        poll_events |= libc::POLLPRI as i16;
-    }
-    if events & 4 != 0 {
-        poll_events |= libc::POLLOUT as i16;
+    let mut poll_events = 0;
+    for (event, poll_event) in [(1, libc::POLLIN), (2, libc::POLLPRI), (4, libc::POLLOUT)] {
+        if events & event != 0 {
+            poll_events |= poll_event;
+        }
     }
     poll_events
+}
+
+/// The `IO#wait` mask of what poll(2) reported (CRuby's `POLLIN_SET`,
+/// `POLLOUT_SET` and `POLLEX_SET`): a hangup is readable, an error readable
+/// and writable.
+fn wait_events_of(revents: i16) -> i32 {
+    const IN: i16 =
+        libc::POLLRDNORM | libc::POLLRDBAND | libc::POLLIN | libc::POLLHUP | libc::POLLERR;
+    const OUT: i16 = libc::POLLWRBAND | libc::POLLWRNORM | libc::POLLOUT | libc::POLLERR;
+    let mut events = 0;
+    if revents & IN != 0 {
+        events |= 1;
+    }
+    if revents & libc::POLLPRI != 0 {
+        events |= 2;
+    }
+    if revents & OUT != 0 {
+        events |= 4;
+    }
+    events
 }
 
 /// In a non-blocking fiber with a fiber scheduler installed, the wait is
@@ -9179,7 +9443,7 @@ fn scheduler_read(
             Ok(data) => Some(Fed::Data(data)),
             Err(libc::EINTR) => None,
             Err(libc::EAGAIN) => {
-                scheduler_wait_fd(vm, globals, io, libc::POLLIN)?;
+                scheduler_wait_fd(vm, globals, io, libc::POLLIN, Limit::Never)?;
                 None
             }
             Err(errno) => Some(Fed::Fail(errno)),
@@ -9331,7 +9595,7 @@ fn scheduler_write_at(
             _ if n >= 0 => return Ok(Value::integer(n.min(bytes.len() as i64))),
             libc::EINTR => {}
             libc::EAGAIN => {
-                scheduler_wait_fd(vm, globals, io, libc::POLLOUT)?;
+                scheduler_wait_fd(vm, globals, io, libc::POLLOUT, Limit::Never)?;
             }
             errno => {
                 let err = std::io::Error::from_raw_os_error(errno);
@@ -9356,10 +9620,10 @@ fn scheduler_defining(
 }
 
 /// What `io` has buffered for writing goes out before an operation that
-/// writes it out itself (a seek, `fsync`): through the fiber scheduler,
-/// where the writes of the current fiber are its.
-fn flush_for_scheduler(vm: &mut Executor, globals: &mut Globals, io: Value) -> Result<()> {
-    if io.as_io_inner().write_data_buffered() && current_scheduler(vm).is_some() {
+/// finds nothing left to write then (a seek, `fsync`). [`IoInner::flush`]
+/// by itself cannot wait for room in the descriptor.
+pub(super) fn flush_buffered(vm: &mut Executor, globals: &mut Globals, io: Value) -> Result<()> {
+    if io.as_io_inner().write_data_buffered() {
         flush_pending(vm, globals, io)?;
     }
     Ok(())
@@ -9387,7 +9651,7 @@ fn scheduler_write(
                 libc::EINTR => {}
                 // Nothing written is no room.
                 0 | libc::EAGAIN => {
-                    scheduler_wait_fd(vm, globals, io, libc::POLLOUT)?;
+                    scheduler_wait_fd(vm, globals, io, libc::POLLOUT, Limit::Never)?;
                 }
                 errno => {
                     let err = std::io::Error::from_raw_os_error(errno);
@@ -9510,9 +9774,10 @@ fn interrupt_fiber_waits(
 
 /// The wait itself of `IO#wait` and its relatives (CRuby's
 /// `io_wait_event`): `nil` on a timeout, else the IO (`return_io`) or the
-/// mask of the events that are ready. A fiber scheduler answers in the
-/// place of poll(2); an answer with none of `events` in it is `false`,
-/// and one that is no Integer the TypeError `RB_NUM2INT` raises.
+/// mask of the events that are ready; `false` when something is ready but
+/// none of `events` (the end of a pipe, to who waits to write). A fiber
+/// scheduler answers in the place of the descriptor; an answer of its that
+/// is no Integer is the TypeError `RB_NUM2INT` raises.
 ///
 /// It looks at the descriptor only: what the stream has read ahead is the
 /// caller's to look at ([`IoInner::has_buffered_data`]).
@@ -9520,43 +9785,98 @@ fn io_wait_event(
     vm: &mut Executor,
     globals: &mut Globals,
     io: Value,
-    events: i64,
+    events: i32,
     timeout: Option<Value>,
     return_io: bool,
 ) -> Result<Value> {
-    if let Some(res) = scheduler_io_wait(vm, globals, io, events, timeout, false)? {
-        if !res.as_bool() {
-            return Ok(Value::nil());
+    let mask = match scheduler_io_wait(vm, globals, io, events as i64, timeout, false)? {
+        Some(res) if !res.as_bool() => return Ok(Value::nil()),
+        Some(res) => match res.try_fixnum() {
+            Some(mask) => {
+                if mask & events as i64 != 0 && !return_io {
+                    return Ok(res);
+                }
+                mask as i32
+            }
+            None => {
+                return Err(MonorubyErr::no_implicit_conversion(
+                    &globals.store,
+                    res,
+                    INTEGER_CLASS,
+                ));
+            }
+        },
+        None => {
+            let timeout = wait_timeout(vm, globals, io, timeout)?;
+            let mask = wait_io_events(vm, globals, io, events, timeout)?;
+            if mask == 0 {
+                return Ok(Value::nil());
+            }
+            mask
         }
-        return match res.try_fixnum() {
-            Some(mask) if mask & events != 0 => Ok(if return_io { io } else { res }),
-            Some(_) => Ok(Value::bool(false)),
-            None => Err(MonorubyErr::no_implicit_conversion(
-                &globals.store,
-                res,
-                INTEGER_CLASS,
-            )),
-        };
-    }
-    let timeout_ms = parse_wait_timeout(vm, globals, timeout)?;
-    let revents = wait_single_fd_events(vm, globals, io, poll_events_of(events), timeout_ms)?;
-    if return_io {
-        return Ok(if revents == 0 { Value::nil() } else { io });
-    }
-    let mut mask: i64 = 0;
-    if (revents & libc::POLLIN as i16) != 0 {
-        mask |= 1;
-    }
-    if (revents & libc::POLLPRI as i16) != 0 {
-        mask |= 2;
-    }
-    if (revents & libc::POLLOUT as i16) != 0 {
-        mask |= 4;
-    }
-    Ok(if mask == 0 {
-        Value::nil()
+    };
+    Ok(if mask & events == 0 {
+        Value::bool(false)
+    } else if return_io {
+        io
     } else {
-        Value::integer(mask)
+        Value::integer(mask as i64)
+    })
+}
+
+/// How long a wait for `io` may take: `timeout`, or what `IO#timeout` says
+/// where it is `nil` or left out.
+fn wait_timeout(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    io: Value,
+    timeout: Option<Value>,
+) -> Result<Option<std::time::Duration>> {
+    match timeout {
+        Some(timeout) if !timeout.is_nil() => {
+            super::kernel::time_interval(vm, globals, timeout).map(Some)
+        }
+        _ => stream_timeout(vm, globals, io),
+    }
+}
+
+/// `IO#timeout` of `io` as a duration.
+fn stream_timeout(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    io: Value,
+) -> Result<Option<std::time::Duration>> {
+    if !io.as_io_inner().has_timeout() {
+        return Ok(None);
+    }
+    match globals.store.get_ivar(io, io_timeout_ivar()) {
+        Some(timeout) if !timeout.is_nil() => {
+            super::kernel::time_interval(vm, globals, timeout).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// `IO.__wait(io, events, timeout)`: CRuby's `rb_io_wait` where no fiber
+/// scheduler is set, for the C API layer. The mask of the ready events,
+/// whatever was asked, or `false` on a timeout.
+#[monoruby_builtin]
+fn io_wait_mask(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    io: Value,
+    events: Value,
+    timeout: Value,
+) -> Result<Value> {
+    let timeout = wait_timeout(vm, globals, io, Some(timeout))?;
+    let events = events.num2int(vm, globals)?;
+    let mask = wait_io_events(vm, globals, io, events, timeout)?;
+    Ok(if mask == 0 {
+        Value::bool(false)
+    } else {
+        Value::integer(mask as i64)
     })
 }
 
@@ -9585,7 +9905,7 @@ fn io_wait(
     let self_val = lfp.self_val();
     let return_io = args.len() != 2 || args.iter().any(|a| a.try_symbol().is_some());
 
-    let mut events: i64 = 0;
+    let mut events: i32 = 0;
     let mut timeout: Option<Value> = None;
     if return_io {
         for arg in args.iter().copied() {
@@ -9610,7 +9930,7 @@ fn io_wait(
             events = 1;
         }
     } else {
-        events = args[0].num2long(vm, globals)?;
+        events = args[0].num2int(vm, globals)?;
         if events <= 0 {
             return Err(MonorubyErr::argumenterr(
                 "Events must be positive integer!",
@@ -9961,10 +10281,10 @@ fn copy_stream_body(
                     // immediately — Rust's stdout is block-buffered).
                     let mut vv = *v;
                     let mut done = 0;
-                    plain_io_region(vm, globals, vv, libc::POLLOUT, |_store| {
+                    plain_io_region(vm, globals, vv, libc::POLLOUT, Limit::Call, |_store| {
                         vv.as_io_inner_mut().write(chunk, &mut done, _store)
                     })?;
-                    vv.as_io_inner_mut().flush(&globals.store)
+                    flush_buffered(vm, globals, vv)
                 }
                 _ => unreachable!(),
             }
@@ -10025,7 +10345,7 @@ fn copy_stream_body(
                             break;
                         }
                         let mut vv = *v;
-                        let chunk = plain_io_region(vm, globals, vv, libc::POLLIN, |store| {
+                        let chunk = plain_io_region(vm, globals, vv, libc::POLLIN, Limit::Call, |store| {
                             vv.as_io_inner_mut().readpartial(want, store)
                         })?;
                         if chunk.is_empty() {
@@ -10126,7 +10446,7 @@ fn copy_stream_fds(
         let buffered = src.as_io_inner_mut().take_read_buffered(max);
         if !buffered.is_empty() {
             let mut done = 0;
-            plain_io_region(vm, globals, dst, libc::POLLOUT, |store| {
+            plain_io_region(vm, globals, dst, libc::POLLOUT, Limit::Call, |store| {
                 dst.as_io_inner_mut().write(&buffered, &mut done, store)
             })?;
             copied += buffered.len() as u64;
@@ -10135,7 +10455,7 @@ fn copy_stream_fds(
             }
         }
     }
-    plain_io_region(vm, globals, dst, libc::POLLOUT, |store| {
+    plain_io_region(vm, globals, dst, libc::POLLOUT, Limit::Flush, |store| {
         match dst.as_io_inner_mut().flush(store) {
             Err(e) if e.is_signal_interrupt() || e.is_would_block_interrupt() => Err(e),
             Err(_) => Err(MonorubyErr::ioerr("flush failed")),
@@ -10160,7 +10480,7 @@ fn copy_stream_fds(
         events: i16,
         mut call: impl FnMut() -> isize,
     ) -> Result<std::result::Result<usize, std::io::Error>> {
-        plain_io_region(vm, globals, io, events, |_| {
+        plain_io_region(vm, globals, io, events, Limit::Never, |_| {
             let n = call();
             if n >= 0 {
                 return Ok(Ok(n as usize));

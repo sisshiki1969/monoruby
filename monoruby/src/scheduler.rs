@@ -1054,7 +1054,18 @@ pub(crate) fn wait_fd(
     events: i16,
     deadline: Option<Instant>,
 ) -> Result<()> {
-    if wait_fds_or_close(vm, globals, &[(fd, events)], deadline)? {
+    wait_io_fds(vm, globals, &[(fd, events)], deadline)
+}
+
+/// [`wait_fd`] for a stream of more than one descriptor (a two-way
+/// `popen`): the close of any of them is the same IOError.
+pub(crate) fn wait_io_fds(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    fds: &[(i32, i16)],
+    deadline: Option<Instant>,
+) -> Result<()> {
+    if wait_fds_or_close(vm, globals, fds, deadline)? {
         return Err(MonorubyErr::ioerr("stream closed in another thread"));
     }
     Ok(())
