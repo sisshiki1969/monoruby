@@ -128,7 +128,7 @@ non-blocking な fd への `write(2)` 1 回(`errno` は保存して戻す)だけ
 | 集合 | 内容 |
 | --- | --- |
 | `POSIX_SIGNALS` | デフォルトで `sigaction` する集合。既定で rescuable な `SignalException`(INT のみ `Interrupt`)へ変換される。 |
-| `TRAPPABLE_SIGNALS` | `Signal.trap` でハンドラを張ってよい集合(Linux/非 Linux で cfg 分岐)。KILL/STOP(捕捉不能)、SEGV/BUS/FPE/ILL(フォールト。CRuby も予約済みとして拒否する)を除外。TRAP と ABRT は CRuby と同じく trap できる(#3325)。SIGPWR は Linux のみ。 |
+| `TRAPPABLE_SIGNALS` | `Signal.trap` でハンドラを張ってよい集合(Linux/非 Linux で cfg 分岐)。KILL/STOP(捕捉不能)、SEGV/BUS/FPE/ILL(フォールト。CRuby も予約済みとして拒否する)を除外。TRAP と ABRT は CRuby と同じく trap できる(#3325)。SIGPWR は Linux のみ、SIGEMT / SIGINFO は Linux 以外のみ。 |
 
 ---
 

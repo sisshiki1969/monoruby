@@ -90,7 +90,8 @@ fn trap_answers_what_the_default_of_a_signal_is() {
     // "SYSTEM_DEFAULT" once put back.
     compare(&format!(
         r#"
-        {SIGNALS}.each do |sig|
+        # With the ones only some platforms have.
+        ({SIGNALS} + (%w[PWR EMT INFO] & Signal.list.keys)).each do |sig|
           p [sig, trap(sig, "DEFAULT"), trap(sig, "SIG_DFL"), trap(sig, "SYSTEM_DEFAULT"),
              trap(sig, "IGNORE"), trap(sig, nil), trap(sig, proc {{}}), trap(sig, "DEFAULT").class,
              trap(sig, :DEFAULT), trap(sig, "DEFAULT")]

@@ -298,10 +298,10 @@ pub(crate) const POSIX_SIGNALS: &[i32] = &[
 /// `abort(3)` ends the process even while SIGABRT is trapped: once the
 /// handler has returned, the C library puts the signal back to its
 /// default and raises it again.
-// SIGPWR is Linux-only (signal 30); macOS / BSDs do not define it, so we
-// drop it from the trappable set on those hosts. The rest of the table is
-// POSIX-portable. Two cfg-gated definitions keep `TRAPPABLE_SIGNALS` a
-// plain `&[i32]` const so callers in codegen.rs can iterate it as before.
+// SIGPWR is Linux-only (signal 30); macOS / BSDs do not define it, and
+// have SIGEMT and SIGINFO instead (as `SIGNAL_TABLE` in process.rs
+// names them). The rest of the table is POSIX-portable. Two cfg-gated
+// definitions keep `TRAPPABLE_SIGNALS` a plain `&[i32]` const.
 #[cfg(target_os = "linux")]
 pub(crate) const TRAPPABLE_SIGNALS: &[i32] = &[
     libc::SIGHUP,
@@ -353,6 +353,8 @@ pub(crate) const TRAPPABLE_SIGNALS: &[i32] = &[
     libc::SIGWINCH,
     libc::SIGIO,
     libc::SIGSYS,
+    libc::SIGEMT,
+    libc::SIGINFO,
 ];
 
 /// Whether the process was started with `signo` ignored (an `execve`
