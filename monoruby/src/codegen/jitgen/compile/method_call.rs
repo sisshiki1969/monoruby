@@ -1438,7 +1438,7 @@ impl<'a> JitContext<'a> {
         callid: CallSiteId,
     ) -> JitResult<CompileResult> {
         let callsite = &self.store[callid];
-        let (recv, dst, twin) = (callsite.recv, callsite.dst, callsite.missing_twin);
+        let (recv, dst, twin) = (callsite.recv, callsite.dst, callsite.missing_twin());
         // "No such method on this class" is a resolution like any other:
         // record it, so a definition of the name reaches this unit
         // (`Store::jit_method_changed`) and a salvage re-checks that it is
@@ -1563,7 +1563,7 @@ impl<'a> JitContext<'a> {
         // everything below wants what the name resolves to — the native,
         // which the twin is then compiled for further down.
         let (func_id, visibility) = match self.store[callid].name {
-            Some(name) if self.store[callid].block_form.is_some() => self
+            Some(name) if self.store[callid].block_form().is_some() => self
                 .jit_check_method(recv_class, name)
                 .unwrap_or((func_id, visibility)),
             _ => (func_id, visibility),
@@ -1676,7 +1676,7 @@ impl<'a> JitContext<'a> {
             // direct call would bake in one class's resolution and deopt
             // the rest.
             && !callsite.pmc.is_polymorphic()
-            && let Some(direct) = callsite.send_direct.or_else(|| {
+            && let Some(direct) = callsite.send_direct().or_else(|| {
                 // An observation alone is not a proof. The name must be a
                 // constant here, e.g. a parameter of a specialized caller.
                 if callsite.pos_num == 0 {
@@ -1698,7 +1698,7 @@ impl<'a> JitContext<'a> {
                 .is_none_or(|n| n == name)
                 && let Some((target, visibility)) = self.jit_check_method(recv_class, name)
             {
-                if callsite.send_direct.is_none() {
+                if callsite.send_direct().is_none() {
                     // Alias/super lookup reads the original name slot when
                     // there is no syntactic literal on the bytecode site.
                     state.write_back_slots(ir, &[callsite.args]);
@@ -1741,7 +1741,7 @@ impl<'a> JitContext<'a> {
         // name to the native, and the recursive call pushes its own for
         // the form; and the same two tests keep it to a receiver whose
         // class is proven.
-        if let Some(twin) = callsite.block_form
+        if let Some(twin) = callsite.block_form()
             && !self.in_set_guarded_arm()
             && !callsite.pmc.is_polymorphic()
             && let Some(form) = self.store.block_form_of(func_id)
@@ -1759,7 +1759,7 @@ impl<'a> JitContext<'a> {
             && !self.in_dispatch_arm()
             && !self.in_set_guarded_arm()
             && !callsite.pmc.is_polymorphic()
-            && callsite.send_direct.is_none()
+            && callsite.send_direct().is_none()
             && callsite.pos_num > 0
             && state.is_symbol_literal(callsite.args).is_none();
         if name_dispatch
@@ -2498,7 +2498,7 @@ impl<'a> JitContext<'a> {
                 let specializable = self.store.is_simple_call(func_id, callid)
                     && (forwarding_callee
                         // The name `method_missing` is given is a constant.
-                        || callsite.lead.is_some()
+                        || callsite.lead().is_some()
                         || self.store[func_id].is_rest()
                         || self.store[func_id].kw_rest().is_some()
                         || state.is_C_immediate(callsite.recv)
@@ -2809,7 +2809,7 @@ impl<'a> JitContext<'a> {
         if !callee.single_arg_expand() {
             return (callid, false);
         }
-        if let Some(twin) = cs.yield_scalar
+        if let Some(twin) = cs.yield_scalar()
             && let Some(class) = state.class(cs.args)
         {
             // The abstract state's class may be one of the synthetic
@@ -3553,7 +3553,7 @@ impl<'a> JitContext<'a> {
             // handles it. The gates are the ordinary call's
             // (`compile_method_call`'s frameless block).
             Some(init_iseq)
-                if let Some(init_callid) = callsite.class_new_init
+                if let Some(init_callid) = callsite.class_new_init()
                     && !self.in_dispatch_arm()
                     && !self.frameless_refused(init_iseq)
                     && !self.iseq_on_specialization_stack(init_iseq)

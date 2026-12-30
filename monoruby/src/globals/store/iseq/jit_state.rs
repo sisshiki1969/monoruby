@@ -313,7 +313,7 @@ impl ISeqInfo {
     }
 
     pub(crate) fn class_dispatch_mut(&mut self) -> Option<&mut ClassDispatch> {
-        self.jit.class_dispatch.as_mut()
+        self.jit.get_mut()?.class_dispatch.as_mut()
     }
 
     pub(crate) fn set_class_dispatch(&mut self, dispatch: ClassDispatch) {
@@ -387,8 +387,8 @@ impl ISeqInfo {
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn take_late_direct_calls(&mut self, class: ClassId) -> Vec<u64> {
         self.jit
-            .late_direct_calls
-            .remove(&class)
+            .get_mut()
+            .and_then(|jit| jit.late_direct_calls.remove(&class))
             .unwrap_or_default()
     }
 
@@ -396,7 +396,10 @@ impl ISeqInfo {
     /// call (see the field).
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn take_retired_patch_points(&mut self) -> Vec<DestLabel> {
-        std::mem::take(&mut self.jit.retired_patch_points)
+        self.jit
+            .get_mut()
+            .map(|jit| std::mem::take(&mut jit.retired_patch_points))
+            .unwrap_or_default()
     }
 
     /// aarch64 only: the guard-free dispatch-slot address for a self class,
@@ -625,13 +628,19 @@ impl ISeqInfo {
     /// recoverable [`Self::evict_jit_code`]; on its own it says nothing about
     /// whether the iseq may be compiled again.
     fn drop_jit_code(&mut self) {
+        if !self.jit.is_allocated() {
+            // Never compiled, never profiled: nothing to detach.
+            return;
+        }
         // The direct callers' way in to each body goes with it: leave the
         // `patch_point`s for the code generator to point at the function's
         // entry (`Codegen::retire_patch_points`).
         #[cfg(target_arch = "x86_64")]
-        self.jit
-            .retired_patch_points
-            .extend(self.jit.entry.drain().map(|(_, info)| info.entry));
+        {
+            let jit = &mut *self.jit;
+            jit.retired_patch_points
+                .extend(jit.entry.drain().map(|(_, info)| info.entry));
+        }
         self.jit.entry.clear();
         // The entry stops going to the chain (x86-64: the callers of this
         // function put the wrapper's jump back; aarch64: the slots are

@@ -8,11 +8,13 @@ use super::*;
 use std::{cell::RefCell, pin::Pin};
 
 mod basic_op;
+mod chunked;
 mod class;
 mod class_dispatch;
 mod function;
 mod iseq;
 mod jit_deps;
+mod lazy_box;
 mod method_cache;
 mod refinement;
 mod sites;
@@ -21,6 +23,7 @@ pub use class::*;
 pub(crate) use class_dispatch::*;
 pub use function::*;
 pub(crate) use iseq::*;
+pub(crate) use lazy_box::{Empty, LazyBox};
 use method_cache::GlobalMethodCache;
 pub use refinement::RefinementSetId;
 pub(crate) use refinement::RefinementTable;
@@ -164,6 +167,11 @@ impl MethodTableEntry {
     }
 }
 
+/// How many [`ISeqInfo`]s / [`CallSiteInfo`]s one chunk of their tables
+/// holds (`chunked.rs`): what the tables can have allocated without using.
+const ISEQ_CHUNK: usize = 64;
+const CALLSITE_CHUNK: usize = 512;
+
 pub struct Store {
     /// Facts about builtin methods the fast paths test for (`well_known.rs`).
     well_known: well_known::WellKnown,
@@ -185,7 +193,7 @@ pub struct Store {
     /// code tests the byte in place (`GLOBALS_PROC_CALL_REDEFINED`).
     pub(crate) proc_call_redefined: bool,
     /// ISeq info.
-    pub(crate) iseqs: Vec<ISeqInfo>,
+    pub(crate) iseqs: chunked::ChunkedVec<ISeqInfo, ISEQ_CHUNK>,
     /// The interpreter's trace mode (`doc/tracepoint.md` §5): 0 while no
     /// enabled `TracePoint` asks for an event of the ordinary execution
     /// path, 1 for the frame events (`:call`, `:return`, `:b_call`,
@@ -232,7 +240,7 @@ pub struct Store {
     /// class table.
     pub(in crate::globals) classes: ClassInfoTable,
     /// call site info.
-    callsite_info: Vec<CallSiteInfo>,
+    callsite_info: chunked::ChunkedVec<CallSiteInfo, CALLSITE_CHUNK>,
     /// const access site info.
     constsite_info: Vec<ConstSiteInfo>,
     ///
@@ -538,6 +546,33 @@ impl Store {
             100.0 * with_extras as f64 / self.callsite_info.len().max(1) as f64,
         )
         .unwrap();
+        let with_cold = self.callsite_info.iter().filter(|c| c.has_cold()).count();
+        let with_pmc = self
+            .callsite_info
+            .iter()
+            .filter(|c| !c.pmc.entries().is_empty())
+            .count();
+        writeln!(
+            out,
+            "  of which with twins/profiles: {with_cold} ({:.1}%), with a recorded PMC: {with_pmc} ({:.1}%)\n\
+             table slack: iseqs {} of {} slots unused, callsites {} of {}",
+            100.0 * with_cold as f64 / self.callsite_info.len().max(1) as f64,
+            100.0 * with_pmc as f64 / self.callsite_info.len().max(1) as f64,
+            self.iseqs.capacity() - self.iseqs.len(),
+            self.iseqs.capacity(),
+            self.callsite_info.capacity() - self.callsite_info.len(),
+            self.callsite_info.capacity(),
+        )
+        .unwrap();
+        let with_jit = self.iseqs.iter().filter(|i| i.has_jit_state()).count();
+        let with_rare = self.iseqs.iter().filter(|i| i.rare.is_allocated()).count();
+        writeln!(
+            out,
+            "iseqs with JIT state: {with_jit} ({:.1}%), with handlers / rescue sites: {with_rare} ({:.1}%)",
+            100.0 * with_jit as f64 / self.iseqs.len().max(1) as f64,
+            100.0 * with_rare as f64 / self.iseqs.len().max(1) as f64,
+        )
+        .unwrap();
         let mut row = |name: &str, bytes: usize| {
             writeln!(
                 out,
@@ -608,7 +643,7 @@ impl Store {
             basic_ops: basic_op::BasicOpTable::new(),
             proc_call: None,
             proc_call_redefined: false,
-            iseqs: vec![],
+            iseqs: chunked::ChunkedVec::new(),
             trace_level: 0,
             coverage: crate::coverage::Coverage::default(),
             ivar_order_used: false,
@@ -620,7 +655,7 @@ impl Store {
             literals: vec![],
             constsite_info: vec![],
             cached_constsites: vec![],
-            callsite_info: vec![],
+            callsite_info: chunked::ChunkedVec::new(),
             optcase_info: vec![],
             classes: ClassInfoTable::new(),
             inline_info: InlineTable::default(),
@@ -1551,7 +1586,7 @@ impl Store {
             func_id,
             self.next_iseq_id(),
             name,
-            ParamsInfo::default(),
+            Default::default(),
             loc,
             sourceinfo,
         );
@@ -1580,7 +1615,7 @@ impl Store {
         top_level: bool,
     ) -> Result<(FuncId, CompileInfo)> {
         let func_id = self.functions.next_func_id();
-        let params_info = compile_info.params.clone();
+        let params_info = std::rc::Rc::new(compile_info.params.clone());
         let internal = is_internal_source(&sourceinfo);
         let info = ISeqInfo::new_method(
             func_id,
@@ -1757,7 +1792,7 @@ impl Store {
         let outer_mother = self[outer].mother();
         let mother = (outer_mother.0, outer_mother.1 + 1);
         let func_id = self.functions.next_func_id();
-        let params_info = compile_info.params.clone();
+        let params_info = std::rc::Rc::new(compile_info.params.clone());
         let internal = is_internal_source(&sourceinfo);
         let info =
             ISeqInfo::new_block(func_id, mother, outer, params_info.clone(), loc, sourceinfo);
@@ -2157,12 +2192,17 @@ impl Store {
             .iter()
             .filter(|cs| !cs.pmc.entries().is_empty())
             .count();
+        // A site's id is its index in the table.
         let poly: Vec<_> = self
             .callsite_info
             .iter()
-            .filter(|cs| cs.pmc.is_polymorphic())
+            .enumerate()
+            .filter(|(_, cs)| cs.pmc.is_polymorphic())
             .collect();
-        let mega = poly.iter().filter(|cs| cs.pmc.overflow() != 0).count();
+        let mega = poly
+            .iter()
+            .filter(|(_, cs)| cs.pmc.overflow() != 0)
+            .count();
         eprintln!(
             "polymorphic method cache: {} sites recorded, {} polymorphic, {} megamorphic",
             recorded,
@@ -2178,10 +2218,10 @@ impl Store {
             "------------------------------------------------------------------------------------------------------------------------"
         );
         let mut poly = poly;
-        poly.sort_unstable_by_key(|cs| {
+        poly.sort_unstable_by_key(|(_, cs)| {
             std::cmp::Reverse(cs.pmc.entries().iter().map(|e| e.count as u64).sum::<u64>())
         });
-        for cs in poly.into_iter().take(40) {
+        for (id, cs) in poly.into_iter().take(40) {
             let name = cs
                 .name
                 .map_or_else(|| "<super>".to_string(), |n| n.to_string());
@@ -2203,7 +2243,7 @@ impl Store {
                 .join(" | ");
             eprintln!(
                 "({:6}) {:20} {:10} {}",
-                cs.id.get(),
+                id,
                 name,
                 cs.pmc.overflow(),
                 ways
@@ -2882,6 +2922,40 @@ impl ClassInfoTable {
 #[cfg(test)]
 mod tests {
     use crate::Globals;
+
+    #[test]
+    fn the_per_body_and_per_site_records_stay_small() {
+        // One of each for every body and every call site of the program:
+        // 46,000 and 165,000 on a Rails application. A field added inline
+        // costs that many times its size; one few of them use belongs in
+        // `ISeqRare` / `ISeqJitState` / `CallSiteCold`.
+        assert!(size_of::<super::CallSiteInfo>() <= 64);
+        assert!(size_of::<super::ISeqInfo>() <= 512);
+    }
+
+    #[test]
+    fn a_body_that_never_ran_has_no_jit_state_and_no_handlers() {
+        let mut globals = Globals::new_test();
+        globals
+            .run(
+                "def never_called(x) = x + 1\n\
+                 def rescuing = (yield rescue nil)\n\
+                 rescuing { 1 }\n",
+                std::path::Path::new("test.rb"),
+            )
+            .expect("run");
+        let store = &globals.store;
+        let by_name = |name: &str| store.iseqs.iter().find(|i| i.name() == name).unwrap();
+        let plain = by_name("never_called");
+        assert!(!plain.has_jit_state());
+        assert!(!plain.rare.is_allocated());
+        assert!(!plain.has_jit_code());
+        assert!(!plain.depends_on_bop(crate::INTEGER_CLASS, crate::IdentId::_ADD));
+        // A body with a handler has the table for it.
+        assert!(by_name("rescuing").rare.is_allocated());
+        // The twins and the PMC of a call site are allocated on demand too.
+        assert!(store.callsite_info.iter().any(|c| !c.has_cold()));
+    }
 
     ///
     /// The report is only printed behind `MONORUBY_STORE_STATS`, so

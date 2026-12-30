@@ -226,6 +226,7 @@ impl TraceSites {
         const RET: u8 = Opcode::Ret.u8();
         let line = |offset: usize| info.sourceinfo.get_line(&Loc(offset, offset)).max(0) as u32;
         let mut sites: Vec<_> = info
+            .rare
             .rescue_sites
             .iter()
             .map(|&(idx, loc)| TraceSite {
@@ -252,7 +253,7 @@ impl TraceSites {
             };
             (op, *loc)
         });
-        let detached: Vec<_> = (info.detached.iter())
+        let detached: Vec<_> = (info.rare.detached.iter())
             .map(|&(start, end)| (start as usize, end as usize))
             .collect();
         sites.extend(
@@ -1587,7 +1588,7 @@ pub(crate) fn rescued(
     };
     let info = &globals.store[iseq];
     let idx = info.get_pc_index(Some(pc)).to_usize() as u32;
-    let sites = &info.rescue_sites;
+    let sites = &info.rare.rescue_sites;
     let site = sites.get(sites.partition_point(|&(site, _)| site <= idx));
     // Not in the runtime's own `TracePoint` code.
     let Some(&(_, loc)) = site.filter(|_| !info.sourceinfo.untraced) else {

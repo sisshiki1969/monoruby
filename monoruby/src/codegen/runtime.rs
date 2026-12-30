@@ -122,7 +122,7 @@ fn block_form_target(
     recv: Value,
     fid: FuncId,
 ) -> FuncId {
-    if let Some(twin) = globals[callid].block_form
+    if let Some(twin) = globals[callid].block_form()
         && let Some(form) = globals.store.block_form_of(fid)
         && globals[twin].name == Some(form)
         && let Ok(target) = vm.find_method_at_site(globals, recv, form, true)
@@ -1350,7 +1350,7 @@ pub(crate) fn called_name(
     // How many of the site's arguments were names sent.
     let mut taken = 0;
     loop {
-        let direct = callsite.send_direct.filter(|_| taken == 0);
+        let direct = callsite.send_direct().filter(|_| taken == 0);
         let sent = match direct {
             Some(direct) => store[direct].name,
             None => sent_argument(callsite, caller, taken),

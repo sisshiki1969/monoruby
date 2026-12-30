@@ -6516,7 +6516,6 @@ pub fn object_send(
     let dst = callsite.dst;
     let evict = state.inline_call_prologue(ir, dst);
     let error = ir.new_error(state);
-    let callid = callsite.id;
     let call_site_pc = state.pc().as_ptr() as u64;
     // A send to `self` (`send(:name, ...)` inside the class itself): its class is the
     // unit's, so the inline cache's class check needs no call to read it.

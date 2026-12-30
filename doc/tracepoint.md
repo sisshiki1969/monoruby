@@ -413,7 +413,7 @@ monoruby の例外処理の形にある:
   していた: #2350）。
 - `lineno` は `rescue => e` があればその行、無ければ節の本体の行（CRuby と
   同じ）。バイトコード生成が節ごとに `(一致した先の最初の命令の番号, 位置)`
-  を記録してあり（`BytecodeGen::rescue_sites` → `ISeqInfo::rescue_sites`。
+  を記録してあり（`BytecodeGen::rescue_sites` → `ISeqRare::rescue_sites`（`ISeqInfo::rare`）。
   行に直すのはイベントを上げるとき）、一致判定の命令より後ろで最初のものが
   その節である（節の一致判定は、その節の本体の直前に並ぶ）。
 - `:line` も追跡しているときは `:rescue` が先（一致判定は本体の最初の命令
