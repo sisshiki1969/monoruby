@@ -1,5 +1,6 @@
 use super::*;
 use crate::value::range_bounds::{IndexArgs, IndexOrder, RangeMode, RangeResolution};
+use crate::value::rvalue::StringBuf;
 #[cfg(target_arch = "x86_64")]
 use jitgen::JitContext;
 #[cfg(target_arch = "aarch64")]
@@ -1293,7 +1294,6 @@ fn mul(
         let sep_enc = inner.encoding();
         let sep_cr = inner.code_range();
         let mut visited: HashSet<u64> = HashSet::default();
-        visited.insert(lhs.id());
         let mut out: Vec<u8> = Vec::new();
         let mut state: Option<(Encoding, CodeRange)> = None;
         array_join(
@@ -1318,7 +1318,6 @@ fn mul(
         let sep_enc = sep_inner.encoding();
         let sep_cr = sep_inner.code_range();
         let mut visited: HashSet<u64> = HashSet::default();
-        visited.insert(lhs.id());
         let mut out: Vec<u8> = Vec::new();
         let mut state: Option<(Encoding, CodeRange)> = None;
         array_join(
@@ -2854,51 +2853,27 @@ fn join(
         )));
     }
 
-    // Resolve the separator as a `(bytes, encoding, code_range)`
-    // triple. Carrying the code range lets the join propagate
-    // CRuby's "left-encoding wins on 7-bit content" rule even
-    // when the separator is the first non-empty thing emitted.
-    let (sep_bytes, sep_enc, sep_cr): (Vec<u8>, Encoding, CodeRange) = if let Some(sep) = &arg0 {
-        if sep.is_nil() {
-            match get_output_field_separator(globals) {
-                Some(s) => {
-                    let inner = RStringInner::from_str_scanned(&s);
-                    let bytes = inner.as_bytes().to_vec();
-                    let enc = inner.encoding();
-                    let cr = inner.code_range();
-                    (bytes, enc, cr)
-                }
-                None => (Vec::new(), Encoding::UsAscii, CodeRange::SevenBit),
+    // Snapshot the separator across Ruby conversions, keeping short ones inline.
+    let (sep_bytes, sep_enc, sep_cr) = match arg0.filter(|v| !v.is_nil()) {
+        Some(sep) => {
+            if let Some(inner) = sep.is_rstring_inner() {
+                (
+                    StringBuf::from_slice(inner.as_bytes()),
+                    inner.encoding(),
+                    inner.code_range(),
+                )
+            } else {
+                let s = sep.coerce_to_string(vm, globals)?;
+                join_separator(s.as_str())
             }
-        } else if let Some(inner) = sep.is_rstring_inner() {
-            (
-                inner.as_bytes().to_vec(),
-                inner.encoding(),
-                inner.code_range(),
-            )
-        } else {
-            let s = sep.coerce_to_string(vm, globals)?;
-            let inner = RStringInner::from_str_scanned(s.as_str());
-            let bytes = inner.as_bytes().to_vec();
-            let enc = inner.encoding();
-            let cr = inner.code_range();
-            (bytes, enc, cr)
         }
-    } else {
-        match get_output_field_separator(globals) {
-            Some(s) => {
-                let inner = RStringInner::from_str_scanned(s.as_str());
-                let bytes = inner.as_bytes().to_vec();
-                let enc = inner.encoding();
-                let cr = inner.code_range();
-                (bytes, enc, cr)
-            }
-            None => (Vec::new(), Encoding::UsAscii, CodeRange::SevenBit),
-        }
+        None => match get_output_field_separator(globals) {
+            Some(s) => join_separator(&s),
+            None => (StringBuf::new(), Encoding::UsAscii, CodeRange::SevenBit),
+        },
     };
 
-    let mut visited: HashSet<u64> = HashSet::default();
-    visited.insert(ary.id());
+    let mut visited = HashSet::default();
     // Size the buffer from the elements that are already Strings (the
     // common case is all of them) plus the separators, so the join
     // allocates once instead of growing by doubling.
@@ -2929,6 +2904,15 @@ fn join(
     let (final_enc, final_cr) = state.unwrap_or((Encoding::UsAscii, CodeRange::SevenBit));
     let inner = RStringInner::from_vec_cr(result, final_enc, final_cr);
     Ok(Value::string_from_inner(inner))
+}
+
+fn join_separator(s: &str) -> (StringBuf, Encoding, CodeRange) {
+    let inner = RStringInner::from_str_scanned(s);
+    (
+        StringBuf::from_slice(inner.as_bytes()),
+        inner.encoding(),
+        inner.code_range(),
+    )
 }
 
 /// Get the value of $, (output field separator) as a String.
@@ -3078,6 +3062,11 @@ fn array_join(
             v.check_array_type(vm, globals)?
         };
         if let Some(inner_ary) = inner_ary {
+            // Only nested joins need a cycle check. Seed the root before
+            // the first descent, including when to_ary returns the root.
+            if visited.is_empty() {
+                visited.insert(ary.id());
+            }
             if !visited.insert(inner_ary.id()) {
                 return Err(MonorubyErr::argumenterr("recursive array join"));
             }

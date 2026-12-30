@@ -2312,3 +2312,13 @@ fn umask_argument_range() {
             "##,
     );
 }
+
+#[test]
+fn file_join_string_components() {
+    run_tests(&[
+        r#"[[], [""], ["", ""], ["usr//", "/bin"], ["usr/", "//bin"], ["a" * 64, "あ"]].map { |a| s = File.join(*a); [s, s.encoding.name] }"#,
+        r#"s = +"foo"; p = File.join(s); p << "bar"; [s, p]"#,
+        r#"File.join("a\0", "b".encode("UTF-16LE")) rescue $!.class.name"#,
+    ]);
+    run_test_error(r#"File.join("a", "b\0c")"#);
+}

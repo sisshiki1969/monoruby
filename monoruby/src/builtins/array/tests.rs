@@ -4419,3 +4419,24 @@ fn array_zip_asks_for_to_ary() {
         "##,
     );
 }
+
+#[test]
+fn join_cycle_on_first_descent() {
+    run_test_error("a = []; a << a; a.join");
+    run_test_error("a = []; a << [a]; a.join");
+    run_test_error(r#"a = []; a << a; a * ",""#);
+    run_tests(&[
+        r#"a = ["a", "b"]; [a, a].join("-")"#,
+        r#"a = ["a", "b"]; [a, a] * "-""#,
+    ]);
+}
+
+#[test]
+fn pack_base64_no_wrap_string() {
+    run_tests(&[
+        r#"["", "a", "ab", "abc", "\x00\xff".b, "あ" * 64].map { |s| x = [s, nil].pack("m0"); [x, x.encoding.name, x.ascii_only?] }"#,
+        r#"s = +"prefix"; r = ["abc"].pack("m0", buffer: s); [s, r.equal?(s)]"#,
+        r#"o = Object.new; def o.to_str = "abc"; [o].pack("m0")"#,
+    ]);
+    run_test_error(r#"[].pack("m0")"#);
+}
