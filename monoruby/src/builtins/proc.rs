@@ -92,13 +92,13 @@ pub(super) fn proc_is_lambda(globals: &Globals, proc: &Proc) -> bool {
     !globals[proc.func_id()].is_block_style()
 }
 
-/// The arity of the block a method flagged with
-/// `Module#__given_block_arity` was given, when `proc` is one of that
-/// method's own blocks (`ISeqInfo::given_block_arity`).
+/// The block a method flagged with `Module#__given_block_arity` was
+/// given, when `proc` is one of that method's own blocks
+/// (`ISeqInfo::given_block_arity`).
 ///
 /// The given block is read off the frame the internal block was written
 /// in.
-fn given_block_arity(globals: &Globals, proc: &Proc) -> Option<i64> {
+fn given_block(globals: &Globals, proc: &Proc) -> Option<BlockHandler> {
     let iseq = globals[proc.func_id()].is_iseq()?;
     let method = globals.store[iseq].mother().0;
     if !globals.store[method].given_block_arity {
@@ -110,11 +110,46 @@ fn given_block_arity(globals: &Globals, proc: &Proc) -> Option<i64> {
     // Symbol was converted where the call was made. So the handler is a
     // Proc or a `&:sym` here; anything else answers for itself.
     let bh = proc.outer_lfp()?.yield_home().block()?;
-    match bh.try_proc() {
-        Some(given) => Some(proc_arity_value(globals, &given)),
+    (bh.try_proc().is_some() || bh.try_symbol().is_some()).then_some(bh)
+}
+
+/// The arity of the block that the block *proc* stands in for
+/// ([`given_block`]), as a lambda with as many arguments reports it: `n`
+/// for exactly n, `-n-1` for n or more (`->(k, v = 1) { }` is -2).
+pub(crate) fn given_block_lambda_arity(globals: &Globals, proc: &Proc) -> Option<i64> {
+    let bh = given_block(globals, proc)?;
+    Some(match bh.try_proc() {
+        Some(given) => given_block_lambda_arity(globals, &given)
+            .unwrap_or_else(|| proc_arity_value(globals, &given)),
         // `Symbol#to_proc` is a lambda of arity -2.
-        None => bh.try_symbol().map(|_| -2),
+        None => -2,
+    })
+}
+
+/// `Proc#arity` of a block that stands in for the block its method was
+/// given ([`given_block`], #1556). CRuby's C block has the given block's
+/// minimum and maximum argument counts (`rb_lambda_call`) and is no
+/// lambda, so its arity is a proc's of those counts: the required ones,
+/// negative only without an upper bound. For `->(k, v, w = 7) { }` that
+/// is 2 where the lambda says -3 (#3277).
+fn given_block_arity(globals: &Globals, proc: &Proc) -> Option<i64> {
+    let bh = given_block(globals, proc)?;
+    let Some(given) = bh.try_proc() else {
+        // `Symbol#to_proc`: one required, any number more.
+        return Some(-2);
+    };
+    if let Some(arity) = given_block_arity(globals, &given) {
+        return Some(arity);
     }
+    if given.func_id() == METHOD_TO_PROC_BODY_FUNCID
+        && let Some(m) = given.self_val().is_method()
+    {
+        if m.method_missing_name().is_some() {
+            return Some(-1);
+        }
+        return Some(globals[m.func_id()].arity_as_proc());
+    }
+    Some(globals[given.func_id()].arity_as_proc())
 }
 
 /// `Proc#arity`: a `Method#to_proc` proc reports the bound method's
@@ -728,6 +763,19 @@ fn parameters(
     // own lambda-ness (CRuby ignores a `nil` override).
     let lambda_override = lambda.filter(|v| !v.is_nil()).map(|v| v.as_bool());
     let proc = Proc::new(lfp.self_val());
+    // A block that stands in for the block its method was given is a C
+    // block in CRuby, which has no parameters to name: as many `[:req]`
+    // as its arity requires, and `[:rest]` when that is negative
+    // (`rb_unnamed_parameters`), whatever `lambda:` says.
+    if let Some(arity) = given_block_arity(globals, &proc) {
+        let entry = |name| Value::array1(Value::symbol(IdentId::get_id(name)));
+        let n = if arity < 0 { !arity } else { arity };
+        return Ok(Value::array_from_iter(
+            (0..n)
+                .map(|_| entry("req"))
+                .chain((arity < 0).then(|| entry("rest"))),
+        ));
+    }
     if proc.func_id() == METHOD_TO_PROC_BODY_FUNCID
         && let Some(m) = proc.self_val().is_method()
         && m.method_missing_name().is_none()

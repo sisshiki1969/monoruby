@@ -154,6 +154,8 @@ pub struct Meta {
     ///         must forward to the heap copy via `cfp.lfp()`)
     /// bit 2:  0:method_style arg 1:block_style arg
     /// bit 1:  0:Ruby 1:native
+    /// bit 0:  1:CRuby has made a Proc of the block this frame holds,
+    ///         where monoruby has not (`Lfp::set_block_made_proc`)
     kind: u8,
 }
 
@@ -360,6 +362,15 @@ impl Meta {
 
     pub fn set_invalidated(&mut self) {
         self.kind |= 0b0000_1000;
+    }
+
+    /// See [`Lfp::set_block_made_proc`].
+    pub(crate) fn block_made_proc(&self) -> bool {
+        self.kind & 0b0000_0001 != 0
+    }
+
+    pub(crate) fn set_block_made_proc(&mut self) {
+        self.kind |= 0b0000_0001;
     }
 
     ///
@@ -1784,6 +1795,23 @@ impl FuncInfo {
             && !p.has_keyword()
             && self.kw_rest().is_none();
         Some(fixed.then(|| self.req_num()))
+    }
+
+    /// [`Self::arity`] by the rule for a proc, whatever this function
+    /// is: the required count, negative only for an explicit rest. What
+    /// CRuby's `rb_proc_arity` makes of the minimum and maximum a C
+    /// block copied from this function (`rb_lambda_call`).
+    pub(crate) fn arity_as_proc(&self) -> i64 {
+        if self.native_fixed_arity().is_some() {
+            return self.arity();
+        }
+        let has_required_kw = self.ext.params.required_kw_num() > 0;
+        let req_count = self.min_positional_args() as i64 + has_required_kw as i64;
+        if self.is_explicit_rest() {
+            -(req_count + 1)
+        } else {
+            req_count
+        }
     }
 
     pub(crate) fn arity(&self) -> i64 {

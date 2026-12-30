@@ -206,7 +206,9 @@ fn given_block_arity_declaration() {
           r << (c.send(:__given_block_arity, name) rescue $!.class)
         end
         expected = [:relay, NameError, NameError, NameError]
-        ok = r == expected && $arity == [2, -2, -2, -1]
+        # The counts of the given block by the rule for a proc: one
+        # required and no rest for `->(a, b = 1) { }` (#3277).
+        ok = r == expected && $arity == [2, -2, 1, -1]
         $stderr.puts [r, $arity].inspect unless ok
         ok ? 0 : 1
         "##,

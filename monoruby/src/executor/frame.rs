@@ -880,6 +880,17 @@ impl Lfp {
         unsafe { &mut *(self.sub(LFP_META as _) as *mut Meta) }
     }
 
+    /// Note on this method frame that CRuby has made a Proc of the block
+    /// it holds: a block written in it was given to a function that
+    /// makes a Proc of its block in CRuby (`rb_block_proc`), which moves
+    /// the frame to the heap there (`vm_make_env_each`), and which
+    /// monoruby's version does without (`Enumerator::Chain#each`). A
+    /// method that hands the block on with `&b` passes a Proc in CRuby
+    /// from then on (`kernel::yields_pair_as_values`).
+    pub(crate) fn set_block_made_proc(&mut self) {
+        self.meta_mut().set_block_made_proc();
+    }
+
     /// Give the frame of a method whose body has just been compiled
     /// (`runtime::lazy_compile_entry`) the body's register count.
     pub(crate) fn set_reg_num(&mut self, reg_num: u16) {

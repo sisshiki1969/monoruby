@@ -1219,6 +1219,13 @@ tracer (`builtins/tracepoint.rb`: `enable` / `disable`) carries
 TracePoint event of the execution path (`:call`, `:return`, `:line`, …).
 See `doc/tracepoint.md` §2.3.
 
+A file whose methods make a Proc of the block they are given in CRuby too
+(`builtins/lazy.rb`: `rb_block_proc` in `Enumerator::Lazy`) carries
+`# monoruby-block-procs: true` there. A Proc that any other file of the
+core makes of a block written in the program is monoruby's own doing, and
+`Hash#each` and its relatives still ask it as the block it was
+(`ProcInner::held_as_block`, `doc/runtime_optimization/hash.md` §1.6).
+
 ### Safety Conventions
 
 - `unsafe` blocks for raw pointer operations are expected in the VM, JIT, and frame code

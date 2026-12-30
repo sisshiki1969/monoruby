@@ -518,15 +518,19 @@ fn frozen_string_literal_placement_rules() {
     // The two of monoruby's own are told apart, on one line or two.
     assert_eq!(
         detect_monoruby_pragmas(b"# monoruby-untraced: true\nx = 1\n"),
-        (false, true)
+        (false, true, false)
     );
     assert_eq!(
         detect_monoruby_pragmas(b"# Monoruby-Hidden-Ivars: true\n# monoruby-untraced: true\n"),
-        (true, true)
+        (true, true, false)
     );
     assert_eq!(
         detect_monoruby_pragmas(b"# monoruby-untraced: false\n# untraced: true\n"),
-        (false, false)
+        (false, false, false)
+    );
+    assert_eq!(
+        detect_monoruby_pragmas(b"# monoruby-hidden-ivars: true\n# monoruby-block-procs: true\n"),
+        (true, false, true)
     );
     assert_eq!(
         detect_frozen_string_literal(b"\n# frozen_string_literal: true\n"),

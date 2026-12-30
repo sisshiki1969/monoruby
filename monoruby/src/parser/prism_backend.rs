@@ -486,7 +486,7 @@ fn try_prism_inner(
     } else {
         None
     };
-    let (hidden_ivars, untraced) = detect_monoruby_pragmas(code);
+    let (hidden_ivars, untraced, block_procs) = detect_monoruby_pragmas(code);
     let source_info: SourceInfoRef = std::rc::Rc::new(
         crate::ast::SourceInfo::new_eval(
             path,
@@ -498,6 +498,7 @@ fn try_prism_inner(
         .with_frozen_string_literal(frozen_string_literal)
         .with_hidden_ivars(hidden_ivars)
         .with_untraced(untraced)
+        .with_block_procs(block_procs)
         .with_added_head(cli_encoding_line),
     );
     source_info.set_path_encodings(super::source_path_encoding(

@@ -134,16 +134,18 @@ impl Executor {
     /// Whether the Proc the running frame is making is one CRuby does not
     /// make: the frame is a method of the core written in Ruby, C in
     /// CRuby, which reads its block parameter where the C function calls
-    /// the block. `Enumerator::Chain#each` is the exception, a method
-    /// whose C original makes that Proc too (`ISeqInfo::block_as_proc`).
+    /// the block. The exceptions are the methods whose C originals make
+    /// that Proc too: `Enumerator::Chain#each`
+    /// (`ISeqInfo::block_as_proc`) and the ones of a file that says so
+    /// (`SourceInfo::block_procs`: `Enumerator::Lazy`).
     fn makes_proc_for_core(&self, globals: &Globals) -> bool {
         let lfp = self.cfp().lfp();
         let meta = lfp.meta();
         let store = &globals.store;
         meta.is_internal_builtin()
-            && !store[meta.func_id()]
-                .is_iseq()
-                .is_some_and(|iseq| store[store[iseq].mother().0].block_as_proc)
+            && !store[meta.func_id()].is_iseq().is_some_and(|iseq| {
+                store[iseq].sourceinfo.block_procs || store[store[iseq].mother().0].block_as_proc
+            })
     }
 
     /// Build a long-lived `Proc` from a BlockHandler. The resulting
