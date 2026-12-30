@@ -1006,13 +1006,16 @@ pub(crate) fn after_eintr(vm: &mut Executor, globals: &mut Globals) -> Result<()
 }
 
 /// Empty the calling thread's signal mask — in a forked child before
-/// `execve`, or in the process about to `exec`. Async-signal-safe.
-pub(crate) fn reset_child_sigmask() {
+/// `execve`, or in the process about to `exec` — and answer the mask it
+/// had. Async-signal-safe.
+pub(crate) fn empty_sigmask() -> libc::sigset_t {
     // SAFETY: a signal set built on the stack and applied to this thread.
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
-        libc::pthread_sigmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
+        let mut old = set;
+        libc::pthread_sigmask(libc::SIG_SETMASK, &set, &mut old);
+        old
     }
 }
 

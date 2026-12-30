@@ -2017,6 +2017,12 @@ impl Codegen {
             if signo == libc::SIGALRM && crate::watchdog::armed() {
                 continue;
             }
+            // What the process was started with as ignored (`nohup`, a
+            // shell's `trap '' INT`) stays ignored until the program
+            // traps it, as in CRuby.
+            if signal_table::ignored_at_start(signo) {
+                continue;
+            }
             if !codegen.install_signal_handler(signo) {
                 panic!("Failed to set signal handler for signo {signo}");
             }
@@ -2042,12 +2048,12 @@ impl Codegen {
         // interrupts the syscall afterwards (`scheduler::kicker`, #2840).
         crate::scheduler::kicker::register_main();
 
-        // CRuby ignores SIGPIPE at startup so a write(2) to a closed pipe
-        // surfaces as `Errno::EPIPE` instead of killing the process. The
-        // recorded disposition (globals.rs) is `Ignore { from_nil: true }`,
-        // which is what `Signal.trap("PIPE", ...)` reports as nil.
-        if !codegen.install_signal_ignore(libc::SIGPIPE) {
-            panic!("Failed to ignore SIGPIPE");
+        // A write(2) to a closed pipe surfaces as `Errno::EPIPE` instead
+        // of killing the process. The recorded disposition (globals.rs)
+        // is `Ignore { from_nil: true }`, which is what
+        // `Signal.trap("PIPE", ...)` reports as nil.
+        if !Self::install_sigpipe_noop() {
+            panic!("Failed to set signal handler for SIGPIPE");
         }
 
         #[cfg(feature = "perf")]
@@ -2126,7 +2132,8 @@ impl Codegen {
 
     /// `sigaction(2)` `signo` to `handler` with `flags`. Returns true on
     /// success. The handler must be either one of the libc `SIG_*`
-    /// sentinels or `signal_table::signal_handler`.
+    /// sentinels or a function of the executable
+    /// (`signal_table::signal_handler`).
     unsafe fn sigaction_to(signo: i32, handler: libc::sighandler_t, flags: i32) -> bool {
         // SAFETY: caller passes a valid signo and a handler that is
         // either a libc sentinel or the process-lifetime Rust handler.
@@ -2173,6 +2180,26 @@ impl Codegen {
         ok
     }
 
+    /// monoruby's default for `SIGPIPE`: a handler that does nothing
+    /// (CRuby's `sig_do_nothing`). To the process itself that is
+    /// `SIG_IGN`, but an `execve` puts a handled signal back to its
+    /// default and leaves an ignored one ignored, so a program that
+    /// replaces this one gets the default, and a failed `exec` has
+    /// nothing to restore (#3309).
+    fn install_sigpipe_noop() -> bool {
+        extern "C" fn do_nothing(_: i32) {}
+        // SAFETY: the handler lives in the executable for the process
+        // lifetime. `SA_RESTART`: it stands for "ignored", which would
+        // not interrupt a syscall either.
+        unsafe {
+            Self::sigaction_to(
+                libc::SIGPIPE,
+                do_nothing as *const () as usize as libc::sighandler_t,
+                libc::SA_RESTART,
+            )
+        }
+    }
+
     /// Set `signo` to `SIG_IGN` (silently discard).
     pub(crate) fn install_signal_ignore(&self, signo: i32) -> bool {
         // SAFETY: SIG_IGN is a valid disposition for any catchable signal.
@@ -2181,10 +2208,13 @@ impl Codegen {
 
     /// Restore `signo` to monoruby's default disposition: re-arm the
     /// handler for default-installed signals (so SIGINT keeps raising
-    /// `Interrupt`), otherwise revert to the kernel `SIG_DFL`.
+    /// `Interrupt`), the do-nothing one for `SIGPIPE`, otherwise revert
+    /// to the kernel `SIG_DFL`.
     pub(crate) fn install_signal_default(&self, signo: i32) -> bool {
         if signal_table::is_default_installed(signo) {
             self.install_signal_handler(signo)
+        } else if signo == libc::SIGPIPE {
+            Self::install_sigpipe_noop()
         } else {
             // SAFETY: SIG_DFL is always a valid disposition.
             unsafe { Self::sigaction_to(signo, libc::SIG_DFL, 0) }

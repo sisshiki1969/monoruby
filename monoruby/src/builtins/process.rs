@@ -1965,6 +1965,13 @@ pub(super) fn signal_trap(
         ));
     }
 
+    // The default of SIGPIPE is to do nothing, reported as nil.
+    let new_disp = match new_disp {
+        SignalDisposition::Default if signo == libc::SIGPIPE => {
+            SignalDisposition::Ignore { from_nil: true }
+        }
+        disp => disp,
+    };
     let prev = globals.set_signal_disposition(signo, new_disp);
     Ok(disposition_to_value(prev))
 }

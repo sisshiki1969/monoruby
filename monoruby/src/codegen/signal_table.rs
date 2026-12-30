@@ -259,9 +259,9 @@ pub(crate) fn has_pending_signals() -> bool {
 /// against CRuby 4.0.2): a terminating signal delivered to the process
 /// is converted at the next poll point into a rescuable
 /// `SignalException` (`Interrupt` for SIGINT). Signals whose CRuby
-/// default is ignore/stop (CHLD, CONT, WINCH, TSTP, and PIPE — CRuby
-/// ignores SIGPIPE and surfaces `Errno::EPIPE` from write instead) are
-/// NOT in this set.
+/// default is ignore/stop (CHLD, CONT, WINCH, TSTP, and PIPE, which has
+/// a handler that does nothing, `Codegen::install_sigpipe_noop`, so that
+/// a write raises `Errno::EPIPE`) are NOT in this set.
 ///
 /// The `Process.kill("TERM", child); $?.signaled?` pattern keeps
 /// working because an *uncaught* SignalException re-raises itself with
@@ -348,6 +348,32 @@ pub(crate) const TRAPPABLE_SIGNALS: &[i32] = &[
     libc::SIGIO,
     libc::SIGSYS,
 ];
+
+/// Whether the process was started with `signo` ignored (an `execve`
+/// hands an ignored signal on: `nohup`, `trap '' INT` in a shell). Asked
+/// once, by the first interpreter of the process before it installs a
+/// handler; what a program traps later is not in it.
+///
+/// Never true of `SIGPIPE`: Rust's runtime ignores it before `main`, so
+/// how it was before that is not to be seen here.
+pub(crate) fn ignored_at_start(signo: i32) -> bool {
+    static IGNORED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ignored = IGNORED.get_or_init(|| {
+        TRAPPABLE_SIGNALS
+            .iter()
+            .filter(|&&signo| signo != libc::SIGPIPE)
+            .filter(|&&signo| {
+                // SAFETY: a query of the disposition into a local.
+                unsafe {
+                    let mut old: libc::sigaction = std::mem::zeroed();
+                    libc::sigaction(signo, std::ptr::null(), &mut old) == 0
+                        && old.sa_sigaction == libc::SIG_IGN
+                }
+            })
+            .fold(0, |set, &signo| set | 1 << signo)
+    });
+    ignored & (1 << signo) != 0
+}
 
 /// Whether `signo` may be trapped via `Signal.trap` / `Kernel#trap`.
 pub(crate) fn is_trappable(signo: i32) -> bool {

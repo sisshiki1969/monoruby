@@ -56,9 +56,7 @@ extern "C" fn ubf_handler(_: libc::c_int) {}
 /// the default disposition of `SIGVTALRM` terminates the process, so a
 /// disposition reset by anything else must be found before a
 /// `pthread_kill`, never after. A Ruby program cannot reset it (the
-/// signal is reserved), but a failed in-process `exec` leaves every
-/// disposition at its default (`spawn::child_exec`), and foreign code
-/// can do as it likes.
+/// signal is reserved), but foreign code can do as it likes.
 pub(super) fn ensure_ubf_handler() {
     let handler = ubf_handler as *const () as usize as libc::sighandler_t;
     // SAFETY: plain sigaction calls with a handler that lives in the

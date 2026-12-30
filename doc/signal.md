@@ -95,8 +95,27 @@ non-blocking な fd への `write(2)` 1 回(`errno` は保存して戻す)だけ
   `sigaction(2)` だけで済む(稼働中のバッファに JIT コード生成を行わない、という
   旧スタブ方式の利点はそのまま)。`install_signal_handler` は `is_trappable` で守られる。
 - **デフォルトインストール**: 起動時に `POSIX_SIGNALS`(HUP, INT, QUIT, ALRM, TERM,
-  USR1, USR2)へ自動で `sigaction`。CHLD/CONT/WINCH/TSTP や PIPE は既定では張らない。
+  USR1, USR2)へ自動で `sigaction`。CHLD/CONT/WINCH/TSTP は既定では張らない。
   ウォッチドッグが armed のとき(§9)は SIGALRM をスキップしてハンドラを奪わない。
+- **起動時に無視されていたシグナル**(`nohup`、シェルの `trap '' INT`)には張らず、
+  プログラムが `trap` するまで無視のままにする(`signal_table::ignored_at_start`。
+  `trap` は `"IGNORE"` を返す。#3314)。PIPE だけは、Rust のランタイムが `main` の前に
+  無視に設定するため、元の状態がわからない。
+- **SIGPIPE の既定は「何もしないハンドラ」**(`install_sigpipe_noop`、CRuby の
+  `sig_do_nothing`)。`SIG_IGN` にはしない: 自プロセスにとっては同じ(閉じたパイプへの
+  write は `Errno::EPIPE`)だが、`execve` はハンドラのあるシグナルを既定に戻し、無視中の
+  シグナルは無視のまま引き継ぐ。新しいプログラムは既定の SIGPIPE を受け取り、失敗した
+  `exec` には戻すものがない(#3309)。`trap("PIPE", "DEFAULT")` もこの状態に戻す。
+
+### 新しいプログラムへの引き継ぎ(`spawn.rs`)
+
+- **`spawn` / `system` / バッククォート / `popen`**: fork した子が `reset_child_signals` で
+  ハンドラを外し(`execve` までの間に親と共有の wake パイプへ書かないように)、マスクを空に
+  する。無視中のシグナルは無視のまま、ただし SIGPIPE は必ず既定に戻す(CRuby の
+  `disable_child_handler_fork_child`)。
+- **プロセス内 `exec`**: disposition には触らない。ハンドラは `execve` 自身が外すので、
+  失敗したときは trap も INT の変換もそのまま残る。マスクだけを空にし、失敗したら戻す
+  (`EmptySigmask`)。
 
 ### シグナル集合
 
@@ -314,8 +333,8 @@ syscall の前に当たっても次が来る。
   終了時(thread-local のデストラクタ)に同じフラグの下で自分を外す。
 - **fork**: タイマーは子に引き継がれない(スレッドも)ので作り直す
   (`kicker::reset_in_child`)。
-- **exec**: `child_exec` は全シグナルの disposition を既定に戻し、`SIGVTALRM` の既定動作は
-  終了なので、プロセス内 `exec` のあいだは送り直しを止める(`kicker::suspend`。
+- **exec**: 新しいプログラムでは `SIGVTALRM` は既定の動作、つまり終了に戻るので、
+  プロセス内 `exec` のあいだは送り直しを止める(`kicker::suspend`。
   失敗して戻ったら再開)。
 - **`EINTR` を握り潰していた 2 箇所**もあわせて直した: バッククォートの読み取り
   (`read_to_end` は `EINTR` を無条件に再試行する)と、popen の `close` / バッククォートが
