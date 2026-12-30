@@ -607,7 +607,7 @@ fn source_location(
     } else {
         proc.func_id()
     };
-    if let Some(iseq) = globals.store.reflection_iseq(func_id) {
+    if let Some(iseq) = globals.store.resolve_iseq(func_id) {
         let iseq_info = &globals.store[iseq];
         // Absolute path, consistent with Method#source_location.
         let file_name = crate::globals::source_path_value(&iseq_info.sourceinfo);
@@ -713,31 +713,57 @@ fn binding_(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
     if proc.is_isolated() {
         return Err(MonorubyErr::argumenterr("Can't create Binding from isolated Proc"));
     }
-    // For a Method#to_proc proc, the outer self is the Method object;
-    // its binding's receiver must be the *method's* receiver (CRuby).
+    // The proc of a `Method#to_proc` is no frame of the method: its
+    // binding has the method's receiver and no local variables, the
+    // method's parameters included (CRuby's `proc_binding`, the
+    // `IS_METHOD_PROC_IFUNC` arm).
     if proc.func_id() == METHOD_TO_PROC_BODY_FUNCID
         && let Some(m) = proc.self_val().is_method()
     {
-        if globals.store.reflection_iseq(m.func_id()).is_none() {
-            // A native method has no Ruby locals to bind. A Ruby builtin
-            // with the same public signature must not leak its internals.
-            let fid = if let Some(fid) = globals.store.method_binding_fid {
-                fid
-            } else {
-                let parsed = crate::parser::parse_program("", "(binding)")?;
-                let fid = crate::bytecodegen::bytecode_compile_script(globals, parsed)?;
-                globals.store.method_binding_fid = Some(fid);
-                fid
-            };
-            let frame = Lfp::heap_frame(m.receiver(), globals[fid].meta());
-            return Ok(Binding::new(frame).as_val());
-        }
-        let frame = Lfp::heap_frame(m.receiver(), globals[m.func_id()].meta());
-        return Ok(Binding::from_outer(frame, proc.source()).as_val());
+        let fid = method_binding_scope(globals, m.func_id())?;
+        let frame = Lfp::heap_frame(m.receiver(), globals[fid].meta());
+        return Ok(Binding::new(frame).as_val());
     }
     let outer_lfp = proc.outer_lfp();
     let pc = proc.source();
     Ok(Binding::from_outer(outer_lfp.unwrap(), pc).as_val())
+}
+
+///
+/// The empty scope the binding of a `Method#to_proc` proc is made of, for
+/// the method *method*: a toplevel body with no local variables. CRuby
+/// builds the same thing for every such binding (`proc_binding`): an
+/// empty iseq named `<empty_iseq>`, with the method's cref and the path
+/// and first line of the method's iseq when the method is a `def`, and
+/// with no cref and `(binding)`, line 1, when it has no iseq (a C
+/// function, an attribute). A `define_method` method has the place of
+/// its block and no cref.
+///
+/// One per method body, made on first use. Whether a core method is
+/// written in Ruby or in Rust decides nothing but the place reported.
+///
+fn method_binding_scope(globals: &mut Globals, method: FuncId) -> Result<FuncId> {
+    let body = globals.store.resolve_iseq(method);
+    if let Some(fid) = globals.store.method_binding_fids.get(&body) {
+        return Ok(*fid);
+    }
+    let parsed = crate::parser::parse_program("", "(binding)")?;
+    let fid = crate::bytecodegen::bytecode_compile_script(globals, parsed)?;
+    let name = IdentId::get_id("<empty_iseq>");
+    globals.store[fid].set_name(name);
+    let scope = globals.store[fid].as_iseq();
+    globals.store[scope].set_name(name);
+    if let Some(body) = body {
+        let mut of_method = globals.store[body].method_scope();
+        if globals.store[method].is_iseq().is_none() {
+            // The block of a `define_method`: where it is, and nothing
+            // of what it is written in.
+            of_method.forget_scopes();
+        }
+        globals.store[scope].stand_for_method(&of_method);
+    }
+    globals.store.method_binding_fids.insert(body, fid);
+    Ok(fid)
 }
 
 /// ### Proc#lambda?
@@ -941,7 +967,7 @@ pub(crate) fn signature_string(store: &Store, func_id: FuncId) -> String {
     // parameters for a fixed arity, and a lone rest for the variadic
     // `argc == -1` — so `Integer#to_s` renders `(*)`, not `(_=...)`
     // (#1494).
-    if store.reflection_iseq(func_id).is_none() {
+    if store.resolve_iseq(func_id).is_none() {
         let arity = store[func_id].arity();
         return if arity < 0 {
             "(*)".to_string()

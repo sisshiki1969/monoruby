@@ -80,11 +80,12 @@ fn source_location(
         }
     }
     // pc is not within outer_fid's ISeq (e.g. block captured as &param).
-    // Fall back to the outer_lfp's ISeq start position.
-    let fid = if let Some(fid) = binding.func_id() {
-        fid
-    } else {
-        binding.outer_fid()
+    // Fall back to the outer_lfp's ISeq start position. The binding of a
+    // `Method#to_proc` proc stays where its method is, whatever it has
+    // evaluated since.
+    let fid = match binding.func_id() {
+        Some(fid) if !globals.store.is_method_binding_scope(binding.outer_fid()) => fid,
+        _ => binding.outer_fid(),
     };
     let iseq = globals.store.iseq(fid);
     let file_name = crate::globals::source_path_value(&iseq.sourceinfo);
