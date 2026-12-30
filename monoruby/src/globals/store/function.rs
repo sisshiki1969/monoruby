@@ -973,7 +973,8 @@ struct FuncExt {
     /// `DestLabel` of entry site.
     entry: Option<DestLabel>,
     /// parameter information of this function.
-    params: ParamsInfo,
+    /// Shared with the body's [`ISeqInfo::args`] when the function has one.
+    params: std::rc::Rc<ParamsInfo>,
     /// the `Effect`` of this function.
     effect: Effect,
     /// Marked by `Module#ruby2_keywords` / `Proc#ruby2_keywords`: the
@@ -1101,7 +1102,7 @@ impl FuncInfo {
         kind: FuncKind,
         ty: FuncType,
         meta: Meta,
-        params: ParamsInfo,
+        params: impl Into<std::rc::Rc<ParamsInfo>>,
     ) -> Self {
         Self::new_with_effect(name, kind, ty, meta, Effect::NONE, params)
     }
@@ -1112,9 +1113,10 @@ impl FuncInfo {
         ty: FuncType,
         meta: Meta,
         effect: Effect,
-        params: ParamsInfo,
+        params: impl Into<std::rc::Rc<ParamsInfo>>,
     ) -> Self {
         let name = name.into();
+        let params = params.into();
         let min = params.req_num() as u16;
         let max = params.max_positional_args() as u16;
         let inline_bind = !meta.is_block_style()
@@ -1174,7 +1176,7 @@ impl FuncInfo {
         name: impl Into<Option<IdentId>>,
         func_id: FuncId,
         iseq: ISeqId,
-        params: ParamsInfo,
+        params: std::rc::Rc<ParamsInfo>,
         top_level: bool,
     ) -> Self {
         let name = name.into();
@@ -1194,7 +1196,7 @@ impl FuncInfo {
     pub(super) fn new_block_iseq(
         func_id: FuncId,
         iseq: ISeqId,
-        params: ParamsInfo,
+        params: std::rc::Rc<ParamsInfo>,
         is_block_style: bool,
     ) -> Self {
         Self::new(
@@ -1509,7 +1511,7 @@ impl FuncInfo {
     }
 
     pub(crate) fn params(&self) -> ParamsInfo {
-        self.ext.params.clone()
+        (*self.ext.params).clone()
     }
 
     /// The number of required arguments.
@@ -1624,7 +1626,7 @@ impl FuncInfo {
     }
 
     pub(crate) fn set_native_variadic(&mut self) {
-        self.ext.params.set_native_rest_optional();
+        std::rc::Rc::make_mut(&mut self.ext.params).set_native_rest_optional();
     }
 
     /// The block-dependent positional arity (`BlockArity`), if this
@@ -1653,7 +1655,7 @@ impl FuncInfo {
                 if self.is_rest() { "+" } else { "" }
             )));
         }
-        self.ext.params.set_block_arity(arity);
+        std::rc::Rc::make_mut(&mut self.ext.params).set_block_arity(arity);
         Ok(())
     }
 

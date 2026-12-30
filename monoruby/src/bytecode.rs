@@ -9,7 +9,7 @@ pub(crate) use opcode::Opcode;
 ///
 /// an index of bytecode instruction.
 ///
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, PartialOrd)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, PartialOrd, Ord)]
 #[repr(transparent)]
 pub(crate) struct BcIndex(u32);
 

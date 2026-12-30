@@ -121,12 +121,12 @@ impl<'a> BytecodeGen<'a> {
             .collect();
         let info = self.iseq_mut();
         info.covers = covers;
-        info.rescue_sites = rescue_sites;
-        info.detached = detached;
+        info.set_rescue_sites(rescue_sites, detached);
         info.set_replay_spans(spans);
         info.temp_num = temp_num;
         info.non_temp_num = non_temp_num;
-        info.sp = sp;
+        info.sp = sp.into_boxed_slice();
+        info.shrink_tables();
         self.store.set_func_data(func_id);
         // Precompute the lazy `(...)`-forwarding gate (consulted on every
         // generic-path call, so it must be a plain field load at runtime).
@@ -141,13 +141,15 @@ impl<'a> BytecodeGen<'a> {
     fn ir_to_bc(&mut self) -> Result<()> {
         let mut ops = vec![];
         let ir = std::mem::take(&mut self.ir);
+        let mut sourcemap = Vec::with_capacity(ir.len());
         let mut incoming = IncomingBranches::new(ir.len());
         for (idx, (inst, loc)) in ir.iter().enumerate() {
             let idx = BcIndex::from(idx);
             let op = self.inst_to_bc(&mut incoming, inst.clone(), idx, *loc)?;
             ops.push(op);
-            self.iseq_mut().sourcemap.push(*loc);
+            sourcemap.push(*loc);
         }
+        self.iseq_mut().sourcemap = sourcemap.into_boxed_slice();
         for (idx, (inst, _)) in ir.iter().enumerate() {
             let idx = BcIndex::from(idx);
             if !incoming[idx + 1].is_empty() && !inst.is_terminal() {

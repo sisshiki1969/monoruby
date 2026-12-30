@@ -14,6 +14,7 @@ mod class_dispatch;
 mod function;
 mod iseq;
 mod jit_deps;
+mod lazy_box;
 mod method_cache;
 mod refinement;
 mod sites;
@@ -22,6 +23,7 @@ pub use class::*;
 pub(crate) use class_dispatch::*;
 pub use function::*;
 pub(crate) use iseq::*;
+pub(crate) use lazy_box::{Empty, LazyBox};
 use method_cache::GlobalMethodCache;
 pub use refinement::RefinementSetId;
 pub(crate) use refinement::RefinementTable;
@@ -560,6 +562,15 @@ impl Store {
             self.iseqs.capacity(),
             self.callsite_info.capacity() - self.callsite_info.len(),
             self.callsite_info.capacity(),
+        )
+        .unwrap();
+        let with_jit = self.iseqs.iter().filter(|i| i.has_jit_state()).count();
+        let with_rare = self.iseqs.iter().filter(|i| i.rare.is_allocated()).count();
+        writeln!(
+            out,
+            "iseqs with JIT state: {with_jit} ({:.1}%), with handlers / rescue sites: {with_rare} ({:.1}%)",
+            100.0 * with_jit as f64 / self.iseqs.len().max(1) as f64,
+            100.0 * with_rare as f64 / self.iseqs.len().max(1) as f64,
         )
         .unwrap();
         let mut row = |name: &str, bytes: usize| {
@@ -1575,7 +1586,7 @@ impl Store {
             func_id,
             self.next_iseq_id(),
             name,
-            ParamsInfo::default(),
+            Default::default(),
             loc,
             sourceinfo,
         );
@@ -1604,7 +1615,7 @@ impl Store {
         top_level: bool,
     ) -> Result<(FuncId, CompileInfo)> {
         let func_id = self.functions.next_func_id();
-        let params_info = compile_info.params.clone();
+        let params_info = std::rc::Rc::new(compile_info.params.clone());
         let internal = is_internal_source(&sourceinfo);
         let info = ISeqInfo::new_method(
             func_id,
@@ -1781,7 +1792,7 @@ impl Store {
         let outer_mother = self[outer].mother();
         let mother = (outer_mother.0, outer_mother.1 + 1);
         let func_id = self.functions.next_func_id();
-        let params_info = compile_info.params.clone();
+        let params_info = std::rc::Rc::new(compile_info.params.clone());
         let internal = is_internal_source(&sourceinfo);
         let info =
             ISeqInfo::new_block(func_id, mother, outer, params_info.clone(), loc, sourceinfo);

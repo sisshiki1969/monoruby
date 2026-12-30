@@ -242,6 +242,89 @@ pub(crate) struct CertainEntry {
 ///
 /// Information of instruction sequences.
 ///
+///
+/// The tables of a body that few bodies have an entry in (one in twenty
+/// has an exception handler). Inline they were three empty `Vec`s, 72
+/// bytes, in every [`ISeqInfo`]; here they are allocated by the first
+/// entry.
+///
+#[derive(Clone, Default)]
+pub(crate) struct ISeqRare {
+    ///
+    /// Exception handling map.
+    ///
+    exception_map: Vec<ExceptionMapEntry>,
+    ///
+    /// Where a `rescue` clause of this body has matched, for
+    /// TracePoint's `:rescue`: the instruction the clause goes on with
+    /// (its matches are the ones in front of it, back to the clause
+    /// before), and where the event is reported. All that compiling a
+    /// body records for TracePoint (`doc/tracepoint.md` §4.8); `:line`
+    /// sites are worked out from the sourcemap when lines are first
+    /// traced.
+    ///
+    pub(crate) rescue_sites: Vec<(u32, Loc)>,
+    ///
+    /// The exception-path copies of `ensure` bodies, as instruction
+    /// ranges: CRuby compiles each into an iseq of its own, so where its
+    /// `:line`s are is worked out apart from the code around it
+    /// ([`SourceLines::line_sites`](crate::parser::SourceLines::line_sites)).
+    ///
+    pub(crate) detached: Vec<(u32, u32)>,
+}
+
+///
+/// The call site of each instruction of a body that has one, sorted by
+/// position. Eight bytes an entry and no table: a hash map of the same
+/// pairs was 32 bytes inline and nine a bucket.
+///
+#[derive(Clone, Default)]
+pub(crate) struct CallSiteMap(Vec<(BcIndex, CallSiteId)>);
+
+impl CallSiteMap {
+    pub(super) fn insert(&mut self, bc_pos: BcIndex, callid: CallSiteId) {
+        match self.0.last() {
+            // The encoder walks the body in order, so this is the usual case.
+            Some(&(last, _)) if last < bc_pos => self.0.push((bc_pos, callid)),
+            None => self.0.push((bc_pos, callid)),
+            _ => match self.0.binary_search_by_key(&bc_pos, |&(pos, _)| pos) {
+                Ok(i) => self.0[i].1 = callid,
+                Err(i) => self.0.insert(i, (bc_pos, callid)),
+            },
+        }
+    }
+
+    pub(super) fn get(&self, bc_pos: BcIndex) -> Option<CallSiteId> {
+        let i = self.0.binary_search_by_key(&bc_pos, |&(pos, _)| pos).ok()?;
+        Some(self.0[i].1)
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.0.shrink_to_fit()
+    }
+
+    fn heap_size(&self) -> usize {
+        self.0.capacity() * size_of::<(BcIndex, CallSiteId)>()
+    }
+}
+
+macro_rules! impl_empty {
+    ($t:ty) => {
+        impl Empty for $t {
+            fn empty() -> &'static Self {
+                // Not a `static`: the type holds `Rc`s and raw pointers, so
+                // it is not `Sync`. One leaked empty value per OS thread.
+                thread_local! {
+                    static EMPTY: &'static $t = Box::leak(Box::default());
+                }
+                EMPTY.with(|e| *e)
+            }
+        }
+    };
+}
+impl_empty!(ISeqRare);
+impl_empty!(ISeqJitState);
+
 #[derive(Clone)]
 pub struct ISeqInfo {
     ///
@@ -299,31 +382,15 @@ pub struct ISeqInfo {
     ///
     /// Source map.
     ///
-    pub sourcemap: Vec<Loc>,
+    pub sourcemap: Box<[Loc]>,
     ///
     /// Valid temp register information.
     ///
-    pub(crate) sp: Vec<SlotId>,
-    ///
-    /// Exception handling map.
-    ///
-    exception_map: Vec<ExceptionMapEntry>,
-    ///
-    /// Spans holding an inline copy of an `ensure` body, replayed ahead of
-    /// an exit that leaves the region, each with the ids of the regions
-    /// that copy runs outside of.
-    ///
-    /// The copy sits lexically inside the regions it replays, so without
-    /// this the table would hand a raise there back to the region whose
-    /// body is running — and that body would run a second time. A region
-    /// written *inside* the body is a region of its own and stays active,
-    /// which is why this names regions rather than counting levels.
-    ///
-    replay_spans: Vec<(std::ops::Range<BcIndex>, Vec<u32>)>,
+    pub(crate) sp: Box<[SlotId]>,
     ///
     /// Information of parameters.
     ///
-    pub(crate) args: ParamsInfo,
+    pub(crate) args: std::rc::Rc<ParamsInfo>,
     ///
     /// Name of local variables
     ///
@@ -348,7 +415,22 @@ pub struct ISeqInfo {
     /// Compiled code of this iseq and what the JIT recorded about it
     /// (`jit_state.rs`).
     ///
-    pub(super) jit: ISeqJitState,
+    ///
+    /// Spans holding an inline copy of an `ensure` body, replayed ahead of
+    /// an exit that leaves the region, each with the ids of the regions
+    /// that copy runs outside of.
+    ///
+    /// The copy sits lexically inside the regions it replays, so without
+    /// this the table would hand a raise there back to the region whose
+    /// body is running — and that body would run a second time. A region
+    /// written *inside* the body is a region of its own and stays active,
+    /// which is why this names regions rather than counting levels.
+    ///
+    replay_spans: Box<[(std::ops::Range<BcIndex>, Vec<u32>)]>,
+    pub(super) jit: LazyBox<ISeqJitState>,
+    /// What few bodies have: handlers, `rescue` sites and detached ranges —
+    /// see [`ISeqRare`].
+    pub(crate) rare: LazyBox<ISeqRare>,
     ///
     /// Basic block information.
     ///
@@ -364,7 +446,7 @@ pub struct ISeqInfo {
     ///
     /// Map for BcIndex to CallsiteId.
     ///
-    pub(super) callsite_map: HashMap<BcIndex, CallSiteId>,
+    pub(super) callsite_map: CallSiteMap,
     ///
     /// Optimization hint detected during bytecode compilation.
     ///
@@ -388,23 +470,6 @@ pub struct ISeqInfo {
     /// Procs and Bindings made in it. Forgotten when the body runs again.
     ///
     pub(crate) late_toggle: Option<(ClassId, ScopeWord)>,
-    ///
-    /// Where a `rescue` clause of this body has matched, for
-    /// TracePoint's `:rescue`: the instruction the clause goes on with
-    /// (its matches are the ones in front of it, back to the clause
-    /// before), and where the event is reported. All that compiling a
-    /// body records for TracePoint (`doc/tracepoint.md` §4.8); `:line`
-    /// sites are worked out from the sourcemap when lines are first
-    /// traced.
-    ///
-    pub(crate) rescue_sites: Vec<(u32, Loc)>,
-    ///
-    /// The exception-path copies of `ensure` bodies, as instruction
-    /// ranges: CRuby compiles each into an iseq of its own, so where its
-    /// `:line`s are is worked out apart from the code around it
-    /// ([`SourceLines::line_sites`](crate::parser::SourceLines::line_sites)).
-    ///
-    pub(crate) detached: Vec<(u32, u32)>,
     ///
     /// How many of the instructions are `Cover`s (`Coverage`'s counters).
     /// The JIT's size limits leave them out ([`Self::code_size`]), so a
@@ -675,17 +740,16 @@ impl ISeqInfo {
         ISeqHeapSize {
             insts,
             bytecode: insts * size_of::<Bytecode>(),
-            sourcemap: self.sourcemap.capacity() * size_of::<Loc>(),
-            sp: self.sp.capacity() * size_of::<SlotId>(),
+            sourcemap: self.sourcemap.len() * size_of::<Loc>(),
+            sp: self.sp.len() * size_of::<SlotId>(),
             bb: self.bb_info.heap_size(),
-            callsite_map: self.callsite_map.capacity()
-                * (size_of::<BcIndex>() + size_of::<CallSiteId>() + 1),
+            callsite_map: self.callsite_map.heap_size(),
             locals: self.locals.capacity()
                 * (size_of::<IdentId>() + size_of::<bytecodegen::BcLocal>() + 1),
             jit_entry: self.jit.entry.capacity()
                 * (size_of::<ClassId>() + size_of::<JitInfo>() + 1),
-            other: self.exception_map.capacity() * size_of::<ExceptionMapEntry>()
-                + self.replay_spans.capacity() * size_of::<(std::ops::Range<BcIndex>, Vec<u32>)>()
+            other: self.rare.exception_map.capacity() * size_of::<ExceptionMapEntry>()
+                + self.replay_spans.len() * size_of::<(std::ops::Range<BcIndex>, Vec<u32>)>()
                 + self.lexical_context.capacity() * size_of::<ClassId>()
                 + self
                     .other_crefs
@@ -704,7 +768,7 @@ impl ISeqInfo {
         mother: (ISeqId, usize),
         outer: Option<ISeqId>,
         name: Option<IdentId>,
-        args: ParamsInfo,
+        args: std::rc::Rc<ParamsInfo>,
         loc: Loc,
         sourceinfo: SourceInfoRef,
     ) -> Self {
@@ -718,20 +782,20 @@ impl ISeqInfo {
             name,
             bytecode: None,
             loc,
-            sourcemap: vec![],
-            sp: vec![],
-            exception_map: vec![],
-            replay_spans: vec![],
+            sourcemap: Box::default(),
+            sp: Box::default(),
             args,
             locals: Default::default(),
             non_temp_num: 0,
             temp_num: 0,
             lexical_context: vec![],
             sourceinfo,
-            jit: ISeqJitState::default(),
+            replay_spans: Box::default(),
+            jit: LazyBox::new(),
+            rare: LazyBox::new(),
             bb_info: BasicBlockInfo::default(),
             slot_analysis: Default::default(),
-            callsite_map: HashMap::default(),
+            callsite_map: CallSiteMap::default(),
             hint: ISeqHint::Normal,
             uses_block: false,
             has_super: false,
@@ -741,8 +805,6 @@ impl ISeqInfo {
             cref: None,
             other_crefs: None,
             late_toggle: None,
-            rescue_sites: Vec::new(),
-            detached: Vec::new(),
             covers: 0,
             refinements: None,
             singleton_classdef: false,
@@ -763,7 +825,7 @@ impl ISeqInfo {
         id: FuncId,
         mother: (ISeqId, usize),
         outer: ISeqId,
-        args: ParamsInfo,
+        args: std::rc::Rc<ParamsInfo>,
         loc: Loc,
         sourceinfo: SourceInfoRef,
     ) -> Self {
@@ -774,7 +836,7 @@ impl ISeqInfo {
         id: FuncId,
         iseq_id: ISeqId,
         name: Option<IdentId>,
-        args: ParamsInfo,
+        args: std::rc::Rc<ParamsInfo>,
         loc: Loc,
         sourceinfo: SourceInfoRef,
     ) -> Self {
@@ -996,8 +1058,27 @@ impl ISeqInfo {
     ///
     /// Explore exception table for pc(*BcPc*) and return error handler's pc(*BcPc*) and the slot where an error object is to be stored.
     ///
+    /// The `rescue` sites and detached ranges of the body just compiled.
+    pub(crate) fn set_rescue_sites(&mut self, sites: Vec<(u32, Loc)>, detached: Vec<(u32, u32)>) {
+        if !sites.is_empty() || !detached.is_empty() || self.rare.is_allocated() {
+            self.rare.rescue_sites = sites;
+            self.rare.detached = detached;
+        }
+    }
+
+    /// Has anything been written to the body's JIT state? (For the memory
+    /// report.)
+    pub(crate) fn has_jit_state(&self) -> bool {
+        self.jit.is_allocated()
+    }
+
+    /// The body is compiled: give back what its tables allocated ahead.
+    pub(crate) fn shrink_tables(&mut self) {
+        self.callsite_map.shrink_to_fit();
+    }
+
     pub(crate) fn set_replay_spans(&mut self, v: Vec<(std::ops::Range<BcIndex>, Vec<u32>)>) {
-        self.replay_spans = v;
+        self.replay_spans = v.into_boxed_slice();
     }
 
     ///
@@ -1015,7 +1096,7 @@ impl ISeqInfo {
     /// through here, so the raise path and the non-local-exit path agree.
     ///
     fn active_entries(&self, pc: BcIndex) -> impl Iterator<Item = &ExceptionMapEntry> {
-        self.exception_map.iter().filter(move |entry| {
+        self.rare.exception_map.iter().filter(move |entry| {
             entry.range.contains(&pc)
                 // An `ensure` body may itself hold an exit that replays
                 // further bodies, so spans nest; every span covering *pc*
@@ -1062,6 +1143,7 @@ impl ISeqInfo {
     ) -> Option<(Option<BcIndex>, Option<BcIndex>, Option<SlotId>)> {
         // Innermost first, as `active_entries` sees them.
         let covering: Vec<_> = self
+            .rare
             .exception_map
             .iter()
             .filter(|entry| entry.range.contains(&pc))
@@ -1142,7 +1224,7 @@ impl ISeqInfo {
     /// that pairs the two.
     ///
     pub(crate) fn any_handler_intersects(&self, range: std::ops::Range<BcIndex>) -> bool {
-        self.exception_map.iter().any(|entry| {
+        self.rare.exception_map.iter().any(|entry| {
             range.contains(&entry.range.start)
                 || entry.rescue_pc.is_some_and(|p| range.contains(&p))
                 || entry
@@ -1162,7 +1244,7 @@ impl ISeqInfo {
         handled_range: Option<std::ops::Range<BcIndex>>,
         errinfo_slot: Option<SlotId>,
     ) {
-        self.exception_map.push(ExceptionMapEntry::new(
+        self.rare.exception_map.push(ExceptionMapEntry::new(
             range,
             region_id,
             rescue,
@@ -1219,7 +1301,7 @@ impl ISeqInfo {
     }
 
     fn errinfo_slots_at(&self, pc: BcIndex) -> impl DoubleEndedIterator<Item = SlotId> + '_ {
-        self.exception_map.iter().filter_map(move |e| {
+        self.rare.exception_map.iter().filter_map(move |e| {
             if e.handled_range.as_ref().is_some_and(|r| r.contains(&pc))
                 && !self.is_replayed_at(pc, e.region_id)
             {
@@ -1240,7 +1322,7 @@ impl ISeqInfo {
     }
 
     pub(crate) fn has_exception_handler(&self) -> bool {
-        !self.exception_map.is_empty()
+        !self.rare.exception_map.is_empty()
     }
 
     #[cfg(feature = "emit-bc")]
@@ -1252,7 +1334,7 @@ impl ISeqInfo {
         Option<BcIndex>,
         Option<SlotId>,
     )> {
-        self.exception_map
+        self.rare.exception_map
             .iter()
             .map(|entry| {
                 let start = entry.range.start;

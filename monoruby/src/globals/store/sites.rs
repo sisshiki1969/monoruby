@@ -482,7 +482,7 @@ impl Store {
     }
 
     pub(crate) fn get_callsite_id(&self, iseq_id: ISeqId, bc_pos: BcIndex) -> Option<CallSiteId> {
-        self[iseq_id].callsite_map.get(&bc_pos).cloned()
+        self[iseq_id].callsite_map.get(bc_pos)
     }
 }
 
