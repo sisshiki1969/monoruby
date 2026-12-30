@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-5fb263ad.js";
+            window.path_to_searchindex_js = "../searchindex-3f1038d4.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -864,6 +864,30 @@ suppresses the implicit chain. “Currently” is at the raise:
 <code>MonorubyErr::handled_at_raise</code> when the exception has left a rescue clause
 since (§5), else <code>$!</code> as it is.</li>
 </ul>
+<h3 id="a-frozenerrors-receiver-3298"><a class="header" href="#a-frozenerrors-receiver-3298">A FrozenError’s receiver (#3298)</a></h3>
+<p>CRuby’s <code>rb_error_frozen_object</code> writes <code>can't modify frozen &lt;class&gt;: </code> and
+then <code>rb_inspect(receiver)</code>: the receiver’s own <code>inspect</code> method, called
+where the error is raised. The Rust sites that find a frozen receiver
+(<code>MonorubyErr::cant_modify_frozen</code>, about a hundred of them, most without an
+<code>Executor</code>) cannot call a method, so they write the message with the builtin
+rendering and mark the error <code>FrozenReceiver::Unshown</code>.
+<code>Executor::show_frozen_receiver</code> then does what CRuby did at the raise, at
+the two places every error passes first: the first frame <code>handle_error_inner</code>
+unwinds it through (before any <code>ensure</code> body and before the <code>:raise</code> event),
+and <code>take_ex_obj</code> for an error a native caller takes over without unwinding a
+Ruby frame. The pending error is parked in <code>held_errors</code> (GC roots) while
+<code>inspect</code> runs, and the message is rebuilt from what it answered (escaped for
+the default external encoding as <code>rb_inspect</code> does; an answer that is no
+String falls back to the default rendering). When the answer is the builtin
+rendering the message already has (<code>FrozenReceiver::Unshown</code> remembers where
+it is), which is the case for every class without an <code>inspect</code> of its own,
+the message is left as it is. An exception <code>inspect</code> raises
+replaces the FrozenError, as in CRuby. A receiver whose <code>inspect</code> runs into
+the same FrozenError again is shown as <code> ...</code> (CRuby’s <code>rb_exec_recursive</code>),
+found by the <code>Showing</code> mark on a held error for the same object.</p>
+<p>The cost is the check of one byte per raised error of any class, and the
+<code>inspect</code> call per FrozenError: 12,300 → 15,000 instructions for a raise and
+rescue of one (cachegrind, a loop over a frozen String, Array and Object).</p>
 <h3 id="cruby-contrast-3"><a class="header" href="#cruby-contrast-3">CRuby contrast</a></h3>
 <p>CRuby builds the exception object at <code>raise</code> (it <em>is</em> the raise). monoruby’s
 split — Rust <code>MonorubyErr</code> while in flight, Ruby object only at catch — is what

@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-5fb263ad.js";
+            window.path_to_searchindex_js = "searchindex-3f1038d4.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -7553,6 +7553,38 @@ fd を閉じる(<code>close_stream</code>。スケジューラが番号を監視
 CRuby との違いは 2 つ: <code>IO#read</code> などで待つ fiber に CRuby は <code>fiber_interrupt</code> を 2 回
 (read とその待ちで 1 回ずつ)呼ぶが、ここでは 1 回。スケジューラが走るスレッドを閉じる側が
 ブロックする場合(blocking fiber からの <code>close</code>)、CRuby は永久に待つが、ここでは待たない。</li>
+<li>読み書きそのものもスケジューラに渡る(#3299、CRuby の <code>rb_io_read_memory</code> /
+<code>rb_io_write_memory</code>)。non-blocking fiber のスケジューラが <code>io_read</code> / <code>io_write</code> を
+持っていれば(<code>scheduler_io_hooks</code>。<code>rb_respond_to</code> と同じ問い方)、<code>blocking_io_region</code> の
+中の <code>read(2)</code> / <code>write(2)</code> はスケジューラが行う(<code>HookedRegion</code>。スケジューラを一度も
+入れていないプロセスでは <code>fiber::SCHEDULER_SEEN</code> の 1 バイトを見るだけで、領域の本体には
+out-of-line の呼び出ししか増えない)。操作の本体(<code>f</code>)は Rust だけで書かれた
+再開可能なクロージャで、途中から Ruby を呼べないので、fd に触る 3 か所
+(<code>value/rvalue/io/buf.rs</code> の <code>raw_read</code>、<code>WriteBuf::drain</code>、<code>write_direct</code>)に目印を
+置く: 読み込みは「何バイト要るか」を記録して would-block を返し、領域がいったん抜けてから
+<code>io_read(io, buffer, 0, 0)</code> を呼び(<code>IO.__fiber_read</code>。<code>buffer</code> は要求と同じ大きさで
+locked、戻ると解放される)、得たバイト列を次の実行に渡して <code>f</code> をやり直す(途中まで読んだ分は
+既存の pushback に戻っている)。書き込みは「書けた」ことにしてバイト列を溜め、<code>f</code> が戻って
+から <code>io_write</code> を呼ぶ(<code>scheduler_write</code>。0 と <code>-EAGAIN</code> は <code>io_wait</code> で待って続き、
+それ以外の負数は <code>-errno</code> として <code>rb_sys_fail_on_write</code> の名前で raise)。戻り値が Integer で
+なければ <code>rb_to_int</code> と同じ変換、<code>-EAGAIN</code> は <code>io_wait</code> 後に再要求、<code>-EINTR</code> は再要求、
+他の負数は操作ごとの CRuby の関数名(<code>io_fread</code> / <code>io_fillbuf</code> / <code>io_getpartial</code> /
+<code>rb_io_sysread</code> / <code>io_read_nonblock</code>)で Errno。<code>pread</code> / <code>pwrite</code> は <code>io_pread</code> /
+<code>io_pwrite(io, buffer, from, 0, 0)</code>、<code>syswrite</code> は 1 回の <code>io_write</code>、<code>read_nonblock</code> は
+1 回の <code>io_read</code>(<code>-EAGAIN</code> は待たずに <code>IO::EAGAINWaitReadable</code>)。バッファ済みの書き込みは
+CRuby と同じく flush の時点で渡り、<code>seek</code> / <code>pos</code> / <code>rewind</code> / <code>fsync</code> の前にも flush する
+(<code>flush_for_scheduler</code>)。<code>File.read</code> / <code>File.binread</code> はクラスメソッド側の専用経路
+(<code>scheduler_read_onto</code>)。スケジューラを通らないもの: <code>write_nonblock</code>、<code>IO.copy_stream</code>
+(<code>plain_io_region</code>)、警告(<code>write_error_str</code>。CRuby も標準エラーへ自分で書く)、
+blocking fiber。<code>IO::Buffer#read</code> / <code>#write</code> / <code>#pread</code> / <code>#pwrite</code> は non-blocking fiber
+ならスケジューラに、そうでなければ fd への 1 回の <code>read(2)</code> / <code>write(2)</code>(<code>IO#__read_raw</code> /
+<code>__write_raw</code>。IO 自身のバッファは通らない。フックの中で <code>Fiber.blocking { buffer.read(io, ..) }</code>
+と書くのが定石なので、ここが IO のバッファを通ると読んだ分が二重になる)。CRuby と違うのは
+1 回に頼む大きさだけ: 長さ無しの <code>read</code> は最初に 8192 バイト、それが埋まったら通常ファイルの
+残りを 1 回で頼む(CRuby は最初から残りサイズ。下の「read の刻み」)、<code>eof?</code> は
+1 バイト、同期ストリームへの <code>puts</code> は本文と改行を 1 回の <code>io_write</code> で渡す(CRuby は 2 回)。
+短い <code>io_write</code> が続いたとき、CRuby は flush 1 回につき 1 回しか呼ばず残りを失うことが
+あるが、ここでは書き切るまで呼ぶ。</li>
 <li><strong>Monitor</strong>(<code>builtins/monitor.rb</code>)は CRuby の <code>ext/monitor/monitor.c</code> を Ruby で書いたもので、
 Mutex + 所有 <strong>Fiber</strong>(<code>@__owner</code>)+ 進入回数(<code>@__count</code>)。<code>@__count</code> を読み書きするのは所有者
 だけ、<code>@__owner</code> が変わるのは mutex を握っている間だけなので、この 2 つに別のロックは要らない。
@@ -7677,6 +7709,37 @@ GVL を手放して実行する(§12.7)。</li>
 <li>標準ストリーム(fd 0–2)はガード対象外: open file description を親シェルと
 共有しており、異常終了でフラグが漏れると外側の IO を壊すため
 (古典的な「nonblocking stdout」問題)。入口 park のみでカバーする。</li>
+<li><strong>パイプは最初から non-blocking</strong>(#3304)。<code>IO.pipe</code> の両端と <code>IO.popen</code> の親側の端は、
+CRuby の <code>rb_cloexec_pipe</code> → <code>rb_fd_set_nonblock</code> と同じく作った時点で <code>O_NONBLOCK</code> にする
+(<code>spawn::set_nonblock</code>)。ガードは既に立っているフラグには触れないので、パイプでは
+スレッドが 1 本でも上の「マーカーが浮上 → <code>poll(2)</code> で待つ」経路になる。子プロセスに
+標準ストリームとして渡した端は <code>exec</code> の直前に子の側でフラグを落とす(CRuby の
+<code>stdfd_clear_nonblock</code>)。フラグは open file description のものなので、親の同じ端も
+blocking に戻る(<code>spawn("cmd", out: w)</code> のあと <code>w.nonblock?</code> は false、<code>r</code> は true のまま。
+CRuby と同じ)。fd 3 以降として渡した端は non-blocking のまま。
+<code>IO::Buffer#read</code> / <code>#write</code>(<code>IO#__read_raw</code> / <code>__write_raw</code>、<code>raw_fd_call</code>)は、fd 自身が
+non-blocking なら待たずに <code>-EAGAIN</code> を返す(CRuby と同じ)。フックの中で
+<code>Fiber.blocking { buffer.read(io, ..) }</code> と書いたスケジューラは空のパイプで <code>-EAGAIN</code> を
+返し、読み込み側は <code>io_wait</code> を頼んでからフックを呼び直す(<code>scheduler_read</code>)。待つのは、
+他スレッドのために領域が一時的に立てたフラグのときだけ。</li>
+<li>読めないストリームへの読み込みは、保留中の書き込みを flush する前にモードで弾く
+(<code>flush_wbuf_before_read</code> は readable な File だけ。CRuby の <code>rb_io_check_readable</code> が先)。
+満杯のパイプの書き込み端で先に flush すると、来ない空きを待つことになる。</li>
+</ul>
+<h3 id="read-の刻み3302"><a class="header" href="#read-の刻み3302">read の刻み(#3302)</a></h3>
+<p><code>IO#read</code>(<code>read_upto_by</code>、<code>value/rvalue/io.rs</code>)が fd から読む単位:</p>
+<ul>
+<li>最初の 1 回は小さく取る: 長さ無しは 8192 バイト、長さ付きは <code>min(長さ, 64 KiB)</code>。たいていの
+ストリームはここで終わり、<code>read(1 &lt;&lt; 40)</code> が小さいファイルで巨大な確保をしない
+(CRuby は頼まれた長さを確保して NoMemoryError になる)。</li>
+<li>それが頼んだ分だけ埋まって返ったら、通常ファイルなら残り(<code>fstat</code> のサイズ − <code>lseek</code> の
+現在位置。CRuby の <code>remain_size</code>)を訊き、結果を「残り + 1 バイト」で一度だけ確保して
+1 回の <code>read(2)</code> で読む。余分の 1 バイトは EOF を見つける read 用で、数十 MB の結果を
+伸ばし直さずに済む。通常ファイル以外(パイプ、ソケット、端末)は、それまでに読めた量と
+同じ大きさずつ(8192 以上)に広げていく。</li>
+<li>読み込み先は <code>Vec</code> の未使用領域そのもの(<code>ReadOnto</code> / <code>raw_read_onto</code>、<code>buf.rs</code>)で、
+先にゼロで埋めない。以前は 8192 バイトずつ <code>resize(.., 0)</code> してから読んでいたので、
+20 MB の <code>f.read</code> が 2,442 回の <code>read(2)</code> と同数の <code>memset</code> になっていた。</li>
 </ul>
 <h2 id="8-タイムスライスプリエンプションpreemptrs"><a class="header" href="#8-タイムスライスプリエンプションpreemptrs">8. タイムスライス・プリエンプション(<code>preempt.rs</code>)</a></h2>
 <p>協調型だけでは、busy-loop するスレッドが <code>Thread.pass</code> を呼ばない限り CPU を独占し、
@@ -8008,7 +8071,10 @@ join)→ <code>ObjectSpace</code> の finalizer(<code>Executor::run_at_exit_hand
 <code>run_finalizers</code>)。</li>
 <li>ブロッキング IO は §7 の経路(fd 待ちを <code>wait_fds</code> で park)をそのまま使う。
 park が GVL を手放すので、fd 待ちの間は他のスレッドが走る。
-<code>has_other_live_threads</code> が偽なら従来どおり本当にブロックする。fd で待てない
+<code>has_other_live_threads</code> が偽なら従来どおり本当にブロックする(この問いは IO 操作の
+たびに来るので、答えは <code>Vm::other_threads</code> に持っておき、スレッドの一覧か現在のスレッドが
+変わる所で <code>Scheduler::sync_others</code> が更新する。一覧は生きているスレッドだけなので、
+長さだけで決まる: #3303)。fd で待てない
 カーネル待ちは §12.7。</li>
 <li><code>Thread#backtrace</code> は park 中の <code>resume_exec</code>(main は <code>main_exec</code>)を読む。</li>
 </ul>
@@ -9615,6 +9681,30 @@ suppresses the implicit chain. “Currently” is at the raise:
 <code>MonorubyErr::handled_at_raise</code> when the exception has left a rescue clause
 since (§5), else <code>$!</code> as it is.</li>
 </ul>
+<h3 id="a-frozenerrors-receiver-3298"><a class="header" href="#a-frozenerrors-receiver-3298">A FrozenError’s receiver (#3298)</a></h3>
+<p>CRuby’s <code>rb_error_frozen_object</code> writes <code>can't modify frozen &lt;class&gt;: </code> and
+then <code>rb_inspect(receiver)</code>: the receiver’s own <code>inspect</code> method, called
+where the error is raised. The Rust sites that find a frozen receiver
+(<code>MonorubyErr::cant_modify_frozen</code>, about a hundred of them, most without an
+<code>Executor</code>) cannot call a method, so they write the message with the builtin
+rendering and mark the error <code>FrozenReceiver::Unshown</code>.
+<code>Executor::show_frozen_receiver</code> then does what CRuby did at the raise, at
+the two places every error passes first: the first frame <code>handle_error_inner</code>
+unwinds it through (before any <code>ensure</code> body and before the <code>:raise</code> event),
+and <code>take_ex_obj</code> for an error a native caller takes over without unwinding a
+Ruby frame. The pending error is parked in <code>held_errors</code> (GC roots) while
+<code>inspect</code> runs, and the message is rebuilt from what it answered (escaped for
+the default external encoding as <code>rb_inspect</code> does; an answer that is no
+String falls back to the default rendering). When the answer is the builtin
+rendering the message already has (<code>FrozenReceiver::Unshown</code> remembers where
+it is), which is the case for every class without an <code>inspect</code> of its own,
+the message is left as it is. An exception <code>inspect</code> raises
+replaces the FrozenError, as in CRuby. A receiver whose <code>inspect</code> runs into
+the same FrozenError again is shown as <code> ...</code> (CRuby’s <code>rb_exec_recursive</code>),
+found by the <code>Showing</code> mark on a held error for the same object.</p>
+<p>The cost is the check of one byte per raised error of any class, and the
+<code>inspect</code> call per FrozenError: 12,300 → 15,000 instructions for a raise and
+rescue of one (cachegrind, a loop over a frozen String, Array and Object).</p>
 <h3 id="cruby-contrast-3"><a class="header" href="#cruby-contrast-3">CRuby contrast</a></h3>
 <p>CRuby builds the exception object at <code>raise</code> (it <em>is</em> the raise). monoruby’s
 split — Rust <code>MonorubyErr</code> while in flight, Ruby object only at catch — is what
