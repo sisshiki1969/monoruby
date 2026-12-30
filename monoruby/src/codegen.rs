@@ -1223,7 +1223,7 @@ pub struct Codegen {
     pub(in crate::codegen) inline_bodies: HashMap<
         jitgen::context::SpecializedId,
         (
-            jitgen::context::AsmInfo,
+            Box<jitgen::context::AsmInfo>,
             (ISeqId, ClassId, Option<BytecodePtr>),
         ),
     >,

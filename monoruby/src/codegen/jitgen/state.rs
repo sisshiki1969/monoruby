@@ -487,7 +487,7 @@ impl AbstractState {
                         let (ids, extra) = jitctx.specialized_ids_at_pos(level);
                         if let Some(home) = jitctx.outer_fpr_home_hint_at_pos(level, fpr) {
                             ir.push(crate::codegen::jitgen::asmir::AsmInst::BoxOuterHomeToDynVar {
-                                home,
+                                home: Box::new(home),
                                 offset: crate::codegen::jitgen::DynVarOffset::Hint { ids, extra },
                                 reg: i,
                                 at_break: false,
@@ -540,7 +540,7 @@ impl AbstractState {
                 {
                     let (ids, extra) = jitctx.specialized_ids_at_pos(level);
                     ir.push(crate::codegen::jitgen::asmir::AsmInst::BoxOuterHomeToDynVar {
-                        home,
+                        home: Box::new(home),
                         offset: crate::codegen::jitgen::DynVarOffset::Hint { ids, extra },
                         reg: i,
                         at_break: true,
@@ -818,7 +818,7 @@ impl ChainSurrender {
             return false;
         };
         ir.push(crate::codegen::jitgen::asmir::AsmInst::BoxOuterHomeToDynVar {
-            home: crate::codegen::jitgen::OuterFprHome::Hint {
+            home: Box::new(crate::codegen::jitgen::OuterFprHome::Hint {
                 ids: ids.clone(),
                 extra: *extra,
                 owner: *owner,
@@ -827,7 +827,7 @@ impl ChainSurrender {
                 callee: *owner,
                 fpr,
                 windowed: None,
-            },
+            }),
             offset: crate::codegen::jitgen::DynVarOffset::Hint {
                 ids: ids.clone(),
                 extra: *extra,

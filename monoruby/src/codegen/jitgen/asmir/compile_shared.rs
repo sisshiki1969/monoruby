@@ -182,7 +182,7 @@ impl Codegen {
             AsmInst::CheckStack { write_back, error } => {
                 let error = labels[error].clone();
                 let base = frame.base_stack_offset;
-                self.emit_check_stack(write_back, &error, base);
+                self.emit_check_stack(*write_back, &error, base);
             }
             AsmInst::Cover(addr) => self.emit_cover(addr),
             // A frameless loop head: leave when a poll is due.
@@ -208,7 +208,7 @@ impl Codegen {
                     DeoptCause::Static("basic op redefined (evicted at a poll)"),
                 );
                 let base = frame.base_stack_offset;
-                self.emit_exec_gc(write_back, &error, &deopt, base);
+                self.emit_exec_gc(*write_back, &error, &deopt, base);
             }
             // Constant base-class guard: deopt if the constant's base class (in
             // the accumulator) is not the cached one.
@@ -912,7 +912,7 @@ impl Codegen {
                 info,
                 prologue_offset,
             } => {
-                self.emit_init(info, prologue_offset);
+                self.emit_init(*info, prologue_offset);
             }
             // Per-method ivar-cache prep. The store/frame-dependent heap length
             // is resolved here; the encoder only emits the table-extend guard.
@@ -1537,8 +1537,8 @@ impl Codegen {
                 spliced_ret,
             } => {
                 let loop_jit_spill_bytes = frame.loop_jit_spill_bytes;
-                let spliced_break = spliced_break.map(lower_spliced_arm);
-                let spliced_ret = spliced_ret.map(lower_spliced_arm);
+                let spliced_break = spliced_break.map(|a| lower_spliced_arm(*a));
+                let spliced_ret = spliced_ret.map(|a| lower_spliced_arm(*a));
                 self.emit_ensure_end(pc, loop_jit_spill_bytes, spliced_break, spliced_ret);
             }
             // The same splice across an *intermediate* frame's `ensure`:
@@ -1895,7 +1895,7 @@ impl Codegen {
                     labels,
                     frame.base_stack_offset,
                     move |cg, _, _, _| {
-                        cg.gen_hash_len_fixnum(dst, base, layout, sub_dead);
+                        cg.gen_hash_len_fixnum(dst, base, *layout, sub_dead);
                     },
                 );
             }
@@ -1929,7 +1929,7 @@ impl Codegen {
                     labels,
                     frame.base_stack_offset,
                     move |cg, _, _, _| {
-                        cg.gen_hash_entry_at(want_key, layout);
+                        cg.gen_hash_entry_at(want_key, *layout);
                     },
                 );
             }
@@ -1944,7 +1944,7 @@ impl Codegen {
                     labels,
                     frame.base_stack_offset,
                     move |cg, _, _, _| {
-                        cg.gen_hash_probe(layout, hashindex, digest, key_eq);
+                        cg.gen_hash_probe(*layout, hashindex, digest, key_eq);
                     },
                 );
             }
@@ -1954,7 +1954,7 @@ impl Codegen {
                     labels,
                     frame.base_stack_offset,
                     move |cg, _, _, _| {
-                        cg.gen_hash_live_at(layout);
+                        cg.gen_hash_live_at(*layout);
                     },
                 );
             }

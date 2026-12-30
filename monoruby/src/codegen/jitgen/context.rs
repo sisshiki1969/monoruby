@@ -80,7 +80,7 @@ pub(super) fn max_virt_fpreg_id(asm_info: &AsmInfo) -> Option<usize> {
             }
         }
     }
-    for (ir, _) in asm_info.inline_bridges.values() {
+    for (ir, _) in asm_info.inline_bridges.values().map(|b| &**b) {
         for inst in ir.inst_iter() {
             for v in inst.fpr_operands() {
                 bump(v.0);
@@ -111,7 +111,9 @@ pub(super) enum JitType {
 #[derive(Debug)]
 pub(super) struct SpecializeInfo {
     pub(super) entry: JitLabel,
-    pub(super) info: AsmInfo,
+    /// Boxed: a frame with one callee holds a `Vec` of these with room
+    /// for four.
+    pub(super) info: Box<AsmInfo>,
 }
 
 ///
@@ -282,9 +284,10 @@ pub(in crate::codegen) struct AsmInfo {
     ///
     ir: Vec<(Option<BasicBlockId>, AsmIr)>,
     ///
-    /// Information for inlined bridges.
+    /// Information for inlined bridges. A value is boxed so that a body
+    /// with one bridge does not hold four buckets of `AsmIr`s.
     ///
-    inline_bridges: HashMap<Option<BasicBlockId>, (AsmIr, Option<BasicBlockId>)>,
+    inline_bridges: HashMap<Option<BasicBlockId>, Box<(AsmIr, Option<BasicBlockId>)>>,
     ///
     /// Information for outlined bridges.
     ///
@@ -355,6 +358,34 @@ pub(in crate::codegen) struct AsmInfo {
 
 impl AsmInfo {
     ///
+    /// Give back the spare capacity of a finished frame's containers.
+    ///
+    /// A unit keeps the `AsmInfo` of every body inlined into it until its
+    /// back end has run, and a small body's vectors — a block or two, one
+    /// bridge, one side exit, one callee, each element a few hundred
+    /// bytes — were grown to room for four. For the 31,000 bodies that
+    /// are one unit of ruby-bench's 30k_methods that spare room was most
+    /// of 300 MB.
+    ///
+    pub(super) fn shrink(&mut self) {
+        for (_, ir) in self.ir.iter_mut() {
+            ir.shrink();
+        }
+        for b in self.inline_bridges.values_mut() {
+            b.0.shrink();
+        }
+        for (ir, _, _) in self.outline_bridges.iter_mut() {
+            ir.shrink();
+        }
+        self.ir.shrink_to_fit();
+        self.outline_bridges.shrink_to_fit();
+        self.inline_bridges.shrink_to_fit();
+        self.labels.shrink_to_fit();
+        self.basic_block_labels.shrink_to_fit();
+        self.specialized_methods.shrink_to_fit();
+    }
+
+    ///
     /// Does this body read its own LFP header while it runs compiled
     /// ([`AsmIr::reads_frame_header`])? A frameless callee's window gets
     /// the header written at the call only when it does
@@ -362,10 +393,7 @@ impl AsmInfo {
     ///
     pub(super) fn entry_rdi_used(&self) -> bool {
         self.ir.iter().any(|(_, ir)| ir.entry_rdi_used())
-            || self
-                .inline_bridges
-                .values()
-                .any(|(ir, _)| ir.entry_rdi_used())
+            || self.inline_bridges.values().any(|b| b.0.entry_rdi_used())
             || self
                 .outline_bridges
                 .iter()
@@ -377,7 +405,7 @@ impl AsmInfo {
         for (_, ir) in self.ir.iter_mut() {
             ir.thread_bare_returns(segs);
         }
-        for (ir, _) in self.inline_bridges.values_mut() {
+        for (ir, _) in self.inline_bridges.values_mut().map(|b| &mut **b) {
             ir.thread_bare_returns(segs);
         }
         for (ir, _, _) in self.outline_bridges.iter_mut() {
@@ -390,7 +418,7 @@ impl AsmInfo {
             || self
                 .inline_bridges
                 .values()
-                .any(|(ir, _)| ir.reads_frame_header())
+                .any(|b| b.0.reads_frame_header())
             || self
                 .outline_bridges
                 .iter()
@@ -400,10 +428,7 @@ impl AsmInfo {
     /// See [`AsmIr::reads_outer_word`].
     pub(super) fn reads_outer_word(&self) -> bool {
         self.ir.iter().any(|(_, ir)| ir.reads_outer_word())
-            || self
-                .inline_bridges
-                .values()
-                .any(|(ir, _)| ir.reads_outer_word())
+            || self.inline_bridges.values().any(|b| b.0.reads_outer_word())
             || self
                 .outline_bridges
                 .iter()
@@ -543,7 +568,7 @@ impl AsmInfo {
         &mut self,
         src_bb: Option<BasicBlockId>,
     ) -> Option<(AsmIr, Option<BasicBlockId>)> {
-        self.inline_bridges.remove(&src_bb)
+        self.inline_bridges.remove(&src_bb).map(|b| *b)
     }
 
     // pre-codegen rewrite helpers
@@ -566,7 +591,7 @@ impl AsmInfo {
             || self
                 .inline_bridges
                 .values()
-                .any(|(ir, _)| ir.frameless_violation())
+                .any(|b| b.0.frameless_violation())
     }
 
     pub(super) fn iter_outline_bridges_mut(
@@ -577,12 +602,8 @@ impl AsmInfo {
 
     pub(super) fn iter_inline_bridges_mut(
         &mut self,
-    ) -> std::collections::hash_map::ValuesMut<
-        '_,
-        Option<BasicBlockId>,
-        (AsmIr, Option<BasicBlockId>),
-    > {
-        self.inline_bridges.values_mut()
+    ) -> impl Iterator<Item = &mut (AsmIr, Option<BasicBlockId>)> {
+        self.inline_bridges.values_mut().map(|b| &mut **b)
     }
 
     pub(super) fn iter_specialized_methods_mut(
@@ -4004,7 +4025,7 @@ impl<'a> JitContext<'a> {
                     }
                     let sigma = (self.resolve_specialized_id_chain(ids) + *extra) as i64;
                     let sizes = self.frame_sizes_or_panic(*owner);
-                    *home = OuterFprHome::Concrete(Some(
+                    **home = OuterFprHome::Concrete(Some(
                         sigma
                             - (sizes.base as i64 - 24
                                 + 8 * (fpr.0 - crate::codegen::PHYS_FPR_POOL) as i64),
@@ -4073,7 +4094,7 @@ impl<'a> JitContext<'a> {
                                     + 8 * (fpr.0 - crate::codegen::PHYS_FPR_POOL) as i64),
                         )
                     };
-                    *home = OuterFprHome::Concrete(disp);
+                    **home = OuterFprHome::Concrete(disp);
                 }
             }
             AsmInst::LoopJitRspBump { offset } => {
@@ -5139,7 +5160,7 @@ impl<'a> JitContext<'a> {
                                 .clone();
                             let owner = self.stack_frame[lvl].specialized_id;
                             ir.push(AsmInst::BoxOuterHomeToDynVar {
-                                home: OuterFprHome::Hint {
+                                home: Box::new(OuterFprHome::Hint {
                                     ids: ids.clone(),
                                     extra,
                                     owner,
@@ -5148,7 +5169,7 @@ impl<'a> JitContext<'a> {
                                     callee: owner,
                                     fpr: l,
                                     windowed: None,
-                                },
+                                }),
                                 offset: DynVarOffset::Hint { ids, extra },
                                 reg: slot,
                                 at_break: false,
@@ -5324,7 +5345,7 @@ impl<'a> JitContext<'a> {
         frame.had_deopt |= ir.had_deopt();
         frame.kw_routed |= ir.kw_routed();
         frame.kw_vetoed |= ir.kw_vetoed();
-        frame.inline_bridges.insert(src_bb, (ir, dest_bb));
+        frame.inline_bridges.insert(src_bb, Box::new((ir, dest_bb)));
     }
 
     pub(super) fn add_outline_bridge(&mut self, ir: AsmIr, dest: JitLabel, bbid: BasicBlockId) {

@@ -718,7 +718,10 @@ impl<'a> JitContext<'a> {
                         // changed.
                         self.widen_outer_slot(dst.outer, dst.reg);
                         state.defer_outer_boxing_to(dst.outer, dst.reg, hfpr);
-                        ir.push(AsmInst::StoreOuterFprHomeF { src: fsrc, home });
+                        ir.push(AsmInst::StoreOuterFprHomeF {
+                            src: fsrc,
+                            home: Box::new(home),
+                        });
                         return None; // fully handled — `deferred` skips the rest
                     } else {
                         // The owner holds only `S`: a plain boxed store.
@@ -776,7 +779,10 @@ impl<'a> JitContext<'a> {
             ir.push(AsmInst::StoreDynVar { dst, src: r });
         }
         if let Some((fsrc, home)) = keep {
-            ir.push(AsmInst::StoreOuterFprHomeF { src: fsrc, home });
+            ir.push(AsmInst::StoreOuterFprHomeF {
+                src: fsrc,
+                home: Box::new(home),
+            });
         }
     }
 }

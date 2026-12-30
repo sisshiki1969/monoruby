@@ -842,6 +842,12 @@ impl AsmIr {
         self.inst.len()
     }
 
+    /// See [`AsmInfo::shrink`](super::context::AsmInfo::shrink).
+    pub(super) fn shrink(&mut self) {
+        self.inst.shrink_to_fit();
+        self.side_exit.shrink_to_fit();
+    }
+
     pub(super) fn inst_iter_mut(&mut self) -> std::slice::IterMut<'_, AsmInst> {
         self.inst.iter_mut()
     }
@@ -1390,12 +1396,12 @@ impl AsmIr {
     ) {
         if check_stack {
             self.push(AsmInst::CheckStack {
-                write_back: write_back.clone(),
+                write_back: Box::new(write_back.clone()),
                 error,
             });
         }
         self.push(AsmInst::ExecGc {
-            write_back,
+            write_back: Box::new(write_back),
             error,
             deopt,
         });
@@ -1407,7 +1413,10 @@ impl AsmIr {
     /// poll for that).
     ///
     pub(super) fn check_stack(&mut self, write_back: WriteBack, error: AsmError) {
-        self.push(AsmInst::CheckStack { write_back, error });
+        self.push(AsmInst::CheckStack {
+            write_back: Box::new(write_back),
+            error,
+        });
     }
 
     pub(super) fn reg_move(&mut self, src: GP, dst: GP) {
@@ -2401,7 +2410,7 @@ impl AsmIr {
         self.inst.push(AsmInst::HashLenFixnum {
             dst,
             base,
-            layout,
+            layout: Box::new(layout),
             sub_dead,
         });
     }
@@ -2410,7 +2419,9 @@ impl AsmIr {
     /// when the entry at that position exists and is not tombstoned. Typed
     /// alternative to the out-of-line C-ABI call.
     pub(crate) fn hash_live_at(&mut self, layout: rubymap::EntriesLayout) {
-        self.inst.push(AsmInst::HashLiveAt { layout });
+        self.inst.push(AsmInst::HashLiveAt {
+            layout: Box::new(layout),
+        });
     }
 
     /// Emit `dst <- Hash#compare_by_identity?` for the hash in `base`.
@@ -2434,7 +2445,10 @@ impl AsmIr {
     /// Emit `Rax <- Hash#__key_at(Rcx)` / `#__value_at(Rcx)` for the hash in
     /// `Rdx`. Typed alternative to the out-of-line C-ABI call.
     pub(crate) fn hash_entry_at(&mut self, want_key: bool, layout: rubymap::EntriesLayout) {
-        self.inst.push(AsmInst::HashEntryAt { want_key, layout });
+        self.inst.push(AsmInst::HashEntryAt {
+            want_key,
+            layout: Box::new(layout),
+        });
     }
 
     /// See [`AsmInst::HashProbe`].
@@ -2446,7 +2460,7 @@ impl AsmIr {
         key_eq: Option<u64>,
     ) {
         self.inst.push(AsmInst::HashProbe {
-            layout,
+            layout: Box::new(layout),
             hashindex,
             digest,
             key_eq,
@@ -2881,6 +2895,17 @@ pub(crate) struct SpreadFill {
     pub rest: Option<(usize, bool)>,
 }
 
+///
+/// One instruction of the AsmIR.
+///
+/// A unit holds one of these per instruction of every body inlined into
+/// it until its back end has run — 468,015 of them for ruby-bench's
+/// 30k_methods, whose 31,000 inlined bodies are one unit — so its size is
+/// the size of the largest variant times that. The payloads only a few
+/// variants carry (a [`WriteBack`], a [`ChainExitSpec`], an
+/// [`OuterFprHome`], a `rubymap::EntriesLayout`) are boxed for that
+/// reason: by value they made every instruction 208 bytes.
+///
 #[derive(Debug)]
 pub(super) enum AsmInst {
     BcIndex(BcIndex),
@@ -3209,8 +3234,8 @@ pub(super) enum AsmInst {
         /// what the dispatch does with a parked exit of each kind — deliver
         /// it, or hand it on to the next `ensure` on the way out. Both
         /// `None` keeps the plain two-way (continue / re-raise) form.
-        spliced_break: Option<SplicedArm>,
-        spliced_ret: Option<SplicedArm>,
+        spliced_break: Option<Box<SplicedArm>>,
+        spliced_ret: Option<Box<SplicedArm>>,
     },
     ///
     /// A JIT-spliced non-local exit whose `ensure` body lives in an
@@ -3232,11 +3257,11 @@ pub(super) enum AsmInst {
         kind: SplicedExitKind,
         /// Bytes between the current rbp and the *host* frame's rbp —
         /// the frame whose `ensure` runs. Used to read the host's LFP.
-        host: DynVarOffset,
+        host: Box<DynVarOffset>,
         /// Bytes between the current rbp and the rbp of the frame the
         /// host called: the teardown sets rbp there and `leave; ret`s,
         /// which lands exactly at the host's call site.
-        callee: DynVarOffset,
+        callee: Box<DynVarOffset>,
         /// Bytes between the current rbp and the rbp of the frame the
         /// exit's *target* is, as the JIT laid the chain out: the
         /// defining frame for a `break`, the home method for a `return`.
@@ -3343,7 +3368,7 @@ pub(super) enum AsmInst {
     /// - `prologue_offset` bytes (resolved before code generation)
     ///
     Init {
-        info: FnInitInfo,
+        info: Box<FnInitInfo>,
         ///
         /// Byte count for the prologue `subq rsp, _`. Emitted as
         /// `PrologueOffset::Hint(current_frame_id)` and rewritten
@@ -3410,7 +3435,7 @@ pub(super) enum AsmInst {
     /// - stack
     ///
     ExecGc {
-        write_back: WriteBack,
+        write_back: Box<WriteBack>,
         error: AsmError,
         /// Taken when the poll returns `executor::POLL_DEOPT`: the body
         /// was evicted while the frame waited here. See
@@ -3443,7 +3468,7 @@ pub(super) enum AsmInst {
     /// - rbx: &mut Executor
     ///
     CheckStack {
-        write_back: WriteBack,
+        write_back: Box<WriteBack>,
         error: AsmError,
     },
     ///
@@ -3646,7 +3671,7 @@ pub(super) enum AsmInst {
         delta: i32,
         redo: AsmDeopt,
         using_fpr: UsingFpr,
-        spec: ChainExitSpec,
+        spec: Box<ChainExitSpec>,
         /// The `LFP_BLOCK` word a frame of the callee would carry: the
         /// call site's literal block as `BlockHandler::from_caller`, or 0.
         /// A materializing exit writes it into the window's header, so the
@@ -3821,7 +3846,7 @@ pub(super) enum AsmInst {
     HashLenFixnum {
         dst: GP,
         base: GP,
-        layout: rubymap::EntriesLayout,
+        layout: Box<rubymap::EntriesLayout>,
         /// Subtract the tombstone count: true for `Hash#size`, false for
         /// the raw `__entry_count`.
         sub_dead: bool,
@@ -3908,14 +3933,14 @@ pub(super) enum AsmInst {
     /// intrinsics exist for need no error edge and no generic fallback.
     HashEntryAt {
         want_key: bool,
-        layout: rubymap::EntriesLayout,
+        layout: Box<rubymap::EntriesLayout>,
     },
     /// `Rax <- Hash#__live_at(Rcx)` for the hash in `Rdx`, with the index
     /// arriving as a fixnum `Value`: Ruby `true` when the position is in
     /// range and the entry is not a tombstone, else `false`. Total by
     /// construction, like `HashEntryAt` — no error edge, no fallback.
     HashLiveAt {
-        layout: rubymap::EntriesLayout,
+        layout: Box<rubymap::EntriesLayout>,
     },
     ///
     /// `Rax <- Hash#[](Rcx)` for the hash in `Rdx`, with the probe emitted
@@ -3942,7 +3967,7 @@ pub(super) enum AsmInst {
     /// dispatched) with `key_eq` naming the byte-equality leaf.
     ///
     HashProbe {
-        layout: rubymap::EntriesLayout,
+        layout: Box<rubymap::EntriesLayout>,
         /// `hashindex`'s address — the miss path.
         hashindex: u64,
         /// How the probe gets the key's digest.
@@ -4794,7 +4819,7 @@ pub(super) enum AsmInst {
     ///
     StoreOuterFprHomeF {
         src: OuterFprSrc,
-        home: OuterFprHome,
+        home: Box<OuterFprHome>,
     },
     ///
     /// Stage 3a: read the raw f64 of an outer frame's Float-guarded `Sf`
@@ -4808,7 +4833,7 @@ pub(super) enum AsmInst {
     ///
     LoadOuterFprHomeF {
         dst: FPReg,
-        home: OuterFprHome,
+        home: Box<OuterFprHome>,
     },
     ///
     /// Stage-C loop adoption, the entry-edge init: the boxed Value in
@@ -4819,7 +4844,7 @@ pub(super) enum AsmInst {
     /// the loop head, so the body's home reads are covered.
     ///
     GuardFloatToOuterHomeF {
-        home: OuterFprHome,
+        home: Box<OuterFprHome>,
         deopt: AsmDeopt,
     },
     ///
@@ -4839,7 +4864,7 @@ pub(super) enum AsmInst {
     /// - rax, rcx (x86-64) / x0, x9, x10 (aarch64), xmm0/d0
     ///
     BoxOuterHomeToDynVar {
-        home: OuterFprHome,
+        home: Box<OuterFprHome>,
         offset: DynVarOffset,
         reg: SlotId,
         at_break: bool,
@@ -5063,6 +5088,9 @@ pub(super) enum AsmInst {
         using_fpr: UsingFpr,
     },
 }
+
+// A variant that grows past this grows every instruction of every unit.
+const _: () = assert!(std::mem::size_of::<AsmInst>() <= 64);
 
 impl AsmInst {
     ///
