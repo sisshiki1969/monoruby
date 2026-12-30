@@ -864,6 +864,33 @@ const OLD_GROWTH_FACTOR: usize = 2;
 /// would only add overhead.
 const OLD_OBJECT_FLOOR: usize = 16384;
 
+/// One major collection may raise the adaptive trigger to at most this
+/// multiple of what it was. A major that finds the old generation larger
+/// than the trigger it has just crossed has found it more than doubled
+/// since the major before, and one count cannot tell growth from a peak:
+/// objects that lived through a few collections, were promoted, and are
+/// about to die. Doubling from a peak leaves room for that many dead
+/// old objects again (lobsters: a trigger of 627,428 over 118,817 live
+/// old objects, and no major for the rest of the run, #3313). Capped, the
+/// next major comes sooner and counts again; growth that is real costs
+/// that one collection and is back to doubling after it.
+const OLD_THRESHOLD_GROWTH_CAP: usize = 2;
+
+/// The least room the capped trigger leaves above the old generation:
+/// a quarter of it. Without it a count far above the previous trigger
+/// would make the very next collection a major as well.
+const OLD_MIN_HEADROOM_DIVISOR: usize = 4;
+
+/// The adaptive major trigger for an old generation of `old` objects that
+/// a major collection has just counted, `previous` being the trigger
+/// before it. See [`OLD_GROWTH_FACTOR`], [`OLD_THRESHOLD_GROWTH_CAP`].
+fn old_major_threshold_after(old: usize, previous: usize) -> usize {
+    (old * OLD_GROWTH_FACTOR)
+        .min(previous.saturating_mul(OLD_THRESHOLD_GROWTH_CAP))
+        .max(old + old / OLD_MIN_HEADROOM_DIVISOR)
+        .max(OLD_OBJECT_FLOOR)
+}
+
 /// How many salvaged (all-dead) pages stay resident for reuse before the
 /// rest are handed back to the OS: `1/FREE_PAGE_RESERVE_FRACTION` of the
 /// pages in service, never fewer than `FREE_PAGE_RESERVE_MIN`, and never
@@ -925,7 +952,16 @@ fn prefetch_read(p: *const u8) {
 /// at a collection, which would otherwise accumulate as floating garbage
 /// in the old generation until the next major GC. See
 /// `doc/gc.md`.
-pub(crate) const RGENGC_OLD_AGE: u8 = 3;
+///
+/// CRuby's is 3, but a minor collection there waits for the heap's free
+/// slots to run out; here one comes every `gc_trigger_pages` fresh pages
+/// or on malloc pressure, so three of them span far fewer allocations.
+/// At 3, 84% of what lee promoted and nearly all of what
+/// string_malloc_pressure promoted died old; at 5 almost none does (GC
+/// time of lee 17.1% -> 12.8% of the run). The price is two more marks
+/// of each object that does grow old (hexapdf: 24.0% -> 25.9%), and 6
+/// buys nothing more on the benchmarks measured (#3313).
+pub(crate) const RGENGC_OLD_AGE: u8 = 5;
 
 /// The layout of the heap, for `GC::INTERNAL_CONSTANTS`.
 pub(crate) struct HeapLayout {
@@ -1186,8 +1222,8 @@ pub struct Allocator<T: GCBox> {
     /// major trigger; avoids an O(pages) popcount per GC.
     old_count: usize,
     /// Adaptive major-GC threshold: when `old_count` reaches this, the next
-    /// GC is a major. Recomputed at the end of each major as
-    /// `max(old_count * OLD_GROWTH_FACTOR, OLD_OBJECT_FLOOR)`.
+    /// GC is a major. Recomputed at the end of each major by
+    /// `old_major_threshold_after`.
     old_major_threshold: usize,
     /// Whether the current mark phase should promote surviving
     /// promotable objects to the old generation. Set only during the
@@ -2207,7 +2243,9 @@ impl<T: GCBox> Allocator<T> {
     ///
     /// Primary (adaptive) trigger: the old generation has grown to
     /// `old_major_threshold` (= `OLD_GROWTH_FACTOR`× its size right after
-    /// the previous major, floored at `OLD_OBJECT_FLOOR`). A stable old
+    /// the previous major, floored at `OLD_OBJECT_FLOOR` and growing by
+    /// at most `OLD_THRESHOLD_GROWTH_CAP`× per major:
+    /// `old_major_threshold_after`). A stable old
     /// generation majors rarely (keeping the generational win); one that
     /// keeps promoting floating garbage majors often (reclaiming it,
     /// bounding RSS). `MAX_MINORS_PER_MAJOR` is a hard safety cap so the
@@ -2399,10 +2437,13 @@ impl<T: GCBox> Allocator<T> {
         self.prepare_sweep();
         // Re-arm the adaptive trigger relative to the *live* old
         // generation: major again once it has grown by
-        // `OLD_GROWTH_FACTOR` (floored). Computed after `prepare_sweep`,
-        // which is where dead old cells leave `old_count`.
+        // `OLD_GROWTH_FACTOR` (floored), the trigger itself growing by
+        // at most `OLD_THRESHOLD_GROWTH_CAP`. Computed after
+        // `prepare_sweep`, which is where dead old cells leave
+        // `old_count`.
         if kind == GcKind::Major {
-            self.old_major_threshold = (self.old_count * OLD_GROWTH_FACTOR).max(OLD_OBJECT_FLOOR);
+            self.old_major_threshold =
+                old_major_threshold_after(self.old_count, self.old_major_threshold);
         }
         #[cfg(feature = "gc-debug")]
         debug_assert_eq!(self.old_count, self.old_count_popcount());
@@ -3917,6 +3958,79 @@ mod malloc_trigger_tests {
             (live - left).abs_diff(freed as usize) < 4096,
             "{live} - {freed} -> {left}"
         );
+    }
+}
+
+#[cfg(test)]
+mod old_generation_tests {
+    use super::*;
+
+    /// An old generation that a major finds at or below the trigger it
+    /// crossed gets the usual room: as much again as is live.
+    #[test]
+    fn a_steady_old_generation_doubles_its_trigger() {
+        assert_eq!(old_major_threshold_after(100_000, 100_000), 200_000);
+        assert_eq!(old_major_threshold_after(60_000, 100_000), 120_000);
+        // `GC.start` with a trigger far above what is live.
+        assert_eq!(old_major_threshold_after(118_817, 627_428), 237_634);
+        // Small heaps: the floor.
+        assert_eq!(old_major_threshold_after(3_151, 16_384), OLD_OBJECT_FLOOR);
+        assert_eq!(
+            old_major_threshold_after(0, OLD_OBJECT_FLOOR),
+            OLD_OBJECT_FLOOR
+        );
+    }
+
+    /// A major that finds more old objects than the trigger it crossed
+    /// may have counted a peak: the trigger at most doubles, and leaves
+    /// at least a quarter of the count as room (#3313).
+    #[test]
+    fn a_count_above_the_trigger_does_not_double_from_it() {
+        // lobsters: 313,714 old objects over a trigger of 104,812. Twice
+        // the count is 627,428, twice the trigger 209,624; a quarter
+        // above the count is more than that.
+        assert_eq!(old_major_threshold_after(313_714, 104_812), 392_142);
+        // Not far above: twice the trigger.
+        assert_eq!(old_major_threshold_after(120_000, 100_000), 200_000);
+        // Growth that is real is back to doubling one major later.
+        let next = old_major_threshold_after(392_142, 392_142);
+        assert_eq!(next, 784_284);
+        // Never at or below the count, whatever the trigger was.
+        for (old, previous) in [(1_000_000, 16_384), (50_000, 16_384), (17_000, 16_384)] {
+            let t = old_major_threshold_after(old, previous);
+            assert!(t >= old + old / 4, "{old} {previous} {t}");
+            assert!(t <= old * 2, "{old} {previous} {t}");
+        }
+    }
+
+    /// An object is old once it has lived through `RGENGC_OLD_AGE`
+    /// collections, and not before.
+    #[test]
+    fn promotion_takes_old_age_collections() {
+        // Under gc-stress every safepoint collects, and ages the object.
+        if cfg!(feature = "gc-stress") {
+            return;
+        }
+        let res = crate::tests::run_test_no_result_check(
+            r#"
+            require "objspace"
+            o = Object.new
+            n = 0
+            before = GC.count
+            until ObjectSpace.dump(o).include?('"old":true') || n == 64
+              GC.start
+              n += 1
+            end
+            # A collection that nobody asked for ages the object as well.
+            GC.count - before == n ? n : -n
+            "#,
+        );
+        let n = res.try_fixnum().unwrap();
+        if n > 0 {
+            assert_eq!(n, RGENGC_OLD_AGE as i64);
+        } else {
+            assert!(-n <= RGENGC_OLD_AGE as i64 && n != 0, "{n}");
+        }
     }
 }
 

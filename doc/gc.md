@@ -317,10 +317,23 @@ old_count >= old_major_threshold  ||  minors_since_major >= MAX_MINORS_PER_MAJOR
 ```
 
 - **適応的メジャー閾値** `old_major_threshold`: メジャー直後に
-  `max(old_count * OLD_GROWTH_FACTOR, OLD_OBJECT_FLOOR)` へ再設定
+  `old_major_threshold_after(old_count, 直前の閾値)` へ再設定。基本は
+  `max(old_count * OLD_GROWTH_FACTOR, OLD_OBJECT_FLOOR)`
   (`OLD_GROWTH_FACTOR = 2`, `OLD_OBJECT_FLOOR = 16384`)。old 世代が安定していれば
   メジャーは稀(世代別の利得を保つ)、浮遊ゴミを昇格し続けるワークロードでは
   頻繁にメジャーして RSS を抑える。CRuby の `RGENGC_OLD_OBJECT_LIMIT_FACTOR` に相当。
+- **閾値の伸びの上限**(#3313): 閾値は 1 回のメジャーで直前の
+  `OLD_THRESHOLD_GROWTH_CAP = 2` 倍までしか伸びない。ただし `old_count` の 1.25 倍
+  (`OLD_MIN_HEADROOM_DIVISOR = 4`)は下回らない。全体で
+  `max(min(old * 2, 直前 * 2), old * 1.25, OLD_OBJECT_FLOOR)`。
+  メジャーが見た old 世代が、いま越えた閾値より大きい(= 前のメジャーから 2 倍を
+  超えて増えた)ときだけ効く。1 回の計測では「伸びている」のか「数回の収集だけ
+  生きて昇格し、まもなく死ぬ山」なのかを区別できないので、山から 2 倍にせず、
+  次のメジャーを早めて数え直す。本当に伸びているヒープでは、メジャーが 1 回早く
+  来るだけで、その後は 2 倍ずつに戻る。上限がないと、lobsters は起動の終わりの
+  山(old 313,714 個、直前の閾値 104,812)から閾値が 627,428 になり、生きている
+  old が 118,817 個に戻ったあとも実行の終わりまでメジャーが来なかった
+  (死んだ old 45 万個、RSS 651 MiB。上限つきで 574 MiB)。
 - **`MAX_MINORS_PER_MAJOR = 64`**: 安全上限。適応閾値が発火しなくても、64 回に 1 度は
   必ずメジャーして remembered set を作り直し、浮遊 old ゴミを回収する。
 - `GC.start` は `GC_FORCE_MAJOR` を立てるので、次の収集は無条件にメジャー。
@@ -410,10 +423,23 @@ GC 時間全体で −50% になった(§6.4 の変更込み。12 反復の GC �
 上でそのまま加齢する。
 
 - **加齢**: `promoting` かつ `is_promotable()` の生存者の age を +1
-  (`age_and_check_promote`)。`age >= RGENGC_OLD_AGE`(= 3)に達したものを昇格:
+  (`age_and_check_promote`)。`age >= RGENGC_OLD_AGE`(= 5)に達したものを昇格:
   `old_bits` をセット + ヘッダ OLD をセット + `old_count += 1` + `promoted` に記録。
-  → **即時昇格ではなく「3 回生存したら昇格」**。1 回の収集でたまたま生きていた
+  → **即時昇格ではなく「5 回生存したら昇格」**。1 回の収集でたまたま生きていた
     短命オブジェクトを old に上げてしまい浮遊ゴミ化するのを避ける。
+  CRuby の `RVALUE_OLD_AGE` は 3 だが、CRuby のマイナーはヒープの空きスロットを
+  使い切るまで起きない。monoruby は新しいページ `gc_trigger_pages` 枚ごと、または
+  malloc の圧力で収集するので、同じ 3 回でもアロケーションの量にすると短い。
+  3 のとき、昇格したオブジェクトのうち後のメジャーで死んでいたのは lee で 84%、
+  string_malloc_pressure でほぼ全部、lobsters で 79%。5 にすると lee と
+  string_malloc_pressure ではほぼ 0 になり(lee の GC 時間 17.1% → 12.8%、
+  string_malloc_pressure の RSS 706 → 643 MiB、メジャー 33 → 4 回)、lobsters は
+  45 万 → 14 万個。代償は、長く生きるオブジェクトが old になるまでにマークされる
+  回数が 3 → 5 回になること(hexapdf の GC 時間 24.0% → 25.9%)。6 は 5 より
+  良くならなかった(optcarrot の RSS +2.5 MiB、hexapdf +3.0 ポイント)。
+  収集の回数でなくアロケーションの量で加齢する案は、malloc の圧力で収集が頻繁な
+  とき長寿命のデータが young のまま毎回マークされ直すので採らなかった
+  (hexapdf 24.0% → 31.6%)。#3313。
   メジャーは old も普通にマークするため、既に old のセル(`old_bits`)は加齢しない
   (`major_mark` フラグで、この余分なビットマップ読みをマイナー側に持ち込まない)。
 - **`remember_promoted`**(マーク完了後): remember-on-promote。昇格したオブジェクトが
@@ -1001,7 +1027,7 @@ stderr へ出力して abort する(`alloc.rs` の `malloc_hard_limit`)。OOM �
   世代別を両立。ページはアドレスマスクで O(1) 逆引き。
 - 割り当てはフリーリスト → バンプ。ページ圧力の閾値到達で poll ワードの GC レーンを立て、
   **次のセーフポイント**で `execute_gc` が同期収集する(JIT レジスタ退避のため即実行はしない)。
-- 世代別の心臓部は、**3 回生存で昇格(aging)**・**適応的メジャー閾値**・
+- 世代別の心臓部は、**5 回生存で昇格(aging)**・**適応的メジャー閾値**・
   **1 ビット高速パスの書き込みバリア + remembered set(自己クリーニング付き)**。
   マイナーは old をシードマークして young + old→young 辺だけを辿る。
 - **メジャーも old 世代を維持する**(降格して作り直さない)。old のビットと
