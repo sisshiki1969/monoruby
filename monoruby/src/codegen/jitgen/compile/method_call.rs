@@ -4571,10 +4571,10 @@ impl<'a> JitContext<'a> {
             );
         }
         let entry = self.label();
-        self.specialized_methods_push(context::SpecializeInfo {
-            entry,
-            info: frame.asm_info,
-        });
+        // A finished frame's containers are not grown again.
+        let mut info = Box::new(frame.asm_info);
+        info.shrink();
+        self.specialized_methods_push(context::SpecializeInfo { entry, info });
         // Propagate the deopt fact one level up: if this inlined
         // sub-iseq could deopt, the caller's compiled body also
         // contains that deopt-able path, so the caller's own

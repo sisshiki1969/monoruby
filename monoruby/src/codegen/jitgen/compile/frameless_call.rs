@@ -1475,7 +1475,7 @@ impl AbstractState {
             delta,
             redo,
             using_fpr,
-            spec,
+            spec: Box::new(spec),
             block_handler: block_handler(store, callid),
             lazy_home: None,
         });
@@ -1725,7 +1725,7 @@ impl AbstractState {
             delta,
             redo,
             using_fpr,
-            spec,
+            spec: Box::new(spec),
             block_handler: 0,
             lazy_home,
         });

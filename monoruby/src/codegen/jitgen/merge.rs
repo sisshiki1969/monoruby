@@ -513,7 +513,7 @@ impl<'a> JitContext<'a> {
                 ir.reg_move(GP::Rax, GP::Rdi);
                 let deopt = ir.new_deopt_with_pc(&state, pc + 1);
                 ir.push(AsmInst::GuardFloatToOuterHomeF {
-                    home: home.clone(),
+                    home: Box::new(home.clone()),
                     deopt,
                 });
             }

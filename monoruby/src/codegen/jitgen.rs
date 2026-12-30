@@ -753,7 +753,7 @@ impl SpecializedCodeInfo {
         let childs = info
             .specialized_methods
             .iter()
-            .map(|context::SpecializeInfo { info, .. }| Self::from(info))
+            .map(|context::SpecializeInfo { info, .. }| Self::from(&**info))
             .collect();
         Self {
             iseq_id: info.iseq_id,
@@ -1189,7 +1189,7 @@ impl Codegen {
             // A function of its own: its frame is where rbp / r14 point.
             let disp = set_fdisp(0);
             self.gen_machine_code(
-                specialized_info,
+                *specialized_info,
                 store,
                 entry,
                 level + 1,
@@ -1564,7 +1564,7 @@ impl Codegen {
         #[cfg(feature = "prof")]
         let prof_body = crate::prof::inline_enabled()
             .then(|| (store[info.iseq_id].func_id(), self.code_page_extents()));
-        self.gen_machine_code(info, store, entry, level, class_version, root);
+        self.gen_machine_code(*info, store, entry, level, class_version, root);
         #[cfg(feature = "prof")]
         if let Some((callee, before)) = prof_body
             && let Some(host) = self.prof_hosts.last().copied()

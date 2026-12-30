@@ -429,8 +429,8 @@ impl<'a> JitContext<'a> {
         } = plan;
         ir.push(AsmInst::SplicedExitToOuter {
             kind,
-            host,
-            callee,
+            host: Box::new(host),
+            callee: Box::new(callee),
             expect,
             pc,
         });
@@ -632,7 +632,7 @@ impl<'a> JitContext<'a> {
                 state.flush_gp(ir);
                 assert!(!self.is_loop());
                 ir.push(AsmInst::Init {
-                    info,
+                    info: Box::new(info),
                     prologue_offset: PrologueOffset::Hint(self.current_frame_id()),
                 });
                 ir.push(AsmInst::Preparation);
@@ -982,7 +982,10 @@ impl<'a> JitContext<'a> {
                         });
                     if let Some(home) = self.outer_fpr_home_hint(ids, extra, src.outer, afpr) {
                         let dfpr = state.def_F(dst);
-                        ir.push(AsmInst::LoadOuterFprHomeF { dst: dfpr, home });
+                        ir.push(AsmInst::LoadOuterFprHomeF {
+                            dst: dfpr,
+                            home: Box::new(home),
+                        });
                         if let Some(alias) = alias {
                             state.set_dynvar_alias(dst, alias);
                         }
@@ -1975,8 +1978,8 @@ impl<'a> JitContext<'a> {
                 };
                 ir.push(AsmInst::EnsureEnd {
                     pc,
-                    spliced_break,
-                    spliced_ret,
+                    spliced_break: spliced_break.map(Box::new),
+                    spliced_ret: spliced_ret.map(Box::new),
                 });
             }
             TraceIr::Br(disp) => {
