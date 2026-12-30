@@ -10,6 +10,22 @@
 #   Errno::X.new([msg[, location]])       -> "strerror [@ loc] - msg"
 #   SystemCallError#errno                 -> the errno Integer
 class SystemCallError
+  # `syserr_eqq`: an Errno class takes every SystemCallError of its
+  # number, whatever class that is (`rescue Errno::EAGAIN` catches an
+  # `Errno::EWOULDBLOCK` where the two are one number, and a class of the
+  # program's with the same `Errno` constant), and anything else that
+  # answers `errno` with it. SystemCallError itself takes them all.
+  def self.===(exc)
+    if exc.is_a?(::SystemCallError)
+      return true if equal?(::SystemCallError)
+    elsif !exc.respond_to?(:errno)
+      return false
+    end
+    # `rb_const_get`: the constant of the class or of what it inherits
+    # from, Object included.
+    exc.errno == const_get(:Errno)
+  end
+
   # Append `str` to the message `buf` as CRuby's `rb_str_catf` appends a
   # `%PRIsVALUE` argument: the result takes the encoding the two are
   # compatible in — so ASCII text keeps the locale encoding and non-ASCII

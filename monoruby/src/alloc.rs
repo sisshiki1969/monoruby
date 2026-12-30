@@ -796,6 +796,31 @@ fn prefetch_read(p: *const u8) {
 /// `doc/gc.md`.
 pub(crate) const RGENGC_OLD_AGE: u8 = 3;
 
+/// The layout of the heap, for `GC::INTERNAL_CONSTANTS`.
+pub(crate) struct HeapLayout {
+    /// Bytes of a cell before the object's own data: flags and the
+    /// instance variable table.
+    pub header_size: usize,
+    /// Cells in a page.
+    pub page_slots: usize,
+    /// Bytes of a page's mark bitmap.
+    pub page_bitmap_size: usize,
+    /// Bytes of a page.
+    pub page_size: usize,
+    /// Collections an object survives before it is old.
+    pub old_age: u8,
+}
+
+pub(crate) fn heap_layout() -> HeapLayout {
+    HeapLayout {
+        header_size: std::mem::offset_of!(RValue, kind),
+        page_slots: DATA_LEN,
+        page_bitmap_size: std::mem::size_of::<[u64; SIZE - 1]>(),
+        page_size: ALLOC_SIZE,
+        old_age: RGENGC_OLD_AGE,
+    }
+}
+
 pub trait GC<T: GCBox> {
     fn mark(&self, alloc: &mut Allocator<T>);
 }

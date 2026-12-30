@@ -1565,21 +1565,22 @@ impl Globals {
             .unwrap_or_default();
         let ruby_description =
             format!("{pcg_name} {pcg_version} (like ruby {ruby_version}){revision} [{platform}]");
-        let mut ruby_description = Value::string(ruby_description);
-        let mut ruby_engine = Value::string_from_str("ruby");
-        let mut ruby_version_val = Value::string_from_str(&ruby_version);
-        let mut ruby_engine_version = Value::string_from_str(&ruby_version);
-        let mut ruby_platform = Value::string_from_str(platform);
+        // US-ASCII strings, as CRuby's (`rb_usascii_str_new_static`).
+        let mut ruby_description = Value::string_usascii(ruby_description);
+        let mut ruby_engine = Value::string_usascii_from_str("ruby");
+        let mut ruby_version_val = Value::string_usascii_from_str(&ruby_version);
+        let mut ruby_engine_version = Value::string_usascii_from_str(&ruby_version);
+        let mut ruby_platform = Value::string_usascii_from_str(platform);
         // The release date of the pinned CRuby, written next to its
         // `.ruby-version` by `bin/vendor-ruby-stdlib`, so it moves with
         // `RUBY_VERSION`. CRuby's copyright line ends in the release year.
         let release_date = RUBY_RELEASE_DATE.trim();
-        let mut ruby_copyright = Value::string(format!(
+        let mut ruby_copyright = Value::string_usascii(format!(
             "ruby - Copyright (C) 1993-{} Yukihiro Matsumoto",
             &release_date[..4]
         ));
-        let mut ruby_release_date = Value::string_from_str(release_date);
-        let mut ruby_revision = Value::string_from_str(git_revision.unwrap_or("monoruby"));
+        let mut ruby_release_date = Value::string_usascii_from_str(release_date);
+        let mut ruby_revision = Value::string_usascii_from_str(git_revision.unwrap_or("monoruby"));
         let ruby_patchlevel = Value::integer(0);
 
         for v in [

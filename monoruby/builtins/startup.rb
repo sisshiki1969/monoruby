@@ -25,6 +25,7 @@ require_relative 'thread'
 # `autoload` a program does not see: to it the constant is defined, so its
 # own `autoload :Pathname, "pathname"` does nothing (#3257).
 Object.__core_autoload :Ractor, "#{__dir__}/ractor.rb"
+Ruby.__core_autoload :Box, "#{__dir__}/box.rb"
 require_relative 'boolean'
 require_relative 'marshal'
 require_relative 'gc'
@@ -43,6 +44,7 @@ require_relative 'data'
 
 require_relative 'enumerable'
 IO.include(Enumerable)
+IO.include(File::Constants)
 # `object_space.rb` is loaded well before this, so its `WeakMap` takes
 # the module here — CRuby's includes it too.
 ObjectSpace::WeakMap.include(Enumerable)

@@ -39,7 +39,7 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         argf_class,
-        builtin_sig("each_line", EACH_LINE_SIG).aliases(&["each", "lines"]),
+        builtin_sig("each_line", EACH_LINE_SIG).aliases(&["each"]),
     );
     globals.define_builtin(argf_class, builtin_sig("read", READ_SIG));
     globals.define_builtin(argf_class, builtin_sig("readpartial", READPARTIAL_SIG));
@@ -83,6 +83,7 @@ pub(super) fn init(globals: &mut Globals) {
         builtin_sig("inplace_mode=", INPLACE_MODE_ASSIGN_SIG),
     );
 
+    globals.define_builtin_func(argf_class, "to_write_io", to_write_io, 0);
     globals.define_builtin(argf_class, builtin_sig("write", WRITE_SIG));
     globals.define_builtin(argf_class, builtin_sig("print", PRINT_SIG));
     globals.define_builtin(argf_class, builtin_sig("printf", PRINTF_SIG));
@@ -1413,29 +1414,21 @@ fn internal_encoding(
     }
 }
 
-#[monoruby_builtin]
-fn inplace_mode(
-    _vm: &mut Executor,
-    _globals: &mut Globals,
-    lfp: Lfp,
-    _: BytecodePtr,
-) -> Result<Value> {
-    Ok(match &expect_inner(lfp.self_val())?.inplace {
+/// `ARGF.inplace_mode`, which `$-i` reads too: the backup extension of
+/// an in-place walk, nil when there is none.
+pub(crate) fn inplace_get(argf: Value) -> Result<Value> {
+    Ok(match &expect_inner(argf)?.inplace {
         Some(ext) => Value::string(ext.clone()),
         None => Value::nil(),
     })
 }
 
-#[monoruby_builtin]
-fn inplace_mode_assign(
-    _vm: &mut Executor,
-    globals: &mut Globals,
-    lfp: Lfp,
-    _: BytecodePtr,
-    arg: Value,
-) -> Result<Value> {
-    let inner = expect_inner(lfp.self_val())?;
-    if arg.is_nil() {
+/// `ARGF.inplace_mode = ext`, which `$-i = ext` is too
+/// (`argf_inplace_mode_set`): nil or false ends in-place editing, a
+/// String is the backup extension.
+pub(crate) fn inplace_set(globals: &Globals, argf: Value, arg: Value) -> Result<()> {
+    let inner = expect_inner(argf)?;
+    if !arg.as_bool() {
         inner.inplace = None;
     } else if let Some(s) = arg.is_str() {
         inner.inplace = Some(s.to_string());
@@ -1446,6 +1439,28 @@ fn inplace_mode_assign(
             STRING_CLASS,
         ));
     }
+    Ok(())
+}
+
+#[monoruby_builtin]
+fn inplace_mode(
+    _vm: &mut Executor,
+    _globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    inplace_get(lfp.self_val())
+}
+
+#[monoruby_builtin]
+fn inplace_mode_assign(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg: Value,
+) -> Result<Value> {
+    inplace_set(globals, lfp.self_val(), arg)?;
     Ok(arg)
 }
 
@@ -1465,6 +1480,18 @@ fn write_io(self_val: Value) -> Result<Value> {
         .or(inner.current)
         .or(inner.last_current)
         .ok_or_else(|| MonorubyErr::ioerr("not opened for writing"))
+}
+
+///
+/// ### ARGF.to_write_io
+///
+/// - to_write_io -> IO
+///
+/// The IO `ARGF.write` and its relatives write to: the file an in-place
+/// walk is rewriting. IOError when ARGF has no current file.
+#[monoruby_builtin]
+fn to_write_io(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    write_io(lfp.self_val())
 }
 
 fn write_delegate(

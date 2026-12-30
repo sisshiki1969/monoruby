@@ -7,6 +7,12 @@ class Rational
 
   class << self
     undef_method :new
+
+    # `Rational()` under the name CRuby's own C calls it by
+    # (`nurat_s_convert`). It takes no `exception:`.
+    private def convert(*args)
+      __Rational(*args)
+    end
   end
 
   def to_r
@@ -109,14 +115,6 @@ class Rational
         return __Rational(pm, qm)
       end
     end
-  end
-
-  def gcd(other)
-    numerator.gcd(other)
-  end
-
-  def lcm(other)
-    numerator.lcm(other)
   end
 
   private

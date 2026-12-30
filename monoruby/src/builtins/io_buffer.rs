@@ -129,7 +129,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(IO_BUFFER_CLASS, "to_s", to_s, 0);
     globals.define_builtin_func(IO_BUFFER_CLASS, "inspect", inspect, 0);
     globals.define_builtin(IO_BUFFER_CLASS, builtin_sig("<=>", CMP_SIG));
-    globals.define_builtin_func(IO_BUFFER_CLASS, "hexdump", hexdump, 0);
+    globals.define_builtin(IO_BUFFER_CLASS, builtin_sig("hexdump", HEXDUMP_SIG));
     globals.define_builtin(
         IO_BUFFER_CLASS,
         builtin_sig("map", BUFFER_MAP_SIG).class_method(),
@@ -1810,34 +1810,94 @@ fn to_s(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<V
     Ok(Value::string(describe(&buf)))
 }
 
-fn hexdump_string(bytes: &[u8]) -> String {
-    let mut out = String::new();
-    for (i, chunk) in bytes.chunks(16).enumerate() {
-        if i > 0 || !out.is_empty() {
+/// The lines of a hex dump of `bytes`, `width` bytes to a line, each
+/// headed by its address, which starts at `base` (CRuby's
+/// `io_buffer_hexdump`).
+fn hexdump_lines(bytes: &[u8], base: usize, width: usize) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity((bytes.len() / width + 1) * (width * 4 + 13));
+    for (i, chunk) in bytes.chunks(width).enumerate() {
+        if i > 0 {
             out.push('\n');
         }
-        let hex: Vec<String> = chunk.iter().map(|b| format!("{:02x}", b)).collect();
-        let ascii: String = chunk
-            .iter()
-            .map(|&b| {
-                if (0x20..0x7f).contains(&b) {
-                    b as char
-                } else {
-                    '.'
-                }
-            })
-            .collect();
-        out.push_str(&format!("0x{:08x}  {:<48}{}", i * 16, hex.join(" "), ascii));
+        let _ = write!(out, "0x{:08x} ", base + i * width);
+        for b in chunk {
+            let _ = write!(out, " {b:02x}");
+        }
+        for _ in chunk.len()..width {
+            out.push_str("   ");
+        }
+        out.push(' ');
+        out.extend(chunk.iter().map(|&b| {
+            if (0x20..0x7f).contains(&b) {
+                b as char
+            } else {
+                '.'
+            }
+        }));
     }
     out
 }
 
+fn hexdump_string(bytes: &[u8]) -> String {
+    hexdump_lines(bytes, 0, 16)
+}
+
+///
+/// ### IO::Buffer#hexdump
+///
+/// - hexdump(offset = 0, length = size - offset, width = 16) -> String | nil
+///
+/// The bytes from `offset` on, `width` to a line; nil for a buffer with
+/// no memory. The arguments are Integers and nothing else
+/// (`io_buffer_extract_offset_length`, `io_buffer_extract_width`).
 #[monoruby_builtin]
-fn hexdump(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn hexdump(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    offset: Option<Value>,
+    length: Option<Value>,
+    width: Option<Value>,
+) -> Result<Value> {
     let self_ = lfp.self_val();
+    let size = self_.as_iobuffer_inner().size;
+    let offset = match offset.filter(|v| !v.is_nil()) {
+        Some(v) => strict_index_arg(vm, globals, v, "Offset can't be negative!")?,
+        None => 0,
+    };
+    let length = match length.filter(|v| !v.is_nil()) {
+        Some(v) => strict_index_arg(vm, globals, v, "Length can't be negative!")?,
+        None if offset > size => {
+            return Err(MonorubyErr::argumenterr(
+                "The given offset is bigger than the buffer size!",
+            ));
+        }
+        None => size - offset,
+    };
+    let width = match width {
+        Some(v) => match strict_index_arg(vm, globals, v, "Width can't be negative!")? {
+            0 => return Err(MonorubyErr::argumenterr("Width must be at least 1!")),
+            w => w,
+        },
+        None => 16,
+    };
+    if offset.checked_add(length).is_none_or(|end| end > size) {
+        return Err(MonorubyErr::argumenterr(
+            "Specified offset+length is bigger than the buffer size!",
+        ));
+    }
     let buf = self_.as_iobuffer_inner();
+    if buf.is_null() {
+        return Ok(Value::nil());
+    }
     let bytes = buf.read_bytes()?;
-    Ok(Value::string(hexdump_string(&bytes)))
+    Ok(Value::string(hexdump_lines(
+        &bytes[offset..offset + length],
+        offset,
+        width,
+    )))
 }
 
 #[monoruby_builtin]

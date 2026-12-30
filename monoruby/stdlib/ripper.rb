@@ -63,4 +63,59 @@ class Prism::Translation::Ripper
     private :result
   end
   prepend ParseYErrorMessages
+
+  # `Ripper.dedent_string(input, width)` -> Integer
+  #
+  # Takes up to `width` columns of leading blanks off `input`, in place,
+  # and answers how many bytes that was; a tab reaches the next multiple
+  # of eight columns, and stays when that is past `width`. The C
+  # extension's function (`parser_dedent_string`), which a tilde heredoc
+  # is dedented with; the instance method of the same name is the gem's.
+  def self.dedent_string(input, width)
+    unless input.is_a?(::String)
+      str = ::String.try_convert(input) or
+        raise ::TypeError, "no implicit conversion of #{input.class} into String"
+      input = str
+    end
+    width = __num2long(width)
+    raise ::FrozenError.new("can't modify frozen String: #{input.inspect}", receiver: input) if input.frozen?
+    col = 0
+    i = 0
+    len = input.bytesize
+    while i < len && col < width
+      case input.getbyte(i)
+      when 0x20
+        col += 1
+      when 0x09
+        n = 8 * (col / 8 + 1)
+        break if n > width
+        col = n
+      else
+        break
+      end
+      i += 1
+    end
+    input.bytesplice(0, i, "") if i > 0
+    i
+  end
+
+  # The switches of the yacc parser's trace in CRuby. prism has none, so
+  # they are kept and nothing is traced.
+  def yydebug
+    @yydebug ? true : false
+  end
+
+  def yydebug=(flag)
+    @yydebug = flag
+  end
+
+  def debug_output
+    @debug_output ||= $stderr
+  end
+
+  def debug_output=(io)
+    @debug_output = io
+  end
 end
+
+require "ripper/token_pattern"

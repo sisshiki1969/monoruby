@@ -2663,15 +2663,37 @@ fn rand(
 /// [https://docs.ruby-lang.org/ja/latest/method/Kernel/m/global_variables.html]
 #[monoruby_builtin]
 fn global_variables(
-    _vm: &mut Executor,
+    vm: &mut Executor,
     globals: &mut Globals,
     _lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    let names = globals.gvars.names();
-    Ok(Value::array_from_iter(
-        names.into_iter().map(Value::symbol),
-    ))
+    // `$1`, `$2`, … are not variables of the table but views of `$~`:
+    // listed are the groups of the caller's last match that took part
+    // in it (`rb_f_global_variables`).
+    let nth_ref = |name: &IdentId| {
+        name.get_name().strip_prefix('$').is_some_and(|digits| {
+            !digits.is_empty()
+                && !digits.starts_with('0')
+                && digits.bytes().all(|b| b.is_ascii_digit())
+        })
+    };
+    let mut names: Vec<Value> = globals
+        .gvars
+        .names()
+        .into_iter()
+        .filter(|name| !nth_ref(name))
+        .map(Value::symbol)
+        .collect();
+    if let Some(backref) = vm.current_match_data() {
+        let m = backref.as_match_data();
+        names.extend(
+            (1..m.len())
+                .filter(|&i| m.at(i).is_some())
+                .map(|i| Value::symbol_from_str(&format!("${i}"))),
+        );
+    }
+    Ok(Value::array_from_vec(names))
 }
 
 ///

@@ -29,6 +29,7 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin_module_func(klass, "__complete_sweep", complete_sweep, 0);
     globals.define_builtin_class_func(klass, "__slot_size", slot_size, 0);
+    globals.define_builtin_class_func(klass, "__internal_constants", internal_constants, 0);
     globals.define_builtin_module_func(klass, "__allow_full_mark", allow_full_mark, 0);
     globals.define_builtin_module_func(klass, "__latest_gc_major", latest_gc_major, 0);
     globals.define_builtin(
@@ -188,6 +189,35 @@ fn stat_full_hash(vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
 #[monoruby_builtin]
 fn slot_size(_: &mut Executor, _: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
     Ok(Value::integer(std::mem::size_of::<RValue>() as i64))
+}
+
+/// `GC::INTERNAL_CONSTANTS` (`gc.rb`): the layout of the heap under
+/// CRuby's keys. Every slot is one `RValue`, so there is one heap and
+/// the largest object a slot holds is the slot.
+#[monoruby_builtin]
+fn internal_constants(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    let layout = crate::alloc::heap_layout();
+    let slot = std::mem::size_of::<RValue>() as i64;
+    let mut map = RubyMap::default();
+    let mut put = |name: &str, v: Value| {
+        map.insert(Value::symbol_from_str(name), v, vm, globals)
+    };
+    put("DEBUG", Value::bool(cfg!(feature = "gc-debug")))?;
+    put("BASE_SLOT_SIZE", Value::integer(slot))?;
+    put("RBASIC_SIZE", Value::integer(layout.header_size as i64))?;
+    put("RVALUE_OVERHEAD", Value::integer(0))?;
+    put("HEAP_PAGE_OBJ_LIMIT", Value::integer(layout.page_slots as i64))?;
+    put("HEAP_PAGE_BITMAP_SIZE", Value::integer(layout.page_bitmap_size as i64))?;
+    put("HEAP_PAGE_SIZE", Value::integer(layout.page_size as i64))?;
+    put("HEAP_COUNT", Value::integer(1))?;
+    put("RVARGC_MAX_ALLOCATE_SIZE", Value::integer(slot))?;
+    put("RVALUE_OLD_AGE", Value::integer(layout.old_age as i64))?;
+    Ok(Value::hash(map))
 }
 
 ///

@@ -4,12 +4,6 @@ class Encoding
   class UndefinedConversionError < EncodingError; end
   class ConverterNotFoundError < EncodingError; end
   class Converter; end
-
-  def self.default_internal
-    # Unset until `Encoding.default_internal=` / `-E` / `-U` assigns it;
-    # `defined?` keeps a plain read from warning under `$VERBOSE`.
-    $DEFAULT_INTERNAL if defined?($DEFAULT_INTERNAL)
-  end
 end
 
 # True alias required by ruby/spec's strict

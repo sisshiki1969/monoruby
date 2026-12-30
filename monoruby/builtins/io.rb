@@ -1,7 +1,7 @@
 class IO
-  include File::Constants
-  # Enumerable is mixed in after `require_relative 'enumerable'` at the
-  # bottom of this file (the module is not defined yet at this point).
+  # Enumerable and then File::Constants are mixed in by `startup.rb`,
+  # after `require_relative 'enumerable'` (the module is not defined yet
+  # at this point), in the order that gives CRuby's `IO.ancestors`.
 
   SEEK_SET = 0
   SEEK_CUR = 1

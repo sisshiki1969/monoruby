@@ -102,6 +102,26 @@ module GC
     { considered: {}, moved: {}, moved_up: {}, moved_down: {} }
   end
 
+  # CRuby's test of its compactor: compact, then check that no reference
+  # was left pointing at a moved object. Nothing moves here, so there is
+  # nothing to check; the answer is `compact`'s.
+  def self.verify_compaction_references(toward: nil, double_heap: false, expand_heap: false)
+    compact
+  end
+
+  # CRuby walks the heap and aborts on an inconsistency (a debugging
+  # aid of its own collector); a heap that is found sound answers nil.
+  def self.verify_internal_consistency
+    nil
+  end
+
+  # What the collector was built with, in CRuby's names: generational,
+  # sweeping lazily. No compaction (`GC_COMPACTION_SUPPORTED`).
+  OPTS = ["USE_RGENGC".freeze, "GC_ENABLE_LAZY_SWEEP".freeze].freeze
+
+  # The layout of the heap under CRuby's keys (`gc.rs`).
+  INTERNAL_CONSTANTS = __internal_constants.freeze
+
   # What the last (non-)compaction did — same shape as `compact`.
   def self.latest_compact_info
     { considered: {}, moved: {}, moved_up: {}, moved_down: {} }

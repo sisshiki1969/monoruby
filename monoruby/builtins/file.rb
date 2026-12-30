@@ -6,29 +6,8 @@ module File::Constants
   FNM_DOTMATCH = 4
   FNM_CASEFOLD = 8
   FNM_EXTGLOB = 16
-  # Open(2) flags and flock(2) operations, mirrored on File itself
-  # below via `include File::Constants` in CRuby; monoruby historically
-  # defined them directly on File, so keep both in sync. The values
-  # come from the libc-backed IO:: constants so they match the running
-  # platform's kernel bits — Linux and Darwin disagree on almost every
-  # one (e.g. O_APPEND is 0o2000 on Linux but 0x8 on Darwin), and
-  # comparisons against fcntl(F_GETFL) results depend on this.
-  RDONLY   = IO::RDONLY
-  WRONLY   = IO::WRONLY
-  RDWR     = IO::RDWR
-  APPEND   = IO::APPEND
-  CREAT    = IO::CREAT
-  EXCL     = IO::EXCL
-  TRUNC    = IO::TRUNC
-  NOCTTY   = IO::NOCTTY
-  NONBLOCK = IO::NONBLOCK
-  DSYNC    = IO::DSYNC
-  SYNC     = IO::SYNC
-  RSYNC    = IO::RSYNC if defined?(IO::RSYNC)
-  DIRECT   = IO::DIRECT if defined?(IO::DIRECT)
-  NOATIME  = IO::NOATIME if defined?(IO::NOATIME)
-  TMPFILE  = IO::TMPFILE if defined?(IO::TMPFILE)
-  NOFOLLOW = IO::NOFOLLOW
+  # The open(2) flags (RDONLY, WRONLY, APPEND, ...) are defined here by
+  # the core (`builtins/file.rs`), from the platform's `O_*` values.
   # No-op outside Windows; defined for source compatibility (CRuby).
   SHARE_DELETE = 0
   BINARY   = 0
@@ -36,47 +15,21 @@ module File::Constants
   LOCK_EX  = 2
   LOCK_UN  = 8
   LOCK_NB  = 4
-  # Frozen, as `Init_File`'s strings are (#2162).
-  NULL = "/dev/null".freeze
+  # Frozen, as `Init_File`'s strings are (#2162), and US-ASCII.
+  NULL = "/dev/null".dup.force_encoding("US-ASCII").freeze
 end
 
 class File
-  include File::Constants
-  FNM_SYSCASE = 0
-  FNM_SHORTNAME = 0
-  FNM_NOESCAPE = 1
-  FNM_PATHNAME = 2
-  FNM_DOTMATCH = 4
-  FNM_CASEFOLD = 8
-  FNM_EXTGLOB = 16
-  NULL = File::Constants::NULL
-  BINARY = 0
-
-  RDONLY   = IO::RDONLY
-  WRONLY   = IO::WRONLY
-  RDWR     = IO::RDWR
-  APPEND   = IO::APPEND
-  CREAT    = IO::CREAT
-  EXCL     = IO::EXCL
-  TRUNC    = IO::TRUNC
-  NOCTTY   = IO::NOCTTY
-  NONBLOCK = IO::NONBLOCK
-  DSYNC    = IO::DSYNC
-  SYNC     = IO::SYNC
-  RSYNC    = IO::RSYNC if defined?(IO::RSYNC)
-  DIRECT   = IO::DIRECT if defined?(IO::DIRECT)
-  NOFOLLOW = IO::NOFOLLOW
-  SHARE_DELETE = 0
-  LOCK_SH  = 1
-  LOCK_EX  = 2
-  LOCK_UN  = 8
-  LOCK_NB  = 4
+  # The open(2) flags, the flock(2) operations, the fnmatch(3) flags and
+  # NULL are File::Constants', which IO includes (`startup.rb`):
+  # `File::RDONLY` finds them there, and `File.constants(false)` lists
+  # none of them, as in CRuby.
 
   # One frozen String under both names, as in `Init_File` (#2162).
-  SEPARATOR = "/".freeze
+  SEPARATOR = "/".dup.force_encoding("US-ASCII").freeze
   Separator = SEPARATOR
   ALT_SEPARATOR = nil
-  PATH_SEPARATOR = ":".freeze
+  PATH_SEPARATOR = ":".dup.force_encoding("US-ASCII").freeze
 end
 
 class File

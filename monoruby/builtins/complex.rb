@@ -51,5 +51,11 @@ class Complex
   class << self
     undef_method :allocate
     undef_method :new
+
+    # `Complex()` under the name CRuby's own C calls it by
+    # (`nucomp_s_convert`). It takes no `exception:`.
+    private def convert(*args)
+      __Complex(*args)
+    end
   end
 end

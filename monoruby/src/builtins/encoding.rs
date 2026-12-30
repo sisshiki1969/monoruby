@@ -6670,14 +6670,14 @@ fn dynamic_alias_object(globals: &Globals, name: &str) -> Option<Value> {
     // The names are ASCII and the comparison is case-insensitive, as
     // every encoding-name lookup is; unlike the rest of them these are
     // whole names, so the `-` / `_` folding does not apply.
-    let gvar = |n: &str| globals.get_gvar(IdentId::get_id(n)).filter(|v| !v.is_nil());
+    let gvar = |id: IdentId| globals.get_gvar(id).filter(|v| !v.is_nil());
     if name.eq_ignore_ascii_case("locale") {
         Some(locale_encoding_value(globals))
     } else if name.eq_ignore_ascii_case("external") || name.eq_ignore_ascii_case("filesystem") {
-        // `$DEFAULT_EXTERNAL` is seeded at startup and can never be
-        // unset again, so the fallback only covers a `Globals` that
-        // `init_default_external` never ran on.
-        Some(gvar("$DEFAULT_EXTERNAL").unwrap_or_else(|| {
+        // The default external encoding is seeded at startup and can
+        // never be unset again, so the fallback only covers a `Globals`
+        // that `init_default_external` never ran on.
+        Some(gvar(IdentId::GVAR_DEFAULT_EXTERNAL).unwrap_or_else(|| {
             let enc_class = encoding_class(globals);
             globals
                 .store
@@ -6685,7 +6685,7 @@ fn dynamic_alias_object(globals: &Globals, name: &str) -> Option<Value> {
                 .unwrap_or(Value::nil())
         }))
     } else if name.eq_ignore_ascii_case("internal") {
-        gvar("$DEFAULT_INTERNAL")
+        gvar(IdentId::GVAR_DEFAULT_INTERNAL)
     } else {
         None
     }

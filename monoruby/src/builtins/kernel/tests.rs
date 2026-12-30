@@ -4479,9 +4479,11 @@ fn argf_basic_shape() {
 fn argf_enumerable_aliases() {
     run_test_no_result_check(
         r#"
-              %i[path file each_line lines eof eof? readlines read to_a].each do |m|
+              %i[path file each_line eof eof? readlines read to_a].each do |m|
                 raise "ARGF missing ##{m}" unless ARGF.respond_to?(m)
               end
+              # Removed in Ruby 3.0.
+              raise "ARGF has #lines" if ARGF.respond_to?(:lines)
               :ok
             "#,
     );
