@@ -631,9 +631,20 @@ impl RubyDiv for i64 {
 
 impl RubyDiv for f64 {
     type Output = f64;
+    /// CRuby's `double_div`: a zero divisor is not handed to the hardware.
+    /// The only quotient that differs is `0.0 / 0.0` (either sign), which
+    /// is `nan("")`, the NaN with the sign bit clear, where x86-64's
+    /// `divsd` answers its default NaN with the sign bit set; `pack("G")`
+    /// shows the difference. `x / 0.0` for any other `x` is the same
+    /// infinity or NaN either way. The JIT's inline division does the same
+    /// (`arch/x86_64/compile/binary_op.rs`, `float_div`).
     #[inline]
     fn ruby_div(&self, rhs: &f64) -> Self::Output {
-        self / rhs
+        if *rhs == 0.0 && *self == 0.0 {
+            f64::from_bits(0x7ff8_0000_0000_0000)
+        } else {
+            self / rhs
+        }
     }
 }
 

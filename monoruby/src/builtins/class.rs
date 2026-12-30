@@ -170,6 +170,9 @@ pub(super) fn init(globals: &mut Globals) {
         alloc_fid,
         Visibility::Private,
     );
+    // Left out of the reflection lists (`private_methods`, …), as the
+    // `__name` helpers are.
+    globals.store.set_builtin_allocate(alloc_fid);
     // The twin of the Ruby `Class#new` for a call site whose scope may
     // refine `initialize` (`Store::site_target`). In no method table: a
     // site reaches it only by that redirection, under the name `new`.
@@ -493,6 +496,13 @@ pub(crate) fn call_alloc_func(globals: &mut Globals, class_id: ClassId) -> Resul
         // same string `Module#name` reports — `ClassId::get_name` gives
         // only the leaf.
         None => {
+            // `class_get_alloc_func`: a class `Class.allocate` made, with
+            // no superclass to take an allocator from yet.
+            if is_uninitialized(globals, globals.store[class_id].get_module()) {
+                return Err(MonorubyErr::typeerr(
+                    "can't instantiate uninitialized class",
+                ));
+            }
             let name = globals.store.get_class_name(class_id);
             Err(MonorubyErr::typeerr(format!("allocator undefined for {name}")))
         }

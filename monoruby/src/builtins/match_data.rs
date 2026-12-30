@@ -7,12 +7,20 @@ use super::*;
 pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_class_under_obj("MatchData", MATCHDATA_CLASS, ObjTy::MATCHDATA);
     globals.store[MATCHDATA_CLASS].clear_alloc_func();
-    // CRuby explicitly undefines `MatchData.allocate` (via
-    // `rb_undef_method` on the singleton class) so calling it raises
-    // `NoMethodError` rather than the default `TypeError: allocator
-    // undefined`. Mirror that by defining a class method that raises
-    // NoMethodError directly.
-    globals.define_builtin_class_func(MATCHDATA_CLASS, "allocate", allocate_undefined, 0);
+    // CRuby: `rb_undef_method(CLASS_OF(rb_cMatch), "allocate")` and
+    // `"new"`. Both are undefined on the singleton class, so calling
+    // either is a NoMethodError (`undefined method 'allocate' for class
+    // MatchData`), `respond_to?` answers false and a subclass inherits
+    // the undefinition.
+    // (`Class#new` is not defined yet: no ancestry check.)
+    let meta = globals.store.get_metaclass(MATCHDATA_CLASS).id();
+    globals.add_empty_method(meta, IdentId::ALLOCATE, Visibility::Undefined);
+    globals.add_empty_method(meta, IdentId::NEW, Visibility::Undefined);
+    let init_copy_fid = globals.define_builtin(
+        MATCHDATA_CLASS,
+        builtin_sig("initialize_copy", MATCH_INITIALIZE_COPY_SIG).private(),
+    );
+    globals.store.add_replacing_initialize_copy(init_copy_fid);
     globals.define_builtin_func(MATCHDATA_CLASS, "captures", captures, 0);
     globals.define_builtin_func(MATCHDATA_CLASS, "to_a", to_a, 0);
     globals.define_builtin(MATCHDATA_CLASS, builtin_sig("[]", INDEX_SIG));
@@ -206,20 +214,42 @@ fn hash(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
     Ok(Value::from_hash_digest(h.finish()))
 }
 
-/// Stand-in for the undefined `MatchData.allocate`. Raises NoMethodError
-/// to match CRuby (where the method is `rb_undef_method`-removed).
+///
+/// ### MatchData#initialize_copy
+///
+/// - initialize_copy(orig) -> self
+///
+/// CRuby's `match_init_copy`: after `rb_obj_init_copy`'s checks (the
+/// receiver itself, a frozen receiver, another class), the receiver
+/// becomes the match *orig* is: its subject, its Regexp and its
+/// registers. `dup` and `clone` do not come here while the hooks are
+/// the builtin ones: their shallow copy is that already
+/// (`Store::add_replacing_initialize_copy`).
 #[monoruby_builtin]
-fn allocate_undefined(
+fn match_initialize_copy(
     _: &mut Executor,
     globals: &mut Globals,
-    _lfp: Lfp,
+    lfp: Lfp,
     _: BytecodePtr,
+    orig: Value,
 ) -> Result<Value> {
-    Err(MonorubyErr::method_not_found_for_class(
-        &globals.store,
-        IdentId::ALLOCATE,
-        MATCHDATA_CLASS,
-    ))
+    let mut self_ = lfp.self_val();
+    if self_.id() == orig.id() {
+        return Ok(self_);
+    }
+    self_.ensure_not_frozen(&globals.store)?;
+    if orig.ty() != Some(ObjTy::MATCHDATA)
+        || self_.real_class(globals).id() != orig.real_class(globals).id()
+    {
+        return Err(MonorubyErr::typeerr(
+            "initialize_copy should take same class object",
+        ));
+    }
+    let mut inner = orig.as_match_data().clone();
+    // The copy is an object of the program's, never a `gsub` walk's.
+    inner.set_walk_owned(false);
+    *self_.as_match_data_mut() = inner;
+    Ok(self_)
 }
 
 /// A capture-name argument (Symbol or String) as the string the regexp's

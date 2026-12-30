@@ -75,12 +75,12 @@ class File
     def owned?    ; (@__uid || __uninitialized) == Process.euid ; end
     def grpowned? ; File.__group_member?(@__gid || __uninitialized) ; end
 
-    def readable?       ; _access_ok?(Process.euid, 4) ; end
-    def readable_real?  ; _access_ok?(Process.uid, 4) ; end
-    def writable?       ; _access_ok?(Process.euid, 2) ; end
-    def writable_real?  ; _access_ok?(Process.uid, 2) ; end
-    def executable?     ; _access_ok?(Process.euid, 1) ; end
-    def executable_real? ; _access_ok?(Process.uid, 1) ; end
+    def readable?       ; __access_ok?(Process.euid, 4) ; end
+    def readable_real?  ; __access_ok?(Process.uid, 4) ; end
+    def writable?       ; __access_ok?(Process.euid, 2) ; end
+    def writable_real?  ; __access_ok?(Process.uid, 2) ; end
+    def executable?     ; __access_ok?(Process.euid, 1) ; end
+    def executable_real? ; __access_ok?(Process.uid, 1) ; end
 
     # access(2)-style permission check against this stat's mode bits.
     # The superuser reads/writes anything and executes whenever any x
@@ -88,7 +88,7 @@ class File
     # a member of the file's group, by the real, the effective or a
     # supplementary group (CRuby's `rb_group_member`, for the `_real?`
     # predicates as well).
-    private def _access_ok?(uid, bit)
+    private def __access_ok?(uid, bit)
       __uninitialized if @__mode.nil?
       if uid == 0
         return bit != 1 || ((@__mode || __uninitialized) & 0o111) != 0

@@ -2144,11 +2144,16 @@ impl ClassInfoTable {
     /// of, so the reflection lists (`instance_methods`, `methods`, …)
     /// leave it out: a `__name` that is not a `__name__` (`__send__`,
     /// `__id__`, `__method__`, `__getobj__` are real), implemented
-    /// natively or in the `builtins/*.rb` bootstrap tree.
+    /// natively or in the `builtins/*.rb` bootstrap tree. The allocator
+    /// of the Ruby `Class#new` is one too, known by its `FuncId`: its
+    /// name, `__builtin_allocate__`, has the shape of a real one.
     fn is_internal_helper(&self, name: IdentId, entry: &MethodTableEntry) -> bool {
         let Some(func_id) = entry.func_id() else {
             return false;
         };
+        if Some(func_id) == self.builtin_allocate {
+            return true;
+        }
         let name = name.get_name();
         name.starts_with("__") && !name.ends_with("__") && self.builtin_funcs.contains(&func_id)
     }
@@ -3435,13 +3440,18 @@ impl Store {
             .iter()
             .copied()
             .filter(|func_id| {
-                self[*func_id].name().is_some_and(|name| {
-                    let name = name.get_name();
-                    name.starts_with("__")
-                        && (!name.ends_with("__") || name == "__builtin_allocate__")
-                })
+                Some(*func_id) == self.classes.builtin_allocate
+                    || self[*func_id].name().is_some_and(|name| {
+                        let name = name.get_name();
+                        name.starts_with("__") && !name.ends_with("__")
+                    })
             })
             .collect()
+    }
+
+    /// Record `Class#__builtin_allocate__` (`ClassInfoTable::builtin_allocate`).
+    pub(crate) fn set_builtin_allocate(&mut self, func_id: FuncId) {
+        self.classes.builtin_allocate = Some(func_id);
     }
 
     ///

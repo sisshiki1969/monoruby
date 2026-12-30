@@ -217,6 +217,7 @@ Neither a coverage gap nor a guard difference, but worth knowing:
 | **A panic inside a compile** | contained at every entry point (`compiler.rs` `contain_compile_panic`): nothing is published, the warm-up counter has run out so the method / loop stays interpreted, and a failed recompile leaves the old code deopting as before | the same for a first compile; a *recompile* panic additionally sets a Ruby `FatalError` (the row below) |
 | **`RecompileDeopt` error exit** | `error: None` | needs `Some(ir.new_error(state))` — a recompile-time panic surfaces as a Ruby `FatalError` to branch to (`jitgen/compile.rs`) |
 | **GC frame tracing** | `alloc.rs`'s `record_frames` walks `rbp` via inline asm | not implemented (x86-only debug aid) |
+| **Float division by zero** | a `vucomisd` of the divisor against `0.0` ahead of the `vdivsd`; `0.0 / 0.0` takes a cold path that answers the NaN with the sign bit clear, as CRuby's `double_div` does (`float_div_by_zero`): `divsd`'s default NaN has the sign bit set, and `pack("G")` shows it | a bare `fdiv`: the default NaN of AArch64 is the one with the sign bit clear |
 | **Loop-JIT entry `sp`** | `lea rsp, [rbp - depth]` | `sub`+`mov sp` to the same depth | 
 
 The last row is symmetric by design: both pin the entry to

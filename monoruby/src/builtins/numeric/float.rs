@@ -1412,7 +1412,7 @@ fn quo(
             return Err(MonorubyErr::cant_convert_into_float(globals, rhs));
         }
     };
-    Ok(Value::float(lhs / rhs_f))
+    Ok(Value::float(lhs.ruby_div(&rhs_f)))
 }
 
 /// ### Float#eql?

@@ -449,7 +449,23 @@ impl Codegen {
                     BinOpK::Add => monoasm!( &mut self.jit, vaddsd xmm(work), xmm(src1), $($src2)*; ),
                     BinOpK::Sub => monoasm!( &mut self.jit, vsubsd xmm(work), xmm(src1), $($src2)*; ),
                     BinOpK::Mul => monoasm!( &mut self.jit, vmulsd xmm(work), xmm(src1), $($src2)*; ),
-                    BinOpK::Div => monoasm!( &mut self.jit, vdivsd xmm(work), xmm(src1), $($src2)*; ),
+                    BinOpK::Div => {
+                        // A zero (or NaN) divisor leaves the line: see
+                        // `float_div_by_zero`. `xmm0` is free until the
+                        // division writes `work`.
+                        let div = self.jit.label();
+                        let done = self.jit.label();
+                        let zero = self.jit.label();
+                        monoasm!( &mut self.jit,
+                            vxorps xmm0, xmm0, xmm0;
+                            vucomisd xmm0, $($src2)*;
+                            je zero;
+                        div:
+                            vdivsd xmm(work), xmm(src1), $($src2)*;
+                        done:
+                        );
+                        self.float_div_by_zero(work, Some(src1), zero, div, done);
+                    }
                     _ => unreachable!(),
                 }
             };
@@ -498,6 +514,21 @@ impl Codegen {
             BinOpK::Add => monoasm!( &mut self.jit, vaddsd xmm(work), xmm(src1), [rip + c]; ),
             BinOpK::Sub => monoasm!( &mut self.jit, vsubsd xmm(work), xmm(src1), [rip + c]; ),
             BinOpK::Mul => monoasm!( &mut self.jit, vmulsd xmm(work), xmm(src1), [rip + c]; ),
+            // `x / 0.0` written out: only the dividend is left to look at.
+            BinOpK::Div if rhs == 0.0 => {
+                let div = self.jit.label();
+                let done = self.jit.label();
+                let zero = self.jit.label();
+                monoasm!( &mut self.jit,
+                    vxorps xmm0, xmm0, xmm0;
+                    vucomisd xmm0, xmm(src1);
+                    je zero;
+                div:
+                    vdivsd xmm(work), xmm(src1), [rip + c];
+                done:
+                );
+                self.float_div_by_zero(work, None, zero, div, done);
+            }
             BinOpK::Div => monoasm!( &mut self.jit, vdivsd xmm(work), xmm(src1), [rip + c]; ),
             _ => unreachable!(),
         }
@@ -506,6 +537,49 @@ impl Codegen {
                 vmovq [rbp - (off)], xmm(work);
             );
         }
+    }
+
+    ///
+    /// The cold half of a Float division whose divisor compared equal to
+    /// `0.0` or unordered with it (`zero`; `xmm0` holds `0.0`).
+    ///
+    /// CRuby's `double_div` does not hand a zero divisor to the hardware,
+    /// and the one quotient that shows it is `0.0 / 0.0` (either sign of
+    /// either): `nan("")`, the NaN with the sign bit clear, where `divsd`
+    /// answers the default NaN, whose sign bit is set (`[x].pack("G")`
+    /// tells them apart, #3288). So `work` gets that NaN when the dividend
+    /// `lhs` is a zero too, and every other case — a NaN divisor, `x /
+    /// 0.0` for another `x` — goes back to the division at `div`, whose
+    /// answer is CRuby's. `lhs` is `None` when the comparison that came
+    /// here was the dividend's, against a divisor known to be zero.
+    ///
+    fn float_div_by_zero(
+        &mut self,
+        work: u64,
+        lhs: Option<u64>,
+        zero: DestLabel,
+        div: DestLabel,
+        done: DestLabel,
+    ) {
+        let nan = self.jit.const_i64(0x7ff8_0000_0000_0000);
+        self.jit.select_page(1);
+        monoasm!( &mut self.jit,
+        zero:
+            // Unordered: a NaN operand, which the division propagates.
+            jp   div;
+        );
+        if let Some(lhs) = lhs {
+            monoasm!( &mut self.jit,
+                vucomisd xmm0, xmm(lhs);
+                jne  div;
+                jp   div;
+            );
+        }
+        monoasm!( &mut self.jit,
+            vmovq xmm(work), [rip + nan];
+            jmp  done;
+        );
+        self.jit.select_page(0);
     }
 }
 

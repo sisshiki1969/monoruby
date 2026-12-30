@@ -168,12 +168,13 @@ pub(super) struct WellKnown {
     default_copy_hooks: Option<[FuncId; 3]>,
     /// The builtin `Array#` / `String#` / `Hash#` / `Set#initialize_copy`,
     /// each its class's `replace`, and `Range#` / `Struct#` /
-    /// `Data#` / `Time#` / `Regexp#initialize_copy`, which take over what
+    /// `Data#` / `Time#` / `Regexp#` / `MatchData#` /
+    /// `File::Stat#initialize_copy`, which take over what
     /// the object is made of. A copy the
     /// hook fills is, in the end, the shallow copy (frozen, for a Data),
     /// so a class that resolves the hook to one of them counts as using
     /// the default ones.
-    replacing_initialize_copy: [Option<FuncId>; 10],
+    replacing_initialize_copy: [Option<FuncId>; 12],
     /// `Data#initialize_copy`, the one of them that freezes the copy.
     data_initialize_copy: Option<FuncId>,
     /// What `to_s` resolved to, once the builtins had finished defining
@@ -250,7 +251,7 @@ impl WellKnown {
             symbol_to_proc_fid: None,
             symbol_to_proc_memo: std::cell::Cell::new((u32::MAX, true)),
             default_copy_hooks: None,
-            replacing_initialize_copy: [None; 10],
+            replacing_initialize_copy: [None; 12],
             data_initialize_copy: None,
             builtin_to_s: None,
             enum_direct_sources: [None; 3],

@@ -8449,7 +8449,14 @@ pub(super) fn io_encodings(
     io: Value,
 ) -> (crate::value::Encoding, Option<crate::value::Encoding>) {
     use crate::value::Encoding as E;
-    let ext_v = read_io_encoding(globals, io, false);
+    let mut ext_v = read_io_encoding(globals, io, false);
+    if ext_v.is_nil() {
+        // A stream with no external encoding of its own — one opened for
+        // writing too ("r+", "w+"), or set to nil — reads in
+        // `Encoding.default_external` as it is at the read (CRuby's
+        // `io_read_encoding`), whatever `#external_encoding` answers.
+        ext_v = enc_default_external_obj(globals);
+    }
     let int_v = read_io_encoding(globals, io, true);
     let ext = enc_obj_to_enum(globals, ext_v).unwrap_or(E::UTF8);
     let intl = if int_v.is_nil() {

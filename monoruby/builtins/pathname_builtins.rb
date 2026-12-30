@@ -190,8 +190,9 @@
 #
 class Pathname
 
-  # The version string.
-  VERSION = "0.4.0"
+  # The version string. Not frozen: CRuby's pathname_builtin.rb has no
+  # `frozen_string_literal` comment.
+  VERSION = +"0.4.0"
 
   # :stopdoc:
 

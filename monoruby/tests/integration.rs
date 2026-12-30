@@ -89,6 +89,7 @@ mod converter_error_hop;
 mod converter_iso2022jp_cap;
 mod converter_not_found;
 mod converter_partial_input;
+mod copy_hooks_nan_sign_read_encoding;
 mod copy_propagation;
 mod core_4_0_gaps;
 mod core_api_audit;

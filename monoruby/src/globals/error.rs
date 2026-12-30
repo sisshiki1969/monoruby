@@ -2254,6 +2254,19 @@ impl MonorubyErr {
         .quoting(store, val)
     }
 
+    /// [`Self::cant_modify_frozen`] for a receiver whose `inspect` is a
+    /// method written in Ruby: *shown* is what it answered.
+    pub(crate) fn cant_modify_frozen_shown(store: &Store, val: Value, shown: &str) -> MonorubyErr {
+        MonorubyErr::new(
+            MonorubyErrKind::Frozen(Some(val)),
+            format!(
+                "can't modify frozen {}: {shown}",
+                val.get_real_class_name(store),
+            ),
+        )
+        .quoting(store, val)
+    }
+
     pub(crate) fn loaderr(msg: impl ToString, path: PathBuf) -> MonorubyErr {
         MonorubyErr::new(MonorubyErrKind::Load(path), msg)
     }

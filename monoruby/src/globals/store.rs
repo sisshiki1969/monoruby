@@ -2568,6 +2568,10 @@ pub struct ClassInfoTable {
     /// `builtins/*.rb` bootstrap bodies — as they are installed as
     /// methods; `is_internal_helper` finds its own helpers among them.
     pub(in crate::globals) builtin_funcs: HashSet<FuncId>,
+    /// `Class#__builtin_allocate__`, the allocator the Ruby `Class#new`
+    /// calls: an internal helper as the `__name` ones are, whatever its
+    /// name looks like (`is_internal_helper`).
+    pub(in crate::globals) builtin_allocate: Option<FuncId>,
     /// The builtins a program replaced or removed: `(class, name)` ->
     /// the function monoruby had installed there when its own builtins
     /// had finished defining themselves (`original_builtins_armed`). What
@@ -2659,6 +2663,7 @@ impl ClassInfoTable {
             display_store: vec![None; 100],
             native_targets,
             builtin_funcs: HashSet::default(),
+            builtin_allocate: None,
             original_builtins: HashMap::default(),
             original_builtins_armed: false,
             builtin_call_cache: HashMap::default(),
