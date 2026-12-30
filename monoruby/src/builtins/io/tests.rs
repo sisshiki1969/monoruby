@@ -1,3 +1,4 @@
+use super::*;
 use crate::tests::*;
 
 #[test]
@@ -6352,4 +6353,88 @@ fn gets_paragraph_with_a_limit() {
         res
         "##,
     );
+}
+
+/// Data that merely waits to be read is no priority data. macOS's poll(2)
+/// says it is, for a pipe (#3324).
+#[test]
+fn a_priority_wait_does_not_take_ordinary_data() {
+    run_test_once(
+        r##"
+            def clock(id) = Process.clock_gettime(id)
+            r, w = IO.pipe
+            w.syswrite("x")
+            res = [r.wait_priority(0), r.wait(IO::PRIORITY, 0)]
+            res << r.wait(IO::PRIORITY | IO::READABLE, 0)
+            res << w.wait(IO::PRIORITY | IO::WRITABLE, 0)
+            # The whole time is waited, and without spinning.
+            wall = clock(Process::CLOCK_MONOTONIC)
+            cpu = clock(Process::CLOCK_THREAD_CPUTIME_ID)
+            res << r.wait_priority(0.3)
+            res << (clock(Process::CLOCK_MONOTONIC) - wall >= 0.29)
+            res << (clock(Process::CLOCK_THREAD_CPUTIME_ID) - cpu < 0.2)
+            # A close ends a wait with no end.
+            t = Thread.new do
+              r.wait_priority
+            rescue IOError => e
+              e.message
+            end
+            sleep 0.15
+            res << t.alive?
+            r.close
+            res << t.value
+            res
+            "##,
+    );
+}
+
+/// The wait macOS uses for `IO::PRIORITY`, on every system: here the
+/// hangup of a pipe is what poll(2) reports and select(2) does not count.
+#[test]
+fn single_fd_wait_by_select() {
+    let mut globals = Globals::new_test();
+    let ios = globals
+        .run(
+            r#"r, w = IO.pipe
+               w.syswrite("x")
+               eof, w2 = IO.pipe
+               w2.close
+               closed, _ = IO.pipe
+               closed.close
+               late, w3 = IO.pipe
+               $wait_by_select_keep = [r, w, eof, closed, late, w3]"#,
+            std::path::Path::new("."),
+        )
+        .unwrap();
+    let ios: Vec<Value> = ios.as_array_inner().iter().copied().collect();
+    let mut vm = Executor::init(&mut globals, "single_fd_wait_by_select").unwrap();
+    let mut wait = |io: usize, events: i16, timeout_ms: i32| {
+        wait_single_fd_by_select(&mut vm, &mut globals, ios[io], events, timeout_ms)
+            .map_err(|err| err.message().to_string())
+    };
+    let (input, output, priority) = (
+        libc::POLLIN as i16,
+        libc::POLLOUT as i16,
+        libc::POLLPRI as i16,
+    );
+    // Data, and room for some.
+    assert_eq!(wait(0, input | priority, -1), Ok(input));
+    assert_eq!(wait(0, priority, 0), Ok(0));
+    assert_eq!(wait(1, output | priority, -1), Ok(output));
+    // The hangup is readable, and no reason to spin.
+    assert_eq!(wait(2, input | priority, 0), Ok(input));
+    let start = std::time::Instant::now();
+    assert_eq!(wait(2, priority, 250), Ok(0));
+    assert!(start.elapsed() >= std::time::Duration::from_millis(250));
+    assert_eq!(wait(3, priority, 0), Err("closed stream".to_string()));
+    // What comes during the wait ends it.
+    let fd = ios[5].as_io_inner().fileno().unwrap();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // SAFETY: one byte from a valid buffer, to a descriptor that
+        // stays open until this thread is joined.
+        unsafe { libc::write(fd, b"y".as_ptr().cast(), 1) }
+    });
+    assert_eq!(wait(4, input | priority, 10_000), Ok(input));
+    assert_eq!(writer.join().unwrap(), 1);
 }

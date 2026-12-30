@@ -7772,6 +7772,112 @@ fn select_once(
     res
 }
 
+/// Wait until select(2) finds one of the descriptors of `fds` ready, which
+/// `ready` then holds per list; `false` when `timeout` passes first (`None`:
+/// there is no end to the wait). `check` is asked before every look at the
+/// descriptors but the first, and its error ends the wait.
+///
+/// The thread does not block in select(2): other threads want to run
+/// meanwhile, and on the main thread a signal must end the wait even when
+/// it arrives just before the syscall, where it interrupts nothing (#2816)
+/// — which only the scheduler's park sees to. So ask select(2) with a zero
+/// timeout, and sleep on the scheduler's fd poller in between.
+///
+/// select(2) stays the judge of what is ready, as in CRuby. The poller is
+/// poll(2), which reports a hangup or an error whatever was asked, and
+/// which of those make a descriptor readable, writable or exceptional
+/// differs between select(2) and poll(2) and from one system to the next (a
+/// closed pipe in the error list, the read end of a finished pipe in the
+/// write list, `POLLPRI` for any data in a pipe on macOS).
+fn wait_by_select(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    fds: &SelectFds,
+    ready: &mut [FdSet; 3],
+    timeout: Option<std::time::Duration>,
+    check: impl Fn() -> Result<()>,
+) -> Result<bool> {
+    let nfds = fds.nfds();
+    // Whether select(2) finds anything ready right now. An
+    // interrupted call found nothing; the interrupt is delivered
+    // when the thread parks.
+    let mut probe = |globals: &Globals| -> Result<bool> {
+        let mut zero = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        match select_once(fds, nfds, ready, &mut zero) {
+            Ok(n) => Ok(n > 0),
+            Err(err) if err.raw_os_error() == Some(libc::EINTR) => Ok(false),
+            Err(err) => Err(MonorubyErr::errno_plain(&globals.store, &err)),
+        }
+    };
+    if probe(globals)? {
+        return Ok(true);
+    }
+    // An enormous timeout (e.g. select(..., 2**62)) must not
+    // overflow Instant arithmetic: treat it as "no deadline".
+    let deadline = timeout.and_then(|dur| std::time::Instant::now().checked_add(dur));
+    // What the poller waits on. An entry leaves once poll(2)
+    // reports something for it that select(2) does not count as
+    // ready: a wait on it would return at once, every time. From
+    // then on select(2) is asked again at intervals, since
+    // nothing reports a change of that descriptor any more.
+    const REPROBE: std::time::Duration = std::time::Duration::from_millis(100);
+    let mut dropped = false;
+    let mut waits: Vec<libc::pollfd> = [
+        (&fds.read, libc::POLLIN),
+        (&fds.write, libc::POLLOUT),
+        (&fds.error, libc::POLLPRI),
+    ]
+    .into_iter()
+    .flat_map(|(list, events)| {
+        list.iter().map(move |&fd| libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        })
+    })
+    .collect();
+    loop {
+        let now = std::time::Instant::now();
+        if let Some(dl) = deadline
+            && now >= dl
+        {
+            return Ok(false);
+        }
+        // SAFETY: `waits` is a valid array of its length; zero
+        // timeout.
+        let reported = unsafe { libc::poll(waits.as_mut_ptr(), waits.len() as libc::nfds_t, 0) };
+        if reported > 0 {
+            // Either something became ready since the probe, or
+            // poll(2) reports what select(2) does not count. The
+            // probe that follows tells which.
+            if probe(globals)? {
+                return Ok(true);
+            }
+            waits.retain(|w| w.revents == 0);
+            dropped = true;
+        }
+        let until = match (dropped, deadline) {
+            (false, dl) => dl,
+            (true, Some(dl)) => Some(dl.min(now + REPROBE)),
+            (true, None) => Some(now + REPROBE),
+        };
+        if waits.is_empty() {
+            let dur = until.map(|dl| dl.saturating_duration_since(now));
+            crate::scheduler::sleep(vm, globals, dur)?;
+        } else {
+            let pairs: Vec<(i32, i16)> = waits.iter().map(|w| (w.fd, w.events)).collect();
+            crate::scheduler::wait_fds(vm, globals, &pairs, until)?;
+        }
+        check()?;
+        if probe(globals)? {
+            return Ok(true);
+        }
+    }
+}
+
 /// The Array given as one of `IO.select`'s lists; `nil` is no list.
 fn select_list(globals: &Globals, arg: Value) -> Result<Option<Array>> {
     if arg.is_nil() {
@@ -7962,104 +8068,14 @@ fn io_select(
 
     // The descriptors found ready, per list.
     let mut ready: [FdSet; 3] = Default::default();
-    let nfds = fds.nfds();
-
-    // The thread does not block in select(2): other threads want to
-    // run meanwhile, and on the main thread a signal must end the
-    // wait even when it arrives just before the syscall, where it
-    // interrupts nothing (#2816) — which only the scheduler's park
-    // sees to. So ask select(2) with a zero timeout, and sleep on
-    // the scheduler's fd poller in between.
-    //
-    // select(2) stays the judge of what is ready, as in CRuby. The
-    // poller is poll(2), which reports a hangup or an error whatever
-    // was asked, and which of those make a descriptor readable,
-    // writable or exceptional differs between select(2) and poll(2)
-    // and from one system to the next (a closed pipe in the error
-    // list, the read end of a finished pipe in the write list,
-    // `POLLPRI` together with `POLLHUP` on macOS).
-    //
-    // Whether select(2) finds anything ready right now. An
-    // interrupted call found nothing; the interrupt is delivered
-    // when the thread parks.
-    let mut probe = |globals: &Globals| -> Result<bool> {
-        let mut zero = libc::timeval {
-            tv_sec: 0,
-            tv_usec: 0,
-        };
-        match select_once(&fds, nfds, &mut ready, &mut zero) {
-            Ok(n) => Ok(n > 0),
-            Err(err) if err.raw_os_error() == Some(libc::EINTR) => Ok(false),
-            Err(err) => Err(MonorubyErr::errno_plain(&globals.store, &err)),
-        }
-    };
-    if !(probe(globals)? || fds.has_pending) {
-        // An enormous timeout (e.g. select(..., 2**62)) must not
-        // overflow Instant arithmetic: treat it as "no deadline".
-        let deadline = timeout.and_then(|tv| {
-            std::time::Instant::now().checked_add(std::time::Duration::new(
-                tv.tv_sec.max(0) as u64,
-                (tv.tv_usec.clamp(0, 999_999) as u32) * 1000,
-            ))
-        });
-        // What the poller waits on. An entry leaves once poll(2)
-        // reports something for it that select(2) does not count as
-        // ready: a wait on it would return at once, every time. From
-        // then on select(2) is asked again at intervals, since
-        // nothing reports a change of that descriptor any more.
-        const REPROBE: std::time::Duration = std::time::Duration::from_millis(100);
-        let mut dropped = false;
-        let mut waits: Vec<libc::pollfd> = [
-            (&fds.read, libc::POLLIN),
-            (&fds.write, libc::POLLOUT),
-            (&fds.error, libc::POLLPRI),
-        ]
-        .into_iter()
-        .flat_map(|(list, events)| {
-            list.iter().map(move |&fd| libc::pollfd {
-                fd,
-                events,
-                revents: 0,
-            })
-        })
-        .collect();
-        loop {
-            let now = std::time::Instant::now();
-            if let Some(dl) = deadline
-                && now >= dl
-            {
-                return Ok(Value::nil());
-            }
-            // SAFETY: `waits` is a valid array of its length; zero
-            // timeout.
-            let reported =
-                unsafe { libc::poll(waits.as_mut_ptr(), waits.len() as libc::nfds_t, 0) };
-            if reported > 0 {
-                // Either something became ready since the probe, or
-                // poll(2) reports what select(2) does not count. The
-                // probe that follows tells which.
-                if probe(globals)? {
-                    break;
-                }
-                waits.retain(|w| w.revents == 0);
-                dropped = true;
-            }
-            let until = match (dropped, deadline) {
-                (false, dl) => dl,
-                (true, Some(dl)) => Some(dl.min(now + REPROBE)),
-                (true, None) => Some(now + REPROBE),
-            };
-            if waits.is_empty() {
-                let dur = until.map(|dl| dl.saturating_duration_since(now));
-                crate::scheduler::sleep(vm, globals, dur)?;
-            } else {
-                let pairs: Vec<(i32, i16)> = waits.iter().map(|w| (w.fd, w.events)).collect();
-                crate::scheduler::wait_fds(vm, globals, &pairs, until)?;
-            }
-            if probe(globals)? {
-                break;
-            }
-        }
+    let timeout = timeout.map(|tv| {
+        std::time::Duration::new(
+            tv.tv_sec.max(0) as u64,
+            (tv.tv_usec.clamp(0, 999_999) as u32) * 1000,
+        )
+    });
+    if !wait_by_select(vm, globals, &fds, &mut ready, timeout, || Ok(()))? && !fds.has_pending {
+        return Ok(Value::nil());
     }
 
     select_result(
@@ -8950,6 +8966,11 @@ fn wait_single_fd_events(
     events: i16,
     timeout_ms: i32,
 ) -> Result<i16> {
+    // macOS's poll(2) reports `POLLPRI` for any data in a pipe, and CRuby
+    // asks select(2) there (#3324).
+    if cfg!(target_os = "macos") && events & libc::POLLPRI as i16 != 0 {
+        return wait_single_fd_by_select(vm, globals, self_val, events, timeout_ms);
+    }
     let deadline = if timeout_ms >= 0 {
         Some(std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64))
     } else {
@@ -8970,6 +8991,56 @@ fn wait_single_fd_events(
         let fd = self_val.as_io_inner().wait_fd_for(events)?;
         crate::scheduler::wait_fd(vm, globals, fd, events, deadline)?;
     }
+}
+
+/// [`wait_single_fd_events`] with select(2) as the judge of what is ready.
+fn wait_single_fd_by_select(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    self_val: Value,
+    events: i16,
+    timeout_ms: i32,
+) -> Result<i16> {
+    ensure_io_open(self_val)?;
+    let fd = self_val.as_io_inner().wait_fd_for(events)?;
+    let mut fds = SelectFds::default();
+    let mut ready: [FdSet; 3] = Default::default();
+    let lists = [
+        (&mut fds.read, libc::POLLIN as i16),
+        (&mut fds.write, libc::POLLOUT as i16),
+        (&mut fds.error, libc::POLLPRI as i16),
+    ];
+    for (list, event) in lists {
+        if events & event != 0 {
+            list.push(fd);
+        }
+    }
+    let timeout = u64::try_from(timeout_ms)
+        .ok()
+        .map(std::time::Duration::from_millis);
+    // The descriptor may be waited for with a sleep, which its close does
+    // not end.
+    let check = || {
+        if self_val.as_io_inner().is_closed() {
+            return Err(MonorubyErr::ioerr("stream closed in another thread"));
+        }
+        Ok(())
+    };
+    if !wait_by_select(vm, globals, &fds, &mut ready, timeout, check)? {
+        return Ok(0);
+    }
+    let [read, write, error] = &ready;
+    let mut revents = 0;
+    for (set, event) in [
+        (read, libc::POLLIN as i16),
+        (write, libc::POLLOUT as i16),
+        (error, libc::POLLPRI as i16),
+    ] {
+        if set.is_set(fd) {
+            revents |= event;
+        }
+    }
+    Ok(revents)
 }
 
 fn poll_single_fd(self_val: Value, events: i16, timeout_ms: i32) -> Result<i16> {
