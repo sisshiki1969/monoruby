@@ -793,6 +793,18 @@ pub(crate) fn pack(
     // `buffer: nil` is the keyword's default.
     let buffer = buffer.filter(|b| !b.is_nil());
     if buffer.is_none() {
+        // A single unwrapped Base64 directive consumes just the first
+        // String. Leave coercion, missing arguments and buffers to pack.
+        if template == "m0"
+            && let Some(s) = ary.first().and_then(Value::is_rstring_inner)
+        {
+            let bytes = base64_encode(s.as_bytes(), 0).into_bytes();
+            return Ok(Value::string_from_inner(RStringInner::from_vec_cr(
+                bytes,
+                Encoding::UsAscii,
+                CodeRange::SevenBit,
+            )));
+        }
         if let Some(result) = pack_single_numeric(vm, globals, ary, template) {
             return result;
         }

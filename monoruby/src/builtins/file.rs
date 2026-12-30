@@ -550,24 +550,52 @@ fn file_join(
     // String, and only the second pass converts the rest and scans for NUL.
     // So an ASCII-incompatible argument outranks a NUL byte in an earlier
     // one, however deeply that one is nested.
+    let mut strings_only = true;
+    let mut capacity = 0;
     for v in rest.iter() {
         if let Some(rs) = v.is_rstring() {
             check_path_encoding(globals, &rs)?;
+            capacity += rs.as_bytes().len() + 1;
+        } else {
+            strings_only = false;
         }
+    }
+    if strings_only {
+        // No conversion can run Ruby or mutate a component. Borrow the
+        // bytes directly, checking all NULs before encoding negotiation.
+        let parts = rest.iter().map(|v| {
+            let s = v.as_rstring_inner();
+            (s.as_bytes(), s.encoding())
+        });
+        if parts.clone().any(|(bytes, _)| bytes.contains(&0)) {
+            return Err(MonorubyErr::argumenterr("string contains null byte"));
+        }
+        return join_path_parts(globals, parts, capacity);
     }
     let mut parts = Vec::with_capacity(rest.len());
     let mut seen = vec![];
     for v in rest.iter().cloned() {
         flatten(vm, globals, &mut parts, v, &mut seen)?;
     }
+    let capacity = parts.iter().map(|(p, _)| p.len() + 1).sum();
+    join_path_parts(
+        globals,
+        parts.iter().map(|(p, enc)| (p.as_slice(), *enc)),
+        capacity,
+    )
+}
+
+fn join_path_parts<'a>(
+    globals: &Globals,
+    parts: impl Iterator<Item = (&'a [u8], crate::value::Encoding)>,
+    capacity: usize,
+) -> Result<Value> {
     // Join adjacent components with a single separator. When both sides of a
     // junction already carry a separator, CRuby keeps the right part's leading
     // separators and drops the left part's trailing ones ("usr//" + "/bin" ->
     // "usr/bin", "usr/" + "//bin" -> "usr//bin"); when exactly one side has one
     // it is reused; when neither does a "/" is inserted.
-    // Room for every component plus a separator between each pair.
-    let mut path: Vec<u8> =
-        Vec::with_capacity(parts.iter().map(|(p, _)| p.len() + 1).sum::<usize>());
+    let mut path = crate::value::rvalue::StringBuf::with_capacity(capacity);
     // CRuby's `rb_file_join` starts from a fresh buffer (BINARY — hence
     // `File.join()` and `File.join([])` are ASCII-8BIT), copies the first
     // component's encoding onto it, and `rb_str_buf_append`s the rest, so
@@ -583,26 +611,26 @@ fn file_join(
     // `us_ascii_home.dup << "x"` stays US-ASCII).
     let mut enc = crate::value::Encoding::Ascii8;
     let mut ascii_only = true;
-    for (i, (part, part_enc)) in parts.iter().enumerate() {
-        let part_ascii_only = part.iter().all(|b| *b < 0x80);
+    for (i, (part, part_enc)) in parts.enumerate() {
+        let part_ascii_only = part.is_ascii();
         if i == 0 {
-            enc = *part_enc;
+            enc = part_enc;
             ascii_only = part_ascii_only;
-        } else if enc == *part_enc {
+        } else if enc == part_enc {
             ascii_only &= part_ascii_only;
         } else if enc == crate::value::Encoding::UsAscii {
-            enc = *part_enc;
+            enc = part_enc;
             ascii_only &= part_ascii_only;
         } else if ascii_only && part_ascii_only {
             // Both sides 7-bit: the accumulated encoding wins.
         } else if ascii_only {
-            enc = *part_enc;
+            enc = part_enc;
             ascii_only = false;
         } else if !part_ascii_only {
             return Err(MonorubyErr::incompatible_encoding(
                 &globals.store,
                 enc,
-                *part_enc,
+                part_enc,
             ));
         }
         if i == 0 {
@@ -620,7 +648,11 @@ fn file_join(
         }
         path.extend_from_slice(part);
     }
-    Ok(path_value(&path, enc))
+    Ok(Value::string_from_inner(RStringInner::from_buf_cr(
+        path,
+        enc,
+        CodeRange::Unknown,
+    )))
 }
 
 ///
