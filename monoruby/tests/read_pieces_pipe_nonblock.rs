@@ -197,6 +197,17 @@ fn nonblocking_pipe_waits_for_the_other_side() {
         r, w = IO.pipe
         r.close
         res << (w.write("x") rescue $!.class)
+        # A blocking pipe with another thread alive: `IO::Buffer#read`
+        # waits for the writer rather than answer `-EAGAIN`.
+        Warning[:experimental] = false
+        require "io/nonblock"
+        r, w = IO.pipe
+        r.nonblock = false
+        b = IO::Buffer.new(8)
+        t = Thread.new { sleep 0.05; w.write("late") }
+        n = b.read(r, 1)
+        t.join
+        res << [n, b.get_string(0, n), r.nonblock?]
         res
         "##,
     );
