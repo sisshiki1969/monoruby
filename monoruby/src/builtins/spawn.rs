@@ -1689,7 +1689,7 @@ pub(crate) fn do_exec(vm: &mut Executor, globals: &mut Globals, spec: &ExecSpec)
     let kicks = crate::scheduler::kicker::suspend();
     // The dispositions are left alone: the `execve` itself puts a signal
     // that is handled back to its default (`SIGPIPE` among them, see
-    // `Codegen::install_sigpipe_noop`) and leaves an ignored one ignored,
+    // `Codegen::install_noop`) and leaves an ignored one ignored,
     // and when it fails the program goes on with the handlers it had.
     let mask = EmptySigmask::new();
     // SAFETY: exec replaces this process; on failure only fd/process

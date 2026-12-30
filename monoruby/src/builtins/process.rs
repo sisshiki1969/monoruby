@@ -1261,17 +1261,67 @@ enum Hooked {
 }
 
 /// A `Process::Status` over a raw `wait(2)` status word and the pid it
-/// came from, as every wait here makes one.
-fn new_status(vm: &mut Executor, globals: &mut Globals, raw: i32, pid: i32) -> Result<Value> {
+/// came from, as every wait here makes one. One of a `waitpid(2)` that
+/// failed has the pid -1, the status word 0 and the errno (CRuby's
+/// `rb_process_status_wait`).
+fn new_status(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    raw: i32,
+    pid: i32,
+    errno: i32,
+) -> Result<Value> {
     let status_class = vm.get_qualified_constant(globals, OBJECT_CLASS, &["Process", "Status"])?;
     vm.invoke_method_inner(
         globals,
         IdentId::get_id("__new"),
         status_class,
-        &[Value::integer(raw as i64), Value::integer(pid as i64)],
+        &[
+            Value::integer(raw as i64),
+            Value::integer(pid as i64),
+            Value::integer(errno as i64),
+        ],
         None,
         None,
     )
+}
+
+/// `waitpid(2)`, issued again after a signal that did not raise: the
+/// reaped pid (0 under `WNOHANG` with no child ready) and the raw wait
+/// status, or the errno of a wait that failed. It runs with the GVL
+/// released, since it lasts as long as the child does.
+fn waitpid_retrying(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    pid: i32,
+    flags: i32,
+) -> Result<std::result::Result<(i32, i32), i32>> {
+    let mut raw: i32 = 0;
+    loop {
+        // SAFETY: waitpid is a POSIX system call; `raw` is a stack slot,
+        // so the GVL-less region touches no interpreter state.
+        let mut wait = || {
+            let ret = unsafe { libc::waitpid(pid, &mut raw, flags) };
+            (ret, std::io::Error::last_os_error())
+        };
+        // `WNOHANG` never blocks, so it is not worth letting go of the GVL.
+        let (ret, err) = if flags & libc::WNOHANG != 0 {
+            wait()
+        } else {
+            crate::scheduler::without_gvl(vm, wait)
+        };
+        if ret != -1 {
+            return Ok(Ok((ret, raw)));
+        }
+        match err.raw_os_error() {
+            // Signal handlers are installed without SA_RESTART, so a
+            // signal delivered while blocked in waitpid EINTRs it. Run
+            // the VM poll point (raise the converted SignalException, or
+            // run the trap handler) and retry the wait, matching CRuby.
+            Some(libc::EINTR) => crate::scheduler::after_eintr(vm, globals)?,
+            errno => return Ok(Err(errno.unwrap_or(0))),
+        }
+    }
 }
 
 fn hooked_waitpid(vm: &mut Executor, globals: &mut Globals, answer: Value) -> Result<Hooked> {
@@ -1301,12 +1351,22 @@ pub(super) fn system_wait(
     vm: &mut Executor,
     globals: &mut Globals,
     pid: i32,
-) -> Result<Option<(i32, Value)>> {
+) -> Result<(i32, Value)> {
     if let Some(answer) = scheduler_process_wait(vm, globals, pid, 0)? {
         let (raw, _) = hooked_status_fields(vm, globals, answer)?;
-        return Ok(Some((raw, answer)));
+        return Ok((raw, answer));
     }
-    Ok(waitpid_status(vm, globals, pid, 0)?.map(|(_, raw, status)| (raw, status)))
+    // A `waitpid(2)` that failed is not raised here, as it is in
+    // `Process.wait`: `rb_f_system` takes the Status
+    // `rb_process_status_wait` made of it, whose pid is -1 and whose
+    // status word is 0. That is how the child of a process that ignores
+    // `SIGCHLD` reads: the kernel reaps it itself, and the wait, which
+    // still lasts until the child is gone, ends in `ECHILD`.
+    let (raw, pid, errno) = match waitpid_retrying(vm, globals, pid, 0)? {
+        Ok((pid, raw)) => (raw, pid, 0),
+        Err(errno) => (0, -1, errno),
+    };
+    Ok((raw, new_status(vm, globals, raw, pid, errno)?))
 }
 
 /// `IO#close`'s wait for a popen child, and so the backtick's (CRuby's
@@ -1329,26 +1389,14 @@ pub(crate) fn wait_popen_child(
             Hooked::Reaped(_, raw, status) => Some((raw, status)),
         });
     }
-    let mut raw: i32 = 0;
-    loop {
-        let (ret, err) = crate::scheduler::without_gvl(vm, || {
-            // SAFETY: waitpid on our own child, into a stack slot.
-            let ret = unsafe { libc::waitpid(pid as libc::pid_t, &mut raw, 0) };
-            (ret, std::io::Error::last_os_error())
-        });
-        if ret >= 0 {
-            break;
-        }
-        if err.raw_os_error() != Some(libc::EINTR) {
-            // Reaped by someone else: no status to report.
-            return Ok(None);
-        }
-        // A signal: the poll point converts it, inside the wait, as
-        // `rb_waitpid` checks interrupts. One that raises leaves the
-        // child unreaped, as there.
-        crate::scheduler::after_eintr(vm, globals)?;
+    // A signal is converted at the poll point, inside the wait, as
+    // `rb_waitpid` checks interrupts. One that raises leaves the child
+    // unreaped, as there.
+    match waitpid_retrying(vm, globals, pid as i32, 0)? {
+        Ok((pid, raw)) => Ok(Some((raw, new_status(vm, globals, raw, pid, 0)?))),
+        // Reaped by someone else: no status to report.
+        Err(_) => Ok(None),
     }
-    Ok(Some((raw, new_status(vm, globals, raw, pid as i32)?)))
 }
 
 /// `waitpid(2)` with the GVL released, retried across `EINTR` after the
@@ -1368,54 +1416,14 @@ pub(super) fn waitpid_status(
             Hooked::Reaped(pid, raw, status) => Ok(Some((pid, raw, status))),
         };
     }
-    let mut status: i32 = 0;
-    let ret = loop {
-        // SAFETY: waitpid is a POSIX system call; `status` is a stack
-        // slot, so the GVL-less region touches no interpreter state.
-        let mut wait = || {
-            let ret = unsafe { libc::waitpid(pid, &mut status, flags) };
-            (ret, std::io::Error::last_os_error())
-        };
-        // `WNOHANG` never blocks, so it is not worth letting go of the GVL.
-        let (ret, err) = if flags & libc::WNOHANG != 0 {
-            wait()
-        } else {
-            crate::scheduler::without_gvl(vm, wait)
-        };
-        if ret != -1 {
-            break ret;
-        }
-        // Signal handlers are installed without SA_RESTART, so a signal
-        // delivered while blocked in waitpid EINTRs it. Run the VM poll
-        // point (raise the converted SignalException, or run the trap
-        // handler) and retry the wait, matching CRuby.
-        if err.raw_os_error() == Some(libc::EINTR) {
-            crate::scheduler::after_eintr(vm, globals)?;
-            continue;
-        }
-        // Map the OS errno to the proper `Errno::E*` (a SystemCallError),
-        // matching CRuby — e.g. `Errno::ECHILD` ("No child processes") when
-        // there is no child to reap, rather than a bare RuntimeError.
-        let msg = match err.raw_os_error() {
-            Some(errno) => crate::builtins::errno::strerror(errno),
-            None => err.to_string(),
-        };
-        return Err(MonorubyErr::from_io_err(&globals.store, &err, msg));
-    };
-    if ret == 0 {
+    match waitpid_retrying(vm, globals, pid, flags)? {
         // WNOHANG with running (not-yet-exited) children.
-        return Ok(None);
+        Ok((0, _)) => Ok(None),
+        Ok((pid, raw)) => Ok(Some((pid, raw, new_status(vm, globals, raw, pid, 0)?))),
+        // The proper `Errno::E*`, as in CRuby: `Errno::ECHILD` ("No
+        // child processes") when there is no child to reap.
+        Err(errno) => Err(wait_error(globals, errno)),
     }
-    let status_class = vm.get_qualified_constant(globals, OBJECT_CLASS, &["Process", "Status"])?;
-    let status_obj = vm.invoke_method_inner(
-        globals,
-        IdentId::get_id("__new"),
-        status_class,
-        &[Value::integer(status as i64), Value::integer(ret as i64)],
-        None,
-        None,
-    )?;
-    Ok(Some((ret, status, status_obj)))
 }
 
 ///
@@ -1452,55 +1460,16 @@ fn process_status_wait(
     if let Some(answer) = scheduler_process_wait(vm, globals, pid, flags)? {
         return Ok(answer);
     }
-    let mut raw: i32 = 0;
-    // The reaped pid (0 under `WNOHANG` with no child ready), or the
-    // errno of a `waitpid(2)` that failed.
-    let ret = loop {
-        // SAFETY: waitpid is a POSIX system call; `raw` is a stack slot,
-        // so the GVL-less region touches no interpreter state.
-        let mut wait = || {
-            let ret = unsafe { libc::waitpid(pid, &mut raw, flags) };
-            (ret, std::io::Error::last_os_error())
-        };
-        // `WNOHANG` never blocks, so it is not worth letting go of the GVL.
-        let (ret, err) = if flags & libc::WNOHANG != 0 {
-            wait()
-        } else {
-            crate::scheduler::without_gvl(vm, wait)
-        };
-        if ret != -1 {
-            break Ok(ret);
-        }
-        match err.raw_os_error() {
-            Some(libc::EINTR) => {
-                crate::scheduler::after_eintr(vm, globals)?;
-            }
-            // This method never raises for a `waitpid(2)` that failed
-            // (CRuby's `rb_process_status_wait`): the errno travels in a
-            // Status whose pid is -1 — `ECHILD` with no child to wait
-            // for, `EINVAL` for flags the kernel refuses — and
-            // `Process.wait` is who raises it.
-            errno => break Err(errno.unwrap_or(0)),
-        }
-    };
-    let (raw, pid, errno) = match ret {
-        Ok(0) => return Ok(Value::nil()),
-        Ok(pid) => (raw, pid, 0),
+    // This method never raises for a `waitpid(2)` that failed (CRuby's
+    // `rb_process_status_wait`): the errno travels in a Status whose pid
+    // is -1 — `ECHILD` with no child to wait for, `EINVAL` for flags the
+    // kernel refuses — and `Process.wait` is who raises it.
+    let (raw, pid, errno) = match waitpid_retrying(vm, globals, pid, flags)? {
+        Ok((0, _)) => return Ok(Value::nil()),
+        Ok((pid, raw)) => (raw, pid, 0),
         Err(errno) => (0, -1, errno),
     };
-    let status_class = vm.get_qualified_constant(globals, OBJECT_CLASS, &["Process", "Status"])?;
-    vm.invoke_method_inner(
-        globals,
-        IdentId::get_id("__new"),
-        status_class,
-        &[
-            Value::integer(raw as i64),
-            Value::integer(pid as i64),
-            Value::integer(errno as i64),
-        ],
-        None,
-        None,
-    )
+    new_status(vm, globals, raw, pid, errno)
 }
 
 ///
@@ -1965,11 +1934,14 @@ pub(super) fn signal_trap(
         ));
     }
 
-    // The default of SIGPIPE is to do nothing, reported as nil.
+    // What the next `trap` answers for a signal put back to "DEFAULT"
+    // goes by what its default is (CRuby's `default_handler`): a handler
+    // that does nothing for SIGPIPE and SIGSYS, reported as nil; the
+    // interpreter's own handler for the signals it converts and for
+    // SIGCHLD, "DEFAULT"; and the kernel's for the rest, which is what
+    // "SYSTEM_DEFAULT" asks for too.
     let new_disp = match new_disp {
-        SignalDisposition::Default if signo == libc::SIGPIPE => {
-            SignalDisposition::Ignore { from_nil: true }
-        }
+        SignalDisposition::Default => signal_table::default_disposition(signo),
         disp => disp,
     };
     let prev = globals.set_signal_disposition(signo, new_disp);

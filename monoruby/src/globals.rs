@@ -1325,24 +1325,20 @@ impl Globals {
             unused_block_warned: std::collections::HashSet::default(),
             io_buffer_warned: false,
             // signo runs 1..=32; index by signo directly (slot 0 unused).
-            // Every signal starts at the OS default ("SYSTEM_DEFAULT"),
-            // except the default-installed set (SIGINT), whose runtime
-            // default is "DEFAULT" (raise Interrupt). See A7.
+            // Every signal starts at its default, which `trap` reports
+            // by what it is (`signal_table::default_disposition`): the
+            // interpreter's own conversion (SIGINT raises Interrupt), a
+            // handler that does nothing (SIGPIPE: a write surfaces
+            // Errno::EPIPE instead of killing the process, as in CRuby),
+            // or the kernel's. See A7.
             signal_handlers: {
                 use crate::codegen::signal_table::{self, SignalDisposition};
-                let mut v = vec![SignalDisposition::SystemDefault; 33];
-                for &signo in signal_table::POSIX_SIGNALS {
-                    v[signo as usize] = SignalDisposition::Default;
-                }
+                let mut v: Vec<_> = (0..33).map(signal_table::default_disposition).collect();
                 for &signo in signal_table::TRAPPABLE_SIGNALS {
                     if signal_table::ignored_at_start(signo) {
                         v[signo as usize] = SignalDisposition::Ignore { from_nil: false };
                     }
                 }
-                // SIGPIPE does nothing by default (writes surface
-                // Errno::EPIPE instead of killing the process, as in
-                // CRuby); trap reports the never-trapped state as nil.
-                v[libc::SIGPIPE as usize] = SignalDisposition::Ignore { from_nil: true };
                 v
             },
             invokers,

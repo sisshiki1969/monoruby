@@ -259,9 +259,9 @@ pub(crate) fn has_pending_signals() -> bool {
 /// against CRuby 4.0.2): a terminating signal delivered to the process
 /// is converted at the next poll point into a rescuable
 /// `SignalException` (`Interrupt` for SIGINT). Signals whose CRuby
-/// default is ignore/stop (CHLD, CONT, WINCH, TSTP, and PIPE, which has
-/// a handler that does nothing, `Codegen::install_sigpipe_noop`, so that
-/// a write raises `Errno::EPIPE`) are NOT in this set.
+/// default is ignore/stop (CHLD, CONT, WINCH, TSTP, and PIPE and SYS,
+/// which have a handler that does nothing, `Codegen::install_noop`, so
+/// that a write raises `Errno::EPIPE`) are NOT in this set.
 ///
 /// The `Process.kill("TERM", child); $?.signaled?` pattern keeps
 /// working because an *uncaught* SignalException re-raises itself with
@@ -394,6 +394,30 @@ pub(crate) fn is_uncatchable(signo: i32) -> bool {
 /// `Interrupt`) rather than reverting to the kernel's `SIG_DFL`.
 pub(crate) fn is_default_installed(signo: i32) -> bool {
     POSIX_SIGNALS.contains(&signo)
+}
+
+/// Whether the default of `signo` is a handler that does nothing
+/// (CRuby's `sig_do_nothing`): a write to a closed pipe is then an
+/// `Errno::EPIPE` and a refused system call its error, rather than the
+/// end of the process. `Signal.trap` reports that state as nil.
+pub(crate) fn default_is_noop(signo: i32) -> bool {
+    signo == libc::SIGPIPE || signo == libc::SIGSYS
+}
+
+/// What a signal nothing has trapped is recorded as, and one that
+/// `Signal.trap(sig, "DEFAULT")` put back, which is what the next
+/// `Signal.trap` answers: nil for the two whose default does nothing,
+/// "DEFAULT" for the ones the interpreter converts and for SIGCHLD
+/// (CRuby keeps a handler of its own on it), "SYSTEM_DEFAULT" for the
+/// rest, whose default is the kernel's.
+pub(crate) fn default_disposition(signo: i32) -> SignalDisposition {
+    if default_is_noop(signo) {
+        SignalDisposition::Ignore { from_nil: true }
+    } else if is_default_installed(signo) || signo == libc::SIGCHLD {
+        SignalDisposition::Default
+    } else {
+        SignalDisposition::SystemDefault
+    }
 }
 
 /// What should happen when a trapped signal is observed at the next

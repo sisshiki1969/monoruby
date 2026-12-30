@@ -2049,10 +2049,19 @@ impl Codegen {
         crate::scheduler::kicker::register_main();
 
         // A write(2) to a closed pipe surfaces as `Errno::EPIPE` instead
-        // of killing the process. The recorded disposition (globals.rs)
+        // of killing the process, and a system call the kernel refuses
+        // with SIGSYS as its error. The recorded disposition (globals.rs)
         // is `Ignore { from_nil: true }`, which is what
-        // `Signal.trap("PIPE", ...)` reports as nil.
-        assert!(Self::install_sigpipe_noop(), "sigaction(SIGPIPE) failed");
+        // `Signal.trap("PIPE", ...)` reports as nil. A SIGSYS the process
+        // was started with as ignored stays so, as the converted ones
+        // above (of SIGPIPE that is not to be known).
+        assert!(
+            Self::install_noop(libc::SIGPIPE),
+            "sigaction(SIGPIPE) failed"
+        );
+        if !signal_table::ignored_at_start(libc::SIGSYS) {
+            assert!(Self::install_noop(libc::SIGSYS), "sigaction(SIGSYS) failed");
+        }
 
         #[cfg(feature = "perf")]
         codegen.perf_info(pair, "monoruby-vm");
@@ -2178,20 +2187,21 @@ impl Codegen {
         ok
     }
 
-    /// monoruby's default for `SIGPIPE`: a handler that does nothing
+    /// monoruby's default for `SIGPIPE` and `SIGSYS`
+    /// (`signal_table::default_is_noop`): a handler that does nothing
     /// (CRuby's `sig_do_nothing`). To the process itself that is
     /// `SIG_IGN`, but an `execve` puts a handled signal back to its
     /// default and leaves an ignored one ignored, so a program that
     /// replaces this one gets the default, and a failed `exec` has
     /// nothing to restore (#3309).
-    fn install_sigpipe_noop() -> bool {
+    fn install_noop(signo: i32) -> bool {
         extern "C" fn do_nothing(_: i32) {}
         // SAFETY: the handler lives in the executable for the process
         // lifetime. `SA_RESTART`: it stands for "ignored", which would
         // not interrupt a syscall either.
         unsafe {
             Self::sigaction_to(
-                libc::SIGPIPE,
+                signo,
                 do_nothing as *const () as usize as libc::sighandler_t,
                 libc::SA_RESTART,
             )
@@ -2206,13 +2216,13 @@ impl Codegen {
 
     /// Restore `signo` to monoruby's default disposition: re-arm the
     /// handler for default-installed signals (so SIGINT keeps raising
-    /// `Interrupt`), the do-nothing one for `SIGPIPE`, otherwise revert
-    /// to the kernel `SIG_DFL`.
+    /// `Interrupt`), the do-nothing one for `SIGPIPE` and `SIGSYS`,
+    /// otherwise revert to the kernel `SIG_DFL`.
     pub(crate) fn install_signal_default(&self, signo: i32) -> bool {
         if signal_table::is_default_installed(signo) {
             self.install_signal_handler(signo)
-        } else if signo == libc::SIGPIPE {
-            Self::install_sigpipe_noop()
+        } else if signal_table::default_is_noop(signo) {
+            Self::install_noop(signo)
         } else {
             // SAFETY: SIG_DFL is always a valid disposition.
             unsafe { Self::sigaction_to(signo, libc::SIG_DFL, 0) }

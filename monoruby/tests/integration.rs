@@ -386,6 +386,7 @@ mod set;
 mod set_subclass_compat_exception_messages;
 mod setivar_wb;
 mod signal_at_exit;
+mod signal_defaults;
 mod signal_in_blocking_call;
 mod signal_handling;
 mod signal_trap;

@@ -101,11 +101,17 @@ non-blocking な fd への `write(2)` 1 回(`errno` は保存して戻す)だけ
   プログラムが `trap` するまで無視のままにする(`signal_table::ignored_at_start`。
   `trap` は `"IGNORE"` を返す。#3314)。PIPE だけは、Rust のランタイムが `main` の前に
   無視に設定するため、元の状態がわからない。
-- **SIGPIPE の既定は「何もしないハンドラ」**(`install_sigpipe_noop`、CRuby の
-  `sig_do_nothing`)。`SIG_IGN` にはしない: 自プロセスにとっては同じ(閉じたパイプへの
+- **SIGPIPE と SIGSYS の既定は「何もしないハンドラ」**(`install_noop`、CRuby の
+  `sig_do_nothing`。対象は `signal_table::default_is_noop`)。`SIG_IGN` にはしない: 自プロセスにとっては同じ(閉じたパイプへの
   write は `Errno::EPIPE`)だが、`execve` はハンドラのあるシグナルを既定に戻し、無視中の
   シグナルは無視のまま引き継ぐ。新しいプログラムは既定の SIGPIPE を受け取り、失敗した
   `exec` には戻すものがない(#3309)。`trap("PIPE", "DEFAULT")` もこの状態に戻す。
+  SIGSYS は起動時に無視されていれば無視のまま(上の項目と同じ)。
+- **SIGCHLD を無視している間**(`trap("CHLD", "IGNORE")`)は、子はゾンビにならず
+  カーネルが回収し、`waitpid(2)` は子がいなくなるまで待ってから `ECHILD` で失敗する。`Process.wait` はそれを
+  `Errno::ECHILD` として上げるが、`Kernel#system` は上げない: CRuby の `rb_f_system` と
+  同じく、pid が -1 で status が 0 の `Process::Status` を `$?` に入れて `true` を返す
+  (`process::system_wait`。#3315)。バッククォートと `IO#close` は `$?` を `nil` のままにする。
 
 ### 新しいプログラムへの引き継ぎ(`spawn.rs`)
 
@@ -201,7 +207,7 @@ non-blocking な fd への `write(2)` 1 回(`errno` は保存して戻す)だけ
 | --- | --- | --- |
 | `nil` | `Ignore{from_nil:true}` | `nil` |
 | `""` / `"SIG_IGN"` / `"IGNORE"` | `Ignore{from_nil:false}` | `"IGNORE"` |
-| `"SIG_DFL"` / `"DEFAULT"` | `Default` | `"DEFAULT"` |
+| `"SIG_DFL"` / `"DEFAULT"` | `default_disposition(signo)` | 下記 |
 | `"SYSTEM_DEFAULT"` | `SystemDefault` | `"SYSTEM_DEFAULT"` |
 | その他の String/Symbol | `ArgumentError: unsupported command` | — |
 | String/Symbol 以外のオブジェクト | `Handler(cmd)` | そのオブジェクト |
@@ -209,10 +215,21 @@ non-blocking な fd への `write(2)` 1 回(`errno` は保存して戻す)だけ
 `SignalDisposition`(`signal_table.rs`)は `Default` / `SystemDefault`(OS の `SIG_DFL`)/
 `Ignore{from_nil}` / `Handler(Value)` の 4 種。
 
+`"DEFAULT"` に戻したシグナル(と一度も trap していないシグナル)が次の `trap` で何と
+返るかは、そのシグナルの既定が何であるかで決まる(`signal_table::default_disposition`、
+CRuby の `default_handler` に対応。#3315):
+
+| シグナル | 既定 | 記録される disposition | Ruby へ返る表現 |
+| --- | --- | --- | --- |
+| `POSIX_SIGNALS`(HUP, INT, QUIT, ALRM, TERM, USR1, USR2) | 例外へ変換するハンドラ | `Default` | `"DEFAULT"` |
+| CHLD | OS の `SIG_DFL`(CRuby は自前のハンドラを張る) | `Default` | `"DEFAULT"` |
+| PIPE, SYS | 何もしないハンドラ | `Ignore{from_nil:true}` | `nil` |
+| それ以外(CONT, TSTP, TTIN, TTOU, URG, XCPU, XFSZ, PROF, WINCH, IO, PWR) | OS の `SIG_DFL` | `SystemDefault` | `"SYSTEM_DEFAULT"` |
+
 ### trap テーブル(`globals.rs`)
 
-- `signal_handlers: Vec<SignalDisposition>`(signo で添字、0 は未使用)。初期値は全 `SystemDefault`、
-  `POSIX_SIGNALS` のみ `Default`。
+- `signal_handlers: Vec<SignalDisposition>`(signo で添字、0 は未使用)。初期値は
+  `default_disposition(signo)`(上の表)、起動時に無視されていたものは `Ignore{from_nil:false}`。
 - `signal_disposition(signo)` / `set_signal_disposition(signo, disp)`(後者は前値を返す)。
 - **GC ルート**: `Globals::mark` が各 `Handler(v)` をマークする(trap ハンドラの Proc は
   この表からしか到達できないが、将来任意の poll 地点で呼ばれうるため)。
