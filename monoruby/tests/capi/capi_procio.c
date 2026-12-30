@@ -290,6 +290,21 @@ io_maybe_wait_closed(VALUE self, VALUE io)
     return rb_io_maybe_wait(EAGAIN, io, INT2FIX(RUBY_IO_READABLE), Qnil);
 }
 
+/* What a wait answers is not cut down to what was asked for, and what the
+ * stream has read ahead does not count (#3330). */
+static VALUE
+io_wait_for(VALUE self, VALUE io, VALUE events, VALUE timeout)
+{
+    return rb_io_wait(io, events, timeout);
+}
+
+static VALUE
+fd_wait_for(VALUE self, VALUE fd, VALUE events)
+{
+    struct timeval tv = { 0, 1000 };
+    return INT2FIX(rb_wait_for_single_fd(NUM2INT(fd), NUM2INT(events), &tv));
+}
+
 /* `GetOpenFile` on an IO that was allocated and never initialized. */
 static VALUE
 io_get_open_file(VALUE self, VALUE io)
@@ -679,6 +694,8 @@ Init_capi_procio(void)
     rb_define_module_function(m, "io_path", io_path, 1);
     rb_define_module_function(m, "io_mode_append", io_mode_append, 1);
     rb_define_module_function(m, "io_mode_open_flags", io_mode_open_flags, 1);
+    rb_define_module_function(m, "io_wait_for", io_wait_for, 3);
+    rb_define_module_function(m, "fd_wait_for", fd_wait_for, 2);
     rb_define_module_function(m, "io_maybe_wait_closed", io_maybe_wait_closed, 1);
     rb_define_module_function(m, "io_get_open_file", io_get_open_file, 1);
     rb_define_module_function(m, "io_open_descriptor", io_open_descriptor, 1);

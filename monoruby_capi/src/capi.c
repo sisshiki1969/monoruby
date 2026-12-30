@@ -10473,7 +10473,8 @@ rb_io_fdopen(int fd, int flags, const char *path)
 }
 
 /* io.c's: a fiber scheduler answers for itself (nil, false or the
- * events); otherwise IO#wait, bounded by the IO's own timeout when the
+ * events); otherwise the wait on the descriptor (what the stream has
+ * read ahead does not count), bounded by the IO's own timeout when the
  * caller gives none, and false once that runs out. */
 VALUE
 rb_io_wait(VALUE io, VALUE events, VALUE timeout)
@@ -10483,14 +10484,7 @@ rb_io_wait(VALUE io, VALUE events, VALUE timeout)
      * interrupts. */
     if (!NIL_P(scheduler))
         return BCALLS("__scheduler_wait", rb_cIO, 3, io, events, timeout);
-    if (NIL_P(timeout) && rb_obj_respond_to(io, rb_intern("timeout"), 0))
-        timeout = BCALL(rb_cIO, "timeout", io, 0);
-    VALUE r = BCALL(rb_cIO, "wait", io, 2, events, timeout);
-    if (NIL_P(r) || r == Qfalse)
-        return Qfalse;
-    if (FIXNUM_P(r))
-        return r;
-    return events;
+    return BCALLS("__wait", rb_cIO, 3, io, events, timeout);
 }
 
 VALUE
@@ -10580,28 +10574,51 @@ poll_fd(int fd, short events, int timeout_ms)
     return c.result == 0 ? 0 : c.pfd.revents;
 }
 
+/* thread.c's rb_thread_wait_for_single_fd: poll(2) on Linux and select(2)
+ * elsewhere, which differ in what a hangup or an error counts as (macOS's
+ * poll(2) also reports POLLPRI for any data in a pipe). With poll(2) the
+ * answer is not cut down to `events`. */
 int
 rb_wait_for_single_fd(int fd, int events, struct timeval *tv)
 {
-    short pev = 0;
-    if (events & RB_WAITFD_IN)
-        pev |= POLLIN;
-    if (events & RB_WAITFD_PRI)
-        pev |= POLLPRI;
-    if (events & RB_WAITFD_OUT)
-        pev |= POLLOUT;
-    int ms = tv ? (int)(tv->tv_sec * 1000 + tv->tv_usec / 1000) : -1;
-    int r = poll_fd(fd, pev, ms);
+#ifdef __linux__
+    int ms = tv ? (int)(tv->tv_sec * 1000 + (tv->tv_usec + 999) / 1000) : -1;
+    int r = poll_fd(fd, (short)events, ms);
     if (r <= 0)
         return r;
+    if (r & POLLNVAL) {
+        errno = EBADF;
+        return -1;
+    }
     int out = 0;
-    if (r & (POLLIN | POLLHUP | POLLERR))
-        out |= RB_WAITFD_IN & events;
+    if (r & (POLLRDNORM | POLLRDBAND | POLLIN | POLLHUP | POLLERR))
+        out |= RB_WAITFD_IN;
+    if (r & (POLLWRBAND | POLLWRNORM | POLLOUT | POLLERR))
+        out |= RB_WAITFD_OUT;
     if (r & POLLPRI)
         out |= RB_WAITFD_PRI;
-    if (r & (POLLOUT | POLLERR))
-        out |= RB_WAITFD_OUT & events;
     return out;
+#else
+    rb_fdset_t sets[3];
+    static const int bits[3] = { RB_WAITFD_IN, RB_WAITFD_OUT, RB_WAITFD_PRI };
+    for (int i = 0; i < 3; i++) {
+        rb_fd_init(&sets[i]);
+        if (events & bits[i])
+            rb_fd_set(fd, &sets[i]);
+    }
+    int out = rb_thread_fd_select(fd + 1, &sets[0], &sets[1], &sets[2], tv);
+    int err = errno;
+    if (out > 0) {
+        out = 0;
+        for (int i = 0; i < 3; i++)
+            if (rb_fd_isset(fd, &sets[i]))
+                out |= bits[i];
+    }
+    for (int i = 0; i < 3; i++)
+        rb_fd_term(&sets[i]);
+    errno = err;
+    return out;
+#endif
 }
 
 int

@@ -6408,33 +6408,225 @@ fn single_fd_wait_by_select() {
         .unwrap();
     let ios: Vec<Value> = ios.as_array_inner().iter().copied().collect();
     let mut vm = Executor::init(&mut globals, "single_fd_wait_by_select").unwrap();
-    let mut wait = |io: usize, events: i16, timeout_ms: i32| {
-        wait_single_fd_by_select(&mut vm, &mut globals, ios[io], events, timeout_ms)
+    let mut wait = |io: usize, events: i32, timeout_ms: Option<u64>| {
+        let timeout = timeout_ms.map(std::time::Duration::from_millis);
+        wait_io_events_by_select(&mut vm, &mut globals, ios[io], events, timeout)
             .map_err(|err| err.message().to_string())
     };
-    let (input, output, priority) = (
-        libc::POLLIN as i16,
-        libc::POLLOUT as i16,
-        libc::POLLPRI as i16,
-    );
+    let (input, priority, output) = (1, 2, 4);
     // Data, and room for some.
-    assert_eq!(wait(0, input | priority, -1), Ok(input));
-    assert_eq!(wait(0, priority, 0), Ok(0));
-    assert_eq!(wait(1, output | priority, -1), Ok(output));
+    assert_eq!(wait(0, input | priority, None), Ok(input));
+    assert_eq!(wait(0, priority, Some(0)), Ok(0));
+    assert_eq!(wait(1, output | priority, None), Ok(output));
     // The hangup is readable, and no reason to spin.
-    assert_eq!(wait(2, input | priority, 0), Ok(input));
+    assert_eq!(wait(2, input | priority, Some(0)), Ok(input));
     let start = std::time::Instant::now();
-    assert_eq!(wait(2, priority, 250), Ok(0));
+    assert_eq!(wait(2, priority, Some(250)), Ok(0));
     assert!(start.elapsed() >= std::time::Duration::from_millis(250));
-    assert_eq!(wait(3, priority, 0), Err("closed stream".to_string()));
-    // What comes during the wait ends it.
+    assert_eq!(
+        wait(3, priority, Some(0)),
+        Err("closed stream".to_string())
+    );
+    // What comes during the wait ends it, at once: the descriptor is waited
+    // for in two lists, of which macOS's poll(2) knows only the last.
     let fd = ios[5].as_io_inner().fileno().unwrap();
+    let start = std::time::Instant::now();
     let writer = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(50));
         // SAFETY: one byte from a valid buffer, to a descriptor that
         // stays open until this thread is joined.
         unsafe { libc::write(fd, b"y".as_ptr().cast(), 1) }
     });
-    assert_eq!(wait(4, input | priority, 10_000), Ok(input));
+    assert_eq!(wait(4, input | priority, Some(20_000)), Ok(input));
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
     assert_eq!(writer.join().unwrap(), 1);
+}
+
+/// `IO.select` with one stream on more than one list ends when the data
+/// comes (on macOS it waited for the whole timeout).
+#[test]
+fn select_with_a_stream_on_two_lists() {
+    run_test_once(
+        r##"
+            r, w = IO.pipe
+            t = Thread.new { sleep 0.05; w.syswrite("x") }
+            start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            res = IO.select([r], nil, [r], 20)
+            t.join
+            [res == [[r], [], []], Process.clock_gettime(Process::CLOCK_MONOTONIC) - start < 10]
+            "##,
+    );
+}
+
+/// The end of a pipe, a broken one, and what `IO#wait` and its relatives
+/// answer when something else than what was asked for is ready (#3330).
+/// poll(2) judges on Linux and select(2) on macOS, so the answers are the
+/// ones of the CRuby at hand.
+#[test]
+fn wait_at_the_end_of_a_pipe() {
+    run_test_once_live(
+        r##"
+            def all(io)
+              one = ->(&b) { v = b.call; v.equal?(io) ? :io : v }
+              res = [1, 2, 4, 3, 5, 6, 7].map { |m| one.() { io.wait(m, 0) } }
+              res += %i[r w rw].map { |m| one.() { io.wait(m, 0) } }
+              res << one.() { io.wait(0) }
+              %i[wait_readable wait_writable wait_priority].each do |m|
+                res << begin
+                  one.() { io.__send__(m, 0) }
+                rescue IOError => e
+                  e.message
+                end
+              end
+              res
+            end
+            res = []
+            r, w = IO.pipe
+            res << all(r) << all(w)
+            w.syswrite("x")
+            res << all(r)
+            w.close
+            res << all(r)
+            r.read
+            res << all(r)
+            r, w = IO.pipe
+            r.close
+            res << all(w)
+            r, w = IO.pipe
+            w.write_nonblock("x" * 65536) until !w.wait_writable(0)
+            res << all(w)
+            io = IO.popen("exit")
+            io.wait_readable
+            res << all(io)
+            # The end ends a wait with no end.
+            r, w = IO.pipe
+            t = Thread.new { sleep 0.05; w.close }
+            res << r.wait(IO::READABLE, nil) << r.wait_readable.equal?(r)
+            t.join
+            res
+            "##,
+    );
+}
+
+/// A two-way `popen` has two descriptors, and a wait for both events looks
+/// at both. (CRuby looks at the reading side only.)
+#[test]
+fn wait_on_both_sides_of_a_popen() {
+    run_test_no_result_check(
+        r##"
+            io = IO.popen("cat", "r+")
+            raise unless io.wait(IO::WRITABLE, 0) == IO::WRITABLE
+            raise unless io.wait(IO::READABLE | IO::WRITABLE, 0) == IO::WRITABLE
+            io.write "x"
+            io.flush
+            raise unless io.wait(IO::READABLE, 10) == IO::READABLE
+            raise unless io.wait(IO::READABLE | IO::WRITABLE, 0) == IO::READABLE | IO::WRITABLE
+            raise unless io.wait_writable(0).equal?(io)
+            io.close
+            "##,
+    );
+}
+
+/// `IO#timeout` bounds the waits of reads and writes and of `IO#wait`
+/// without a timeout (#3335).
+#[test]
+fn io_timeout_bounds_every_wait() {
+    run_test_once(
+        r##"
+            def got
+              v = yield
+              IO === v ? :io : v
+            rescue IOError => e
+              [e.class, e.message]
+            end
+            res = []
+            reads = [[:read], [:read, 3], [:gets], [:getc], [:getbyte], [:readline], [:readlines],
+                     [:readchar], [:readbyte], [:eof?], [:each_line], [:each_char], [:each_byte],
+                     [:wait], [:wait_readable], [:wait_priority], [:wait, 1, nil], [:wait, :r]]
+            reads.each do |m, *args|
+              [0, 0.01].each do |timeout|
+                r, w = IO.pipe
+                r.timeout = timeout
+                res << [m, got { r.__send__(m, *args) {} }]
+              end
+            end
+            # A read that got a part, and one whose parts come in time.
+            r, w = IO.pipe
+            r.timeout = 0.01
+            w.syswrite("ab")
+            res << got { r.read(3) }
+            r, w = IO.pipe
+            r.timeout = 5
+            t = Thread.new { 3.times { sleep 0.01; w.syswrite("a") }; w.close }
+            res << got { r.read }
+            t.join
+            big = "x" * 300_000
+            [[:write, big], [:<<, big], [:print, big], [:puts, big], [:printf, "%s", big]].each do |m, *args|
+              r, w = IO.pipe
+              w.timeout = 0.01
+              res << [m, got { w.__send__(m, *args) }]
+              w.timeout = nil
+              w.close
+            end
+            r, w = IO.pipe
+            w.timeout = 0.01
+            res << got { loop { w.syswrite(big) } }
+            res << got { w.wait_writable }
+            # The copy has the timeout; a stream reopened keeps its own.
+            r, w = IO.pipe
+            r.timeout = 0.01
+            res << got { r.dup.gets }
+            f = File.open("/dev/null")
+            f.reopen(r)
+            res << f.timeout << got { f.wait_readable(0) }
+            r.reopen(IO.pipe[0])
+            res << r.timeout << got { r.gets }
+            r.timeout = nil
+            res << got { r.wait_readable(0) }
+            res
+            "##,
+    );
+}
+
+/// What a stream has buffered is written out by more operations than
+/// `flush`: each waits for room in a full pipe (#3338), and no longer than
+/// `IO#timeout` says.
+#[test]
+fn operations_that_flush_wait_for_room() {
+    run_test_once(
+        r##"
+            ops = {
+              flush: ->(w) { w.flush },
+              fsync: ->(w) { w.fsync },
+              fdatasync: ->(w) { w.fdatasync },
+              seek: ->(w) { w.seek(0) },
+              pos: ->(w) { w.pos },
+              write_nonblock: ->(w) { w.write_nonblock("b") },
+              reopen: ->(w) { w.reopen("/dev/null") },
+              reopen_io: ->(w) { w.reopen(File.open("/dev/null", "w")) },
+              reopened_to: ->(w) { File.open("/dev/null", "w").reopen(w) },
+              copy_stream: ->(w) { IO.copy_stream(File.open("/dev/null"), w) },
+              dup: ->(w) { w.dup },
+              close: ->(w) { w.close },
+            }
+            ops.map do |name, op|
+              [0.01, nil].map do |timeout|
+                r, w = IO.pipe
+                w.sync = false
+                nil until w.write_nonblock("x" * 4096, exception: false) == :wait_writable
+                w.write "tail"
+                w.timeout = timeout
+                reader = Thread.new { sleep 0.03; r.readpartial(100_000).size > 0 } unless timeout
+                got = begin
+                  op.(w)
+                  :done
+                rescue SystemCallError, IOError => e
+                  # `fsync` of a pipe is EINVAL on Linux and ENOTSUP on macOS.
+                  SystemCallError === e ? :syserr : [e.class, e.message]
+                end
+                [name, got, reader&.value]
+              end
+            end
+            "##,
+    );
 }

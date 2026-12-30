@@ -62,6 +62,23 @@ rd.close
 p t { P.io_maybe_wait_closed(rd) }
 # Never initialized is not the same as closed (#2108).
 p t { P.io_maybe_wait_closed(IO.allocate) }
+
+# rb_io_wait and rb_wait_for_single_fd: data, a stream with something read
+# ahead, the end of a pipe, a broken one, and the stream's own timeout.
+rd, wr = IO.pipe
+[1, 2, 4, 5, 7].each { |e| p P.io_wait_for(rd, e, 0), P.io_wait_for(wr, e, 0), P.fd_wait_for(rd.fileno, e), P.fd_wait_for(wr.fileno, e) }
+wr.syswrite "ab"
+[1, 2, 4, 5, 7].each { |e| p P.io_wait_for(rd, e, 0), P.fd_wait_for(rd.fileno, e) }
+rd.getc
+p P.io_wait_for(rd, 1, 0)
+rd.timeout = 0.01
+p P.io_wait_for(rd, 1, nil)
+rd.getc
+wr.close
+[1, 2, 4, 5, 7].each { |e| p P.io_wait_for(rd, e, 0), P.fd_wait_for(rd.fileno, e) }
+rd, wr = IO.pipe
+rd.close
+[1, 2, 4, 5, 7].each { |e| p P.io_wait_for(wr, e, 0), P.fd_wait_for(wr.fileno, e) }
 p t { P.io_get_open_file(IO.allocate) }
 p t { P.io_get_open_file(rd) }
 p t { P.io_get_open_file(wr) }
