@@ -130,9 +130,14 @@ pub(crate) fn symbol_string_inner(sym: IdentId) -> RStringInner {
 /// [https://docs.ruby-lang.org/ja/latest/method/Symbol/i/name.html]
 #[monoruby_builtin]
 fn sym_name(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let sym = lfp.self_val().as_symbol();
+    Ok(symbol_name(globals, lfp.self_val().as_symbol()))
+}
+
+/// The frozen String of *sym*'s name, one object per Symbol (CRuby's
+/// `rb_sym2str`).
+pub(crate) fn symbol_name(globals: &mut Globals, sym: IdentId) -> Value {
     if let Some(&v) = globals.symbol_names.get(&sym) {
-        return Ok(v);
+        return v;
     }
     let ident_name = sym.get_ident_name_clone();
     let (bytes, default_enc) = match &ident_name {
@@ -150,7 +155,7 @@ fn sym_name(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
     // The fstring of the name (`rb_sym2str`), held by `symbol_names`.
     let v = fstring::fstr(bytes, enc);
     globals.symbol_names.insert(sym, v);
-    Ok(v)
+    v
 }
 
 ///

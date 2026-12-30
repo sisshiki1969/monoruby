@@ -4743,10 +4743,7 @@ fn system(
         }
         Err(err) => return Err(err),
     };
-    let Some((raw, status_obj)) = crate::builtins::process::system_wait(vm, globals, pid as i32)?
-    else {
-        return Ok(Value::nil());
-    };
+    let (raw, status_obj) = crate::builtins::process::system_wait(vm, globals, pid as i32)?;
     crate::scheduler::set_last_status(vm, status_obj);
     let success = libc::WIFEXITED(raw) && libc::WEXITSTATUS(raw) == 0;
     if exception && !success {

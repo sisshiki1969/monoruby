@@ -1261,17 +1261,67 @@ enum Hooked {
 }
 
 /// A `Process::Status` over a raw `wait(2)` status word and the pid it
-/// came from, as every wait here makes one.
-fn new_status(vm: &mut Executor, globals: &mut Globals, raw: i32, pid: i32) -> Result<Value> {
+/// came from, as every wait here makes one. One of a `waitpid(2)` that
+/// failed has the pid -1, the status word 0 and the errno (CRuby's
+/// `rb_process_status_wait`).
+fn new_status(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    raw: i32,
+    pid: i32,
+    errno: i32,
+) -> Result<Value> {
     let status_class = vm.get_qualified_constant(globals, OBJECT_CLASS, &["Process", "Status"])?;
     vm.invoke_method_inner(
         globals,
         IdentId::get_id("__new"),
         status_class,
-        &[Value::integer(raw as i64), Value::integer(pid as i64)],
+        &[
+            Value::integer(raw as i64),
+            Value::integer(pid as i64),
+            Value::integer(errno as i64),
+        ],
         None,
         None,
     )
+}
+
+/// `waitpid(2)`, issued again after a signal that did not raise: the
+/// reaped pid (0 under `WNOHANG` with no child ready) and the raw wait
+/// status, or the errno of a wait that failed. It runs with the GVL
+/// released, since it lasts as long as the child does.
+fn waitpid_retrying(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    pid: i32,
+    flags: i32,
+) -> Result<std::result::Result<(i32, i32), i32>> {
+    let mut raw: i32 = 0;
+    loop {
+        // SAFETY: waitpid is a POSIX system call; `raw` is a stack slot,
+        // so the GVL-less region touches no interpreter state.
+        let mut wait = || {
+            let ret = unsafe { libc::waitpid(pid, &mut raw, flags) };
+            (ret, std::io::Error::last_os_error())
+        };
+        // `WNOHANG` never blocks, so it is not worth letting go of the GVL.
+        let (ret, err) = if flags & libc::WNOHANG != 0 {
+            wait()
+        } else {
+            crate::scheduler::without_gvl(vm, wait)
+        };
+        if ret != -1 {
+            return Ok(Ok((ret, raw)));
+        }
+        match err.raw_os_error() {
+            // Signal handlers are installed without SA_RESTART, so a
+            // signal delivered while blocked in waitpid EINTRs it. Run
+            // the VM poll point (raise the converted SignalException, or
+            // run the trap handler) and retry the wait, matching CRuby.
+            Some(libc::EINTR) => crate::scheduler::after_eintr(vm, globals)?,
+            errno => return Ok(Err(errno.unwrap_or(0))),
+        }
+    }
 }
 
 fn hooked_waitpid(vm: &mut Executor, globals: &mut Globals, answer: Value) -> Result<Hooked> {
@@ -1301,12 +1351,22 @@ pub(super) fn system_wait(
     vm: &mut Executor,
     globals: &mut Globals,
     pid: i32,
-) -> Result<Option<(i32, Value)>> {
+) -> Result<(i32, Value)> {
     if let Some(answer) = scheduler_process_wait(vm, globals, pid, 0)? {
         let (raw, _) = hooked_status_fields(vm, globals, answer)?;
-        return Ok(Some((raw, answer)));
+        return Ok((raw, answer));
     }
-    Ok(waitpid_status(vm, globals, pid, 0)?.map(|(_, raw, status)| (raw, status)))
+    // A `waitpid(2)` that failed is not raised here, as it is in
+    // `Process.wait`: `rb_f_system` takes the Status
+    // `rb_process_status_wait` made of it, whose pid is -1 and whose
+    // status word is 0. That is how the child of a process that ignores
+    // `SIGCHLD` reads: the kernel reaps it itself, and the wait, which
+    // still lasts until the child is gone, ends in `ECHILD`.
+    let (raw, pid, errno) = match waitpid_retrying(vm, globals, pid, 0)? {
+        Ok((pid, raw)) => (raw, pid, 0),
+        Err(errno) => (0, -1, errno),
+    };
+    Ok((raw, new_status(vm, globals, raw, pid, errno)?))
 }
 
 /// `IO#close`'s wait for a popen child, and so the backtick's (CRuby's
@@ -1329,26 +1389,14 @@ pub(crate) fn wait_popen_child(
             Hooked::Reaped(_, raw, status) => Some((raw, status)),
         });
     }
-    let mut raw: i32 = 0;
-    loop {
-        let (ret, err) = crate::scheduler::without_gvl(vm, || {
-            // SAFETY: waitpid on our own child, into a stack slot.
-            let ret = unsafe { libc::waitpid(pid as libc::pid_t, &mut raw, 0) };
-            (ret, std::io::Error::last_os_error())
-        });
-        if ret >= 0 {
-            break;
-        }
-        if err.raw_os_error() != Some(libc::EINTR) {
-            // Reaped by someone else: no status to report.
-            return Ok(None);
-        }
-        // A signal: the poll point converts it, inside the wait, as
-        // `rb_waitpid` checks interrupts. One that raises leaves the
-        // child unreaped, as there.
-        crate::scheduler::after_eintr(vm, globals)?;
+    // A signal is converted at the poll point, inside the wait, as
+    // `rb_waitpid` checks interrupts. One that raises leaves the child
+    // unreaped, as there.
+    match waitpid_retrying(vm, globals, pid as i32, 0)? {
+        Ok((pid, raw)) => Ok(Some((raw, new_status(vm, globals, raw, pid, 0)?))),
+        // Reaped by someone else: no status to report.
+        Err(_) => Ok(None),
     }
-    Ok(Some((raw, new_status(vm, globals, raw, pid as i32)?)))
 }
 
 /// `waitpid(2)` with the GVL released, retried across `EINTR` after the
@@ -1368,54 +1416,14 @@ pub(super) fn waitpid_status(
             Hooked::Reaped(pid, raw, status) => Ok(Some((pid, raw, status))),
         };
     }
-    let mut status: i32 = 0;
-    let ret = loop {
-        // SAFETY: waitpid is a POSIX system call; `status` is a stack
-        // slot, so the GVL-less region touches no interpreter state.
-        let mut wait = || {
-            let ret = unsafe { libc::waitpid(pid, &mut status, flags) };
-            (ret, std::io::Error::last_os_error())
-        };
-        // `WNOHANG` never blocks, so it is not worth letting go of the GVL.
-        let (ret, err) = if flags & libc::WNOHANG != 0 {
-            wait()
-        } else {
-            crate::scheduler::without_gvl(vm, wait)
-        };
-        if ret != -1 {
-            break ret;
-        }
-        // Signal handlers are installed without SA_RESTART, so a signal
-        // delivered while blocked in waitpid EINTRs it. Run the VM poll
-        // point (raise the converted SignalException, or run the trap
-        // handler) and retry the wait, matching CRuby.
-        if err.raw_os_error() == Some(libc::EINTR) {
-            crate::scheduler::after_eintr(vm, globals)?;
-            continue;
-        }
-        // Map the OS errno to the proper `Errno::E*` (a SystemCallError),
-        // matching CRuby — e.g. `Errno::ECHILD` ("No child processes") when
-        // there is no child to reap, rather than a bare RuntimeError.
-        let msg = match err.raw_os_error() {
-            Some(errno) => crate::builtins::errno::strerror(errno),
-            None => err.to_string(),
-        };
-        return Err(MonorubyErr::from_io_err(&globals.store, &err, msg));
-    };
-    if ret == 0 {
+    match waitpid_retrying(vm, globals, pid, flags)? {
         // WNOHANG with running (not-yet-exited) children.
-        return Ok(None);
+        Ok((0, _)) => Ok(None),
+        Ok((pid, raw)) => Ok(Some((pid, raw, new_status(vm, globals, raw, pid, 0)?))),
+        // The proper `Errno::E*`, as in CRuby: `Errno::ECHILD` ("No
+        // child processes") when there is no child to reap.
+        Err(errno) => Err(wait_error(globals, errno)),
     }
-    let status_class = vm.get_qualified_constant(globals, OBJECT_CLASS, &["Process", "Status"])?;
-    let status_obj = vm.invoke_method_inner(
-        globals,
-        IdentId::get_id("__new"),
-        status_class,
-        &[Value::integer(status as i64), Value::integer(ret as i64)],
-        None,
-        None,
-    )?;
-    Ok(Some((ret, status, status_obj)))
 }
 
 ///
@@ -1452,55 +1460,16 @@ fn process_status_wait(
     if let Some(answer) = scheduler_process_wait(vm, globals, pid, flags)? {
         return Ok(answer);
     }
-    let mut raw: i32 = 0;
-    // The reaped pid (0 under `WNOHANG` with no child ready), or the
-    // errno of a `waitpid(2)` that failed.
-    let ret = loop {
-        // SAFETY: waitpid is a POSIX system call; `raw` is a stack slot,
-        // so the GVL-less region touches no interpreter state.
-        let mut wait = || {
-            let ret = unsafe { libc::waitpid(pid, &mut raw, flags) };
-            (ret, std::io::Error::last_os_error())
-        };
-        // `WNOHANG` never blocks, so it is not worth letting go of the GVL.
-        let (ret, err) = if flags & libc::WNOHANG != 0 {
-            wait()
-        } else {
-            crate::scheduler::without_gvl(vm, wait)
-        };
-        if ret != -1 {
-            break Ok(ret);
-        }
-        match err.raw_os_error() {
-            Some(libc::EINTR) => {
-                crate::scheduler::after_eintr(vm, globals)?;
-            }
-            // This method never raises for a `waitpid(2)` that failed
-            // (CRuby's `rb_process_status_wait`): the errno travels in a
-            // Status whose pid is -1 — `ECHILD` with no child to wait
-            // for, `EINVAL` for flags the kernel refuses — and
-            // `Process.wait` is who raises it.
-            errno => break Err(errno.unwrap_or(0)),
-        }
-    };
-    let (raw, pid, errno) = match ret {
-        Ok(0) => return Ok(Value::nil()),
-        Ok(pid) => (raw, pid, 0),
+    // This method never raises for a `waitpid(2)` that failed (CRuby's
+    // `rb_process_status_wait`): the errno travels in a Status whose pid
+    // is -1 — `ECHILD` with no child to wait for, `EINVAL` for flags the
+    // kernel refuses — and `Process.wait` is who raises it.
+    let (raw, pid, errno) = match waitpid_retrying(vm, globals, pid, flags)? {
+        Ok((0, _)) => return Ok(Value::nil()),
+        Ok((pid, raw)) => (raw, pid, 0),
         Err(errno) => (0, -1, errno),
     };
-    let status_class = vm.get_qualified_constant(globals, OBJECT_CLASS, &["Process", "Status"])?;
-    vm.invoke_method_inner(
-        globals,
-        IdentId::get_id("__new"),
-        status_class,
-        &[
-            Value::integer(raw as i64),
-            Value::integer(pid as i64),
-            Value::integer(errno as i64),
-        ],
-        None,
-        None,
-    )
+    new_status(vm, globals, raw, pid, errno)
 }
 
 ///
@@ -1708,7 +1677,7 @@ fn signal_list(
 /// or None if the number does not correspond to a known signal. When
 /// multiple aliases share a number, the value returned is what CRuby uses
 /// (e.g. 6 -> "ABRT", 17 -> "CHLD", 29 -> "IO").
-pub(super) fn signal_number_to_name(num: i64) -> Option<&'static str> {
+pub(crate) fn signal_number_to_name(num: i64) -> Option<&'static str> {
     if num < 0 || num > i32::MAX as i64 {
         return None;
     }
@@ -1836,28 +1805,36 @@ fn signal_signo(
 /// Map a `command` argument to a trap disposition. Mirrors CRuby's
 /// `trap_handler`: `nil` and "IGNORE"/"SIG_IGN"/"" set `SIG_IGN`;
 /// "DEFAULT"/"SIG_DFL" restore monoruby's default; "SYSTEM_DEFAULT"
-/// forces the OS default; any other object is taken as a callable handler
-/// (its `#call` is invoked at delivery — non-callables raise then).
-fn command_disposition(cmd: Value) -> Result<signal_table::SignalDisposition> {
+/// forces the OS default; "EXIT" makes the signal end the process; any
+/// other String (or what converts to one by `to_str`, or a Symbol's
+/// name) is Ruby source, evaluated each time the signal arrives; and any
+/// other object is taken as a callable handler (its `#call` is invoked
+/// at delivery — non-callables raise then). The words are compared
+/// exactly: "exit" and " EXIT" are source.
+fn command_disposition(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    cmd: Value,
+) -> Result<signal_table::SignalDisposition> {
     use signal_table::SignalDisposition;
     if cmd.is_nil() {
         return Ok(SignalDisposition::Ignore { from_nil: true });
     }
-    let name = if let Some(s) = cmd.is_str() {
-        Some(s.to_string())
-    } else {
-        cmd.try_symbol().map(|sym| sym.get_name().to_string())
+    let command = match cmd.check_string_type(vm, globals)? {
+        Some(s) => s,
+        None => match cmd.try_symbol() {
+            Some(sym) => crate::builtins::symbol::symbol_name(globals, sym),
+            // Not a String/Symbol command: treat as a callable handler.
+            None => return Ok(SignalDisposition::Handler(cmd)),
+        },
     };
-    match name.as_deref() {
-        Some("" | "SIG_IGN" | "IGNORE") => Ok(SignalDisposition::Ignore { from_nil: false }),
-        Some("SIG_DFL" | "DEFAULT") => Ok(SignalDisposition::Default),
-        Some("SYSTEM_DEFAULT") => Ok(SignalDisposition::SystemDefault),
-        Some(other) => Err(MonorubyErr::argumenterr(format!(
-            "unsupported command `{other}'"
-        ))),
-        // Not a String/Symbol command: treat as a callable handler.
-        None => Ok(SignalDisposition::Handler(cmd)),
-    }
+    Ok(match command.as_rstring_inner().as_bytes() {
+        b"" | b"SIG_IGN" | b"IGNORE" => SignalDisposition::Ignore { from_nil: false },
+        b"SIG_DFL" | b"DEFAULT" => SignalDisposition::Default,
+        b"SYSTEM_DEFAULT" => SignalDisposition::SystemDefault,
+        b"EXIT" => SignalDisposition::Exit,
+        _ => SignalDisposition::Command(command),
+    })
 }
 
 /// The Ruby-visible value `Signal.trap` returns for the *previous*
@@ -1869,7 +1846,8 @@ fn disposition_to_value(disp: signal_table::SignalDisposition) -> Value {
         SignalDisposition::SystemDefault => Value::string_from_str("SYSTEM_DEFAULT"),
         SignalDisposition::Ignore { from_nil: true } => Value::nil(),
         SignalDisposition::Ignore { from_nil: false } => Value::string_from_str("IGNORE"),
-        SignalDisposition::Handler(v) => v,
+        SignalDisposition::Handler(v) | SignalDisposition::Command(v) => v,
+        SignalDisposition::Exit => Value::string_from_str("EXIT"),
     }
 }
 
@@ -1904,7 +1882,7 @@ pub(super) fn signal_trap(
         // run before the `at_exit` handlers (see run_at_exit_handlers).
         use signal_table::SignalDisposition;
         let new_disp = if let Some(cmd) = arg1 {
-            command_disposition(cmd)?
+            command_disposition(vm, globals, cmd)?
         } else if let Some(bh) = lfp.block() {
             SignalDisposition::Handler(vm.generate_proc(globals, bh, pc)?.into())
         } else {
@@ -1912,20 +1890,16 @@ pub(super) fn signal_trap(
                 "tried to create Proc object without a block",
             ));
         };
-        let prev = globals.exit_trap_handler.take();
-        if let SignalDisposition::Handler(v) = new_disp {
-            globals.exit_trap_handler = Some(v);
-        }
-        // A never-trapped EXIT reports nil (CRuby).
-        return Ok(prev.unwrap_or_default());
+        // There is no OS handler to tell "DEFAULT" from "IGNORE" by, so
+        // a never-trapped EXIT and one set to either of them answer nil
+        // (CRuby); a command and "EXIT" answer themselves.
+        return Ok(match std::mem::replace(&mut globals.exit_trap, new_disp) {
+            prev if prev.is_caught() => disposition_to_value(prev),
+            _ => Value::nil(),
+        });
     }
-    if signal_table::is_uncatchable(signo) {
-        // KILL / STOP: the kernel forbids catching these.
-        return Err(MonorubyErr::argumenterr("Signal already used by VM or OS"));
-    }
-    if !signal_table::is_trappable(signo) {
-        // Ruby-reserved (SEGV/BUS/ILL/FPE/VTALRM, …) and the EXIT
-        // pseudo-signal land here.
+    if !signal_table::is_trappable(signo) && !signal_table::is_uncatchable(signo) {
+        // Ruby-reserved (SEGV/BUS/ILL/FPE/VTALRM) land here.
         let name = signal_number_to_name(signo as i64).unwrap_or("");
         return Err(MonorubyErr::argumenterr(format!(
             "can't trap reserved signal: SIG{name}"
@@ -1935,7 +1909,7 @@ pub(super) fn signal_trap(
     use signal_table::SignalDisposition;
     // An explicit command argument takes precedence over a block.
     let new_disp = if let Some(cmd) = arg1 {
-        command_disposition(cmd)?
+        command_disposition(vm, globals, cmd)?
     } else if let Some(bh) = lfp.block() {
         SignalDisposition::Handler(vm.generate_proc(globals, bh, pc)?.into())
     } else {
@@ -1944,13 +1918,27 @@ pub(super) fn signal_trap(
         ));
     };
 
+    if signal_table::is_uncatchable(signo) {
+        // KILL / STOP: the kernel refuses any `sigaction(2)` on them,
+        // which CRuby raises once the command has been read
+        // (`rb_sys_fail_str` with the signal's name).
+        let name = signal_number_to_name(signo as i64).unwrap_or("");
+        return Err(MonorubyErr::errno_with_msg(
+            &globals.store,
+            &std::io::Error::from_raw_os_error(libc::EINVAL),
+            format!("SIG{name}").as_str(),
+        ));
+    }
+
     // Apply the OS-level disposition before recording it; if the syscall
     // fails the table is left untouched. The stub for `signo` was
     // pre-generated at Codegen::new, so this is just a sigaction(2).
     let installed = crate::codegen::CODEGEN.with(|codegen| {
         let codegen = codegen.borrow();
         match new_disp {
-            SignalDisposition::Handler(_) => codegen.install_signal_handler(signo),
+            SignalDisposition::Handler(_)
+            | SignalDisposition::Command(_)
+            | SignalDisposition::Exit => codegen.install_signal_handler(signo),
             SignalDisposition::Ignore { .. } => codegen.install_signal_ignore(signo),
             SignalDisposition::Default => codegen.install_signal_default(signo),
             SignalDisposition::SystemDefault => codegen.install_signal_system_default(signo),
@@ -1965,11 +1953,14 @@ pub(super) fn signal_trap(
         ));
     }
 
-    // The default of SIGPIPE is to do nothing, reported as nil.
+    // What the next `trap` answers for a signal put back to "DEFAULT"
+    // goes by what its default is (CRuby's `default_handler`): a handler
+    // that does nothing for SIGPIPE and SIGSYS, reported as nil; the
+    // interpreter's own handler for the signals it converts and for
+    // SIGCHLD, "DEFAULT"; and the kernel's for the rest, which is what
+    // "SYSTEM_DEFAULT" asks for too.
     let new_disp = match new_disp {
-        SignalDisposition::Default if signo == libc::SIGPIPE => {
-            SignalDisposition::Ignore { from_nil: true }
-        }
+        SignalDisposition::Default => signal_table::default_disposition(signo),
         disp => disp,
     };
     let prev = globals.set_signal_disposition(signo, new_disp);

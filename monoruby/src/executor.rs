@@ -1825,6 +1825,18 @@ pub(crate) extern "C" fn execute_gc(
                     return None;
                 }
             }
+            // A String command: Ruby source, evaluated here.
+            SignalDisposition::Command(command) => {
+                if let Err(err) = executor.eval_trap_command(globals, command, signo) {
+                    executor.set_error(err);
+                    return None;
+                }
+            }
+            // "EXIT": the signal ends the process, as `exit` would.
+            SignalDisposition::Exit => {
+                executor.set_error(MonorubyErr::new(MonorubyErrKind::SystemExit(0), "exit"));
+                return None;
+            }
             // Defensive: a SIG_IGN'd signal normally never sets its bit.
             SignalDisposition::Ignore { .. } => {}
             // No user handler: lower to the default exception (e.g.

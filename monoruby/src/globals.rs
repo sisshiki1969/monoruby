@@ -710,10 +710,12 @@ pub struct Globals {
     /// signal runs a Ruby `Proc`, is ignored, or lowers to the default
     /// exception. See doc/signal.md A7.
     pub(crate) signal_handlers: Vec<crate::codegen::signal_table::SignalDisposition>,
-    /// The `Signal.trap(:EXIT, ...)` handler, if any. EXIT is a
-    /// pseudo-signal: the handler is not a signal disposition but an
-    /// exit hook, run *before* the `at_exit` handlers (CRuby order).
-    pub(crate) exit_trap_handler: Option<Value>,
+    /// What `Signal.trap(:EXIT, ...)` set, `Default` when nothing. EXIT
+    /// is a pseudo-signal: a `Handler` or a `Command` here is not a
+    /// signal disposition but an exit hook, run *before* the `at_exit`
+    /// handlers (CRuby order); the other kinds do nothing and are kept
+    /// only for what the next `trap` answers.
+    pub(crate) exit_trap: crate::codegen::signal_table::SignalDisposition,
     /// `Kernel#at_exit` handler Procs, run in LIFO order at program
     /// termination. Held here as GC roots: they are reachable only from
     /// this table yet must survive until the program exits.
@@ -1038,7 +1040,7 @@ impl alloc::GC<RValue> for Globals {
         // Trap handler Procs are GC roots: they are reachable only from
         // this table, yet may be invoked at any future poll point.
         for disp in &self.signal_handlers {
-            if let crate::codegen::signal_table::SignalDisposition::Handler(v) = disp {
+            if let Some(v) = disp.held_value() {
                 v.mark(alloc);
             }
         }
@@ -1048,7 +1050,7 @@ impl alloc::GC<RValue> for Globals {
         for v in &self.at_exit_handlers {
             v.mark(alloc);
         }
-        if let Some(v) = &self.exit_trap_handler {
+        if let Some(v) = self.exit_trap.held_value() {
             v.mark(alloc);
         }
         self.finalizers.mark(alloc);
@@ -1325,29 +1327,25 @@ impl Globals {
             unused_block_warned: std::collections::HashSet::default(),
             io_buffer_warned: false,
             // signo runs 1..=32; index by signo directly (slot 0 unused).
-            // Every signal starts at the OS default ("SYSTEM_DEFAULT"),
-            // except the default-installed set (SIGINT), whose runtime
-            // default is "DEFAULT" (raise Interrupt). See A7.
+            // Every signal starts at its default, which `trap` reports
+            // by what it is (`signal_table::initial_disposition`): the
+            // interpreter's own conversion (SIGINT raises Interrupt), a
+            // handler that does nothing (SIGPIPE: a write surfaces
+            // Errno::EPIPE instead of killing the process, as in CRuby),
+            // or the kernel's. See A7.
             signal_handlers: {
                 use crate::codegen::signal_table::{self, SignalDisposition};
-                let mut v = vec![SignalDisposition::SystemDefault; 33];
-                for &signo in signal_table::POSIX_SIGNALS {
-                    v[signo as usize] = SignalDisposition::Default;
-                }
+                let mut v: Vec<_> = (0..33).map(signal_table::initial_disposition).collect();
                 for &signo in signal_table::TRAPPABLE_SIGNALS {
                     if signal_table::ignored_at_start(signo) {
                         v[signo as usize] = SignalDisposition::Ignore { from_nil: false };
                     }
                 }
-                // SIGPIPE does nothing by default (writes surface
-                // Errno::EPIPE instead of killing the process, as in
-                // CRuby); trap reports the never-trapped state as nil.
-                v[libc::SIGPIPE as usize] = SignalDisposition::Ignore { from_nil: true };
                 v
             },
             invokers,
             enum_block_arity: Vec::new(),
-            exit_trap_handler: None,
+            exit_trap: crate::codegen::signal_table::SignalDisposition::Default,
             at_exit_handlers: Vec::new(),
             finalizers: Default::default(),
             object_ids: Default::default(),
