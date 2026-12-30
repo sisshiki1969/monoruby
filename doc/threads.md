@@ -288,6 +288,38 @@ Mutex / Queue / SizedQueue / ConditionVariable は **thread.rb の純 Ruby 実�
   CRuby との違いは 2 つ: `IO#read` などで待つ fiber に CRuby は `fiber_interrupt` を 2 回
   (read とその待ちで 1 回ずつ)呼ぶが、ここでは 1 回。スケジューラが走るスレッドを閉じる側が
   ブロックする場合(blocking fiber からの `close`)、CRuby は永久に待つが、ここでは待たない。
+- 読み書きそのものもスケジューラに渡る(#3299、CRuby の `rb_io_read_memory` /
+  `rb_io_write_memory`)。non-blocking fiber のスケジューラが `io_read` / `io_write` を
+  持っていれば(`scheduler_io_hooks`。`rb_respond_to` と同じ問い方)、`blocking_io_region` の
+  中の `read(2)` / `write(2)` はスケジューラが行う(`HookedRegion`。スケジューラを一度も
+  入れていないプロセスでは `fiber::SCHEDULER_SEEN` の 1 バイトを見るだけで、領域の本体には
+  out-of-line の呼び出ししか増えない)。操作の本体(`f`)は Rust だけで書かれた
+  再開可能なクロージャで、途中から Ruby を呼べないので、fd に触る 3 か所
+  (`value/rvalue/io/buf.rs` の `raw_read`、`WriteBuf::drain`、`write_direct`)に目印を
+  置く: 読み込みは「何バイト要るか」を記録して would-block を返し、領域がいったん抜けてから
+  `io_read(io, buffer, 0, 0)` を呼び(`IO.__fiber_read`。`buffer` は要求と同じ大きさで
+  locked、戻ると解放される)、得たバイト列を次の実行に渡して `f` をやり直す(途中まで読んだ分は
+  既存の pushback に戻っている)。書き込みは「書けた」ことにしてバイト列を溜め、`f` が戻って
+  から `io_write` を呼ぶ(`scheduler_write`。0 と `-EAGAIN` は `io_wait` で待って続き、
+  それ以外の負数は `-errno` として `rb_sys_fail_on_write` の名前で raise)。戻り値が Integer で
+  なければ `rb_to_int` と同じ変換、`-EAGAIN` は `io_wait` 後に再要求、`-EINTR` は再要求、
+  他の負数は操作ごとの CRuby の関数名(`io_fread` / `io_fillbuf` / `io_getpartial` /
+  `rb_io_sysread` / `io_read_nonblock`)で Errno。`pread` / `pwrite` は `io_pread` /
+  `io_pwrite(io, buffer, from, 0, 0)`、`syswrite` は 1 回の `io_write`、`read_nonblock` は
+  1 回の `io_read`(`-EAGAIN` は待たずに `IO::EAGAINWaitReadable`)。バッファ済みの書き込みは
+  CRuby と同じく flush の時点で渡り、`seek` / `pos` / `rewind` / `fsync` の前にも flush する
+  (`flush_for_scheduler`)。`File.read` / `File.binread` はクラスメソッド側の専用経路
+  (`scheduler_read_onto`)。スケジューラを通らないもの: `write_nonblock`、`IO.copy_stream`
+  (`plain_io_region`)、警告(`write_error_str`。CRuby も標準エラーへ自分で書く)、
+  blocking fiber。`IO::Buffer#read` / `#write` / `#pread` / `#pwrite` は non-blocking fiber
+  ならスケジューラに、そうでなければ fd への 1 回の `read(2)` / `write(2)`(`IO#__read_raw` /
+  `__write_raw`。IO 自身のバッファは通らない。フックの中で `Fiber.blocking { buffer.read(io, ..) }`
+  と書くのが定石なので、ここが IO のバッファを通ると読んだ分が二重になる)。CRuby と違うのは
+  1 回に頼む大きさだけ: 長さ無しの `read` は最初に 8192 バイト、それが埋まったら通常ファイルの
+  残りを 1 回で頼む(CRuby は最初から残りサイズ。下の「read の刻み」)、`eof?` は
+  1 バイト、同期ストリームへの `puts` は本文と改行を 1 回の `io_write` で渡す(CRuby は 2 回)。
+  短い `io_write` が続いたとき、CRuby は flush 1 回につき 1 回しか呼ばず残りを失うことが
+  あるが、ここでは書き切るまで呼ぶ。
 - **Monitor**(`builtins/monitor.rb`)は CRuby の `ext/monitor/monitor.c` を Ruby で書いたもので、
   Mutex + 所有 **Fiber**(`@__owner`)+ 進入回数(`@__count`)。`@__count` を読み書きするのは所有者
   だけ、`@__owner` が変わるのは mutex を握っている間だけなので、この 2 つに別のロックは要らない。
@@ -409,6 +441,38 @@ fd を持たない旧 `blocking_region` は全サイトが `blocking_io_region` 
 - 標準ストリーム(fd 0–2)はガード対象外: open file description を親シェルと
   共有しており、異常終了でフラグが漏れると外側の IO を壊すため
   (古典的な「nonblocking stdout」問題)。入口 park のみでカバーする。
+- **パイプは最初から non-blocking**(#3304)。`IO.pipe` の両端と `IO.popen` の親側の端は、
+  CRuby の `rb_cloexec_pipe` → `rb_fd_set_nonblock` と同じく作った時点で `O_NONBLOCK` にする
+  (`spawn::set_nonblock`)。ガードは既に立っているフラグには触れないので、パイプでは
+  スレッドが 1 本でも上の「マーカーが浮上 → `poll(2)` で待つ」経路になる。子プロセスに
+  標準ストリームとして渡した端は `exec` の直前に子の側でフラグを落とす(CRuby の
+  `stdfd_clear_nonblock`)。フラグは open file description のものなので、親の同じ端も
+  blocking に戻る(`spawn("cmd", out: w)` のあと `w.nonblock?` は false、`r` は true のまま。
+  CRuby と同じ)。fd 3 以降として渡した端は non-blocking のまま。
+  `IO::Buffer#read` / `#write`(`IO#__read_raw` / `__write_raw`、`raw_fd_call`)は、fd 自身が
+  non-blocking なら待たずに `-EAGAIN` を返す(CRuby と同じ)。フックの中で
+  `Fiber.blocking { buffer.read(io, ..) }` と書いたスケジューラは空のパイプで `-EAGAIN` を
+  返し、読み込み側は `io_wait` を頼んでからフックを呼び直す(`scheduler_read`)。待つのは、
+  他スレッドのために領域が一時的に立てたフラグのときだけ。
+- 読めないストリームへの読み込みは、保留中の書き込みを flush する前にモードで弾く
+  (`flush_wbuf_before_read` は readable な File だけ。CRuby の `rb_io_check_readable` が先)。
+  満杯のパイプの書き込み端で先に flush すると、来ない空きを待つことになる。
+
+### read の刻み(#3302)
+
+`IO#read`(`read_upto_by`、`value/rvalue/io.rs`)が fd から読む単位:
+
+- 最初の 1 回は小さく取る: 長さ無しは 8192 バイト、長さ付きは `min(長さ, 64 KiB)`。たいていの
+  ストリームはここで終わり、`read(1 << 40)` が小さいファイルで巨大な確保をしない
+  (CRuby は頼まれた長さを確保して NoMemoryError になる)。
+- それが頼んだ分だけ埋まって返ったら、通常ファイルなら残り(`fstat` のサイズ − `lseek` の
+  現在位置。CRuby の `remain_size`)を訊き、結果を「残り + 1 バイト」で一度だけ確保して
+  1 回の `read(2)` で読む。余分の 1 バイトは EOF を見つける read 用で、数十 MB の結果を
+  伸ばし直さずに済む。通常ファイル以外(パイプ、ソケット、端末)は、それまでに読めた量と
+  同じ大きさずつ(8192 以上)に広げていく。
+- 読み込み先は `Vec` の未使用領域そのもの(`ReadOnto` / `raw_read_onto`、`buf.rs`)で、
+  先にゼロで埋めない。以前は 8192 バイトずつ `resize(.., 0)` してから読んでいたので、
+  20 MB の `f.read` が 2,442 回の `read(2)` と同数の `memset` になっていた。
 
 ## 8. タイムスライス・プリエンプション(`preempt.rs`)
 
@@ -750,7 +814,10 @@ dead になったカーネルスレッドを `join` してから戻る — イ�
   `run_finalizers`)。
 - ブロッキング IO は §7 の経路(fd 待ちを `wait_fds` で park)をそのまま使う。
   park が GVL を手放すので、fd 待ちの間は他のスレッドが走る。
-  `has_other_live_threads` が偽なら従来どおり本当にブロックする。fd で待てない
+  `has_other_live_threads` が偽なら従来どおり本当にブロックする(この問いは IO 操作の
+  たびに来るので、答えは `Vm::other_threads` に持っておき、スレッドの一覧か現在のスレッドが
+  変わる所で `Scheduler::sync_others` が更新する。一覧は生きているスレッドだけなので、
+  長さだけで決まる: #3303)。fd で待てない
   カーネル待ちは §12.7。
 - `Thread#backtrace` は park 中の `resume_exec`(main は `main_exec`)を読む。
 

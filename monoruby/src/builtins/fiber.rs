@@ -865,12 +865,25 @@ fn set_scheduler(
     close_scheduler(vm, globals)?;
     let mut thread = crate::scheduler::current_thread(vm);
     thread.fiber_scheduler = (!scheduler.is_nil()).then_some(scheduler);
+    if thread.fiber_scheduler.is_some() {
+        SCHEDULER_SEEN.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     Ok(scheduler)
 }
 
+/// Whether any thread of the process has ever been given a fiber
+/// scheduler. Every read and write asks for the current one
+/// ([`thread_fiber_scheduler`]); a program that never installs one
+/// answers with this byte instead of a look at the thread.
+static SCHEDULER_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The current thread's fiber scheduler (`Fiber.scheduler`; CRuby keeps
 /// it on the thread, `rb_thread_t::scheduler`).
+#[inline]
 pub(crate) fn thread_fiber_scheduler(vm: &mut Executor) -> Option<Value> {
+    if !SCHEDULER_SEEN.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     crate::scheduler::current_thread(vm).fiber_scheduler
 }
 
