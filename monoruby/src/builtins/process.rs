@@ -1888,13 +1888,8 @@ pub(super) fn signal_trap(
         // A never-trapped EXIT reports nil (CRuby).
         return Ok(prev.unwrap_or_default());
     }
-    if signal_table::is_uncatchable(signo) {
-        // KILL / STOP: the kernel forbids catching these.
-        return Err(MonorubyErr::argumenterr("Signal already used by VM or OS"));
-    }
-    if !signal_table::is_trappable(signo) {
-        // Ruby-reserved (SEGV/BUS/ILL/FPE/VTALRM, …) and the EXIT
-        // pseudo-signal land here.
+    if !signal_table::is_trappable(signo) && !signal_table::is_uncatchable(signo) {
+        // Ruby-reserved (SEGV/BUS/ILL/FPE/VTALRM) land here.
         let name = signal_number_to_name(signo as i64).unwrap_or("");
         return Err(MonorubyErr::argumenterr(format!(
             "can't trap reserved signal: SIG{name}"
@@ -1912,6 +1907,18 @@ pub(super) fn signal_trap(
             "tried to create Proc object without a block",
         ));
     };
+
+    if signal_table::is_uncatchable(signo) {
+        // KILL / STOP: the kernel refuses any `sigaction(2)` on them,
+        // which CRuby raises once the command has been read
+        // (`rb_sys_fail_str` with the signal's name).
+        let name = signal_number_to_name(signo as i64).unwrap_or("");
+        return Err(MonorubyErr::errno_with_msg(
+            &globals.store,
+            &std::io::Error::from_raw_os_error(libc::EINVAL),
+            format!("SIG{name}").as_str(),
+        ));
+    }
 
     // Apply the OS-level disposition before recording it; if the syscall
     // fails the table is left untouched. The stub for `signo` was

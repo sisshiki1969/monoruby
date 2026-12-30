@@ -1,6 +1,7 @@
 //! What a signal is while the program has not trapped it, what `trap`
-//! answers for that state, and what `system` makes of a child the kernel
-//! reaped itself because `SIGCHLD` is ignored (#3315). Each script runs
+//! answers for that state, which signals it takes at all (#3325), and
+//! what `system` makes of a child the kernel reaped itself because
+//! `SIGCHLD` is ignored (#3315). Each script runs
 //! in a process of its own, on monoruby and on CRuby, and must print the
 //! same.
 
@@ -77,15 +78,16 @@ fn system_takes_a_child_the_kernel_reaped_for_a_success() {
 
 /// The signals every platform has and both implementations let a program
 /// trap.
-const SIGNALS: &str = "%w[HUP INT QUIT USR1 USR2 PIPE ALRM TERM CHLD CONT TSTP TTIN TTOU URG \
-                       XCPU XFSZ PROF WINCH IO SYS]";
+const SIGNALS: &str = "%w[HUP INT QUIT TRAP ABRT USR1 USR2 PIPE ALRM TERM CHLD CONT TSTP TTIN \
+                       TTOU URG XCPU XFSZ PROF WINCH IO SYS]";
 
 #[test]
 fn trap_answers_what_the_default_of_a_signal_is() {
     // "DEFAULT" where the interpreter has a handler of its own, nil where
     // that handler does nothing, "SYSTEM_DEFAULT" where the default is
     // the kernel's: for a signal nothing trapped yet, and for one put
-    // back by either name of the default.
+    // back by either name of the default. ABRT starts as nil and is
+    // "SYSTEM_DEFAULT" once put back.
     compare(&format!(
         r#"
         {SIGNALS}.each do |sig|
@@ -152,5 +154,61 @@ fn a_sigsys_ignored_at_the_start_stays_ignored() {
             try("SYS")
             "#
         ),
+    );
+}
+
+/// ABRT and TRAP ignored, trapped (the signal sent from another thread,
+/// which may be the one the kernel runs the handler on) and put back,
+/// with what a new program gets in each state.
+const ABRT_AND_TRAP: &str = r#"
+    %w[ABRT TRAP].each do |sig|
+      try(sig)
+      p trap(sig, "IGNORE")
+      Process.kill(sig, $$)
+      sleep 0.01
+      try(sig)
+      got = []
+      p trap(sig) { got << _1 }
+      Thread.new { Process.kill(sig, $$) }.join
+      sleep 0.001 while got.empty?
+      p got == [Signal.list[sig]]
+      try(sig)
+      p trap(sig, "DEFAULT").class
+      p trap(sig, "SYSTEM_DEFAULT")
+      Process.wait fork { Process.kill(sig, $$); sleep 5 }
+      p $?.termsig == Signal.list[sig]
+    end
+    p trap("IOT", "DEFAULT")
+"#;
+
+#[test]
+fn sigabrt_and_sigtrap_can_be_trapped() {
+    compare(&format!("{CHILDREN}{ABRT_AND_TRAP}"));
+}
+
+#[test]
+fn a_sigabrt_ignored_at_the_start_is_put_back() {
+    // An ignored TRAP stays ignored, as any other; ABRT starts from its
+    // default all the same, and a first `trap` answers nil for it.
+    compare_ignoring(Some("ABRT TRAP"), &format!("{CHILDREN}{ABRT_AND_TRAP}"));
+}
+
+#[test]
+fn trap_refuses_the_signals_of_faults_and_the_uncatchable_ones() {
+    // The reserved ones by name, before the command is looked at; KILL
+    // and STOP as the `sigaction(2)` failure, after it.
+    compare(
+        r#"
+        try = ->(&f) { begin; p f.(); rescue Exception => e; p [e.class, e.message]; end }
+        %w[SEGV BUS ILL FPE VTALRM KILL STOP].each do |sig|
+          try.() { trap(sig) {} }
+          try.() { trap(sig, "DEFAULT") }
+          try.() { trap(sig, "SYSTEM_DEFAULT") }
+          try.() { trap(sig, "IGNORE") }
+          try.() { trap(sig, nil) }
+          try.() { trap(sig) }
+          try.() { trap(Signal.list[sig], proc {}) }
+        end
+        "#,
     );
 }

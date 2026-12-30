@@ -1326,14 +1326,14 @@ impl Globals {
             io_buffer_warned: false,
             // signo runs 1..=32; index by signo directly (slot 0 unused).
             // Every signal starts at its default, which `trap` reports
-            // by what it is (`signal_table::default_disposition`): the
+            // by what it is (`signal_table::initial_disposition`): the
             // interpreter's own conversion (SIGINT raises Interrupt), a
             // handler that does nothing (SIGPIPE: a write surfaces
             // Errno::EPIPE instead of killing the process, as in CRuby),
             // or the kernel's. See A7.
             signal_handlers: {
                 use crate::codegen::signal_table::{self, SignalDisposition};
-                let mut v: Vec<_> = (0..33).map(signal_table::default_disposition).collect();
+                let mut v: Vec<_> = (0..33).map(signal_table::initial_disposition).collect();
                 for &signo in signal_table::TRAPPABLE_SIGNALS {
                     if signal_table::ignored_at_start(signo) {
                         v[signo as usize] = SignalDisposition::Ignore { from_nil: false };

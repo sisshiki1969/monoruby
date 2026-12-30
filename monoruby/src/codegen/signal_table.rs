@@ -7,9 +7,10 @@
 //! 2. Which Ruby class / message each pending signal lowers to at the
 //!    next poll point.
 //!
-//! Deliberately omitted: SIGSEGV / SIGBUS / SIGFPE / SIGILL / SIGABRT.
-//! These are genuine runtime bugs (or explicit `abort`s); the kernel's
-//! default core-dump path is the right response, not a Ruby `rescue`.
+//! Deliberately omitted: SIGSEGV / SIGBUS / SIGFPE / SIGILL. These are
+//! genuine runtime bugs; the kernel's default core-dump path is the right
+//! response, not a Ruby `rescue`. SIGABRT and SIGTRAP keep the kernel's
+//! default too, but a program may trap them, as in CRuby.
 
 use crate::{MonorubyErr, Value};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -286,16 +287,17 @@ pub(crate) const POSIX_SIGNALS: &[i32] = &[
 /// buffer.
 ///
 /// Deliberately excluded:
-/// - SIGKILL / SIGSTOP — uncatchable by the kernel.
-/// - SIGILL / SIGTRAP / SIGABRT / SIGBUS / SIGFPE / SIGSEGV — genuine
-///   faults; the kernel core-dump path is the right response (see the
-///   module header). CRuby also forbids trapping most of these.
-/// Deliberately excluded:
 /// - SIGKILL / SIGSTOP — uncatchable by the kernel (see `is_uncatchable`).
-/// - SIGILL / SIGTRAP / SIGABRT / SIGBUS / SIGFPE / SIGSEGV — genuine
-///   faults; the kernel core-dump path is the right response. CRuby also
-///   forbids trapping SEGV/BUS/FPE/ILL (and SIGVTALRM, which it uses
-///   internally) with `ArgumentError: can't trap reserved signal`.
+/// - SIGILL / SIGBUS / SIGFPE / SIGSEGV — genuine faults, which are
+///   delivered to the thread that raised them rather than to the main
+///   one; the kernel core-dump path is the right response. CRuby forbids
+///   trapping these too (and SIGVTALRM, which both use internally) with
+///   `ArgumentError: can't trap reserved signal`.
+///
+/// SIGTRAP and SIGABRT are in the set, as in CRuby (#3325). An
+/// `abort(3)` ends the process even while SIGABRT is trapped: once the
+/// handler has returned, the C library puts the signal back to its
+/// default and raises it again.
 // SIGPWR is Linux-only (signal 30); macOS / BSDs do not define it, so we
 // drop it from the trappable set on those hosts. The rest of the table is
 // POSIX-portable. Two cfg-gated definitions keep `TRAPPABLE_SIGNALS` a
@@ -305,6 +307,8 @@ pub(crate) const TRAPPABLE_SIGNALS: &[i32] = &[
     libc::SIGHUP,
     libc::SIGINT,
     libc::SIGQUIT,
+    libc::SIGTRAP,
+    libc::SIGABRT,
     libc::SIGUSR1,
     libc::SIGUSR2,
     libc::SIGPIPE,
@@ -330,6 +334,8 @@ pub(crate) const TRAPPABLE_SIGNALS: &[i32] = &[
     libc::SIGHUP,
     libc::SIGINT,
     libc::SIGQUIT,
+    libc::SIGTRAP,
+    libc::SIGABRT,
     libc::SIGUSR1,
     libc::SIGUSR2,
     libc::SIGPIPE,
@@ -355,13 +361,15 @@ pub(crate) const TRAPPABLE_SIGNALS: &[i32] = &[
 /// handler; what a program traps later is not in it.
 ///
 /// Never true of `SIGPIPE`: Rust's runtime ignores it before `main`, so
-/// how it was before that is not to be seen here.
+/// how it was before that is not to be seen here. Nor of `SIGABRT`,
+/// which starts from its default however the process was started
+/// ([`reset_sigabrt_at_start`]).
 pub(crate) fn ignored_at_start(signo: i32) -> bool {
     static IGNORED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let ignored = IGNORED.get_or_init(|| {
         TRAPPABLE_SIGNALS
             .iter()
-            .filter(|&&signo| signo != libc::SIGPIPE)
+            .filter(|&&signo| signo != libc::SIGPIPE && signo != libc::SIGABRT)
             .filter(|&&signo| {
                 // SAFETY: a query of the disposition into a local.
                 unsafe {
@@ -375,15 +383,35 @@ pub(crate) fn ignored_at_start(signo: i32) -> bool {
     ignored & (1 << signo) != 0
 }
 
+/// Put a `SIGABRT` the process was started with as ignored back to its
+/// default, so that an abort ends the process all the same: CRuby puts
+/// its crash handler there whatever was inherited, and a program it
+/// starts gets the default. Done once, by the first interpreter of the
+/// process; what a program traps later is left alone.
+pub(crate) fn reset_sigabrt_at_start() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: a query of the disposition into a local, and SIG_DFL,
+        // which is always a valid disposition.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(libc::SIGABRT, std::ptr::null(), &mut old) == 0
+                && old.sa_sigaction == libc::SIG_IGN
+            {
+                libc::signal(libc::SIGABRT, libc::SIG_DFL);
+            }
+        }
+    });
+}
+
 /// Whether `signo` may be trapped via `Signal.trap` / `Kernel#trap`.
 pub(crate) fn is_trappable(signo: i32) -> bool {
     TRAPPABLE_SIGNALS.contains(&signo)
 }
 
-/// Signals the kernel does not allow catching at all. CRuby surfaces a
-/// trap attempt on these as `Errno::EINVAL` ("Invalid argument") or an
-/// `ArgumentError` ("Signal already used by VM or OS"); we use the
-/// latter.
+/// Signals the kernel does not allow catching at all. A trap attempt
+/// on these is `Errno::EINVAL` ("Invalid argument - SIGKILL"), the
+/// `sigaction(2)` failure CRuby raises.
 pub(crate) fn is_uncatchable(signo: i32) -> bool {
     signo == libc::SIGKILL || signo == libc::SIGSTOP
 }
@@ -404,9 +432,9 @@ pub(crate) fn default_is_noop(signo: i32) -> bool {
     signo == libc::SIGPIPE || signo == libc::SIGSYS
 }
 
-/// What a signal nothing has trapped is recorded as, and one that
-/// `Signal.trap(sig, "DEFAULT")` put back, which is what the next
-/// `Signal.trap` answers: nil for the two whose default does nothing,
+/// What a signal that `Signal.trap(sig, "DEFAULT")` put back is recorded
+/// as, and one nothing has trapped ([`initial_disposition`], with one
+/// exception), which is what the next `Signal.trap` answers: nil for the two whose default does nothing,
 /// "DEFAULT" for the ones the interpreter converts and for SIGCHLD
 /// (CRuby keeps a handler of its own on it), "SYSTEM_DEFAULT" for the
 /// rest, whose default is the kernel's.
@@ -417,6 +445,20 @@ pub(crate) fn default_disposition(signo: i32) -> SignalDisposition {
         SignalDisposition::Default
     } else {
         SignalDisposition::SystemDefault
+    }
+}
+
+/// What a signal is recorded as while nothing has trapped it: its
+/// default, but for SIGABRT, whose first `Signal.trap` answers nil.
+/// CRuby starts with a handler of its own on it (the one that reports
+/// the abort as a crash), which is neither of the states `trap` has a
+/// name for; here the kernel's default ends the process, and the answer
+/// is the same. `"DEFAULT"` puts it to "SYSTEM_DEFAULT" on both.
+pub(crate) fn initial_disposition(signo: i32) -> SignalDisposition {
+    if signo == libc::SIGABRT {
+        SignalDisposition::Ignore { from_nil: true }
+    } else {
+        default_disposition(signo)
     }
 }
 

@@ -2062,6 +2062,7 @@ impl Codegen {
         if !signal_table::ignored_at_start(libc::SIGSYS) {
             assert!(Self::install_noop(libc::SIGSYS), "sigaction(SIGSYS) failed");
         }
+        signal_table::reset_sigabrt_at_start();
 
         #[cfg(feature = "perf")]
         codegen.perf_info(pair, "monoruby-vm");

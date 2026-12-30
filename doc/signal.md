@@ -128,7 +128,7 @@ non-blocking な fd への `write(2)` 1 回(`errno` は保存して戻す)だけ
 | 集合 | 内容 |
 | --- | --- |
 | `POSIX_SIGNALS` | デフォルトで `sigaction` する集合。既定で rescuable な `SignalException`(INT のみ `Interrupt`)へ変換される。 |
-| `TRAPPABLE_SIGNALS` | `Signal.trap` でハンドラを張ってよい集合(Linux/非 Linux で cfg 分岐)。KILL/STOP(捕捉不能)、SEGV/BUS/FPE/ILL/TRAP/ABRT(フォールト)を除外。SIGPWR は Linux のみ。 |
+| `TRAPPABLE_SIGNALS` | `Signal.trap` でハンドラを張ってよい集合(Linux/非 Linux で cfg 分岐)。KILL/STOP(捕捉不能)、SEGV/BUS/FPE/ILL(フォールト。CRuby も予約済みとして拒否する)を除外。TRAP と ABRT は CRuby と同じく trap できる(#3325)。SIGPWR は Linux のみ。 |
 
 ---
 
@@ -191,10 +191,11 @@ non-blocking な fd への `write(2)` 1 回(`errno` は保存して戻す)だけ
 
 1. `trap_signo` で signo を解決(Integer は妥当な signo、Symbol/String/`#to_str` は名前で。
    `"SIG"` 有無どちらも可。`#to_int` は呼ばない。それ以外は `ArgumentError: bad signal type`)。
-2. KILL/STOP(捕捉不能)→ `ArgumentError: "Signal already used by VM or OS"`。
-   予約シグナル(SEGV/BUS/ILL/FPE/VTALRM, EXIT)→ `ArgumentError: "can't trap reserved signal"`。
+2. 予約シグナル(SEGV/BUS/ILL/FPE/VTALRM)→ `ArgumentError: "can't trap reserved signal"`。
 3. disposition はコマンド引数(`command_disposition`)かブロック
    (`Handler(generate_proc(...))`)から決まる(コマンド優先)。
+   KILL/STOP(捕捉不能)はここまで読んだあとで `Errno::EINVAL`(`"Invalid argument - SIGKILL"`。
+   CRuby が `sigaction(2)` の失敗として上げるもの)。
 4. **先に OS レベルでインストールし、その後 trap テーブルへ記録**する。`CODEGEN` 借用下で
    disposition ごとに `install_signal_handler` / `install_signal_ignore` /
    `install_signal_default` / `install_signal_system_default` を呼ぶ。失敗時は `Errno`。
@@ -224,12 +225,18 @@ CRuby の `default_handler` に対応。#3315):
 | `POSIX_SIGNALS`(HUP, INT, QUIT, ALRM, TERM, USR1, USR2) | 例外へ変換するハンドラ | `Default` | `"DEFAULT"` |
 | CHLD | OS の `SIG_DFL`(CRuby は自前のハンドラを張る) | `Default` | `"DEFAULT"` |
 | PIPE, SYS | 何もしないハンドラ | `Ignore{from_nil:true}` | `nil` |
-| それ以外(CONT, TSTP, TTIN, TTOU, URG, XCPU, XFSZ, PROF, WINCH, IO, PWR) | OS の `SIG_DFL` | `SystemDefault` | `"SYSTEM_DEFAULT"` |
+| それ以外(TRAP, ABRT, CONT, TSTP, TTIN, TTOU, URG, XCPU, XFSZ, PROF, WINCH, IO, PWR) | OS の `SIG_DFL` | `SystemDefault` | `"SYSTEM_DEFAULT"` |
+
+一度も trap していない状態(`initial_disposition`)は ABRT だけがこの表と違い、最初の `trap` は
+`nil` を返す。CRuby は起動時に ABRT へクラッシュ報告用のハンドラを必ず張り(無視で起動されて
+いても)、`trap` はそれを名前で呼べないので `nil` になる。monoruby はハンドラを張らず OS の
+既定のまま(`abort` でそのまま終了する)だが、返り値は合わせる。無視で起動されていた場合は
+既定に戻す(`reset_sigabrt_at_start`)。
 
 ### trap テーブル(`globals.rs`)
 
 - `signal_handlers: Vec<SignalDisposition>`(signo で添字、0 は未使用)。初期値は
-  `default_disposition(signo)`(上の表)、起動時に無視されていたものは `Ignore{from_nil:false}`。
+  `initial_disposition(signo)`(上の表と ABRT の例外)、起動時に無視されていたものは `Ignore{from_nil:false}`。
 - `signal_disposition(signo)` / `set_signal_disposition(signo, disp)`(後者は前値を返す)。
 - **GC ルート**: `Globals::mark` が各 `Handler(v)` をマークする(trap ハンドラの Proc は
   この表からしか到達できないが、将来任意の poll 地点で呼ばれうるため)。
