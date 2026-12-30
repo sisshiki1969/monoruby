@@ -610,7 +610,7 @@ fn source_location(
     if let Some(iseq) = globals.store.resolve_iseq(func_id) {
         let iseq_info = &globals.store[iseq];
         // Absolute path, consistent with Method#source_location.
-        let file_name = crate::globals::source_path_value(&iseq_info.sourceinfo);
+        let file_name = crate::globals::source_path_fstring(&iseq_info.sourceinfo);
         let line = Value::integer(iseq_info.sourceinfo.get_line(&iseq_info.loc) as i64);
         Ok(Value::array2(file_name, line))
     } else {
@@ -761,6 +761,11 @@ fn method_binding_scope(globals: &mut Globals, method: FuncId) -> Result<FuncId>
             of_method.forget_scopes();
         }
         globals.store[scope].stand_for_method(&of_method);
+    } else {
+        // CRuby's name for the place of such a binding is a literal of
+        // its own (`rb_fstring_lit("(binding)")`): US-ASCII in any locale.
+        let ascii = crate::value::Encoding::UsAscii;
+        globals.store[scope].sourceinfo.set_path_encodings((ascii, ascii));
     }
     globals.store.method_binding_fids.insert(body, fid);
     Ok(fid)

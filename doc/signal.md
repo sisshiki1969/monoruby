@@ -101,11 +101,17 @@ non-blocking な fd への `write(2)` 1 回(`errno` は保存して戻す)だけ
   プログラムが `trap` するまで無視のままにする(`signal_table::ignored_at_start`。
   `trap` は `"IGNORE"` を返す。#3314)。PIPE だけは、Rust のランタイムが `main` の前に
   無視に設定するため、元の状態がわからない。
-- **SIGPIPE の既定は「何もしないハンドラ」**(`install_sigpipe_noop`、CRuby の
-  `sig_do_nothing`)。`SIG_IGN` にはしない: 自プロセスにとっては同じ(閉じたパイプへの
+- **SIGPIPE と SIGSYS の既定は「何もしないハンドラ」**(`install_noop`、CRuby の
+  `sig_do_nothing`。対象は `signal_table::default_is_noop`)。`SIG_IGN` にはしない: 自プロセスにとっては同じ(閉じたパイプへの
   write は `Errno::EPIPE`)だが、`execve` はハンドラのあるシグナルを既定に戻し、無視中の
   シグナルは無視のまま引き継ぐ。新しいプログラムは既定の SIGPIPE を受け取り、失敗した
   `exec` には戻すものがない(#3309)。`trap("PIPE", "DEFAULT")` もこの状態に戻す。
+  SIGSYS は起動時に無視されていれば無視のまま(上の項目と同じ)。
+- **SIGCHLD を無視している間**(`trap("CHLD", "IGNORE")`)は、子はゾンビにならず
+  カーネルが回収し、`waitpid(2)` は子がいなくなるまで待ってから `ECHILD` で失敗する。`Process.wait` はそれを
+  `Errno::ECHILD` として上げるが、`Kernel#system` は上げない: CRuby の `rb_f_system` と
+  同じく、pid が -1 で status が 0 の `Process::Status` を `$?` に入れて `true` を返す
+  (`process::system_wait`。#3315)。バッククォートと `IO#close` は `$?` を `nil` のままにする。
 
 ### 新しいプログラムへの引き継ぎ(`spawn.rs`)
 
@@ -122,7 +128,7 @@ non-blocking な fd への `write(2)` 1 回(`errno` は保存して戻す)だけ
 | 集合 | 内容 |
 | --- | --- |
 | `POSIX_SIGNALS` | デフォルトで `sigaction` する集合。既定で rescuable な `SignalException`(INT のみ `Interrupt`)へ変換される。 |
-| `TRAPPABLE_SIGNALS` | `Signal.trap` でハンドラを張ってよい集合(Linux/非 Linux で cfg 分岐)。KILL/STOP(捕捉不能)、SEGV/BUS/FPE/ILL/TRAP/ABRT(フォールト)を除外。SIGPWR は Linux のみ。 |
+| `TRAPPABLE_SIGNALS` | `Signal.trap` でハンドラを張ってよい集合(Linux/非 Linux で cfg 分岐)。KILL/STOP(捕捉不能)、SEGV/BUS/FPE/ILL(フォールト。CRuby も予約済みとして拒否する)を除外。TRAP と ABRT は CRuby と同じく trap できる(#3325)。SIGPWR は Linux のみ、SIGEMT / SIGINFO は Linux 以外のみ。 |
 
 ---
 
@@ -138,6 +144,10 @@ non-blocking な fd への `write(2)` 1 回(`errno` は保存して戻す)だけ
    `globals.signal_disposition(signo)` で分岐:
    - `Handler(handler)` → `arg = Value::integer(signo)`、`#call` を `invoke_method_inner` で
      呼ぶ。`Err` なら `set_error` + `return None`。
+   - `Command(src)` → Ruby のソース文字列。`Executor::eval_trap_command` で評価する
+     (下記「文字列コマンド」)。`Err` なら同様。
+   - `Exit` → `SystemExit`(status 0、メッセージ `"exit"`)を `set_error` して `return None`。
+     `exit` を呼んだのと同じで、`rescue SystemExit` で捕まえられ、`ensure` と `at_exit` が走る。
    - `Ignore{..}` → no-op(防御的。SIG_IGN のシグナルは通常ビットを立てない)。
    - `Default | SystemDefault` → `signo_to_error(signo)`。`Some(err)` なら
      `set_error(err); return None`。マップ外は何もしない。
@@ -185,10 +195,11 @@ non-blocking な fd への `write(2)` 1 回(`errno` は保存して戻す)だけ
 
 1. `trap_signo` で signo を解決(Integer は妥当な signo、Symbol/String/`#to_str` は名前で。
    `"SIG"` 有無どちらも可。`#to_int` は呼ばない。それ以外は `ArgumentError: bad signal type`)。
-2. KILL/STOP(捕捉不能)→ `ArgumentError: "Signal already used by VM or OS"`。
-   予約シグナル(SEGV/BUS/ILL/FPE/VTALRM, EXIT)→ `ArgumentError: "can't trap reserved signal"`。
+2. 予約シグナル(SEGV/BUS/ILL/FPE/VTALRM)→ `ArgumentError: "can't trap reserved signal"`。
 3. disposition はコマンド引数(`command_disposition`)かブロック
    (`Handler(generate_proc(...))`)から決まる(コマンド優先)。
+   KILL/STOP(捕捉不能)はここまで読んだあとで `Errno::EINVAL`(`"Invalid argument - SIGKILL"`。
+   CRuby が `sigaction(2)` の失敗として上げるもの)。
 4. **先に OS レベルでインストールし、その後 trap テーブルへ記録**する。`CODEGEN` 借用下で
    disposition ごとに `install_signal_handler` / `install_signal_ignore` /
    `install_signal_default` / `install_signal_system_default` を呼ぶ。失敗時は `Errno`。
@@ -201,21 +212,73 @@ non-blocking な fd への `write(2)` 1 回(`errno` は保存して戻す)だけ
 | --- | --- | --- |
 | `nil` | `Ignore{from_nil:true}` | `nil` |
 | `""` / `"SIG_IGN"` / `"IGNORE"` | `Ignore{from_nil:false}` | `"IGNORE"` |
-| `"SIG_DFL"` / `"DEFAULT"` | `Default` | `"DEFAULT"` |
+| `"SIG_DFL"` / `"DEFAULT"` | `default_disposition(signo)` | 下記 |
 | `"SYSTEM_DEFAULT"` | `SystemDefault` | `"SYSTEM_DEFAULT"` |
-| その他の String/Symbol | `ArgumentError: unsupported command` | — |
+| `"EXIT"` | `Exit` | `"EXIT"` |
+| その他の String/Symbol | `Command(その String)` | その String 自身(Symbol は名前の frozen な String) |
 | String/Symbol 以外のオブジェクト | `Handler(cmd)` | そのオブジェクト |
 
 `SignalDisposition`(`signal_table.rs`)は `Default` / `SystemDefault`(OS の `SIG_DFL`)/
-`Ignore{from_nil}` / `Handler(Value)` の 4 種。
+`Ignore{from_nil}` / `Handler(Value)` / `Command(Value)` / `Exit` の 6 種。OS レベルでは
+`Handler` / `Command` / `Exit` のどれも monoruby 自身のハンドラを入れる(配送は poll 地点)。
+
+コマンドは CRuby の `trap_handler` と同じく `rb_check_string_type` 相当で読む: String、
+`to_str` で String になるもの、Symbol(名前)の順。予約語との比較は完全一致で、`"exit"` や
+`" EXIT"`、`"IGNORE "` はソースである。
+
+#### 文字列コマンド(#3329)
+
+`Command` の String は、シグナルが届くたびに**その時点の内容**を評価する(`trap` が返すのも
+渡したのと同じオブジェクト)。評価は main スレッドの poll 地点で行い、例外・`throw`・`exit`
+はそこから main スレッドに伝わる。
+
+- `self` は main オブジェクト。**独立したトップレベルの本体**として実行する
+  (`Executor::exec_script`): 中の `def` は Object の private メソッドになり、プログラムの
+  ローカル変数は見えない。ファイル名は `(trap SIGUSR1)`(EXIT 擬似シグナルは `(trap EXIT)`)、
+  行は 1 から。
+- **CRuby との違い**: CRuby は「シグナルがたまたま割り込んだ Ruby フレーム」に書かれた
+  `eval` として評価する(`self` だけは main)。そのためそのフレームのローカル変数を読み書きでき、
+  `__FILE__` / `__LINE__` / `__method__`、定数や `def` の行き先(cref)、バックトレースの
+  位置もそのフレームのものになり、トップレベルで割り込まれたときの `return` はスクリプトを
+  終わらせる。どのフレームになるかはタイミング次第で、monoruby では Ruby で書かれた
+  組み込みメソッドのフレームや、ローカル変数がレジスタに載っているコンパイル済みフレームに
+  当たることが多いので、これには合わせていない。
+
+#### EXIT 擬似シグナル
+
+`trap("EXIT", ...)`(signo 0)は `Globals::exit_trap` に同じ `SignalDisposition` を持つ。
+`Handler` は `call(0)`、`Command` は評価を、`at_exit` ハンドラより前に 1 回だけ行う
+(`Executor::run_at_exit_handlers`)。それ以外(`"EXIT"` を含む)は何もしない。`trap` の
+返り値は、OS のハンドラで区別できないので `"DEFAULT"` / `"IGNORE"` / `nil` のどれを
+設定したあとでも `nil`、`Handler` / `Command` はそのオブジェクト、`"EXIT"` は `"EXIT"`。
+EXIT トラップが上げた例外は報告されて終了ステータスを 1 にするが、後続の `at_exit`
+ハンドラの `$!` にはならない(`$!` は nil になる。CRuby と同じ)。
+
+`"DEFAULT"` に戻したシグナル(と一度も trap していないシグナル)が次の `trap` で何と
+返るかは、そのシグナルの既定が何であるかで決まる(`signal_table::default_disposition`、
+CRuby の `default_handler` に対応。#3315):
+
+| シグナル | 既定 | 記録される disposition | Ruby へ返る表現 |
+| --- | --- | --- | --- |
+| `POSIX_SIGNALS`(HUP, INT, QUIT, ALRM, TERM, USR1, USR2) | 例外へ変換するハンドラ | `Default` | `"DEFAULT"` |
+| CHLD | OS の `SIG_DFL`(CRuby は自前のハンドラを張る) | `Default` | `"DEFAULT"` |
+| PIPE, SYS | 何もしないハンドラ | `Ignore{from_nil:true}` | `nil` |
+| それ以外(TRAP, ABRT, CONT, TSTP, TTIN, TTOU, URG, XCPU, XFSZ, PROF, WINCH, IO, PWR) | OS の `SIG_DFL` | `SystemDefault` | `"SYSTEM_DEFAULT"` |
+
+一度も trap していない状態(`initial_disposition`)は ABRT だけがこの表と違い、最初の `trap` は
+`nil` を返す。CRuby は起動時に ABRT へクラッシュ報告用のハンドラを必ず張り(無視で起動されて
+いても)、`trap` はそれを名前で呼べないので `nil` になる。monoruby はハンドラを張らず OS の
+既定のまま(`abort` でそのまま終了する)だが、返り値は合わせる。無視で起動されていた場合は
+既定に戻す(`reset_sigabrt_at_start`)。
 
 ### trap テーブル(`globals.rs`)
 
-- `signal_handlers: Vec<SignalDisposition>`(signo で添字、0 は未使用)。初期値は全 `SystemDefault`、
-  `POSIX_SIGNALS` のみ `Default`。
+- `signal_handlers: Vec<SignalDisposition>`(signo で添字、0 は未使用)。初期値は
+  `initial_disposition(signo)`(上の表と ABRT の例外)、起動時に無視されていたものは `Ignore{from_nil:false}`。
 - `signal_disposition(signo)` / `set_signal_disposition(signo, disp)`(後者は前値を返す)。
-- **GC ルート**: `Globals::mark` が各 `Handler(v)` をマークする(trap ハンドラの Proc は
-  この表からしか到達できないが、将来任意の poll 地点で呼ばれうるため)。
+- **GC ルート**: `Globals::mark` が各 `Handler(v)` / `Command(v)` をマークする
+  (`SignalDisposition::held_value`。trap ハンドラの Proc やコマンドの String は
+  この表からしか到達できないが、将来任意の poll 地点で使われうるため)。`exit_trap` も同様。
 
 ### 名前 ↔ 番号(`SIGNAL_TABLE`)
 

@@ -180,7 +180,7 @@ Most of the answer is in the frames themselves:
 | block | that of its `outer` | that of its `outer` |
 | block of `class_eval`, `class_exec`, `Class.new`, `refine`, …; body of `class_eval "…"` | its `self` | public |
 | block of `instance_eval`, `instance_exec`; body of `instance_eval "…"` | the singleton class of its `self`, made when something is defined | public |
-| body of `eval "…"` without a Binding | that of its `outer` | starts as that of its `outer`, its own from there on |
+| body of `eval "…"` without a Binding | that of its `outer` | starts as that of its `outer` (in a method: as that of the scope the method's `def` ran in, below), its own from there on |
 | body of `eval "…", binding` | that of its `outer`, the Binding's frame | the same, shared |
 | class body | its `self` | public |
 | method | the definee its own `def` had (below) | public, no toggle |
@@ -188,6 +188,29 @@ Most of the answer is in the frames themselves:
 
 A `define_method`'d body is a block here: a `def` in it goes where the
 block was written, not to the class the method is on.
+
+A method body has no toggle, and a `def` written in it is public. But in
+CRuby the method runs under the cref its `def` ran under — the very one,
+shared with the class body or toplevel — and two things read its default
+visibility: an `eval` without a Binding called in the method, whose copy
+of the cref starts with it, and the Binding of a `Method#to_proc` proc,
+which is handed that cref. So
+
+```ruby
+def top = eval("def x = 1")          # at the toplevel: x is private
+class C
+  def a = eval("def y = 1")
+  private                            # y is private: what the body said last
+end
+```
+
+The frame of that body is usually gone when the method runs, so the last
+word of a body's run is also kept on its iseq (`ISeqInfo::standing_toggle`,
+written by every bare `private` / `public` / `module_function`, forgotten
+when the body runs again), and `Executor::standing_default` answers from
+it: before any toggle, private for a toplevel and public otherwise. A
+method defined by a method has the home of the outer one
+(`DefScope::home_func`), as CRuby's nested `def` shares the cref (#3321).
 
 ### `ScopeWord`
 

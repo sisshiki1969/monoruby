@@ -451,8 +451,13 @@ impl JitModule {
             orq rax, 2;
             ret;
         heap_alloc:
-        // we must save rdi for log_deoptimize.
-            subq rsp, 152;
+        // The caller may hold values in any of these: rdi for
+        // log_deoptimize and the inline generators (`Array#<<` loads its
+        // receiver before it boxes the argument), r8-r11 for the slots the
+        // GP allocator keeps in registers (`GP_ALLOC_SET`).
+            subq rsp, 168;
+            movq [rsp + 160], r11;
+            movq [rsp + 152], r10;
             movq [rsp + 144], r9;
             movq [rsp + 136], r8;
             movq [rsp + 128], rdx;
@@ -493,7 +498,9 @@ impl JitModule {
             movq rdx, [rsp + 128];
             movq r8, [rsp + 136];
             movq r9, [rsp + 144];
-            addq rsp, 152;
+            movq r10, [rsp + 152];
+            movq r11, [rsp + 160];
+            addq rsp, 168;
             ret;
         }
     }
