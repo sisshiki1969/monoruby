@@ -7,17 +7,17 @@
 
 use std::process::Command;
 
-/// `maps`: `[MiB, resident KiB, left out of a dump?]` of each mapping.
+/// `check` prints whether a dump leaves out the bulk of the address space,
+/// whether little is kept, and the mappings left out that have pages in use.
+/// Only writable mappings count, as the reservations are: the kernel leaves
+/// its own `[vvar]` pages out as well, and may count one as resident.
 const MAPS: &str = r##"
-    def maps
-      File.read("/proc/self/smaps").split(/^(?=\h+-\h+ )/).map do |m|
-        [m[/^Size:\s+(\d+)/, 1].to_i / 1024, m[/^Rss:\s+(\d+)/, 1].to_i,
-         m[/^VmFlags:.*/].split.include?("dd")]
-      end
-    end
     def check(where)
-      out, kept = maps.partition { |m| m[2] }
-      puts "#{where}: #{out.sum { |m| m[0] } > 60_000} #{kept.sum { |m| m[0] } < 4_000} #{out.sum { |m| m[1] }}"
+      maps = File.read("/proc/self/smaps").split(/^(?=\h+-\h+ )/).grep(/\A\S+ rw/)
+      out, kept = maps.partition { |m| m[/^VmFlags:.*/].split.include?("dd") }
+      gib = ->(ms) { ms.sum { |m| m[/^Size:\s+(\d+)/, 1].to_i } >> 20 }
+      in_use = out.reject { |m| m[/^Rss:\s+(\d+)/, 1] == "0" }
+      puts "#{where}: #{gib.(out) >= 60} #{gib.(kept) < 4} #{in_use.map { |m| m.lines[0] }}"
     end
 "##;
 
@@ -36,7 +36,7 @@ fn run(script: &str) -> String {
 
 #[test]
 fn a_dump_leaves_out_what_is_reserved_only() {
-    assert_eq!(run(r#"check "start""#), "start: true true 0\n");
+    assert_eq!(run(r#"check "start""#), "start: true true []\n");
 }
 
 /// The arena's part in the dump grows with it: none of the pages in use
@@ -56,7 +56,7 @@ fn a_dump_keeps_the_objects() {
             check "grown"
             "#
         )),
-        "grown: true true 0\n"
+        "grown: true true []\n"
     );
 }
 
@@ -68,6 +68,6 @@ fn a_dump_of_a_forked_child() {
             Process.wait(fork { check "child" })
             check "parent"
         "#),
-        "child: true true 0\nparent: true true 0\n"
+        "child: true true []\nparent: true true []\n"
     );
 }
