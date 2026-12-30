@@ -705,7 +705,7 @@ impl<'a> JitContext<'a> {
         bc_pos: BcIndex,
     ) -> Option<CallSiteId> {
         let cs = &self.store[callid];
-        let exp = cs.yield_expanded?;
+        let exp = cs.yield_expanded()?;
         let ecs = &self.store[exp];
         let fid = self.current_method_given_block()?.block_fid;
         let info = &self.store[fid];

@@ -82,7 +82,6 @@ impl Store {
             }))
         };
         self.callsite_info.push(CallSiteInfo {
-            id,
             name,
             bc_pos,
             pos_num,
@@ -97,20 +96,10 @@ impl Store {
             bypass_visibility,
             vcall,
             pmc: PolyCache::default(),
-            send_direct: None,
-            class_new_init: None,
-            yield_expanded: None,
-            yield_scalar: None,
             no_expand: false,
             newarray_recv: false,
-            block_form: None,
-            missing_twin: None,
-            lead: None,
-            symbol_twins: Vec::new(),
             send_profile: false,
-            send_twins: Vec::new(),
-            send_twin_counts: Vec::new(),
-            protected_targets: None,
+            cold: None,
         });
         id
     }
@@ -119,7 +108,7 @@ impl Store {
     /// [`CallSiteInfo::send_direct`].
     pub(crate) fn set_send_direct(&mut self, callid: CallSiteId, name: IdentId) {
         let direct = self.new_send_twin(callid, name);
-        self.callsite_info[callid.0 as usize].send_direct = Some(direct);
+        self.callsite_info[callid.0 as usize].cold_mut().send_direct = Some(direct);
     }
 
     /// A JIT-only call site for the target of `send`. The positionals
@@ -184,7 +173,7 @@ impl Store {
         let cs = &self[callid];
         let Some(name) = cs.name else { return };
         let style = cs.method_missing_style();
-        if cs.missing_twin.is_some() || cs.forwarding || cs.has_splat() || cs.kw_may_exists() {
+        if cs.missing_twin().is_some() || cs.forwarding || cs.has_splat() || cs.kw_may_exists() {
             return;
         }
         let args = if cs.pos_num == 0 {
@@ -212,8 +201,8 @@ impl Store {
             true,
             cs.vcall,
         );
-        self.callsite_info[twin.0 as usize].lead = Some((name, style));
-        self.callsite_info[callid.0 as usize].missing_twin = Some(twin);
+        self.callsite_info[twin.0 as usize].cold_mut().lead = Some((name, style));
+        self.callsite_info[callid.0 as usize].cold_mut().missing_twin = Some(twin);
     }
 
     ///
@@ -249,7 +238,7 @@ impl Store {
             true,
             false,
         );
-        self.callsite_info[callid.0 as usize].block_form = Some(twin);
+        self.callsite_info[callid.0 as usize].cold_mut().block_form = Some(twin);
     }
 
     /// Open a `send(name, ..)` site whose name is not a literal for
@@ -257,7 +246,7 @@ impl Store {
     /// known when it is compiled, so the builtin tests one flag per call.
     pub(crate) fn open_send_profile(&mut self, callid: CallSiteId) {
         let cs = &mut self.callsite_info[callid.0 as usize];
-        if cs.send_direct.is_none()
+        if cs.send_direct().is_none()
             && cs.send_twin_shape()
             && cs.block_fid.is_none()
             && cs.name.is_some_and(|id| {
@@ -279,23 +268,24 @@ impl Store {
         if !cs.send_profile {
             return;
         }
-        if let Some(i) = cs.send_twins.iter().position(|&(n, _)| n == name) {
-            cs.send_twin_counts[i] += 1;
-            if cs.send_twin_counts[i] >= SEND_PROFILE_MAX_COUNT {
+        if let Some(i) = cs.send_twins().iter().position(|&(n, _)| n == name) {
+            let counts = &mut cs.cold_mut().send_twin_counts;
+            counts[i] += 1;
+            if counts[i] >= SEND_PROFILE_MAX_COUNT {
                 // Enough to rank the names by: later calls stop at the flag.
                 cs.send_profile = false;
             }
             return;
         }
-        if cs.send_twins.len() >= SEND_TWINS_MAX {
+        if cs.send_twins().len() >= SEND_TWINS_MAX {
             // The names seen so far keep counting; a new one is not
             // learned.
             return;
         }
         let twin = self.new_send_twin(callid, name);
-        let cs = &mut self.callsite_info[callid.0 as usize];
-        cs.send_twins.push((name, twin));
-        cs.send_twin_counts.push(1);
+        let cold = self.callsite_info[callid.0 as usize].cold_mut();
+        cold.send_twins.push((name, twin));
+        cold.send_twin_counts.push(1);
     }
 
     /// Can this `send` site still learn a name it has not been interpreted
@@ -303,7 +293,7 @@ impl Store {
     /// interpreter, to be learned, rather than to the ordinary `send`.)
     pub(crate) fn send_profile_can_learn(&self, callid: CallSiteId) -> bool {
         let cs = &self[callid];
-        cs.send_profile && cs.send_twins.len() < SEND_TWINS_MAX
+        cs.send_profile && cs.send_twins().len() < SEND_TWINS_MAX
     }
 
     /// The names this `send` site has been interpreted with, each with its
@@ -311,9 +301,9 @@ impl Store {
     pub(crate) fn send_twins_by_count(&self, callid: CallSiteId) -> Vec<(IdentId, CallSiteId, u32)> {
         let cs = &self[callid];
         let mut v: Vec<_> = cs
-            .send_twins
+            .send_twins()
             .iter()
-            .zip(cs.send_twin_counts.iter())
+            .zip(cs.send_twin_counts().iter())
             .map(|(&(n, t), &c)| (n, t, c))
             .collect();
         v.sort_by(|a, b| b.2.cmp(&a.2));
@@ -325,7 +315,7 @@ impl Store {
     /// own abstract state.
     pub(crate) fn send_twin(&self, callid: CallSiteId, name: IdentId) -> Option<CallSiteId> {
         self[callid]
-            .send_twins
+            .send_twins()
             .iter()
             .find(|&&(n, _)| n == name)
             .map(|&(_, twin)| twin)
@@ -334,7 +324,7 @@ impl Store {
     /// Attach the `initialize` twin of a `recv.new(args)` site — see
     /// [`CallSiteInfo::class_new_init`].
     pub(crate) fn set_class_new_init(&mut self, callid: CallSiteId, init: CallSiteId) {
-        self.callsite_info[callid.0 as usize].class_new_init = Some(init);
+        self.callsite_info[callid.0 as usize].cold_mut().class_new_init = Some(init);
     }
 
     /// Attach the expanded twin of a `yield [e1, .., en]` site — see
@@ -343,11 +333,11 @@ impl Store {
     /// [`CallSiteInfo::yield_scalar`].
     pub(crate) fn set_yield_scalar(&mut self, callid: CallSiteId, twin: CallSiteId) {
         self.callsite_info[twin.0 as usize].no_expand = true;
-        self.callsite_info[callid.0 as usize].yield_scalar = Some(twin);
+        self.callsite_info[callid.0 as usize].cold_mut().yield_scalar = Some(twin);
     }
 
     pub(crate) fn set_yield_expanded(&mut self, callid: CallSiteId, expanded: CallSiteId) {
-        self.callsite_info[callid.0 as usize].yield_expanded = Some(expanded);
+        self.callsite_info[callid.0 as usize].cold_mut().yield_expanded = Some(expanded);
     }
 
     /// Mark a `[e1, .., en].min` / `.max` site — see
@@ -373,7 +363,7 @@ impl Store {
         symbol: IdentId,
         class: ClassId,
     ) {
-        if let Some(t) = self.callsite_info[callid.0 as usize].symbol_twins.first()
+        if let Some(t) = self.callsite_info[callid.0 as usize].symbol_twins().first()
             && t.symbol == symbol
             && t.class == class
         {
@@ -385,12 +375,13 @@ impl Store {
     #[inline(never)]
     fn note_symbol_yield_slow(&mut self, callid: CallSiteId, symbol: IdentId, class: ClassId) {
         let cs = &mut self.callsite_info[callid.0 as usize];
-        if let Some(i) = cs.symbol_twins.iter().position(|t| t.symbol == symbol) {
-            cs.symbol_twins[i].class = class;
-            cs.symbol_twins[..=i].rotate_right(1);
+        if let Some(i) = cs.symbol_twins().iter().position(|t| t.symbol == symbol) {
+            let twins = &mut cs.cold_mut().symbol_twins;
+            twins[i].class = class;
+            twins[..=i].rotate_right(1);
             return;
         }
-        if cs.symbol_twins.len() >= SYMBOL_TWINS_MAX || !cs.is_simple() || cs.pos_num != 1 {
+        if cs.symbol_twins().len() >= SYMBOL_TWINS_MAX || !cs.is_simple() || cs.pos_num != 1 {
             return;
         }
         let (bc_pos, recv, dst) = (cs.bc_pos, cs.args, cs.dst);
@@ -412,7 +403,7 @@ impl Store {
             false,
             false,
         );
-        self.callsite_info[callid.0 as usize].symbol_twins.insert(
+        self.callsite_info[callid.0 as usize].cold_mut().symbol_twins.insert(
             0,
             SymbolTwin {
                 symbol,
@@ -425,7 +416,7 @@ impl Store {
     /// The [`SymbolTwin`] of the `yield` site *callid* for *symbol*.
     pub(crate) fn symbol_twin(&self, callid: CallSiteId, symbol: IdentId) -> Option<&SymbolTwin> {
         self.callsite_info[callid.0 as usize]
-            .symbol_twins
+            .symbol_twins()
             .iter()
             .find(|t| t.symbol == symbol)
     }
@@ -612,8 +603,14 @@ pub struct PolyCacheEntry {
 /// (`compile/pic.rs`) and to tell a key-polymorphic `Hash#[]` site
 /// (`builtins/hash.rs`); recording is described in
 /// `doc/polymorphic_call.md` §7. Dump it with the `profile` feature.
+///
+/// One pointer wide, and null until the first recording: a call site that
+/// never ran, or never left its fast path, has nothing here.
 #[derive(Debug, Clone, Default)]
-pub struct PolyCache {
+pub struct PolyCache(Option<Box<PolyCacheInner>>);
+
+#[derive(Debug, Clone, Default)]
+struct PolyCacheInner {
     entries: Vec<PolyCacheEntry>,
     /// Recordings that arrived with a fifth distinct key: the site is
     /// megamorphic and a consumer should give up on way dispatch.
@@ -622,6 +619,20 @@ pub struct PolyCache {
 
 impl PolyCache {
     pub fn record(&mut self, recv: CachedClass, arg: Option<CachedClass>, fid: Option<FuncId>) {
+        self.0.get_or_insert_default().record(recv, arg, fid)
+    }
+
+    pub fn entries(&self) -> &[PolyCacheEntry] {
+        self.0.as_deref().map_or(&[], |inner| &inner.entries)
+    }
+
+    pub fn overflow(&self) -> u32 {
+        self.0.as_deref().map_or(0, |inner| inner.overflow)
+    }
+}
+
+impl PolyCacheInner {
+    fn record(&mut self, recv: CachedClass, arg: Option<CachedClass>, fid: Option<FuncId>) {
         for e in self.entries.iter_mut() {
             if e.recv == recv && e.arg == arg {
                 e.count += 1;
@@ -645,14 +656,9 @@ impl PolyCache {
         }
     }
 
-    pub fn entries(&self) -> &[PolyCacheEntry] {
-        &self.entries
-    }
+}
 
-    pub fn overflow(&self) -> u32 {
-        self.overflow
-    }
-
+impl PolyCache {
     ///
     /// Every slow-path observation this site made, the megamorphic overflow
     /// included. A way's `count` divided by this is its **share** of the
@@ -665,14 +671,14 @@ impl PolyCache {
     /// the misses are distributed across the classes.
     ///
     pub fn observations(&self) -> u32 {
-        self.entries
+        self.entries()
             .iter()
-            .fold(self.overflow, |acc, e| acc.saturating_add(e.count))
+            .fold(self.overflow(), |acc, e| acc.saturating_add(e.count))
     }
 
     /// Two or more ways (or an overflow) were observed.
     pub fn is_polymorphic(&self) -> bool {
-        self.entries.len() >= 2 || self.overflow != 0
+        self.entries().len() >= 2 || self.overflow() != 0
     }
 }
 
@@ -906,47 +912,17 @@ pub enum KwElem {
 static NO_KW_ARGS: std::sync::LazyLock<indexmap::IndexMap<IdentId, usize>> =
     std::sync::LazyLock::new(indexmap::IndexMap::new);
 
-/// Infomation for a call site.
-#[derive(Debug, Clone)]
-pub struct CallSiteInfo {
-    /// Call site id.
-    pub id: CallSiteId,
-    /// Name of method. (None for *super*)
-    pub name: Option<IdentId>,
-    /// Position of the callsite in bytecode.
-    pub(crate) bc_pos: BcIndex,
-    /// Position of the receiver.
-    pub(crate) recv: SlotId,
-    /// Position of the first argument.
-    pub(crate) args: SlotId,
-    /// Number of positional arguments.
-    pub pos_num: usize,
-    /// Splat / keyword / hash-splat arguments, or `None` when the site
-    /// passes none — see [`CallSiteExtra`].
-    extra: Option<Box<CallSiteExtra>>,
-    /// *FuncId* of passed block.
-    pub block_fid: Option<FuncId>,
-    /// Position of block argument.
-    pub(crate) block_arg: Option<SlotId>,
-    /// Postion of keyword arguments.
-    pub(crate) kw_pos: SlotId,
-    /// Position where the result is to be stored to.
-    pub(crate) dst: Option<SlotId>,
-    pub(crate) forwarding: bool,
-    /// Treat this call as a function call for visibility purposes
-    /// (bypass `private`), regardless of whether the receiver is
-    /// `self`. Set for the privileged `recv.__builtin_initialize__(...)`
-    /// intrinsic spelling so `Class#new` can drive a class's private
-    /// `initialize` while keeping the natural forwarding-call shape
-    /// (which the D1 forwarding-rest deferral can specialize).
-    pub(crate) bypass_visibility: bool,
-    /// A "variable call" (bare identifier, no receiver / args /
-    /// parens): a failed lookup raises NameError instead of
-    /// NoMethodError.
-    pub(crate) vcall: bool,
-    /// Polymorphic method cache — the receiver(-pair) classes the VM
-    /// observed at this site. See [`PolyCache`].
-    pub pmc: PolyCache,
+///
+/// What only a minority of call sites has: the alternate call sites
+/// (*twins*) the JIT compiles in place of a `send`, a `Class#new`, a
+/// `yield` or a missing method, the names and Symbols a site was reached
+/// with, and the protected methods it resolved.
+///
+/// Inline these were 144 bytes of `None`s and empty `Vec`s at every site;
+/// allocated on the first write they are eight.
+///
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CallSiteCold {
     /// For `recv.send(:name, ...)` / `recv.__send__(:name, ...)` written
     /// with a literal Symbol: an alternate call site describing the direct
     /// call `recv.name(...)` — same receiver, the arguments past the name,
@@ -985,21 +961,6 @@ pub struct CallSiteInfo {
     /// (`Store::is_simple_call`), with everything that follows from one.
     /// Prepared by bytecodegen and never executed by the VM.
     pub(crate) yield_scalar: Option<CallSiteId>,
-    /// This site is the [`Self::yield_scalar`] twin of a `yield`: its one
-    /// argument is not expanded, whatever the block's parameters.
-    pub(crate) no_expand: bool,
-    /// `[e1, .., en].min` / `.max` written on a non-constant Array literal
-    /// itself, with no argument and no block — the shape CRuby compiles
-    /// to `opt_newarray_send`, which never builds the Array and compares
-    /// *each element with the running extreme* (`v <=> best`), where
-    /// `Array#min` / `#max` called on an Array compare the running extreme
-    /// with each element (`best <=> v`). The two differ in the receiver a
-    /// user-defined `<=>` sees and in the operands a failed comparison
-    /// names: `[x, "a"].min` is "comparison of String with 1 failed",
-    /// `a = [x, "a"]; a.min` "comparison of Integer with String failed".
-    /// The builtin (`array::newarray_send`) and the JIT's elided form
-    /// (`runtime::opt_newarray_min`) read the flag.
-    pub(crate) newarray_recv: bool,
     /// For `recv.max { .. }` — a literal block and no argument, under a
     /// name some native builtin has a *block form* for
     /// ([`Store::block_form_name`]): an alternate call site naming that
@@ -1027,21 +988,79 @@ pub struct CallSiteInfo {
     /// For a `yield x` site: the call `x.sym` it amounts to for each
     /// `&:sym` block it has been reached with — see [`SymbolTwin`]. The
     /// one answered last comes first.
-    symbol_twins: Vec<SymbolTwin>,
-    /// A `send(name, ..)` site still collecting the names it is reached
-    /// with — see [`Store::open_send_profile`].
-    send_profile: bool,
+    pub(crate) symbol_twins: Vec<SymbolTwin>,
     /// For such a site: each name it has been interpreted with and the
     /// direct call it amounts to under that name.
-    send_twins: Vec<(IdentId, CallSiteId)>,
+    pub(crate) send_twins: Vec<(IdentId, CallSiteId)>,
     /// How many times the site has been interpreted with each name of
     /// `send_twins` (same order), for the JIT's name dispatch
     /// (`JitContext::compile_send_name_dispatch`) to order its arms by.
-    send_twin_counts: Vec<u32>,
+    pub(crate) send_twin_counts: Vec<u32>,
     /// The protected methods this site called last through a receiver,
     /// the latest first — see [`ProtectedTarget`]. (Boxed: few sites
     /// have one.)
-    protected_targets: Option<Box<[ProtectedTarget; PROTECTED_TARGETS]>>,
+    pub(crate) protected_targets: Option<Box<[ProtectedTarget; PROTECTED_TARGETS]>>,
+}
+
+/// Infomation for a call site.
+#[derive(Debug, Clone)]
+pub struct CallSiteInfo {
+    /// Name of method. (None for *super*)
+    pub name: Option<IdentId>,
+    /// Position of the callsite in bytecode.
+    pub(crate) bc_pos: BcIndex,
+    /// Position of the receiver.
+    pub(crate) recv: SlotId,
+    /// Position of the first argument.
+    pub(crate) args: SlotId,
+    /// Number of positional arguments.
+    pub pos_num: usize,
+    /// Splat / keyword / hash-splat arguments, or `None` when the site
+    /// passes none — see [`CallSiteExtra`].
+    extra: Option<Box<CallSiteExtra>>,
+    /// *FuncId* of passed block.
+    pub block_fid: Option<FuncId>,
+    /// Position of block argument.
+    pub(crate) block_arg: Option<SlotId>,
+    /// Postion of keyword arguments.
+    pub(crate) kw_pos: SlotId,
+    /// Position where the result is to be stored to.
+    pub(crate) dst: Option<SlotId>,
+    pub(crate) forwarding: bool,
+    /// Treat this call as a function call for visibility purposes
+    /// (bypass `private`), regardless of whether the receiver is
+    /// `self`. Set for the privileged `recv.__builtin_initialize__(...)`
+    /// intrinsic spelling so `Class#new` can drive a class's private
+    /// `initialize` while keeping the natural forwarding-call shape
+    /// (which the D1 forwarding-rest deferral can specialize).
+    pub(crate) bypass_visibility: bool,
+    /// A "variable call" (bare identifier, no receiver / args /
+    /// parens): a failed lookup raises NameError instead of
+    /// NoMethodError.
+    pub(crate) vcall: bool,
+    /// Polymorphic method cache — the receiver(-pair) classes the VM
+    /// observed at this site. See [`PolyCache`].
+    pub pmc: PolyCache,
+    /// This site is the [`Self::yield_scalar`] twin of a `yield`: its one
+    /// argument is not expanded, whatever the block's parameters.
+    pub(crate) no_expand: bool,
+    /// `[e1, .., en].min` / `.max` written on a non-constant Array literal
+    /// itself, with no argument and no block — the shape CRuby compiles
+    /// to `opt_newarray_send`, which never builds the Array and compares
+    /// *each element with the running extreme* (`v <=> best`), where
+    /// `Array#min` / `#max` called on an Array compare the running extreme
+    /// with each element (`best <=> v`). The two differ in the receiver a
+    /// user-defined `<=>` sees and in the operands a failed comparison
+    /// names: `[x, "a"].min` is "comparison of String with 1 failed",
+    /// `a = [x, "a"]; a.min` "comparison of Integer with String failed".
+    /// The builtin (`array::newarray_send`) and the JIT's elided form
+    /// (`runtime::opt_newarray_min`) read the flag.
+    pub(crate) newarray_recv: bool,
+    /// A `send(name, ..)` site still collecting the names it is reached
+    /// with — see [`Store::open_send_profile`].
+    send_profile: bool,
+    /// The twins and profiles few sites have — see [`CallSiteCold`].
+    cold: Option<Box<CallSiteCold>>,
 }
 
 /// How many [`ProtectedTarget`]s a call site keeps: as many as its PMC
@@ -1049,9 +1068,82 @@ pub struct CallSiteInfo {
 const PROTECTED_TARGETS: usize = 4;
 
 impl CallSiteInfo {
+    #[inline]
+    fn cold(&self) -> Option<&CallSiteCold> {
+        self.cold.as_deref()
+    }
+
+    /// The site's [`CallSiteCold`], allocated now if it had none.
+    #[inline]
+    pub(crate) fn cold_mut(&mut self) -> &mut CallSiteCold {
+        self.cold.get_or_insert_default()
+    }
+
+    /// Does the site have a [`CallSiteCold`]? (For the memory report.)
+    pub(crate) fn has_cold(&self) -> bool {
+        self.cold.is_some()
+    }
+
+    /// See [`CallSiteCold::send_direct`].
+    #[inline]
+    pub(crate) fn send_direct(&self) -> Option<CallSiteId> {
+        self.cold()?.send_direct
+    }
+
+    /// See [`CallSiteCold::class_new_init`].
+    #[inline]
+    pub(crate) fn class_new_init(&self) -> Option<CallSiteId> {
+        self.cold()?.class_new_init
+    }
+
+    /// See [`CallSiteCold::yield_expanded`].
+    #[inline]
+    pub(crate) fn yield_expanded(&self) -> Option<CallSiteId> {
+        self.cold()?.yield_expanded
+    }
+
+    /// See [`CallSiteCold::yield_scalar`].
+    #[inline]
+    pub(crate) fn yield_scalar(&self) -> Option<CallSiteId> {
+        self.cold()?.yield_scalar
+    }
+
+    /// See [`CallSiteCold::block_form`].
+    #[inline]
+    pub(crate) fn block_form(&self) -> Option<CallSiteId> {
+        self.cold()?.block_form
+    }
+
+    /// See [`CallSiteCold::missing_twin`].
+    #[inline]
+    pub(crate) fn missing_twin(&self) -> Option<CallSiteId> {
+        self.cold()?.missing_twin
+    }
+
+    /// See [`CallSiteCold::lead`].
+    #[inline]
+    pub(crate) fn lead(&self) -> Option<(IdentId, MethodMissingStyle)> {
+        self.cold()?.lead
+    }
+
+    #[inline]
+    fn symbol_twins(&self) -> &[SymbolTwin] {
+        self.cold().map_or(&[], |c| &c.symbol_twins)
+    }
+
+    #[inline]
+    fn send_twins(&self) -> &[(IdentId, CallSiteId)] {
+        self.cold().map_or(&[], |c| &c.send_twins)
+    }
+
+    #[inline]
+    fn send_twin_counts(&self) -> &[u32] {
+        self.cold().map_or(&[], |c| &c.send_twin_counts)
+    }
+
     /// The protected method this site called last through a receiver.
     pub(crate) fn protected_target(&self) -> Option<ProtectedTarget> {
-        self.protected_targets.as_ref().map(|t| t[0])
+        self.cold()?.protected_targets.as_ref().map(|t| t[0])
     }
 
     /// What the site calls for a receiver of class *recv* when the
@@ -1064,19 +1156,20 @@ impl CallSiteInfo {
         caller: ClassId,
         version: u32,
     ) -> Option<FuncId> {
-        self.protected_targets.as_ref()?.iter().find_map(|t| {
+        self.cold()?.protected_targets.as_ref()?.iter().find_map(|t| {
             (t.version == version && t.recv.id() == recv && t.caller == caller).then_some(t.fid)
         })
     }
 
     /// Note such a resolution.
     pub(crate) fn set_protected_target(&mut self, target: ProtectedTarget) {
-        match &mut self.protected_targets {
+        let cold = self.cold_mut();
+        match &mut cold.protected_targets {
             Some(targets) => {
                 targets.rotate_right(1);
                 targets[0] = target;
             }
-            None => self.protected_targets = Some(Box::new([target; PROTECTED_TARGETS])),
+            None => cold.protected_targets = Some(Box::new([target; PROTECTED_TARGETS])),
         }
     }
 }
@@ -1263,7 +1356,7 @@ impl CallSiteInfo {
     /// holds ([`Self::lead`]).
     ///
     pub(crate) fn lead_at(&self, slot: SlotId) -> Option<Value> {
-        self.lead
+        self.lead()
             .filter(|_| slot == self.args)
             .map(|(name, _)| Value::symbol(name))
     }

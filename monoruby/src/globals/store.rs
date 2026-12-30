@@ -544,6 +544,24 @@ impl Store {
             100.0 * with_extras as f64 / self.callsite_info.len().max(1) as f64,
         )
         .unwrap();
+        let with_cold = self.callsite_info.iter().filter(|c| c.has_cold()).count();
+        let with_pmc = self
+            .callsite_info
+            .iter()
+            .filter(|c| !c.pmc.entries().is_empty())
+            .count();
+        writeln!(
+            out,
+            "  of which with twins/profiles: {with_cold} ({:.1}%), with a recorded PMC: {with_pmc} ({:.1}%)\n\
+             table slack: iseqs {} of {} slots unused, callsites {} of {}",
+            100.0 * with_cold as f64 / self.callsite_info.len().max(1) as f64,
+            100.0 * with_pmc as f64 / self.callsite_info.len().max(1) as f64,
+            self.iseqs.capacity() - self.iseqs.len(),
+            self.iseqs.capacity(),
+            self.callsite_info.capacity() - self.callsite_info.len(),
+            self.callsite_info.capacity(),
+        )
+        .unwrap();
         let mut row = |name: &str, bytes: usize| {
             writeln!(
                 out,

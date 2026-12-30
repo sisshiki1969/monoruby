@@ -1423,7 +1423,7 @@ impl AsmIr {
     /// Such a site is compiled only where no refinement is in effect.
     ///
     pub(super) fn method_missing_call(&mut self, callsite: &CallSiteInfo) {
-        if let Some((_, style)) = callsite.lead {
+        if let Some((_, style)) = callsite.lead() {
             self.inline(move |r#gen, _, _, _| r#gen.set_method_missing_call(style));
         }
     }

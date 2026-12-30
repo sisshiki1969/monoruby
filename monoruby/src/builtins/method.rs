@@ -248,7 +248,6 @@ pub fn method_object_call(
     let dst = callsite.dst;
     let evict = state.inline_call_prologue(ir, dst);
     let error = ir.new_error(state);
-    let callid = callsite.id;
     let call_site_pc = state.pc().as_ptr() as u64;
     ir.inline(move |r#gen, store, labels, _| {
         let error = &labels[error];
