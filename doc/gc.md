@@ -911,6 +911,15 @@ RSS に残る(lee: 生存 22 ページに対して常駐 ~140 ページ、30 MB)
   フィーチャ。既定フィーチャを外したビルドではシステムの malloc)。C API 層の
   `ruby_xmalloc` などは libc の `malloc`/`free` を直接呼ぶので、二つの
   アロケータの間でポインタは行き来しない。
+  mimalloc は `no_thp` 付きでビルドする(既定フィーチャ `mimalloc-no-thp`、`Cargo.toml`)。mimalloc は既定で
+  自分のアリーナに `madvise(MADV_HUGEPAGE)` を呼び、システムの THP 設定が `madvise`
+  (Ubuntu の既定)だとアリーナが 2 MB 単位で常駐する。1 プロセスあたり 18〜27 MB
+  (`-e ''` で 43.6 → 25.1 MiB)増え、返したメモリも 2 MB 単位で残る(#3290)。
+  `MIMALLOC_ALLOW_THP=0` ではなくビルド時の定義にしているのは、あのオプションが
+  `prctl(PR_SET_THP_DISABLE)` でプロセス全体と子プロセスに及ぶため。
+  代償は大きなヒープでの TLB ミスで、railsbench で実行時間 +6%、hexapdf で +5%
+  (小〜中規模のベンチは変わらない)。`--no-default-features` で `mimalloc` だけを
+  名指しすれば、ヒュージページありのビルドになる。
 - **`MALLOC_TRACK_LIMIT = 64MB` 以上の確保は無視**。これは JIT メモリ予約
   (monoasm が起動時に 1 ページ 1GiB で予約する)のような一過性インフラ確保を除外するため。
   無視すると閾値が GB 級に張り付き、通常の String/Array/Hash 成長で永遠に GC が

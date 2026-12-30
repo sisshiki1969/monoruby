@@ -73,6 +73,26 @@ chain-deopt-log = []
 # friends call libc's `malloc` / `free` directly, so no pointer crosses
 # from one allocator to the other.
 mimalloc = ["dep:mimalloc"]
+# mimalloc without transparent huge pages: compiles out the
+# `madvise(MADV_HUGEPAGE)` mimalloc calls on its arenas (Linux only; the
+# feature does nothing elsewhere). Where the system's THP mode is `madvise`
+# (Ubuntu's default) that call makes the 1 GiB arena resident in 2 MB steps:
+# 18-27 MB more RSS in every process (`-e ''`: 40.7 -> 25.1 MiB), ~35 MB on
+# a Rails application, and memory mimalloc gives back stays resident in
+# 2 MB units (ruby-bench's string_malloc_pressure: 10.9 GB -> 0.7 GB peak).
+# Over ruby-bench's 80 benchmarks the RSS relative to CRuby+YJIT goes from
+# 2.85x to 1.99x (geometric mean). The price is TLB misses on a large heap:
+# railsbench +6% and hexapdf +5% in time (user time, not page faults); the
+# small and medium benchmarks do not move. On by default (#3290); naming
+# `mimalloc` alone in a `--no-default-features` build gives the huge pages
+# back, which is the A/B.
+#
+# It is the build-time define rather than `MIMALLOC_ALLOW_THP=0` set at
+# start, because that option makes mimalloc call
+# `prctl(PR_SET_THP_DISABLE)`, which covers the whole process and is
+# inherited by every program monoruby spawns. With THP mode `always` the
+# kernel still backs the arena with huge pages: the system's choice then.
+mimalloc-no-thp = ["mimalloc", "mimalloc/no_thp"]
 perf = []
 # The built-in profiler (`src/prof.rs`): CPU samples attributed to Ruby
 # methods and to the part of the runtime the PC was in, object allocations
@@ -102,10 +122,10 @@ dump-require = []
 # which `bin/install` composes. nokogiri has no such choice for
 # libxml2 (a patched one the FFI mirrors), but the zlib that libxml2 reads
 # compressed files with goes by the zlib pair; and psych.so (a C extension of the C API
-# layer, build.rs) compiles its libyaml in. `mimalloc` (above)
-# is the global allocator's backend, also on by default; a
-# `--no-default-features` build names it too to keep it.
-default = ["bundled-sqlite3", "bundled-zlib", "bundled-zstd", "mimalloc"]
+# layer, build.rs) compiles its libyaml in. `mimalloc-no-thp` (above:
+# `mimalloc`, the global allocator's backend, without huge pages) is also
+# on by default; a `--no-default-features` build names it too to keep it.
+default = ["bundled-sqlite3", "bundled-zlib", "bundled-zstd", "mimalloc-no-thp"]
 bundled-sqlite3 = ["sqlite3_native/bundled"]
 system-sqlite3 = ["sqlite3_native/system"]
 bundled-zlib = ["libz-sys/static", "nokogiri_native/bundled-zlib"]
@@ -124,7 +144,8 @@ system-zstd = ["zstd_native/system"]
 libz-sys = { version = "1.1", default-features = false, features = ["libc"] }
 
 # Size-class-segregated backend for the global allocator (see the
-# `mimalloc` feature above). Optional, but in the default feature set.
+# `mimalloc` and `mimalloc-no-thp` features above). Optional, but in the
+# default feature set.
 mimalloc = { version = "0.1", optional = true }
 clap = { version = "4.6.1", features = ["derive"] }
 rustyline = "18.0.0"

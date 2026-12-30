@@ -70,9 +70,10 @@ if [ -n "$SYSTEM_LIBS" ]; then
       *) FEATURES="$FEATURES,bundled-$ext" ;;
     esac
   done
-  # `mimalloc` is a default feature too (the global allocator's backend),
-  # so --no-default-features has to name it again.
-  FEATURE_ARGS=(--no-default-features --features "${FEATURES#,},mimalloc")
+  # `mimalloc-no-thp` is a default feature too (the global allocator's
+  # backend, without transparent huge pages), so --no-default-features has
+  # to name it again.
+  FEATURE_ARGS=(--no-default-features --features "${FEATURES#,},mimalloc-no-thp")
   echo "linking against the platform's library for: $SYSTEM_LIBS"
 fi
 
