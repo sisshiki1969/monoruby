@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-cf05c005.js";
+            window.path_to_searchindex_js = "searchindex-ab558a98.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -8736,11 +8736,17 @@ USR1, USR2)へ自動で <code>sigaction</code>。CHLD/CONT/WINCH/TSTP は既定�
 プログラムが <code>trap</code> するまで無視のままにする(<code>signal_table::ignored_at_start</code>。
 <code>trap</code> は <code>"IGNORE"</code> を返す。#3314)。PIPE だけは、Rust のランタイムが <code>main</code> の前に
 無視に設定するため、元の状態がわからない。</li>
-<li><strong>SIGPIPE の既定は「何もしないハンドラ」</strong>(<code>install_sigpipe_noop</code>、CRuby の
-<code>sig_do_nothing</code>)。<code>SIG_IGN</code> にはしない: 自プロセスにとっては同じ(閉じたパイプへの
+<li><strong>SIGPIPE と SIGSYS の既定は「何もしないハンドラ」</strong>(<code>install_noop</code>、CRuby の
+<code>sig_do_nothing</code>。対象は <code>signal_table::default_is_noop</code>)。<code>SIG_IGN</code> にはしない: 自プロセスにとっては同じ(閉じたパイプへの
 write は <code>Errno::EPIPE</code>)だが、<code>execve</code> はハンドラのあるシグナルを既定に戻し、無視中の
 シグナルは無視のまま引き継ぐ。新しいプログラムは既定の SIGPIPE を受け取り、失敗した
-<code>exec</code> には戻すものがない(#3309)。<code>trap("PIPE", "DEFAULT")</code> もこの状態に戻す。</li>
+<code>exec</code> には戻すものがない(#3309)。<code>trap("PIPE", "DEFAULT")</code> もこの状態に戻す。
+SIGSYS は起動時に無視されていれば無視のまま(上の項目と同じ)。</li>
+<li><strong>SIGCHLD を無視している間</strong>(<code>trap("CHLD", "IGNORE")</code>)は、子はゾンビにならず
+カーネルが回収し、<code>waitpid(2)</code> は子がいなくなるまで待ってから <code>ECHILD</code> で失敗する。<code>Process.wait</code> はそれを
+<code>Errno::ECHILD</code> として上げるが、<code>Kernel#system</code> は上げない: CRuby の <code>rb_f_system</code> と
+同じく、pid が -1 で status が 0 の <code>Process::Status</code> を <code>$?</code> に入れて <code>true</code> を返す
+(<code>process::system_wait</code>。#3315)。バッククォートと <code>IO#close</code> は <code>$?</code> を <code>nil</code> のままにする。</li>
 </ul>
 <h3 id="新しいプログラムへの引き継ぎspawnrs"><a class="header" href="#新しいプログラムへの引き継ぎspawnrs">新しいプログラムへの引き継ぎ(<code>spawn.rs</code>)</a></h3>
 <ul>
@@ -8760,7 +8766,7 @@ write は <code>Errno::EPIPE</code>)だが、<code>execve</code> はハンドラ
 </thead>
 <tbody>
 <tr><td><code>POSIX_SIGNALS</code></td><td>デフォルトで <code>sigaction</code> する集合。既定で rescuable な <code>SignalException</code>(INT のみ <code>Interrupt</code>)へ変換される。</td></tr>
-<tr><td><code>TRAPPABLE_SIGNALS</code></td><td><code>Signal.trap</code> でハンドラを張ってよい集合(Linux/非 Linux で cfg 分岐)。KILL/STOP(捕捉不能)、SEGV/BUS/FPE/ILL/TRAP/ABRT(フォールト)を除外。SIGPWR は Linux のみ。</td></tr>
+<tr><td><code>TRAPPABLE_SIGNALS</code></td><td><code>Signal.trap</code> でハンドラを張ってよい集合(Linux/非 Linux で cfg 分岐)。KILL/STOP(捕捉不能)、SEGV/BUS/FPE/ILL(フォールト。CRuby も予約済みとして拒否する)を除外。TRAP と ABRT は CRuby と同じく trap できる(#3325)。SIGPWR は Linux のみ、SIGEMT / SIGINFO は Linux 以外のみ。</td></tr>
 </tbody>
 </table>
 </div>
@@ -8777,6 +8783,10 @@ write は <code>Errno::EPIPE</code>)だが、<code>execve</code> はハンドラ
 <ul>
 <li><code>Handler(handler)</code> → <code>arg = Value::integer(signo)</code>、<code>#call</code> を <code>invoke_method_inner</code> で
 呼ぶ。<code>Err</code> なら <code>set_error</code> + <code>return None</code>。</li>
+<li><code>Command(src)</code> → Ruby のソース文字列。<code>Executor::eval_trap_command</code> で評価する
+(下記「文字列コマンド」)。<code>Err</code> なら同様。</li>
+<li><code>Exit</code> → <code>SystemExit</code>(status 0、メッセージ <code>"exit"</code>)を <code>set_error</code> して <code>return None</code>。
+<code>exit</code> を呼んだのと同じで、<code>rescue SystemExit</code> で捕まえられ、<code>ensure</code> と <code>at_exit</code> が走る。</li>
 <li><code>Ignore{..}</code> → no-op(防御的。SIG_IGN のシグナルは通常ビットを立てない)。</li>
 <li><code>Default | SystemDefault</code> → <code>signo_to_error(signo)</code>。<code>Some(err)</code> なら
 <code>set_error(err); return None</code>。マップ外は何もしない。</li>
@@ -8823,10 +8833,11 @@ write は <code>Errno::EPIPE</code>)だが、<code>execve</code> はハンドラ
 <ol>
 <li><code>trap_signo</code> で signo を解決(Integer は妥当な signo、Symbol/String/<code>#to_str</code> は名前で。
 <code>"SIG"</code> 有無どちらも可。<code>#to_int</code> は呼ばない。それ以外は <code>ArgumentError: bad signal type</code>)。</li>
-<li>KILL/STOP(捕捉不能)→ <code>ArgumentError: "Signal already used by VM or OS"</code>。
-予約シグナル(SEGV/BUS/ILL/FPE/VTALRM, EXIT)→ <code>ArgumentError: "can't trap reserved signal"</code>。</li>
+<li>予約シグナル(SEGV/BUS/ILL/FPE/VTALRM)→ <code>ArgumentError: "can't trap reserved signal"</code>。</li>
 <li>disposition はコマンド引数(<code>command_disposition</code>)かブロック
-(<code>Handler(generate_proc(...))</code>)から決まる(コマンド優先)。</li>
+(<code>Handler(generate_proc(...))</code>)から決まる(コマンド優先)。
+KILL/STOP(捕捉不能)はここまで読んだあとで <code>Errno::EINVAL</code>(<code>"Invalid argument - SIGKILL"</code>。
+CRuby が <code>sigaction(2)</code> の失敗として上げるもの)。</li>
 <li><strong>先に OS レベルでインストールし、その後 trap テーブルへ記録</strong>する。<code>CODEGEN</code> 借用下で
 disposition ごとに <code>install_signal_handler</code> / <code>install_signal_ignore</code> /
 <code>install_signal_default</code> / <code>install_signal_system_default</code> を呼ぶ。失敗時は <code>Errno</code>。
@@ -8842,22 +8853,74 @@ disposition ごとに <code>install_signal_handler</code> / <code>install_signal
 <tbody>
 <tr><td><code>nil</code></td><td><code>Ignore{from_nil:true}</code></td><td><code>nil</code></td></tr>
 <tr><td><code>""</code> / <code>"SIG_IGN"</code> / <code>"IGNORE"</code></td><td><code>Ignore{from_nil:false}</code></td><td><code>"IGNORE"</code></td></tr>
-<tr><td><code>"SIG_DFL"</code> / <code>"DEFAULT"</code></td><td><code>Default</code></td><td><code>"DEFAULT"</code></td></tr>
+<tr><td><code>"SIG_DFL"</code> / <code>"DEFAULT"</code></td><td><code>default_disposition(signo)</code></td><td>下記</td></tr>
 <tr><td><code>"SYSTEM_DEFAULT"</code></td><td><code>SystemDefault</code></td><td><code>"SYSTEM_DEFAULT"</code></td></tr>
-<tr><td>その他の String/Symbol</td><td><code>ArgumentError: unsupported command</code></td><td>—</td></tr>
+<tr><td><code>"EXIT"</code></td><td><code>Exit</code></td><td><code>"EXIT"</code></td></tr>
+<tr><td>その他の String/Symbol</td><td><code>Command(その String)</code></td><td>その String 自身(Symbol は名前の frozen な String)</td></tr>
 <tr><td>String/Symbol 以外のオブジェクト</td><td><code>Handler(cmd)</code></td><td>そのオブジェクト</td></tr>
 </tbody>
 </table>
 </div>
 <p><code>SignalDisposition</code>(<code>signal_table.rs</code>)は <code>Default</code> / <code>SystemDefault</code>(OS の <code>SIG_DFL</code>)/
-<code>Ignore{from_nil}</code> / <code>Handler(Value)</code> の 4 種。</p>
+<code>Ignore{from_nil}</code> / <code>Handler(Value)</code> / <code>Command(Value)</code> / <code>Exit</code> の 6 種。OS レベルでは
+<code>Handler</code> / <code>Command</code> / <code>Exit</code> のどれも monoruby 自身のハンドラを入れる(配送は poll 地点)。</p>
+<p>コマンドは CRuby の <code>trap_handler</code> と同じく <code>rb_check_string_type</code> 相当で読む: String、
+<code>to_str</code> で String になるもの、Symbol(名前)の順。予約語との比較は完全一致で、<code>"exit"</code> や
+<code>" EXIT"</code>、<code>"IGNORE "</code> はソースである。</p>
+<h4 id="文字列コマンド3329"><a class="header" href="#文字列コマンド3329">文字列コマンド(#3329)</a></h4>
+<p><code>Command</code> の String は、シグナルが届くたびに<strong>その時点の内容</strong>を評価する(<code>trap</code> が返すのも
+渡したのと同じオブジェクト)。評価は main スレッドの poll 地点で行い、例外・<code>throw</code>・<code>exit</code>
+はそこから main スレッドに伝わる。</p>
+<ul>
+<li><code>self</code> は main オブジェクト。<strong>独立したトップレベルの本体</strong>として実行する
+(<code>Executor::exec_script</code>): 中の <code>def</code> は Object の private メソッドになり、プログラムの
+ローカル変数は見えない。ファイル名は <code>(trap SIGUSR1)</code>(EXIT 擬似シグナルは <code>(trap EXIT)</code>)、
+行は 1 から。</li>
+<li><strong>CRuby との違い</strong>: CRuby は「シグナルがたまたま割り込んだ Ruby フレーム」に書かれた
+<code>eval</code> として評価する(<code>self</code> だけは main)。そのためそのフレームのローカル変数を読み書きでき、
+<code>__FILE__</code> / <code>__LINE__</code> / <code>__method__</code>、定数や <code>def</code> の行き先(cref)、バックトレースの
+位置もそのフレームのものになり、トップレベルで割り込まれたときの <code>return</code> はスクリプトを
+終わらせる。どのフレームになるかはタイミング次第で、monoruby では Ruby で書かれた
+組み込みメソッドのフレームや、ローカル変数がレジスタに載っているコンパイル済みフレームに
+当たることが多いので、これには合わせていない。</li>
+</ul>
+<h4 id="exit-擬似シグナル"><a class="header" href="#exit-擬似シグナル">EXIT 擬似シグナル</a></h4>
+<p><code>trap("EXIT", ...)</code>(signo 0)は <code>Globals::exit_trap</code> に同じ <code>SignalDisposition</code> を持つ。
+<code>Handler</code> は <code>call(0)</code>、<code>Command</code> は評価を、<code>at_exit</code> ハンドラより前に 1 回だけ行う
+(<code>Executor::run_at_exit_handlers</code>)。それ以外(<code>"EXIT"</code> を含む)は何もしない。<code>trap</code> の
+返り値は、OS のハンドラで区別できないので <code>"DEFAULT"</code> / <code>"IGNORE"</code> / <code>nil</code> のどれを
+設定したあとでも <code>nil</code>、<code>Handler</code> / <code>Command</code> はそのオブジェクト、<code>"EXIT"</code> は <code>"EXIT"</code>。
+EXIT トラップが上げた例外は報告されて終了ステータスを 1 にするが、後続の <code>at_exit</code>
+ハンドラの <code>$!</code> にはならない(<code>$!</code> は nil になる。CRuby と同じ)。</p>
+<p><code>"DEFAULT"</code> に戻したシグナル(と一度も trap していないシグナル)が次の <code>trap</code> で何と
+返るかは、そのシグナルの既定が何であるかで決まる(<code>signal_table::default_disposition</code>、
+CRuby の <code>default_handler</code> に対応。#3315):</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>シグナル</th><th>既定</th><th>記録される disposition</th><th>Ruby へ返る表現</th></tr>
+</thead>
+<tbody>
+<tr><td><code>POSIX_SIGNALS</code>(HUP, INT, QUIT, ALRM, TERM, USR1, USR2)</td><td>例外へ変換するハンドラ</td><td><code>Default</code></td><td><code>"DEFAULT"</code></td></tr>
+<tr><td>CHLD</td><td>OS の <code>SIG_DFL</code>(CRuby は自前のハンドラを張る)</td><td><code>Default</code></td><td><code>"DEFAULT"</code></td></tr>
+<tr><td>PIPE, SYS</td><td>何もしないハンドラ</td><td><code>Ignore{from_nil:true}</code></td><td><code>nil</code></td></tr>
+<tr><td>それ以外(TRAP, ABRT, CONT, TSTP, TTIN, TTOU, URG, XCPU, XFSZ, PROF, WINCH, IO, PWR)</td><td>OS の <code>SIG_DFL</code></td><td><code>SystemDefault</code></td><td><code>"SYSTEM_DEFAULT"</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>一度も trap していない状態(<code>initial_disposition</code>)は ABRT だけがこの表と違い、最初の <code>trap</code> は
+<code>nil</code> を返す。CRuby は起動時に ABRT へクラッシュ報告用のハンドラを必ず張り(無視で起動されて
+いても)、<code>trap</code> はそれを名前で呼べないので <code>nil</code> になる。monoruby はハンドラを張らず OS の
+既定のまま(<code>abort</code> でそのまま終了する)だが、返り値は合わせる。無視で起動されていた場合は
+既定に戻す(<code>reset_sigabrt_at_start</code>)。</p>
 <h3 id="trap-テーブルglobalsrs"><a class="header" href="#trap-テーブルglobalsrs">trap テーブル(<code>globals.rs</code>)</a></h3>
 <ul>
-<li><code>signal_handlers: Vec&lt;SignalDisposition&gt;</code>(signo で添字、0 は未使用)。初期値は全 <code>SystemDefault</code>、
-<code>POSIX_SIGNALS</code> のみ <code>Default</code>。</li>
+<li><code>signal_handlers: Vec&lt;SignalDisposition&gt;</code>(signo で添字、0 は未使用)。初期値は
+<code>initial_disposition(signo)</code>(上の表と ABRT の例外)、起動時に無視されていたものは <code>Ignore{from_nil:false}</code>。</li>
 <li><code>signal_disposition(signo)</code> / <code>set_signal_disposition(signo, disp)</code>(後者は前値を返す)。</li>
-<li><strong>GC ルート</strong>: <code>Globals::mark</code> が各 <code>Handler(v)</code> をマークする(trap ハンドラの Proc は
-この表からしか到達できないが、将来任意の poll 地点で呼ばれうるため)。</li>
+<li><strong>GC ルート</strong>: <code>Globals::mark</code> が各 <code>Handler(v)</code> / <code>Command(v)</code> をマークする
+(<code>SignalDisposition::held_value</code>。trap ハンドラの Proc やコマンドの String は
+この表からしか到達できないが、将来任意の poll 地点で使われうるため)。<code>exit_trap</code> も同様。</li>
 </ul>
 <h3 id="名前--番号signal_table"><a class="header" href="#名前--番号signal_table">名前 ↔ 番号(<code>SIGNAL_TABLE</code>)</a></h3>
 <p><code>process.rs</code> の <code>SIGNAL_TABLE</code> が唯一の真実:<code>Signal.list</code>(名前→番号 Hash)、
