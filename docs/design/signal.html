@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-3f1038d4.js";
+            window.path_to_searchindex_js = "../searchindex-09eb6099.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -268,8 +268,27 @@ syscall を EINTR で中断させ、インタプリタを poll 地点へ到達�
 <code>sigaction(2)</code> だけで済む(稼働中のバッファに JIT コード生成を行わない、という
 旧スタブ方式の利点はそのまま)。<code>install_signal_handler</code> は <code>is_trappable</code> で守られる。</li>
 <li><strong>デフォルトインストール</strong>: 起動時に <code>POSIX_SIGNALS</code>(HUP, INT, QUIT, ALRM, TERM,
-USR1, USR2)へ自動で <code>sigaction</code>。CHLD/CONT/WINCH/TSTP や PIPE は既定では張らない。
+USR1, USR2)へ自動で <code>sigaction</code>。CHLD/CONT/WINCH/TSTP は既定では張らない。
 ウォッチドッグが armed のとき(§9)は SIGALRM をスキップしてハンドラを奪わない。</li>
+<li><strong>起動時に無視されていたシグナル</strong>(<code>nohup</code>、シェルの <code>trap '' INT</code>)には張らず、
+プログラムが <code>trap</code> するまで無視のままにする(<code>signal_table::ignored_at_start</code>。
+<code>trap</code> は <code>"IGNORE"</code> を返す。#3314)。PIPE だけは、Rust のランタイムが <code>main</code> の前に
+無視に設定するため、元の状態がわからない。</li>
+<li><strong>SIGPIPE の既定は「何もしないハンドラ」</strong>(<code>install_sigpipe_noop</code>、CRuby の
+<code>sig_do_nothing</code>)。<code>SIG_IGN</code> にはしない: 自プロセスにとっては同じ(閉じたパイプへの
+write は <code>Errno::EPIPE</code>)だが、<code>execve</code> はハンドラのあるシグナルを既定に戻し、無視中の
+シグナルは無視のまま引き継ぐ。新しいプログラムは既定の SIGPIPE を受け取り、失敗した
+<code>exec</code> には戻すものがない(#3309)。<code>trap("PIPE", "DEFAULT")</code> もこの状態に戻す。</li>
+</ul>
+<h3 id="新しいプログラムへの引き継ぎspawnrs"><a class="header" href="#新しいプログラムへの引き継ぎspawnrs">新しいプログラムへの引き継ぎ(<code>spawn.rs</code>)</a></h3>
+<ul>
+<li><strong><code>spawn</code> / <code>system</code> / バッククォート / <code>popen</code></strong>: fork した子が <code>reset_child_signals</code> で
+ハンドラを外し(<code>execve</code> までの間に親と共有の wake パイプへ書かないように)、マスクを空に
+する。無視中のシグナルは無視のまま、ただし SIGPIPE は必ず既定に戻す(CRuby の
+<code>disable_child_handler_fork_child</code>)。</li>
+<li><strong>プロセス内 <code>exec</code></strong>: disposition には触らない。ハンドラは <code>execve</code> 自身が外すので、
+失敗したときは trap も INT の変換もそのまま残る。マスクだけを空にし、失敗したら戻す
+(<code>EmptySigmask</code>)。</li>
 </ul>
 <h3 id="シグナル集合"><a class="header" href="#シグナル集合">シグナル集合</a></h3>
 <div class="table-wrapper">
@@ -481,8 +500,8 @@ fork 1 回あたり 1.2 ms 遅くなった。</li>
 終了時(thread-local のデストラクタ)に同じフラグの下で自分を外す。</li>
 <li><strong>fork</strong>: タイマーは子に引き継がれない(スレッドも)ので作り直す
 (<code>kicker::reset_in_child</code>)。</li>
-<li><strong>exec</strong>: <code>child_exec</code> は全シグナルの disposition を既定に戻し、<code>SIGVTALRM</code> の既定動作は
-終了なので、プロセス内 <code>exec</code> のあいだは送り直しを止める(<code>kicker::suspend</code>。
+<li><strong>exec</strong>: 新しいプログラムでは <code>SIGVTALRM</code> は既定の動作、つまり終了に戻るので、
+プロセス内 <code>exec</code> のあいだは送り直しを止める(<code>kicker::suspend</code>。
 失敗して戻ったら再開)。</li>
 <li><strong><code>EINTR</code> を握り潰していた 2 箇所</strong>もあわせて直した: バッククォートの読み取り
 (<code>read_to_end</code> は <code>EINTR</code> を無条件に再試行する)と、popen の <code>close</code> / バッククォートが

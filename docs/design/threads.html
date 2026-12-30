@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-3f1038d4.js";
+            window.path_to_searchindex_js = "../searchindex-09eb6099.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -1011,8 +1011,8 @@ spec は <code>Thread.pass while t.status != "sleep"</code> で待つ)が、park
 <code>block_async_signals</code> でほぼ全シグナルをブロックしており、そのスレッドから
 fork した子はそのマスクを継承する(<code>SIGTERM</code> が永遠に保留 — ruby/spec の
 <code>Process.kill</code> fixture がまさにこれ)。<code>system</code> / バッククォート /
-<code>IO.popen</code> / <code>Process.spawn</code> / <code>exec</code> はどれも <code>spawn::child_exec</code> を通り、
-そこで <code>reset_child_sigmask</code> が子のマスクを空にしてから <code>execve</code> する。
+<code>IO.popen</code> / <code>Process.spawn</code> / <code>exec</code> はどれも <code>scheduler::empty_sigmask</code> で
+マスクを空にしてから <code>execve</code> する(<code>exec</code> が失敗したら元に戻す)。
 <code>Process.fork</code> の子は fork 直後に forker が main になる際に全解除する(§12.5)。</li>
 <li><strong>割り込み(ubf)</strong>: <code>Thread#kill</code> / <code>#raise</code> の相手が park 中でなく
 <code>blocking_tid</code> を持っていれば、<code>native::interrupt_blocking</code> が
