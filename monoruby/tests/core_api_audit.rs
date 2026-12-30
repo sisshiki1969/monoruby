@@ -104,9 +104,7 @@ fn rlimit_values_are_unsigned() {
         r##"
         res = []
         res << (Process::RLIM_INFINITY > 0)
-        # Linux has the two; Darwin does not, and CRuby defines them only there.
-        saved = %i[RLIM_SAVED_MAX RLIM_SAVED_CUR].select { |c| Process.const_defined?(c) }
-        res << saved << saved.all? { |c| Process.const_get(c) > 0 }
+        res << (Process::RLIM_SAVED_MAX > 0) << (Process::RLIM_SAVED_CUR > 0)
         res << Process.getrlimit(:NOFILE).all? { |v| v.is_a?(Integer) && v >= 0 }
         cur, max = Process.getrlimit(:NOFILE)
         res << (Process.setrlimit(:NOFILE, cur, max) rescue $!.class) << (Process.getrlimit(:NOFILE) == [cur, max])

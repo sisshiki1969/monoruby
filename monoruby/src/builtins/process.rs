@@ -72,11 +72,10 @@ pub(super) fn init(globals: &mut Globals) {
 
     // Process::RLIMIT_* constants for getrlimit / setrlimit (POSIX
     // `<sys/resource.h>` values). MSGQUEUE / NICE / RTPRIO / RTTIME /
-    // SIGPENDING and RLIM_SAVED_{CUR,MAX} are Linux extensions and the
-    // libc crate only exposes them on Linux targets; they're cfg-gated
-    // so the file builds on macOS / BSDs (intended Ruby behaviour stays
-    // Linux-only, but the rest of the interpreter compiles for parser /
-    // bytecodegen work on non-Linux hosts).
+    // SIGPENDING are Linux extensions, which the libc crate has for
+    // Linux targets only: they are cfg-gated, and CRuby does not define
+    // them elsewhere either. RLIM_SAVED_{CUR,MAX} exist on every
+    // platform (`RLIM_SAVED_MAX` below).
     macro_rules! set_rlim_const {
         ($name:literal, $val:expr) => {
             globals.set_constant_by_str(klass, $name, Value::integer($val as i64));
@@ -110,10 +109,8 @@ pub(super) fn init(globals: &mut Globals) {
     set_rlim_const!("RLIMIT_SIGPENDING", libc::RLIMIT_SIGPENDING);
     set_rlim_const!("RLIMIT_STACK", libc::RLIMIT_STACK);
     set_rlim_limit!("RLIM_INFINITY", libc::RLIM_INFINITY);
-    #[cfg(target_os = "linux")]
-    set_rlim_limit!("RLIM_SAVED_CUR", libc::RLIM_SAVED_CUR);
-    #[cfg(target_os = "linux")]
-    set_rlim_limit!("RLIM_SAVED_MAX", libc::RLIM_SAVED_MAX);
+    set_rlim_limit!("RLIM_SAVED_CUR", RLIM_SAVED_CUR);
+    set_rlim_limit!("RLIM_SAVED_MAX", RLIM_SAVED_MAX);
     // POSIX identity / process-group / session wrappers. Thin libc
     // passthroughs; each one is a single syscall + Integer wrap.
     // None touches the fork / exec / scheduler machinery.
@@ -472,6 +469,19 @@ fn process_getrlimit(
     ]))
 }
 
+/// `RLIM_SAVED_MAX` / `RLIM_SAVED_CUR`: what `getrlimit` answers for a
+/// limit an `rlim_t` cannot hold. The `libc` crate has them for Linux
+/// only; Darwin's and the BSDs' <sys/resource.h> define both as
+/// `RLIM_INFINITY`, and CRuby has the constants there too.
+#[cfg(target_os = "linux")]
+const RLIM_SAVED_MAX: libc::rlim_t = libc::RLIM_SAVED_MAX;
+#[cfg(target_os = "linux")]
+const RLIM_SAVED_CUR: libc::rlim_t = libc::RLIM_SAVED_CUR;
+#[cfg(not(target_os = "linux"))]
+const RLIM_SAVED_MAX: libc::rlim_t = libc::RLIM_INFINITY;
+#[cfg(not(target_os = "linux"))]
+const RLIM_SAVED_CUR: libc::rlim_t = libc::RLIM_INFINITY;
+
 /// A limit handed to `setrlimit` (CRuby's `rlimit_resource_value`): one of
 /// the names `INFINITY` / `SAVED_MAX` / `SAVED_CUR` as a Symbol or a
 /// String (also what `to_str` answers), else an Integer read as an
@@ -480,10 +490,8 @@ fn rlimit_value(val: Value, vm: &mut Executor, globals: &mut Globals) -> Result<
     fn by_name(name: &str) -> Result<libc::rlim_t> {
         match name {
             "INFINITY" => Ok(libc::RLIM_INFINITY),
-            #[cfg(target_os = "linux")]
-            "SAVED_MAX" => Ok(libc::RLIM_SAVED_MAX),
-            #[cfg(target_os = "linux")]
-            "SAVED_CUR" => Ok(libc::RLIM_SAVED_CUR),
+            "SAVED_MAX" => Ok(RLIM_SAVED_MAX),
+            "SAVED_CUR" => Ok(RLIM_SAVED_CUR),
             other => Err(MonorubyErr::argumenterr(format!(
                 "invalid resource value: {other}"
             ))),
