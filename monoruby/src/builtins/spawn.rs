@@ -1143,31 +1143,71 @@ unsafe fn run_exec_dup2(pairs: &mut [Dup2Pair]) -> std::result::Result<(), (u8, 
     Ok(())
 }
 
+/// Put the signals of a freshly forked child as the program it is about
+/// to `execve` expects them (CRuby's `disable_child_handler_fork_child`):
+/// no handler of ours, which a signal could enter before the `execve`
+/// takes it away, and an empty mask. A signal that is ignored stays
+/// ignored, as `execve` leaves it (`nohup`, `trap("INT", "IGNORE")`),
+/// except `SIGPIPE`, which goes back to its default.
+/// Async-signal-safe.
+///
+/// # Safety
+/// Only in the child of a fork, single-threaded.
+unsafe fn reset_child_signals() {
+    // SAFETY: plain signal calls with libc's own dispositions.
+    unsafe {
+        // (`SIGKILL` and `SIGSTOP` are never handled or ignored: refused.)
+        for sig in 1..32 {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            let ignored = libc::sigaction(sig, std::ptr::null(), &mut old) == 0
+                && old.sa_sigaction == libc::SIG_IGN;
+            if !ignored || sig == libc::SIGPIPE {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+        }
+    }
+    // A non-main kernel thread blocks the asynchronous signals
+    // (`native::block_async_signals`, so the kernel delivers them to
+    // main), and the child would inherit a mask in which `SIGTERM`
+    // stays pending forever (ruby/spec's `Process.kill` fixture
+    // traps it from a thread-spawned child).
+    crate::scheduler::empty_sigmask();
+}
+
+/// The calling thread's signal mask emptied for an in-process `execve`
+/// (a mask survives it, see [`reset_child_signals`]) and put back when
+/// this is dropped, which is when the `execve` has failed.
+struct EmptySigmask(libc::sigset_t);
+
+impl EmptySigmask {
+    fn new() -> Self {
+        Self(crate::scheduler::empty_sigmask())
+    }
+}
+
+impl Drop for EmptySigmask {
+    fn drop(&mut self) {
+        // SAFETY: the mask this thread had before.
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &self.0, std::ptr::null_mut());
+        }
+    }
+}
+
 /// Apply the child-side process attributes and fd plumbing in CRuby's
 /// order (`rb_execarg_run_options`: pgroup, umask, the `dup2`s, the
 /// closes, `close_others`, the `[:child, fd]`s, chdir), then `execve`
 /// the program. Only returns on failure, with `(stage, errno)`.
 /// Async-signal-safe: no allocation.
 ///
+/// The signals are the caller's ([`reset_child_signals`] in a child,
+/// [`EmptySigmask`] for `exec`).
+///
 /// # Safety
 /// Must only be called in a freshly forked child (or, for `exec`, on a
 /// process that is about to be replaced), single-threaded.
 unsafe fn child_exec(spec: &ExecSpec, fds: &mut ChildFds, ptrs: &ExecPtrs) -> (u8, i32) {
     unsafe {
-        // Restore default signal dispositions (monoruby ignores SIGPIPE
-        // etc.; a fresh program expects the defaults).
-        for sig in 1..32 {
-            if sig != libc::SIGKILL && sig != libc::SIGSTOP {
-                libc::signal(sig, libc::SIG_DFL);
-            }
-        }
-        // ... and the signal mask: a non-main kernel thread blocks the
-        // asynchronous signals
-        // (`native::block_async_signals`, so the kernel delivers them to
-        // main), and the child would inherit a mask in which `SIGTERM`
-        // stays pending forever (ruby/spec's `Process.kill` fixture
-        // traps it from a thread-spawned child).
-        crate::scheduler::reset_child_sigmask();
         // A pty's child (CRuby's ext/pty `chfunc`): a new session, the
         // slave as the controlling terminal (an error is ignored there
         // too) and as fds 0, 1 and 2 — all before the options, which
@@ -1367,6 +1407,7 @@ unsafe fn child_main(
 ) -> ! {
     // SAFETY: the caller's contract; only async-signal-safe calls.
     unsafe {
+        reset_child_signals();
         libc::close(rfd);
         let (stage, e) = child_exec(spec, fds, ptrs);
         let b = e.to_le_bytes();
@@ -1389,7 +1430,7 @@ unsafe fn child_main(
 /// until the child has exec'd or exited. The child shares the parent's
 /// memory and touches only `spec`, `fds` and `ptrs`; all signals stay
 /// blocked across the clone so no handler of ours runs in it before
-/// `child_exec` has reset them. An instrumented (coverage) build forks
+/// `reset_child_signals` has reset them. An instrumented (coverage) build forks
 /// instead: a child sharing the counters would write the parent's into
 /// its own profile.
 #[cfg(all(target_os = "linux", not(coverage)))]
@@ -1642,13 +1683,19 @@ pub(crate) fn do_exec(vm: &mut Executor, globals: &mut Globals, spec: &ExecSpec)
         Err(err) => return err,
     };
     let ptrs = ExecPtrs::new(spec);
-    // `child_exec` puts every disposition back to its default, and the
-    // default action of the signal a re-kick is (`scheduler::kicker`) is
-    // to terminate: none from here on, unless the `execve` fails.
+    // The new program has no handler for the signal a re-kick is
+    // (`scheduler::kicker`), whose default action is to terminate: none
+    // from here on, unless the `execve` fails.
     let kicks = crate::scheduler::kicker::suspend();
+    // The dispositions are left alone: the `execve` itself puts a signal
+    // that is handled back to its default (`SIGPIPE` among them, see
+    // `Codegen::install_sigpipe_noop`) and leaves an ignored one ignored,
+    // and when it fails the program goes on with the handlers it had.
+    let mask = EmptySigmask::new();
     // SAFETY: exec replaces this process; on failure only fd/process
     // state that CRuby also clobbers has changed.
     let (stage, e) = unsafe { child_exec(spec, &mut fds, &ptrs) };
+    drop(mask);
     drop(kicks);
     drop(ptrs);
     stage_error(globals, spec, stage, e, false)

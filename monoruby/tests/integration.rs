@@ -147,6 +147,7 @@ mod etc;
 mod eval_file_name_bytes;
 mod exception_api;
 mod exception_mesg_and_encodings;
+mod exec_signals;
 mod exit_before_regions_value;
 mod exit_handler_error_roots;
 mod exit_landing_join;

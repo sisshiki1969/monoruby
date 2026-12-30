@@ -3019,7 +3019,7 @@ fn system_runs_a_script_without_a_shebang_through_sh() {
     // An executable text file without a shebang fails `execve` with
     // ENOEXEC and runs through /bin/sh instead (execvp's fallback).
     // From a thread, so the child's signal mask is reset on that
-    // path too (`scheduler::reset_child_sigmask`).
+    // path too (`scheduler::empty_sigmask`).
     run_test_once(
         r#"
             require 'tmpdir'

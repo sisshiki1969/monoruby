@@ -851,8 +851,8 @@ FFI と拡張は `native::run_foreign`。
   `block_async_signals` でほぼ全シグナルをブロックしており、そのスレッドから
   fork した子はそのマスクを継承する(`SIGTERM` が永遠に保留 — ruby/spec の
   `Process.kill` fixture がまさにこれ)。`system` / バッククォート /
-  `IO.popen` / `Process.spawn` / `exec` はどれも `spawn::child_exec` を通り、
-  そこで `reset_child_sigmask` が子のマスクを空にしてから `execve` する。
+  `IO.popen` / `Process.spawn` / `exec` はどれも `scheduler::empty_sigmask` で
+  マスクを空にしてから `execve` する(`exec` が失敗したら元に戻す)。
   `Process.fork` の子は fork 直後に forker が main になる際に全解除する(§12.5)。
 - **割り込み(ubf)**: `Thread#kill` / `#raise` の相手が park 中でなく
   `blocking_tid` を持っていれば、`native::interrupt_blocking` が

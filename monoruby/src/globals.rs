@@ -1334,7 +1334,12 @@ impl Globals {
                 for &signo in signal_table::POSIX_SIGNALS {
                     v[signo as usize] = SignalDisposition::Default;
                 }
-                // SIGPIPE is ignored at startup (writes surface
+                for &signo in signal_table::TRAPPABLE_SIGNALS {
+                    if signal_table::ignored_at_start(signo) {
+                        v[signo as usize] = SignalDisposition::Ignore { from_nil: false };
+                    }
+                }
+                // SIGPIPE does nothing by default (writes surface
                 // Errno::EPIPE instead of killing the process, as in
                 // CRuby); trap reports the never-trapped state as nil.
                 v[libc::SIGPIPE as usize] = SignalDisposition::Ignore { from_nil: true };

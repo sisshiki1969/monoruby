@@ -92,8 +92,8 @@ pub(crate) fn signals_taken() {
 }
 
 /// No kicks while this lives: a process about to replace itself with
-/// `execve` puts the dispositions back to their defaults first, and the
-/// default action of the unblocking signal is to terminate. Dropped —
+/// `execve` leaves the new program with the default action of the
+/// unblocking signal, which is to terminate. Dropped —
 /// kicks are sent again — when the `execve` failed.
 pub(crate) struct Suspended(imp::Suspended);
 

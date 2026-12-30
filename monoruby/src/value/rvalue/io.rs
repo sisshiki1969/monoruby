@@ -168,7 +168,7 @@ fn drain_err(
         DrainErr::Signal => MonorubyErr::signal_interrupt(),
         DrainErr::WouldBlock => MonorubyErr::would_block_interrupt(),
         // Surface the OS error as the matching Errno::* (e.g. Errno::EPIPE
-        // on a closed pipe -- SIGPIPE is ignored at startup, as in CRuby).
+        // on a closed pipe -- SIGPIPE does nothing by default, as in CRuby).
         DrainErr::Io(e) => {
             let err = errno(&e);
             if signal_on_epipe && e.raw_os_error() == Some(libc::EPIPE) {
