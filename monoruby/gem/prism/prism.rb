@@ -6,7 +6,9 @@
 #
 # monoruby links libprism for its own parser, and `src/builtins/prism.rs`
 # exposes its serializers as `Prism.__serialize` / `__parse_success?` /
-# `__string_query` / `__version`. Everything else the gem's C extension
+# `__string_query` / `__version`: `Kernel.__prism_setup` below puts them
+# (and `AST_VERSION`) on the module, which is no constant until this
+# library is required, as in CRuby. Everything else the gem's C extension
 # provides is built here the way the gem's FFI backend (`prism/ffi.rb`)
 # builds it: the source is parsed into the serialized form and
 # `Prism::Serialize` (pure Ruby, part of the gem) turns that into the node
@@ -18,6 +20,8 @@
 # library's.
 
 module Prism
+  Kernel.__prism_setup(self)
+
   VERSION = __version.freeze
 
   # `prism.rb` registered `prism/serialize`; go through the file that also

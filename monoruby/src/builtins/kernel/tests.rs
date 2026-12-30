@@ -4493,15 +4493,16 @@ fn argf_enumerable_aliases() {
 
 #[test]
 fn fatal_error_class_shape() {
-    // FatalError must be defined and sit directly under Exception
-    // (so a bare `rescue` / `rescue StandardError` cannot see it).
-    // CRuby doesn't define a `FatalError` constant, so compare-mode
-    // tests would fail; use monoruby-only checks.
+    // The class of monoruby's internal error is named FatalError and
+    // sits directly under Exception (so a bare `rescue` /
+    // `rescue StandardError` cannot see it). No constant names it, as
+    // none names CRuby's `fatal` (#3283); it is found as an object.
     run_test_no_result_check(
         r#"
-              raise "FatalError not defined"                  unless defined?(FatalError) == 'constant'
-              raise "FatalError must inherit Exception"       unless FatalError.ancestors.include?(Exception)
-              raise "FatalError must NOT be a StandardError"  if     FatalError.ancestors.include?(StandardError)
+              raise "a constant FatalError"                   if defined?(FatalError)
+              found = ObjectSpace.each_object(Class).select { |c| c.name == "FatalError" }
+              raise "not one FatalError class"                unless found.size == 1
+              raise "FatalError must inherit Exception"       unless found[0].superclass == Exception
               :ok
             "#,
     );

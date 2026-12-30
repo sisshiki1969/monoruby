@@ -7153,6 +7153,34 @@ fn clone_val(
     clone_object(vm, globals, lfp.self_val(), freeze_arg)
 }
 
+///
+/// ### Proc#clone, Method#clone, UnboundMethod#clone, Binding#clone
+///
+/// - clone -> object
+///
+/// `Kernel#clone` without its `freeze:`: CRuby gives these four classes
+/// a `clone` and a `dup` of their own (`proc_clone`, `method_clone`,
+/// `binding_clone`, …), which take no argument and otherwise do what
+/// Kernel's do — the singleton class and the frozen state carried over,
+/// `initialize_clone` run.
+#[monoruby_builtin]
+fn clone_no_freeze(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    clone_object(vm, globals, lfp.self_val(), None)
+}
+
+/// Give *class_id* a `clone` and a `dup` of its own, of arity 0
+/// ([`clone_no_freeze`], and `Kernel#dup`'s function under a method
+/// entry of the class).
+pub(super) fn define_own_clone_and_dup(globals: &mut Globals, class_id: ClassId) {
+    globals.define_builtin_func(class_id, "clone", clone_no_freeze, 0);
+    globals.define_builtin_func(class_id, "dup", dup, 0);
+}
+
 /// `Kernel#clone` for a class with a faster `clone` of its own for the
 /// plain call (`Array#clone`, `Hash#clone`): the rest is handed here —
 /// a `freeze:`, a receiver with a singleton class. Out of line, so that

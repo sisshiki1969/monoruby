@@ -2,7 +2,8 @@ use crate::tests::*;
 
 // The harness's reference Ruby runs with `--disable-gem`, so the
 // ffi gem is unavailable to compare against. These tests instead
-// drive the shared low-level primitives registered in `init` above
+// drive the shared low-level primitives `Kernel.__fiddle_setup` puts on
+// `Fiddle` when the library is required
 // (`Fiddle.___dlopen`/`___dlsym`/`___call`/`___read`/`___write`/…) and
 // embed their own `raise` assertions — a misbehaving primitive
 // surfaces as a monoruby-side exception and fails the test.
@@ -17,6 +18,7 @@ use crate::tests::*;
 // the right names at runtime via `RUBY_PLATFORM` so the same Ruby
 // fixture works on either OS.
 const TYPE_PRELUDE: &str = r#"
+        require "fiddle"
         TY_VOIDP  = 1
         TY_INT    = 4
         TY_LLONG  = 6

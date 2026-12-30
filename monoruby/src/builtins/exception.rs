@@ -23,7 +23,13 @@ pub(super) fn init(globals: &mut Globals) {
     // boundary. Inherits directly from Exception (not StandardError) so a
     // bare `rescue` clause does not catch it; the runtime additionally
     // prevents `rescue Exception` / `rescue => e` from catching it.
-    globals.define_builtin_exception_class("FatalError", FATAL_ERROR_CLASS, exception_class);
+    // No constant names it, as none names CRuby's `fatal` below: a
+    // program is free to define a `FatalError` of its own (#3283).
+    globals.define_builtin_unbound_exception_class(
+        "FatalError",
+        FATAL_ERROR_CLASS,
+        exception_class,
+    );
     // `fatal` — CRuby's class of the deadlock error ("No live threads
     // left. Deadlock?"). An ordinary exception (`rescue Exception`
     // catches it), but no constant names it.

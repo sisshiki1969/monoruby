@@ -64,6 +64,8 @@ pub(crate) struct Vm {
     /// `JSON::Ext::Generator::State` / `JSON::Fragment`, once loaded.
     json_state_class: Cell<Option<ClassId>>,
     json_fragment_class: Cell<Option<ClassId>>,
+    /// See [`FIDDLE_HANDLE_CLASSES`].
+    fiddle_handle_classes: Cell<Option<(ClassId, ClassId)>>,
     /// The constant-epoch tables (`globals::const_epoch`).
     const_epoch_wildcard: Cell<u64>,
     const_epoch_names: OnceCell<RefCell<HashMap<IdentId, u64>>>,
@@ -112,6 +114,7 @@ impl Vm {
             probe_memos: RefCell::new(Vec::new()),
             json_state_class: Cell::new(None),
             json_fragment_class: Cell::new(None),
+            fiddle_handle_classes: Cell::new(None),
             const_epoch_wildcard: Cell::new(0),
             const_epoch_names: OnceCell::new(),
             regexp_global_timeout: Cell::new(0),
@@ -365,6 +368,11 @@ pub(crate) static JSON_STATE_CLASS: VmField<Cell<Option<ClassId>>> =
 
 pub(crate) static JSON_FRAGMENT_CLASS: VmField<Cell<Option<ClassId>>> =
     VmField::new(|vm| &vm.json_fragment_class);
+
+/// `Fiddle::ClosureHandle` and `Fiddle::BlockHandle`, once `fiddle` is
+/// loaded (`Kernel.__fiddle_setup`).
+pub(crate) static FIDDLE_HANDLE_CLASSES: VmField<Cell<Option<(ClassId, ClassId)>>> =
+    VmField::new(|vm| &vm.fiddle_handle_classes);
 
 pub(crate) static CONST_EPOCH_WILDCARD: VmField<Cell<u64>> =
     VmField::new(|vm| &vm.const_epoch_wildcard);

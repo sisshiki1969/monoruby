@@ -41,6 +41,7 @@ pub(super) fn init(globals: &mut Globals) {
         builtin_sig("==", PROC_EQ_SIG).aliases(&["eql?"]),
     );
     globals.define_builtin_func(PROC_CLASS, "hash", proc_hash, 0);
+    kernel::define_own_clone_and_dup(globals, PROC_CLASS);
     globals.define_builtin(PROC_CLASS, builtin_sig("parameters", PARAMETERS_SIG));
     // `ruby2_keywords` is a marker method used by CRuby to tag a proc/method
     // so that its rest args can pass a trailing keyword hash through to
@@ -188,7 +189,7 @@ pub(super) fn proc_arity_value(globals: &Globals, proc: &Proc) -> i64 {
 #[monoruby_builtin]
 fn proc_eq(
     _: &mut Executor,
-    _: &mut Globals,
+    globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
     other: Value,
@@ -203,8 +204,10 @@ fn proc_eq(
     let lhs = Proc::new(self_val);
     // lambda-ness is a property of the FuncId, so equal FuncIds already
     // imply an equal lambda flag; the class check separates Proc from its
-    // subclasses.
-    let eq = self_val.class() == other.class()
+    // subclasses. It is the class the Proc is an instance of
+    // (`rb_obj_class`): a singleton class, which a `clone` has a copy of
+    // and a `dup` lacks, does not tell a copy from its original.
+    let eq = self_val.real_class(&globals.store).id() == other.real_class(&globals.store).id()
         && lhs.func_id() == rhs.func_id()
         && lhs.outer_lfp() == rhs.outer_lfp()
         && lhs.self_val().id() == rhs.self_val().id()

@@ -1624,18 +1624,13 @@ impl NativeData for FiddleBlock {
     }
 }
 
-/// A class `init` defines under `Fiddle`.
-fn fiddle_class(globals: &Globals, name: &str) -> ClassId {
-    globals
-        .store
-        .get_constant_noautoload(OBJECT_CLASS, IdentId::get_id("Fiddle"))
-        .and_then(|f| {
-            globals
-                .store
-                .get_constant_noautoload(f.as_class_id(), IdentId::get_id(name))
-        })
-        .map(|c| c.as_class_id())
-        .unwrap_or(OBJECT_CLASS)
+/// `Fiddle::ClosureHandle` and `Fiddle::BlockHandle`, which
+/// `Kernel.__fiddle_setup` defines: the primitives that make one are
+/// methods of the module it was handed, so they exist by then.
+fn handle_classes() -> (ClassId, ClassId) {
+    crate::vm::FIDDLE_HANDLE_CLASSES
+        .get()
+        .unwrap_or((OBJECT_CLASS, OBJECT_CLASS))
 }
 
 /// ### Fiddle.___block_new(ptr, size, free) -> BlockHandle
@@ -1669,7 +1664,7 @@ fn fiddle_block_new(
         alloc::count_external_memory(size as isize);
     }
     Ok(Value::new_native(
-        fiddle_class(globals, "BlockHandle"),
+        handle_classes().1,
         Box::new(FiddleBlock {
             ptr: std::cell::Cell::new(ptr),
             size,
@@ -2479,7 +2474,7 @@ fn fiddle_closure_new(
     // outlives what it points to.
     let data_ref: &'static ClosureData = unsafe { &*(&*data as *const ClosureData) };
     let closure = libffi::middle::Closure::new(cif, closure_handler, data_ref);
-    let class_id = fiddle_class(globals, "ClosureHandle");
+    let class_id = handle_classes().0;
     Ok(Value::new_native(
         class_id,
         Box::new(FiddleClosure {
@@ -2531,9 +2526,43 @@ fn fiddle_closure_free(
     Ok(Value::nil())
 }
 
-pub(super) fn init(globals: &mut Globals) {
-    let fiddle = globals.define_toplevel_module("Fiddle").id();
+pub(super) fn init(globals: &mut Globals, kernel: ClassId) {
+    globals.define_builtin(
+        kernel,
+        builtin_sig("__fiddle_setup", FIDDLE_SETUP_SIG).class_method(),
+    );
+}
 
+/// ### Kernel.__fiddle_setup(fiddle) -> nil
+///
+/// Put the native-call primitives (`___call`, `___read`, …), the handle
+/// classes and the `SIZEOF_*` constants on the module *fiddle*.
+///
+/// `Fiddle` is no constant until `require "fiddle"`, as in CRuby, where a
+/// program asks `defined?(Fiddle)` whether the library is loaded (#3283):
+/// stdlib/fiddle.rb opens the module and hands it here, as the json gem's
+/// stand-ins hand their classes to `String.__json_setup_parser`.
+#[monoruby_builtin]
+fn fiddle_setup(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    fiddle: Value,
+) -> Result<Value> {
+    let Some(fiddle) = fiddle.is_class_or_module() else {
+        return Err(MonorubyErr::wrong_argument_type(
+            &globals.store,
+            fiddle,
+            "Module",
+        ));
+    };
+    define_primitives(globals, fiddle.id());
+    Globals::class_version_inc();
+    Ok(Value::nil())
+}
+
+fn define_primitives(globals: &mut Globals, fiddle: ClassId) {
     // Low-level primitives used by stdlib/fiddle.rb and gem/ffi_c.rb.
     //
     // This is *the* shared native-call API of monoruby: `Fiddle` owns the
@@ -2548,7 +2577,10 @@ pub(super) fn init(globals: &mut Globals) {
     );
     // Closures (C function pointers that call a Ruby callable).
     let object = globals.store.object_class();
-    globals.define_class("ClosureHandle", object, fiddle);
+    let closure = globals.define_class("ClosureHandle", object, fiddle).id();
+    // C memory freed with the object that holds it.
+    let block = globals.define_class("BlockHandle", object, fiddle).id();
+    crate::vm::FIDDLE_HANDLE_CLASSES.set(Some((closure, block)));
     globals.define_builtin(
         fiddle,
         builtin_sig("___closure_new", FIDDLE_CLOSURE_NEW_SIG).module_function(),
@@ -2565,8 +2597,6 @@ pub(super) fn init(globals: &mut Globals) {
         fiddle,
         builtin_sig("___closure_free", FIDDLE_CLOSURE_FREE_SIG).module_function(),
     );
-    // C memory freed with the object that holds it.
-    globals.define_class("BlockHandle", object, fiddle);
     globals.define_builtin(
         fiddle,
         builtin_sig("___block_new", FIDDLE_BLOCK_NEW_SIG).module_function(),
