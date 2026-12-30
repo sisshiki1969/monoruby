@@ -262,6 +262,7 @@ pub(crate) trait Field: 'static {
 pub(crate) struct VmField<K: Field>(std::marker::PhantomData<fn() -> K>);
 
 impl<K: Field> VmField<K> {
+    #[coverage(off)] // runs at compile time only, in the statics `vm_field!` makes
     pub(crate) const fn new() -> Self {
         Self(std::marker::PhantomData)
     }
