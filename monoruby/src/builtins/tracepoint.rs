@@ -835,7 +835,7 @@ fn tp_attr(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
         }
         "self" => arg.self_val,
         "path" => match &arg.source {
-            Some((source, _)) => crate::globals::source_path_value(source),
+            Some((source, _)) => crate::globals::source_path_fstring(source),
             None => Value::nil(),
         },
         "lineno" => Value::integer(arg.source.as_ref().map_or(0, |(_, line)| *line as i64)),

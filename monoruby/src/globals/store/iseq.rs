@@ -271,6 +271,13 @@ pub(crate) struct ISeqRare {
     /// ([`SourceLines::line_sites`](crate::parser::SourceLines::line_sites)).
     ///
     pub(crate) detached: Vec<(u32, u32)>,
+    ///
+    /// What the last bare `private` (or the like) of this body said, in
+    /// its last run: the default visibility an `eval` in a method that was
+    /// defined in the body starts with, which CRuby reads from the cref
+    /// the method shares with the body. Forgotten when the body runs again.
+    ///
+    standing_toggle: Option<ScopeWord>,
 }
 
 ///
@@ -703,6 +710,20 @@ impl MethodScope {
 }
 
 impl ISeqInfo {
+    /// The default visibility this body, a class body or a toplevel, was
+    /// last set to by a bare `private` (or the like) since it was entered
+    /// ([`ISeqRare`]'s `standing_toggle`).
+    pub(crate) fn standing_toggle(&self) -> Option<ScopeWord> {
+        self.rare.standing_toggle
+    }
+
+    pub(crate) fn set_standing_toggle(&mut self, word: Option<ScopeWord>) {
+        // A write allocates the record, which few bodies have.
+        if self.rare.standing_toggle != word {
+            self.rare.standing_toggle = word;
+        }
+    }
+
     /// The scope of the first `def` of this method.
     pub(crate) fn cref(&self) -> Option<MethodCref> {
         self.cref.map(|(_, cref)| cref)

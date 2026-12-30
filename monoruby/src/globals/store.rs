@@ -1475,6 +1475,29 @@ pub(crate) fn source_path_value(source: &SourceInfoRef) -> Value {
     }
 }
 
+/// *source*'s path as the String CRuby's iseq holds (`pathobj`, an
+/// fstring): frozen, and the same object for whoever asks while one of
+/// them still has it — `source_location` of a Method, a Proc or a Binding,
+/// `const_source_location`, `TracePoint#path`, `Location#path` (#3328).
+/// Its encoding is the one a backtrace line of the source starts in
+/// ([`backtrace_line`]): an ASCII name is in the path's own encoding.
+pub(crate) fn source_path_fstring(source: &SourceInfoRef) -> Value {
+    use crate::value::{Encoding, rvalue::fstring};
+    let enc = path_encoding(source);
+    match non_utf8_path(source) {
+        Some(bytes) => fstring::fstr(bytes, enc),
+        None => {
+            let path = display_path(source);
+            let enc = if enc != Encoding::UTF8 && path.is_ascii() {
+                enc
+            } else {
+                Encoding::UTF8
+            };
+            fstring::fstr(path.as_bytes(), enc)
+        }
+    }
+}
+
 /// Where a constant was assigned, or its `autoload` was registered: what
 /// `Module#const_source_location` answers.
 #[derive(Clone, Debug)]

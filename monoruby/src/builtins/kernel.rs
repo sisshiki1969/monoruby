@@ -1828,14 +1828,10 @@ pub(crate) fn collect_frames(
                         Value::nil()
                     } else {
                         match &source.absolute_path {
-                            Some(p) => {
-                                let mut v = Value::string_from_source_bytes(
-                                    p.as_os_str().as_encoded_bytes(),
-                                    source.realpath_encoding(),
-                                );
-                                v.set_frozen();
-                                v
-                            }
+                            Some(p) => crate::value::rvalue::fstring::fstr(
+                                p.as_os_str().as_encoded_bytes(),
+                                source.realpath_encoding(),
+                            ),
                             None => Value::nil(),
                         }
                     };
@@ -1845,27 +1841,18 @@ pub(crate) fn collect_frames(
                     let line_ascii = path_ascii && label.is_ascii();
                     // A name that is not UTF-8 text is shown as the
                     // bytes it is (#2235).
-                    let (frame_line, mut path) = match crate::globals::non_utf8_path(&source) {
+                    let frame_line = match crate::globals::non_utf8_path(&source) {
                         Some(raw) => {
                             let rest = format!(":{line}:in '{label}'");
-                            (
-                                Value::string_from_source_bytes(
-                                    &[raw, rest.as_bytes()].concat(),
-                                    enc,
-                                ),
-                                Value::string_from_source_bytes(raw, enc),
-                            )
+                            Value::string_from_source_bytes(&[raw, rest.as_bytes()].concat(), enc)
                         }
-                        None => (
-                            crate::globals::backtrace_string(
-                                format!("{path}:{line}:in '{label}'"),
-                                enc,
-                                line_ascii,
-                            ),
-                            crate::globals::backtrace_string(path, enc, path_ascii),
+                        None => crate::globals::backtrace_string(
+                            format!("{path}:{line}:in '{label}'"),
+                            enc,
+                            line_ascii,
                         ),
                     };
-                    path.set_frozen();
+                    let path = crate::globals::source_path_fstring(&source);
                     vec![
                         frame_line,
                         path,
