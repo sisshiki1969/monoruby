@@ -280,13 +280,38 @@ pub(crate) fn frozen_string_literal_default() -> Option<bool> {
     }
 }
 
+/// Run a parse of a source of `source` bytes, and note on its result
+/// what it left allocated: the syntax tree a deferred `def` keeps alive,
+/// the lowered nodes, and the source text itself, which the caller
+/// allocated and the result now holds. The compile that takes the result
+/// counts the figure as metadata (`alloc::MetadataScope`), and drops
+/// most of it again under its own scope. A parse that fails has freed
+/// what it was handed and keeps nothing: no figure.
+fn with_metadata(
+    source: usize,
+    parse: impl FnOnce() -> Result<ParseResult, MonorubyErr>,
+) -> Result<ParseResult, MonorubyErr> {
+    let scope = crate::alloc::MetadataScope::new();
+    let res = parse();
+    let net = scope.into_net();
+    res.map(|mut result| {
+        if let Some(net) = net {
+            result.metadata = net + crate::alloc::tracked_bytes(source) as isize;
+        }
+        result
+    })
+}
+
 pub fn parse_program(
     code: impl Into<Vec<u8>>,
     path: impl Into<PathBuf>,
 ) -> Result<ParseResult, MonorubyErr> {
     #[cfg(feature = "prof")]
     let _phase = crate::prof::phase(crate::prof::Phase::Parse);
-    prism_backend::parse_program(code.into(), path.into(), true)
+    let (code, path) = (code.into(), path.into());
+    with_metadata(code.capacity(), || {
+        prism_backend::parse_program(code, path, true)
+    })
 }
 
 /// `parse_program`, but with every `def` body lowered on the spot.
@@ -302,7 +327,10 @@ pub fn parse_program_eager(
 ) -> Result<ParseResult, MonorubyErr> {
     #[cfg(feature = "prof")]
     let _phase = crate::prof::phase(crate::prof::Phase::Parse);
-    prism_backend::parse_program(code.into(), path.into(), false)
+    let (code, path) = (code.into(), path.into());
+    with_metadata(code.capacity(), || {
+        prism_backend::parse_program(code, path, false)
+    })
 }
 
 /// Lower the parameters and body of a `def` the parse deferred.
@@ -343,13 +371,10 @@ pub(crate) fn parse_program_eval(
 ) -> Result<ParseResult, MonorubyErr> {
     #[cfg(feature = "prof")]
     let _phase = crate::prof::phase(crate::prof::Phase::Parse);
-    prism_backend::parse_program_eval(
-        code,
-        path.into(),
-        extern_context,
-        line_offset,
-        default_encoding,
-    )
+    let path = path.into();
+    with_metadata(code.capacity(), || {
+        prism_backend::parse_program_eval(code, path, extern_context, line_offset, default_encoding)
+    })
 }
 
 /// `binding.eval` / `eval(code, binding)`. The binding's frame locals
@@ -365,13 +390,16 @@ pub(crate) fn parse_program_binding(
 ) -> Result<ParseResult, MonorubyErr> {
     #[cfg(feature = "prof")]
     let _phase = crate::prof::phase(crate::prof::Phase::Parse);
-    prism_backend::parse_program_binding(
-        code,
-        path.into(),
-        context,
-        extern_context,
-        line_offset,
-        default_encoding,
-        main_script,
-    )
+    let path = path.into();
+    with_metadata(code.capacity(), || {
+        prism_backend::parse_program_binding(
+            code,
+            path,
+            context,
+            extern_context,
+            line_offset,
+            default_encoding,
+            main_script,
+        )
+    })
 }

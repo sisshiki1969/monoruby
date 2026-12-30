@@ -1876,6 +1876,7 @@ impl Globals {
         // this cannot wait for `main` to return.
         if std::env::var_os("MONORUBY_STORE_STATS").is_some() {
             eprint!("{}", self.store.memory_report());
+            eprint!("{}", crate::alloc::malloc_trigger_report());
         }
         // Run `at_exit` handlers and `ObjectSpace` finalizers before the
         // process leaves. This must happen even when `res` is a

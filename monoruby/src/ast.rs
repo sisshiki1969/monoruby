@@ -65,6 +65,10 @@ pub struct ParseResult {
     /// source has one (prism's `data_loc`). The main-script runner uses
     /// it to define the `DATA` constant; ignored everywhere else.
     pub data_offset: Option<usize>,
+    /// The bytes this parse left allocated, source text included
+    /// (`alloc::MetadataScope`): counted as metadata by the compile
+    /// that takes the result, and by nobody when it is dropped.
+    pub(crate) metadata: isize,
 }
 
 /// One `rescue` clause of a `begin`/`rescue` (or modifier `rescue`).

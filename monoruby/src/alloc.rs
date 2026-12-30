@@ -605,9 +605,138 @@ pub(crate) fn is_unswept_garbage<T: GCBox>(cell: &T) -> bool {
 
 /// The `MALLOC_AMOUNT` at which the next collection is requested, when
 /// `live` bytes of it are known (or, while a sweep is pending, assumed)
-/// to be live: half as much again, and at least `MALLOC_THRESHOLD` more.
+/// to be live: half as much again as what a collection can free, and at
+/// least `MALLOC_THRESHOLD` more.
+///
+/// What a collection can free leaves out the interpreter's own records
+/// of the code it loaded ([`metadata_amount`]), which are most of `live`
+/// on an application: 64% on railsbench, where counting them gave 90 MB
+/// of headroom to an object heap of 60 MB (#3293).
 fn malloc_trigger(live: usize) -> usize {
-    live + (live / 2).max(MALLOC_THRESHOLD)
+    malloc_trigger_with(live, metadata_amount())
+}
+
+/// [`malloc_trigger`] for `metadata` bytes of `live` that no collection
+/// frees.
+fn malloc_trigger_with(live: usize, metadata: usize) -> usize {
+    live + (live.saturating_sub(metadata) / 2).max(MALLOC_THRESHOLD)
+}
+
+/// Bytes of `MALLOC_AMOUNT` that describe loaded code rather than
+/// objects: what parsing and compiling to bytecode left allocated (the
+/// source text, `ISeqInfo`, bytecode, call sites, literals' tables).
+/// Process-wide like `MALLOC_AMOUNT` itself. Signed, because a scope can
+/// end having freed more than it allocated: a compile drops the syntax
+/// tree its parse was counted for.
+static METADATA_AMOUNT: AtomicIsize = AtomicIsize::new(0);
+
+thread_local! {
+    /// How many [`MetadataScope`]s are open on this thread, and
+    /// [`thread_malloc_net`] when the outermost one opened.
+    /// Const-initialized and without a destructor.
+    static METADATA_SCOPE: std::cell::Cell<(u32, isize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What this thread has added to `METADATA_AMOUNT`, which the other
+    /// tests of the process move too.
+    static METADATA_BY_THREAD: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// What the calling thread has counted as metadata so far.
+#[cfg(test)]
+pub(crate) fn thread_metadata_net() -> isize {
+    METADATA_BY_THREAD.with(|n| n.get())
+}
+
+/// The bytes counted as metadata so far ([`MetadataScope`]).
+pub(crate) fn metadata_amount() -> usize {
+    METADATA_AMOUNT.load(Ordering::Relaxed).max(0) as usize
+}
+
+/// Count `bytes` more (or, negative, fewer) as metadata.
+pub(crate) fn add_metadata(bytes: isize) {
+    METADATA_AMOUNT.fetch_add(bytes, Ordering::Relaxed);
+    #[cfg(test)]
+    let _ = METADATA_BY_THREAD.try_with(|n| n.set(n.get() + bytes));
+}
+
+/// While one is alive on a thread, what the thread allocates and does
+/// not free is metadata ([`metadata_amount`]): the parser and the
+/// bytecode compiler open one. Scopes nest; only the outermost has a
+/// figure, and it is counted when that scope closes.
+///
+/// The figure is net over the scope, so the compiler's working memory,
+/// freed before the scope ends, is not in it. Two scopes can share a
+/// structure the same way: a parse is counted for its syntax tree, and
+/// the compile that drops the tree counts that much less.
+///
+/// A parse does not count its own figure. Its tree may never be
+/// compiled (a syntax check, an error on the way), and it frees buffers
+/// it was handed when it fails; [`MetadataScope::into_net`] hands the
+/// figure to the parse result instead, and the compile entry points
+/// count it with their own ([`add_metadata`]).
+pub(crate) struct MetadataScope(());
+
+impl MetadataScope {
+    pub(crate) fn new() -> Self {
+        let _ = METADATA_SCOPE.try_with(|scope| {
+            let (depth, start) = scope.get();
+            if depth == 0 {
+                scope.set((1, thread_malloc_net()));
+            } else {
+                scope.set((depth + 1, start));
+            }
+        });
+        MetadataScope(())
+    }
+
+    /// Close the scope and return its figure for the caller to count,
+    /// or to drop. `None` inside another scope, which has the figure.
+    pub(crate) fn into_net(self) -> Option<isize> {
+        let net = Self::close();
+        std::mem::forget(self);
+        net
+    }
+
+    /// Leave the scope: the net bytes of the outermost one.
+    fn close() -> Option<isize> {
+        METADATA_SCOPE
+            .try_with(|scope| {
+                let (depth, start) = scope.get();
+                scope.set((depth.saturating_sub(1), start));
+                (depth == 1).then(|| thread_malloc_net() - start)
+            })
+            .ok()
+            .flatten()
+    }
+}
+
+impl Drop for MetadataScope {
+    fn drop(&mut self) {
+        if let Some(net) = Self::close() {
+            add_metadata(net);
+        }
+    }
+}
+
+/// A line for `MONORUBY_STORE_STATS`: what the malloc trigger goes by.
+pub(crate) fn malloc_trigger_report() -> String {
+    let mb = |bytes: usize| bytes as f64 / (1 << 20) as f64;
+    format!(
+        "malloc trigger: {:.2} MB live, {:.2} MB of it counted as metadata, next collection at {:.2} MB\n",
+        mb(malloc_amount()),
+        mb(metadata_amount()),
+        mb(malloc_gc_threshold()),
+    )
+}
+
+/// What a buffer of `bytes` weighs in `MALLOC_AMOUNT`: nothing from
+/// `MALLOC_TRACK_LIMIT` up.
+pub(crate) fn tracked_bytes(bytes: usize) -> usize {
+    if bytes < MALLOC_TRACK_LIMIT { bytes } else { 0 }
 }
 
 /// Request a GC at the next VM safepoint when live malloc has crossed the
@@ -2326,8 +2455,9 @@ impl<T: GCBox> Allocator<T> {
         if self.stress {
             crate::poll_flag::set_gc();
         }
-        // Allow malloc to grow by half the live amount (at least
-        // MALLOC_THRESHOLD) before the next GC. Additive-only growth would
+        // Allow malloc to grow by half the live amount, metadata left
+        // out (at least MALLOC_THRESHOLD), before the next GC.
+        // Additive-only growth would
         // GC every 256 KB even on a multi-GB heap; the multiplicative term
         // keeps the trigger proportional so large but stable heaps don't
         // thrash, while small heaps (e.g. a `String#<<` loop) stay bounded.
@@ -3584,6 +3714,157 @@ mod malloc_trigger_tests {
     use super::*;
     use crate::Globals;
 
+    /// The headroom is half of what a collection can free: the bytes
+    /// that describe loaded code are in the amount, and stay there, but
+    /// do not widen it (#3293).
+    #[test]
+    fn the_malloc_headroom_leaves_metadata_out() {
+        // No metadata: half as much again.
+        assert_eq!(malloc_trigger_with(1 << 30, 0), 3 << 29);
+        // Half of the live bytes are metadata: half of the other half.
+        assert_eq!(malloc_trigger_with(1 << 30, 1 << 29), (1 << 30) + (1 << 28));
+        // Never less than the floor, and a count that ran ahead of the
+        // live bytes does not wrap.
+        assert_eq!(
+            malloc_trigger_with(1 << 30, (1 << 30) - 1024),
+            (1 << 30) + MALLOC_THRESHOLD
+        );
+        assert_eq!(
+            malloc_trigger_with(1 << 20, 1 << 30),
+            (1 << 20) + MALLOC_THRESHOLD
+        );
+    }
+
+    /// Scopes nest, and the bytes are counted once, by the outermost.
+    #[test]
+    fn a_nested_metadata_scope_counts_once() {
+        const KEPT: usize = 1 << 20;
+        let before = thread_metadata_net();
+        let kept;
+        {
+            let _outer = MetadataScope::new();
+            let dropped = vec![0u8; 3 * KEPT];
+            {
+                let _inner = MetadataScope::new();
+                kept = vec![0u8; KEPT];
+                // The inner scope closing counts nothing by itself.
+                drop(_inner);
+                assert_eq!(thread_metadata_net(), before);
+            }
+            drop(dropped);
+        }
+        let counted = (thread_metadata_net() - before) as usize;
+        assert!(counted.abs_diff(KEPT) < 4096, "{counted}");
+        drop(kept);
+    }
+
+    /// A parse notes what it left on its result, source text included,
+    /// for the compile that takes it. Inside another scope the figure
+    /// is that scope's, and the result carries none.
+    #[test]
+    fn a_parse_hands_its_figure_to_its_result() {
+        let source = "def f(a) = [a, 1, 2, 3].map { |x| x * 2 }\n".repeat(50);
+        let parsed = crate::parser::parse_program(source.clone(), "figure.rb").unwrap();
+        assert!(
+            parsed.metadata >= source.len() as isize,
+            "{}",
+            parsed.metadata
+        );
+        let before = thread_metadata_net();
+        let nested = {
+            let _outer = MetadataScope::new();
+            crate::parser::parse_program(source.clone(), "figure.rb").unwrap()
+        };
+        assert_eq!(nested.metadata, 0);
+        assert!(thread_metadata_net() - before >= source.len() as isize);
+        // A buffer too large to be in the amount weighs nothing.
+        assert_eq!(tracked_bytes(1024), 1024);
+        assert_eq!(tracked_bytes(MALLOC_TRACK_LIMIT), 0);
+    }
+
+    /// The line `MONORUBY_STORE_STATS` ends with.
+    #[test]
+    fn the_malloc_trigger_report_names_its_three_figures() {
+        let report = malloc_trigger_report();
+        assert!(report.starts_with("malloc trigger: "), "{report}");
+        assert!(report.contains(" MB live, "), "{report}");
+        assert!(
+            report.contains(" MB of it counted as metadata, "),
+            "{report}"
+        );
+        assert!(report.ends_with(" MB\n"), "{report}");
+    }
+
+    /// Compiling code is what makes metadata: every `eval` leaves a body
+    /// behind, and the count follows it. Objects the program makes are
+    /// not in it.
+    #[test]
+    fn compiled_code_is_counted_as_metadata() {
+        let mut globals = Globals::new_test();
+        // The first run loads the core, which is metadata too (and
+        // compiles the methods the measured program is about to call).
+        let res = globals.run(
+            r#"Array.new(2) { "x" * 2 }; nil"#,
+            std::path::Path::new("."),
+        );
+        assert!(res.is_ok(), "{:?}", res.err());
+        let start = thread_metadata_net();
+        assert!(start > 256 * 1024, "the core counted {start} bytes");
+        let res = globals.run(
+            r#"$kept = Array.new(2000) { "x" * 1024 }; nil"#,
+            std::path::Path::new("."),
+        );
+        assert!(res.is_ok(), "{:?}", res.err());
+        let objects = thread_metadata_net() - start;
+        assert!(
+            (0..256 * 1024).contains(&objects),
+            "2 MB of strings counted {objects} bytes of metadata"
+        );
+        let before = thread_metadata_net();
+        let held = thread_malloc_net();
+        let res = globals.run(
+            r#"500.times { |i| eval("def m#{i}(a, b) = [a + b, :s#{i}, 'x']") }; nil"#,
+            std::path::Path::new("."),
+        );
+        assert!(res.is_ok(), "{:?}", res.err());
+        let counted = thread_metadata_net() - before;
+        let grown = thread_malloc_net() - held;
+        // 500 bodies of two functions each: more than a kilobyte apiece.
+        assert!(counted > 500 * 1024, "{counted}");
+        // And not more than the heap grew by (plus what a collection in
+        // between may have freed of the first program's leftovers).
+        assert!(counted < grown + (1 << 20), "{counted} of {grown}");
+    }
+
+    /// A parse that compiles nothing leaves nothing counted: neither a
+    /// syntax error nor a syntax check keeps its tree.
+    #[test]
+    fn a_parse_that_keeps_nothing_counts_nothing() {
+        let mut globals = Globals::new_test();
+        let run = |globals: &mut Globals, code: &str| {
+            let res = globals.run(code, std::path::Path::new("."));
+            assert!(res.is_ok(), "{:?}", res.err());
+        };
+        // Warm up: the methods used below are compiled by their first call.
+        let code = r#"
+            src = "def f(a)\n  [a, 1, 2, 3].map { |x| x * 2 }\nend\n" * 20
+            200.times do
+              Kernel.__check_syntax(src, "check.rb", 1)
+              begin
+                eval(src + "1 +")
+              rescue SyntaxError
+              end
+            end
+            nil"#;
+        run(&mut globals, code);
+        let before = thread_metadata_net();
+        run(&mut globals, code);
+        let counted = thread_metadata_net() - before;
+        // The program itself is compiled again (a few kilobytes); 400
+        // trees of 60 lines would be megabytes.
+        assert!(counted.abs() < 64 * 1024, "{counted}");
+    }
+
     /// The malloc trigger is one and a half times what is live, and a
     /// collection that leaves its sweep for later does not know what is:
     /// the amount it sees still counts the buffers of the dead cells. It
@@ -3611,8 +3892,8 @@ mod malloc_trigger_tests {
         );
         let res = globals.run(code, std::path::Path::new("."));
         assert!(res.is_ok(), "{:?}", res.err());
-        assert_eq!(malloc_trigger(0), MALLOC_THRESHOLD);
-        assert_eq!(malloc_trigger(1 << 30), 3 << 29);
+        assert_eq!(malloc_trigger_with(0, 0), MALLOC_THRESHOLD);
+        assert_eq!(malloc_trigger_with(1 << 30, 0), 3 << 29);
         // Under per-safepoint stress the program's own tail collects
         // again, and what is left pending is not the point there.
         if cfg!(feature = "gc-stress") {

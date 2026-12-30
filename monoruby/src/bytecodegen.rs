@@ -43,6 +43,8 @@ pub(crate) use super::bytecode::BcIndex;
 use inst::*;
 
 pub fn bytecode_compile_script(globals: &mut Globals, mut result: ParseResult) -> Result<FuncId> {
+    let _metadata = crate::alloc::MetadataScope::new();
+    crate::alloc::add_metadata(result.metadata);
     globals.store.compile_warnings.append(&mut result.warnings);
     let (main_fid, info) = globals.store.new_main(result)?;
     bytecode_compile(globals, main_fid, info, None, UnitKind::Script)?;
@@ -62,6 +64,8 @@ pub(crate) fn bytecode_compile_eval(
     binding: Option<LvarCollector>,
     kind: UnitKind,
 ) -> Result<FuncId> {
+    let _metadata = crate::alloc::MetadataScope::new();
+    crate::alloc::add_metadata(result.metadata);
     globals.store.compile_warnings.append(&mut result.warnings);
     let (main_fid, info) = globals.store.new_eval(outer, result, loc)?;
     bytecode_compile(globals, main_fid, info, binding, kind)?;
@@ -141,6 +145,7 @@ pub(crate) fn compile_lazy_with(
     globals: &mut Globals,
     func_id: FuncId,
 ) -> Result<()> {
+    let _metadata = crate::alloc::MetadataScope::new();
     let Some(iseq) = globals.store[func_id].is_iseq() else {
         return Ok(());
     };
