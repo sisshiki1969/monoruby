@@ -10533,6 +10533,11 @@ rb_io_maybe_wait_writable(int error, VALUE io, VALUE timeout)
     return 0;
 }
 
+/* thread.c's rb_thread_wait_for_single_fd: poll(2) on Linux and select(2)
+ * elsewhere, which differ in what a hangup or an error counts as (macOS's
+ * poll(2) also reports POLLPRI for any data in a pipe). With poll(2) the
+ * answer is not cut down to `events`. */
+#ifdef __linux__
 #include <poll.h>
 
 struct poll_call {
@@ -10574,14 +10579,9 @@ poll_fd(int fd, short events, int timeout_ms)
     return c.result == 0 ? 0 : c.pfd.revents;
 }
 
-/* thread.c's rb_thread_wait_for_single_fd: poll(2) on Linux and select(2)
- * elsewhere, which differ in what a hangup or an error counts as (macOS's
- * poll(2) also reports POLLPRI for any data in a pipe). With poll(2) the
- * answer is not cut down to `events`. */
 int
 rb_wait_for_single_fd(int fd, int events, struct timeval *tv)
 {
-#ifdef __linux__
     int ms = tv ? (int)(tv->tv_sec * 1000 + (tv->tv_usec + 999) / 1000) : -1;
     int r = poll_fd(fd, (short)events, ms);
     if (r <= 0)
@@ -10598,7 +10598,11 @@ rb_wait_for_single_fd(int fd, int events, struct timeval *tv)
     if (r & POLLPRI)
         out |= RB_WAITFD_PRI;
     return out;
+}
 #else
+int
+rb_wait_for_single_fd(int fd, int events, struct timeval *tv)
+{
     rb_fdset_t sets[3];
     static const int bits[3] = { RB_WAITFD_IN, RB_WAITFD_OUT, RB_WAITFD_PRI };
     for (int i = 0; i < 3; i++) {
@@ -10618,8 +10622,8 @@ rb_wait_for_single_fd(int fd, int events, struct timeval *tv)
         rb_fd_term(&sets[i]);
     errno = err;
     return out;
-#endif
 }
+#endif
 
 int
 rb_thread_wait_fd(int fd)
