@@ -928,9 +928,24 @@ RSS に残る(lee: 生存 22 ページに対して常駐 ~140 ページ、30 MB)
 - `request_gc_if_malloc_over`(`alloc.rs`)が `MALLOC_AMOUNT >= MALLOC_GC_THRESHOLD`
   で poll ワードの GC レーンを立てる(GC 要求;割り当てフリーで安全)。
 - 閾値 `MALLOC_GC_THRESHOLD` は各 GC 後に
-  `live + max(live/2, MALLOC_THRESHOLD)` へ再設定(`malloc_trigger`, `alloc.rs`)。
+  `live + max((live - metadata)/2, MALLOC_THRESHOLD)` へ再設定(`malloc_trigger`, `alloc.rs`)。
   加算のみだと巨大ヒープでも 256KB ごとに GC してしまうので、乗算項で比例させる。
   `live` は収集が見た量から、そのスイープが解放した分を引いたもの(§9 の遅延スイープ)。
+- `metadata`(`METADATA_AMOUNT`)は `live` のうち、読み込んだコードを表すバイト数:
+  ソース文字列、`ISeqInfo`、バイトコード、呼び出しサイトなど、どの収集でも解放
+  されないもの。アプリケーションでは `live` の大半を占め(railsbench で 64%)、
+  これを比例項に入れると、60 MB のオブジェクトに対して 90 MB の余裕を与えていた
+  (#3293)。数え方は区間の差分: 構文解析とバイトコード生成の入口が
+  `MetadataScope` を開き、閉じるときにそのスレッドの `thread_malloc_net` の差を
+  加える(入れ子は最外だけ)。差分なので、コンパイラの作業領域のように区間内で
+  解放されたものは入らない。構文解析の分はその場では数えず、`ParseResult::metadata`
+  に持たせて、それを受け取るコンパイル(`bytecode_compile_script` /
+  `bytecode_compile_eval`)が数える。構文木はそのコンパイルの区間で解放されて
+  差し引かれ、後で遅延コンパイルされる `def` の本体の分は残る
+  (`compile_lazy_with` の区間で引かれる)。構文エラーや `Kernel.__check_syntax` の
+  ようにコンパイルに渡らない解析は何も数えない。JIT の表やクラス・メソッド表は
+  入っていないので控えめな値になる。`MONORUBY_STORE_STATS=1` の末尾に
+  `live`、`metadata`、次の閾値が出る。
 - 正規表現エンジン(naraku)は libc の `malloc` を直接呼ぶが、確保・解放のバイト数を
   フックで `MALLOC_AMOUNT` に計上する(`count_regexp_heap`)。コンパイル済みパターンが
   GC から見えないと、Regexp を作り続けるループで収集が走らない(#2578)。

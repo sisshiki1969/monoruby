@@ -795,6 +795,7 @@ fn try_prism_inner(
         source_info,
         warnings,
         data_offset,
+        metadata: 0,
     })
 }
 
