@@ -2192,12 +2192,17 @@ impl Store {
             .iter()
             .filter(|cs| !cs.pmc.entries().is_empty())
             .count();
+        // A site's id is its index in the table.
         let poly: Vec<_> = self
             .callsite_info
             .iter()
-            .filter(|cs| cs.pmc.is_polymorphic())
+            .enumerate()
+            .filter(|(_, cs)| cs.pmc.is_polymorphic())
             .collect();
-        let mega = poly.iter().filter(|cs| cs.pmc.overflow() != 0).count();
+        let mega = poly
+            .iter()
+            .filter(|(_, cs)| cs.pmc.overflow() != 0)
+            .count();
         eprintln!(
             "polymorphic method cache: {} sites recorded, {} polymorphic, {} megamorphic",
             recorded,
@@ -2213,10 +2218,10 @@ impl Store {
             "------------------------------------------------------------------------------------------------------------------------"
         );
         let mut poly = poly;
-        poly.sort_unstable_by_key(|cs| {
+        poly.sort_unstable_by_key(|(_, cs)| {
             std::cmp::Reverse(cs.pmc.entries().iter().map(|e| e.count as u64).sum::<u64>())
         });
-        for cs in poly.into_iter().take(40) {
+        for (id, cs) in poly.into_iter().take(40) {
             let name = cs
                 .name
                 .map_or_else(|| "<super>".to_string(), |n| n.to_string());
@@ -2238,7 +2243,7 @@ impl Store {
                 .join(" | ");
             eprintln!(
                 "({:6}) {:20} {:10} {}",
-                cs.id.get(),
+                id,
                 name,
                 cs.pmc.overflow(),
                 ways
