@@ -9,15 +9,16 @@ use std::process::Command;
 
 /// `check` prints whether a dump leaves out the bulk of the address space,
 /// whether little is kept, and the mappings left out that have pages in use.
-/// Only writable mappings count, as the reservations are: the kernel leaves
-/// its own `[vvar]` pages out as well, and may count one as resident.
+/// Of those only the large ones count, as what is left of a reservation is:
+/// the kernel leaves pages of its own out as well, such as `[vvar]` and the
+/// one a recent glibc keeps the vDSO `getrandom`'s state in.
 const MAPS: &str = r##"
     def check(where)
-      maps = File.read("/proc/self/smaps").split(/^(?=\h+-\h+ )/).grep(/\A\S+ rw/)
+      maps = File.read("/proc/self/smaps").split(/^(?=\h+-\h+ )/)
       out, kept = maps.partition { |m| m[/^VmFlags:.*/].split.include?("dd") }
-      gib = ->(ms) { ms.sum { |m| m[/^Size:\s+(\d+)/, 1].to_i } >> 20 }
-      in_use = out.reject { |m| m[/^Rss:\s+(\d+)/, 1] == "0" }
-      puts "#{where}: #{gib.(out) >= 60} #{gib.(kept) < 4} #{in_use.map { |m| m.lines[0] }}"
+      kib = ->(m) { m[/^Size:\s+(\d+)/, 1].to_i }
+      in_use = out.select { |m| kib.(m) >= 16 << 10 && m[/^Rss:\s+(\d+)/, 1] != "0" }
+      puts "#{where}: #{out.sum(&kib) >> 20 >= 60} #{kept.sum(&kib) >> 20 < 4} #{in_use.map { |m| m.lines[0] }}"
     end
 "##;
 
