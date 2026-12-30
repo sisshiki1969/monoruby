@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-1cdd27b6.js";
+            window.path_to_searchindex_js = "searchindex-159fc872.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -247,6 +247,7 @@ run time with <code>--no-jit</code>. (The old <code>jit</code> / <code>jit_x86</
 <tr><td><code>phys-table</code></td><td>Move the physical FP placement <em>policy</em> out of the resolver into an explicit table-backed function. Byte-identical to the formula it replaces</td></tr>
 <tr><td><code>fixpoint-join</code></td><td>Record a loop’s back edge as the join with the previously recorded one, so recorded back edges only ever climb</td></tr>
 <tr><td><code>mimalloc</code></td><td>Route the global allocator’s delegation to mimalloc instead of glibc, changing exactly one variable for an A/B</td></tr>
+<tr><td><code>mimalloc-no-thp</code></td><td><code>mimalloc</code>, built without its <code>madvise(MADV_HUGEPAGE)</code>: about 20 MB less resident memory per process where the THP mode is <code>madvise</code>, a few percent more time on a large heap. In the default set</td></tr>
 </tbody>
 </table>
 </div>

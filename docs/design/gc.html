@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-1cdd27b6.js";
+            window.path_to_searchindex_js = "../searchindex-159fc872.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -1008,7 +1008,16 @@ RSS に残る(lee: 生存 22 ページに対して常駐 ~140 ページ、30 MB)
 <code>MALLOC_AMOUNT</code> を増減。実際の確保は既定で mimalloc に委ねる(<code>mimalloc</code>
 フィーチャ。既定フィーチャを外したビルドではシステムの malloc)。C API 層の
 <code>ruby_xmalloc</code> などは libc の <code>malloc</code>/<code>free</code> を直接呼ぶので、二つの
-アロケータの間でポインタは行き来しない。</li>
+アロケータの間でポインタは行き来しない。
+mimalloc は <code>no_thp</code> 付きでビルドする(既定フィーチャ <code>mimalloc-no-thp</code>、<code>Cargo.toml</code>)。mimalloc は既定で
+自分のアリーナに <code>madvise(MADV_HUGEPAGE)</code> を呼び、システムの THP 設定が <code>madvise</code>
+(Ubuntu の既定)だとアリーナが 2 MB 単位で常駐する。1 プロセスあたり 18〜27 MB
+(<code>-e ''</code> で 43.6 → 25.1 MiB)増え、返したメモリも 2 MB 単位で残る(#3290)。
+<code>MIMALLOC_ALLOW_THP=0</code> ではなくビルド時の定義にしているのは、あのオプションが
+<code>prctl(PR_SET_THP_DISABLE)</code> でプロセス全体と子プロセスに及ぶため。
+代償は大きなヒープでの TLB ミスで、railsbench で実行時間 +6%、hexapdf で +5%
+(小〜中規模のベンチは変わらない)。<code>--no-default-features</code> で <code>mimalloc</code> だけを
+名指しすれば、ヒュージページありのビルドになる。</li>
 <li><strong><code>MALLOC_TRACK_LIMIT = 64MB</code> 以上の確保は無視</strong>。これは JIT メモリ予約
 (monoasm が起動時に 1 ページ 1GiB で予約する)のような一過性インフラ確保を除外するため。
 無視すると閾値が GB 級に張り付き、通常の String/Array/Hash 成長で永遠に GC が
