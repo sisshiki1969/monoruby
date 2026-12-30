@@ -528,3 +528,91 @@ fn a_method_of_a_copied_class_defines_in_the_copy() {
         "##,
     );
 }
+
+// An `eval` without a Binding runs under a copy of the cref of the frame
+// that called it, default visibility included. A method runs under the
+// cref its `def` ran under, so a `def` in the `eval` takes the default
+// visibility of that scope as it stands when the method is called:
+// private for a method defined at the toplevel — while a `def` written
+// in the method's body, one evaluated by a Binding of the method, and
+// one in a method of a class, make public ones (#3321).
+#[test]
+fn an_eval_in_a_toplevel_method_defines_private_methods() {
+    check_once(
+        r##"
+        def ds_e1 = eval("def ds_m1 = 1")
+        def ds_e2 = [1].each { eval("def ds_m2 = 1") }
+        def ds_e3 = eval("eval('def ds_m3 = 1')")
+        def ds_e4 = eval("public; def ds_m4 = 1")
+        def ds_e5 = eval("private def ds_m5 = 1; def ds_m5b = 2")
+        def ds_e6 = (def ds_m6 = 1)
+        def ds_e7 = binding.eval("def ds_m7 = 1")
+        def ds_e8 = instance_eval("def ds_m8 = 1")
+        def ds_e9 = Object.class_eval("def ds_m9 = 1")
+        class Object; def ds_e10 = eval("def ds_m10 = 1"); end
+        o = Object.new
+        def o.ds_e11 = eval("def ds_m11 = 1")
+        class DsEvalK
+          private
+          def inner = eval("def ds_m12 = 1")
+          public
+          def ds_e12 = inner
+        end
+        # A method defined by a method shares its cref.
+        def ds_e13; def ds_e13b = eval("def ds_m13 = 1"); end
+        ds_e1; ds_e2; ds_e3; ds_e4; ds_e5; ds_e6; ds_e7; ds_e8; ds_e9; ds_e10
+        o.ds_e11
+        DsEvalK.new.ds_e12
+        ds_e13; ds_e13b
+        names = %i[ds_m1 ds_m2 ds_m3 ds_m4 ds_m5 ds_m5b ds_m6 ds_m7 ds_m9 ds_m10 ds_m11 ds_m13]
+        [names.map { |n| vis[Object, n] }, singleton_methods.include?(:ds_m8),
+         vis[DsEvalK, :ds_m12], o.singleton_methods.sort]
+        "##,
+    );
+}
+
+// The scope is shared, not copied when the method is defined: what the
+// body said last counts, also after the `def` and after the body is over.
+#[test]
+fn an_eval_in_a_method_takes_the_standing_visibility_of_its_scope() {
+    check_once(
+        r##"
+        res = []
+        class DsStand1; def a = eval("def x = 1"); private; def b; end; end
+        class DsStand2; def a = eval("def x = 1"); protected; end
+        class DsStand3; private; def a = eval("def x = 1"); public; end
+        class DsStand4; def outer; def inner = eval("def x = 1"); end; private; end
+        [DsStand1, DsStand2, DsStand3].each { |c| c.new.send(:a); res << vis[c, :x] }
+        DsStand4.new.outer; DsStand4.new.inner; res << vis[DsStand4, :x]
+        # Reopening the class is another scope.
+        class DsStand1; def c = eval("def y = 1"); end
+        DsStand1.new.c; res << vis[DsStand1, :y]
+        # While the body runs.
+        class DsStand5
+          def a(n) = eval("def #{n} = 1")
+          new.a(:x)
+          private
+          new.a(:y)
+          public
+          new.a(:z)
+        end
+        res << %i[x y z].map { |n| vis[DsStand5, n] }
+        # A block of `Class.new`, and `module_function`.
+        k = Class.new { def a = eval("def x = 1"); private }
+        k.new.a; res << vis[k, :x]
+        m = Module.new { def self.a = eval("def x = 1"); module_function }
+        m.a; res << [m.singleton_methods.sort, vis[m, :x]]
+        # The toplevel.
+        public
+        def ds_s6 = eval("def ds_sm6 = 1")
+        ds_s6; res << vis[Object, :ds_sm6]
+        private
+        ds_s6; res << vis[Object, :ds_sm6]
+        def ds_s7 = eval("def ds_sm7 = 1")
+        public
+        ds_s7; res << vis[Object, :ds_sm7]
+        private
+        res
+        "##,
+    );
+}

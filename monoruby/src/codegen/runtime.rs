@@ -1499,6 +1499,7 @@ pub(super) extern "C" fn enter_classdef<'a>(
         info.set_lexical_context(lexical_context);
         info.refinements = Some(outer_refinements);
         info.late_toggle = None;
+        info.set_standing_toggle(None);
     }
     // This body's own iseq is the first place that knows the line of the
     // `class Foo` / `module Foo` keyword itself; `define_class`, running

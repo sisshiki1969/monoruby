@@ -662,7 +662,7 @@ fn source_location(
 fn iseq_source_location(store: &Store, func_id: FuncId) -> Option<Value> {
     let (source, line) = source_line(store, func_id)?;
     Some(Value::array2(
-        crate::globals::source_path_value(source),
+        crate::globals::source_path_fstring(source),
         Value::integer(line),
     ))
 }

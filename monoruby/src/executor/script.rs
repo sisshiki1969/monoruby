@@ -67,6 +67,39 @@ impl Executor {
     }
 
     ///
+    /// Evaluate the String *command* that `trap` was given for *signo*
+    /// (0: the EXIT pseudo-signal), as it reads now.
+    ///
+    /// It runs as a top-level body of its own, with the main object as
+    /// `self`: a `def` in it is a private method of Object, and it sees
+    /// no local variable of the program. CRuby evaluates it as an `eval`
+    /// written in the Ruby frame the signal happened to interrupt (with
+    /// the main object as `self` all the same), so there it reads and
+    /// writes that frame's locals and takes its file and line. Which
+    /// frame that is is a matter of timing, and here it would often be
+    /// one of a core method written in Ruby, or a compiled frame whose
+    /// locals are in registers at the poll; the file is named after the
+    /// signal instead, `(trap SIGUSR1)`.
+    ///
+    pub(crate) fn eval_trap_command(
+        &mut self,
+        globals: &mut Globals,
+        command: Value,
+        signo: i32,
+    ) -> Result<Value> {
+        let code = command.as_rstring_inner().as_bytes().to_vec();
+        let name = match signo {
+            0 => "EXIT".to_string(),
+            _ => match crate::builtins::process::signal_number_to_name(signo as i64) {
+                Some(name) => format!("SIG{name}"),
+                None => format!("SIG{signo}"),
+            },
+        };
+        let path = format!("(trap {name})");
+        self.exec_script(globals, code, std::path::Path::new(&path))
+    }
+
+    ///
     /// Run the main script as a plain toplevel body — the fast path,
     /// whose frame lives on the stack and whose loops the JIT can
     /// therefore compile.

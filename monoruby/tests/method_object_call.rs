@@ -441,3 +441,93 @@ fn method_proc_bindings_are_separate() {
         "#,
     );
 }
+
+// `TOPLEVEL_BINDING` is made before there is a script: it is at `<main>`,
+// line 0, and stays there whatever it evaluates (#3322). A Binding made
+// at a call site is where that call is.
+#[test]
+fn the_toplevel_binding_is_at_main() {
+    run_test_once(
+        r#"
+        before = TOPLEVEL_BINDING.source_location
+        TOPLEVEL_BINDING.eval("mpb_toplevel_local = 1")
+        l = TOPLEVEL_BINDING.source_location
+        line = __LINE__
+        here = binding
+        [before, l, TOPLEVEL_BINDING.dup.source_location, l[0].encoding.to_s, l[0].frozen?,
+         here.source_location[1] - line, here.dup.source_location[1] - line,
+         proc { binding }.call.source_location[1] - line]
+        "#,
+    );
+}
+
+// The scope is the one the `def` ran in as it stands, not a copy: its
+// last `private` or `module_function` counts.
+#[test]
+fn method_proc_bindings_have_the_standing_visibility_of_the_scope() {
+    run_test_once(
+        r#"
+        vis = ->(m, n) do
+          if m.private_method_defined?(n, false) then :private
+          elsif m.protected_method_defined?(n, false) then :protected
+          elsif m.public_method_defined?(n, false) then :public
+          end
+        end
+        class MpbStand1; def a = 1; private; def b = 2; end
+        class MpbStand2; private; def a = 1; public; end
+        module MpbStand3; def self.a = 1; module_function; end
+        res = [MpbStand1, MpbStand2].map do |c|
+          c.new.method(:a).to_proc.binding.eval("def x = 1")
+          vis[c, :x]
+        end
+        MpbStand3.method(:a).to_proc.binding.eval("def x = 1")
+        res << [MpbStand3.singleton_methods.sort, vis[MpbStand3, :x]]
+        "#,
+    );
+}
+
+// The file name of a source location is the String the iseq holds in
+// CRuby: frozen, an fstring, and one object whoever hands it out (#3328).
+#[test]
+fn source_locations_share_one_frozen_file_name() {
+    run_test_once(
+        r#"
+        def sl_foo = 1
+        pr = proc {}
+        SL_X = 1
+        class SlK; attr_reader :a; define_method(:b) {}; end
+        m = method(:sl_foo)
+        tp_path = nil
+        TracePoint.new(:call) { |tp| tp_path ||= tp.path }.enable { sl_foo }
+        names = [
+          m.source_location[0], m.unbind.source_location[0], pr.source_location[0],
+          lambda {}.source_location[0], m.to_proc.source_location[0],
+          binding.source_location[0], m.to_proc.binding.source_location[0],
+          Object.const_source_location(:SL_X)[0], caller_locations(0, 1)[0].path, tp_path,
+          SlK.instance_method(:a).source_location[0], SlK.instance_method(:b).source_location[0],
+        ]
+        other = (eval("def sl_ev = 1", nil, "sl_ev.rb", 5); method(:sl_ev).source_location[0])
+        main = TOPLEVEL_BINDING.source_location[0]
+        [names.map(&:frozen?), names.map { |n| n.equal?(names[0]) }, names.map { |n| n.equal?(-n) },
+         [other, other.frozen?, other.equal?(names[0]), other.equal?(-"sl_ev.rb")],
+         [main.frozen?, main.equal?(-main)],
+         m.source_location.frozen?, m.source_location.equal?(m.source_location),
+         (m.source_location[0] << "x" rescue $!.class)]
+        "#,
+    );
+}
+
+// A Binding whose place is not a call site of its frame — the Proc of a
+// block a method was given, `binding` called through `send` — has the
+// same file name object as the others.
+#[test]
+fn bindings_of_passed_blocks_share_the_file_name() {
+    run_test_once(
+        r#"
+        def sl_given(&b) = b.binding
+        def sl_sent = send(:binding)
+        names = [sl_given { }.source_location[0], sl_sent.source_location[0], binding.source_location[0]]
+        [names.map(&:frozen?), names.map { |n| n.equal?(names[2]) }]
+        "#,
+    );
+}

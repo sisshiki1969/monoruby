@@ -72,23 +72,36 @@ fn source_location(
                 let bc_index = pc - top_pc;
                 if bc_index.to_usize() < iseq_info.sourcemap.len() {
                     let loc = iseq_info.sourcemap[bc_index.to_usize()];
-                    let file_name = crate::globals::source_path_value(&iseq_info.sourceinfo);
+                    let file_name = crate::globals::source_path_fstring(&iseq_info.sourceinfo);
                     let line = Value::integer(iseq_info.sourceinfo.get_line(&loc) as i64);
                     return Ok(Value::array2(file_name, line));
                 }
             }
         }
     }
+    // A Binding that was not made at a call site says where the scope it
+    // was made over is, whatever it has evaluated since: the binding of
+    // a `Method#to_proc` proc at its method, and `TOPLEVEL_BINDING`,
+    // which CRuby makes before there is a script, at `<main>`, line 0.
+    if binding.pc.is_none() {
+        if !globals.store.is_method_binding_scope(fid) {
+            let main = crate::value::rvalue::fstring::fstr(b"<main>", crate::value::Encoding::UsAscii);
+            return Ok(Value::array2(main, Value::integer(0)));
+        }
+        let iseq = globals.store.iseq(fid);
+        let file_name = crate::globals::source_path_fstring(&iseq.sourceinfo);
+        let line = Value::integer(iseq.sourceinfo.get_line(&iseq.loc) as i64);
+        return Ok(Value::array2(file_name, line));
+    }
     // pc is not within outer_fid's ISeq (e.g. block captured as &param).
-    // Fall back to the outer_lfp's ISeq start position. The binding of a
-    // `Method#to_proc` proc stays where its method is, whatever it has
-    // evaluated since.
-    let fid = match binding.func_id() {
-        Some(fid) if !globals.store.is_method_binding_scope(binding.outer_fid()) => fid,
-        _ => binding.outer_fid(),
+    // Fall back to the outer_lfp's ISeq start position.
+    let fid = if let Some(fid) = binding.func_id() {
+        fid
+    } else {
+        binding.outer_fid()
     };
     let iseq = globals.store.iseq(fid);
-    let file_name = crate::globals::source_path_value(&iseq.sourceinfo);
+    let file_name = crate::globals::source_path_fstring(&iseq.sourceinfo);
     let line = Value::integer(iseq.sourceinfo.get_line(&iseq.loc) as i64);
     Ok(Value::array2(file_name, line))
 }
