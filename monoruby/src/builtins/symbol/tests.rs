@@ -718,3 +718,168 @@ fn symbol_per_bytes_encoding_identity() {
         r#":hello.upcase"#,
     ]);
 }
+
+#[test]
+fn to_s_fresh_chilled_string_across_inline_boundary() {
+    let result = run_test_no_result_check(
+        r##"
+        def names_for_copy
+          [:"".to_s, :short_name.to_s, :あ.to_s,
+           :abcdefghijklmnopqrstuvwxyz123456.to_s,
+           :abcdefghijklmnopqrstuvwxyz1234567.to_s]
+        end
+        2000.times { names_for_copy }
+        a = names_for_copy
+        GC.start
+        b = names_for_copy
+        a.map(&:bytesize) == [0, 10, 3, 32, 33] &&
+          a.each_with_index.all? { |s,i|
+            s == b[i] && !s.frozen? && !s.equal?(b[i]) &&
+              s.encoding == (i == 2 ? Encoding::UTF_8 : Encoding::US_ASCII) &&
+              (s << "x") != b[i]
+          }
+        "##,
+    );
+    assert!(result.as_bool());
+}
+
+#[test]
+fn runtime_symbol_to_s_preserves_bytes_after_gc() {
+    let result = run_test_no_result_check(
+        r##"
+        syms = Array.new(300) { |i| ("\xff".b + "runtime_name_#{i}").to_sym }
+        GC.start
+        syms.all? { |s|
+          v = s.to_s
+          v.encoding == Encoding::BINARY && v == s.name && !v.equal?(s.name) &&
+            (v << "x") != s.name
+        }
+        "##,
+    );
+    assert!(result.as_bool());
+}
+
+#[test]
+fn long_symbol_to_s_shares_the_name_until_mutation() {
+    let result = run_test_no_result_check(
+        r##"
+        Warning[:deprecated] = false
+        symbols = [:abcdefghijklmnopqrstuvwxyz1234567, ("あ" * 64).to_sym,
+                   ("\xff".b * 64).to_sym]
+        symbols.map { |sym|
+          copy = sym.to_s
+          peer = sym.to_s
+          copy.setbyte(0, 65)
+          [sym.name, peer, copy]
+        } << :abcdefghijklmnopqrstuvwxyz123456.to_s
+        "##,
+    );
+    let items = result.as_array();
+    for group in items.iter().take(3) {
+        let values = group.as_array();
+        let name = values[0];
+        let peer = values[1];
+        let changed = values[2];
+        assert_ne!(peer.id(), name.id());
+        assert_eq!(peer.as_rstring_inner().shared_root(), Some(name));
+        assert_eq!(
+            peer.as_rstring_inner().as_bytes().as_ptr(),
+            name.as_rstring_inner().as_bytes().as_ptr()
+        );
+        assert!(peer.is_chilled());
+        assert!(!changed.as_rstring_inner().is_shared());
+        assert_ne!(
+            changed.as_rstring_inner().as_bytes(),
+            name.as_rstring_inner().as_bytes()
+        );
+    }
+    assert!(!items[3].as_rstring_inner().is_shared());
+}
+
+#[test]
+fn shared_symbol_copy_survives_collection_of_the_symbol() {
+    let result = run_test_no_result_check(
+        r##"
+        def transient_copy(i)
+          s = ("transient_symbol_copy_#{i}" * 8).to_sym
+          [s.object_id, s.to_s]
+        end
+        id, copy = transient_copy(173)
+        2.times { GC.start }
+        gone = begin
+          ObjectSpace._id2ref(id)
+          false
+        rescue RangeError
+          true
+        end
+        expected = "transient_symbol_copy_173" * 8
+        gone && copy == expected && (copy << "!") == expected + "!"
+        "##,
+    );
+    assert!(result.as_bool());
+}
+
+#[test]
+fn dynamic_symbol_to_s_across_gc_and_promotion() {
+    let result = run_test_no_result_check(
+        r##"
+        Warning[:deprecated] = false
+        def copy_name_at_runtime(sym)
+          sym.to_s
+        end
+        def check_copy(sym)
+          x = copy_name_at_runtime(sym)
+          y = copy_name_at_runtime(sym)
+          raise 'identity' if x.equal?(y) || x.frozen? || x.equal?(sym.name)
+          raise 'content' unless x == sym.name && x.encoding == sym.name.encoding && x.valid_encoding?
+          x.setbyte(0, 65) unless x.empty?
+          raise 'modified' unless y == sym.name
+        end
+        keys = Array.new(512) { |i| "rt_jit_#{i}".to_sym }
+        keys.concat([:foo, :"", ("s"*32).to_sym, ("s"*33).to_sym, ("あ"*10).to_sym, ("\xff".b*12).to_sym, "日本".encode("UTF-16LE").to_sym])
+        4.times do
+          keys.each { |s| check_copy(s) }
+          GC.start
+        end
+        klass = Class.new
+        klass.define_method(keys[0]) { 42 }
+        GC.start
+        keys.each { |s| check_copy(s) }
+        raise unless klass.new.send(keys[0]) == 42
+        true
+        "##,
+    );
+    assert!(result.as_bool());
+}
+
+#[test]
+fn jit_symbol_name_and_cow_share_the_vm_name() {
+    let result = run_test_no_result_check(
+        r##"
+        def name_and_copy(s)
+          [s.name, s.to_s]
+        end
+        def long_literal_pair
+          [:literal_abcdefghijklmnopqrstuvwxyz.name, :literal_abcdefghijklmnopqrstuvwxyz.to_s]
+        end
+        xs = [("s"*33).to_sym, ("あ"*64).to_sym, ("\xff".b*40).to_sym,
+              :literal_abcdefghijklmnopqrstuvwxyz]
+        names = xs.map(&:name)
+        3000.times { |i| name_and_copy(xs[i % 4]); long_literal_pair }
+        GC.start
+        pairs = xs.map { |s| name_and_copy(s) } << long_literal_pair
+        pairs.each_with_index { |(name, copy), i|
+          raise unless name.equal?(names[[i, 3].min]) && name.frozen?
+          raise unless copy.encoding == name.encoding && copy == name && !copy.frozen?
+        }
+        pairs
+        "##,
+    );
+    for pair in result.as_array().iter() {
+        let values = pair.as_array();
+        let (name, copy) = (values[0], values[1]);
+        assert_ne!(name.id(), copy.id());
+        assert_eq!(copy.as_rstring_inner().shared_root(), Some(name));
+        assert!(copy.is_chilled());
+    }
+}

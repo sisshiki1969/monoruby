@@ -57,8 +57,8 @@ pub(crate) struct Vm {
     preempt: OnceCell<RefCell<crate::preempt::State>>,
     /// Every live `ObjectSpace::WeakMap`, as raw cells (not roots).
     weakmaps: RefCell<Vec<*mut RValue>>,
-    /// The fstrings no root holds (`rvalue::fstring`), as raw cells.
-    fstrings: RefCell<crate::value::rvalue::fstring::FstringTable>,
+    /// VM-specific state for process strings (registered receivers and C buffers).
+    string_state: RefCell<crate::rvalue::fstring::Local>,
     /// See [`PROBE_MEMOS`].
     probe_memos: RefCell<Vec<Box<[u64; 2]>>>,
     /// `JSON::Ext::Generator::State` / `JSON::Fragment`, once loaded.
@@ -110,7 +110,7 @@ impl Vm {
             scheduler: OnceCell::new(),
             preempt: OnceCell::new(),
             weakmaps: RefCell::new(Vec::new()),
-            fstrings: RefCell::new(Default::default()),
+            string_state: Default::default(),
             probe_memos: RefCell::new(Vec::new()),
             json_state_class: Cell::new(None),
             json_fragment_class: Cell::new(None),
@@ -141,6 +141,8 @@ impl Vm {
 
 impl Drop for Vm {
     fn drop(&mut self) {
+        crate::id_table::remove_vm(self);
+        crate::value::rvalue::fstring::remove_vm(self);
         #[cfg(test)]
         DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // The preempt timer (another OS thread) writes into the poll
@@ -324,10 +326,10 @@ pub(crate) static SCHEDULER: VmField<RefCell<Scheduler>> =
 pub(crate) static PREEMPT_STATE: VmField<RefCell<crate::preempt::State>> =
     VmField::new(|vm| vm.preempt.get_or_init(|| RefCell::new(crate::preempt::State::new())));
 
-pub(crate) static WEAKMAPS: VmField<RefCell<Vec<*mut RValue>>> = VmField::new(|vm| &vm.weakmaps);
+pub(crate) static STRING_STATE: VmField<RefCell<crate::rvalue::fstring::Local>> =
+    VmField::new(|vm| &vm.string_state);
 
-pub(crate) static FSTRINGS: VmField<RefCell<crate::value::rvalue::fstring::FstringTable>> =
-    VmField::new(|vm| &vm.fstrings);
+pub(crate) static WEAKMAPS: VmField<RefCell<Vec<*mut RValue>>> = VmField::new(|vm| &vm.weakmaps);
 
 /// The JIT hash-probe key memos (see `gen_hash_probe`): addresses of the
 /// per-site `last_key` words, zeroed at every collection so a dead key's

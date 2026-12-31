@@ -519,15 +519,9 @@ impl MonorubyErr {
         // bytes) is formatted into CRuby's message as its own bytes, in
         // its own encoding: `message` keeps the lossy rendering for the
         // Rust side and `raw_message` the exact bytes.
-        let raw_name = name.with_ident_name(|ident, enc| match ident {
-            crate::IdentName::Utf8(s) => {
-                message.push_str(s);
-                None
-            }
-            crate::IdentName::Bytes(b) => {
-                message.push_str(&String::from_utf8_lossy(b));
-                Some((b.clone(), enc.unwrap_or(crate::value::Encoding::Ascii8)))
-            }
+        let raw_name = name.with_ident_name(|ident, enc| {
+            message.push_str(&String::from_utf8_lossy(ident.as_bytes()));
+            enc.map(|enc| (ident.as_bytes().to_vec(), enc))
         });
         let len = message.len() - start;
         let _ = message.write_fmt(after);

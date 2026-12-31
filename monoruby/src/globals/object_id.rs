@@ -17,6 +17,9 @@ use super::*;
 /// is dropped when the table has doubled ([`Self::insert`]).
 pub(crate) struct ObjectIdTable {
     map: HashMap<Key, u64>,
+    // Shared strings have no mutable header. Prune before the pool can
+    // release a cell, so a recycled address cannot inherit its number.
+    shared: std::cell::RefCell<HashMap<Key, u64>>,
     /// The number to issue next.
     next: u64,
     /// The number of entries at which the stale ones are dropped.
@@ -35,6 +38,7 @@ impl Default for ObjectIdTable {
     fn default() -> Self {
         Self {
             map: HashMap::default(),
+            shared: Default::default(),
             next: INCREMENT,
             purge_at: PURGE_MIN,
         }
@@ -62,7 +66,8 @@ impl ObjectIdTable {
     /// number, however many objects have died.
     fn insert(&mut self, key: Key, id: u64) {
         if self.map.len() >= self.purge_at {
-            self.map.retain(|key, _| key.live_with_object_id().is_some());
+            self.map
+                .retain(|key, _| key.live_with_object_id().is_some());
             self.purge_at = (self.map.len() * 2).max(PURGE_MIN);
         }
         self.map.insert(key, id);
@@ -95,6 +100,15 @@ impl Globals {
     /// CRuby's word for it: monoruby's own except for `true` and `false`,
     /// which are `Qtrue` / `Qfalse` (20 and 0) there (#2761).
     pub(crate) fn object_id(&mut self, mut obj: Value) -> u64 {
+        if obj.is_process_string() {
+            let key = Key::of_cell(obj.rvalue());
+            let table = &mut self.object_ids;
+            return *table.shared.get_mut().entry(key).or_insert_with(|| {
+                let id = table.next;
+                table.next += INCREMENT;
+                id
+            });
+        }
         match obj.try_rvalue_mut() {
             Some(cell) => self.object_ids.of(cell),
             None => match obj.id() {
@@ -107,6 +121,14 @@ impl Globals {
 
     /// The `object_id` of the heap object `obj`, if it has been given one.
     pub(crate) fn issued_object_id(&self, obj: &RValue) -> Option<u64> {
+        if obj.is_process_string() {
+            return self
+                .object_ids
+                .shared
+                .borrow()
+                .get(&Key::of_cell(obj))
+                .copied();
+        }
         obj.has_object_id()
             .then(|| self.object_ids.map.get(&Key::of_cell(obj)).copied())
             .flatten()
@@ -114,7 +136,20 @@ impl Globals {
 
     /// The live heap object whose `#object_id` is `id`.
     pub(crate) fn object_of_id(&self, id: u64) -> Option<Value> {
-        self.object_ids.find(id)
+        self.object_ids.find(id).or_else(|| {
+            self.object_ids
+                .shared
+                .borrow()
+                .iter()
+                .find_map(|(k, &v)| (v == id).then(|| Value::from_u64(k.address())))
+        })
+    }
+
+    pub(crate) fn prune_shared_ids(&self, live: impl Fn(usize) -> bool) {
+        self.object_ids
+            .shared
+            .borrow_mut()
+            .retain(|k, _| live(k.address() as usize));
     }
 
     /// The id to be issued next: every one below it has been (CRuby's

@@ -133,11 +133,13 @@ impl WeakMapInner {
     }
 }
 
-/// Whether a half keeps its pair alive. An immediate (Integer, Symbol,
-/// nil, true, false, flonum) has no cell and can never be collected,
-/// so it always does — storing under an immediate key is allowed, and
-/// such a pair lives exactly as long as its value.
+/// Runtime symbols are the only collectible immediates.
 fn survives(v: Value, alloc: &crate::alloc::Allocator<RValue>) -> bool {
+    if let Some(id) = v.symbol_word()
+        && id.high()
+    {
+        return alloc.symbol_alive(id.get());
+    }
     match v.try_rvalue() {
         None => true,
         Some(rv) => alloc.is_marked_ref(rv),

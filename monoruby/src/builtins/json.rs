@@ -1218,7 +1218,7 @@ impl<'a> Parser<'a> {
     fn build_string(&self, globals: &mut Globals, bytes: &[u8], is_name: bool) -> Result<Value> {
         if is_name && self.config.symbolize_names {
             let inner = RStringInner::from_encoding(bytes, Encoding::UTF8);
-            return Ok(Value::symbol(super::string::intern_string(
+            return Ok(Value::symbol(super::string::runtime_symbol(
                 &globals.store,
                 &inner,
             )?));
@@ -2545,10 +2545,10 @@ impl Generator {
             open.next += 1;
             // Its own `to_s` or `to_json` may delete the pair being
             // written.
-            if !key.is_packed_value() {
+            if key.needs_gc_root() {
                 vm.temp_set(open.pair, key);
             }
-            if !val.is_packed_value() {
+            if val.needs_gc_root() {
                 vm.temp_set(open.pair + 1, val);
             }
             self.key(vm, globals, &mut open, key)?;

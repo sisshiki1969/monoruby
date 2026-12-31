@@ -313,7 +313,6 @@ fn local_variable_set(
     // The stub is source in the name's own encoding, so a name that is
     // not UTF-8 (EUC-JP, BINARY) is read back as the same bytes.
     let (mut stub, src_enc) = name.with_ident_name(|ident, enc| {
-        let enc = enc.filter(|_| !ident.is_utf8());
         (ident.as_bytes().to_vec(), enc.map(|e| e.name().to_string()))
     });
     stub.extend_from_slice(b" = nil");

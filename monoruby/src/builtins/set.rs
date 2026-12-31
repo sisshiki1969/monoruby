@@ -262,16 +262,15 @@ fn set_any(
     let hash = set.as_hash();
     let _iter_guard = hash.iter_guard();
     vm.with_temp_scope(|vm| {
-        // One slot, kept for the walk, holds the member `f` is using. An
-        // immediate (an Integer, a Symbol) is never collected and is not
-        // stored: on the M1 that store, made on every turn of a walk over
+        // One slot, kept for the walk, holds the member `f` is using. Skip
+        // noncollectable immediates such as Integers: on the M1 that store, made on every turn of a walk over
         // Integers, cost Set#== about 40% more cycles.
         let slot = vm.temp_len();
         vm.temp_push(Value::nil());
         let mut i = 0;
         while i < hash.entry_count() {
             if let Some((k, _)) = hash.entry_at(i) {
-                if !k.is_packed_value() {
+                if k.needs_gc_root() {
                     vm.temp_set(slot, k);
                 }
                 if f(vm, globals, k)? {

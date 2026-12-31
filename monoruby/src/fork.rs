@@ -56,6 +56,7 @@
 //! code pages at all.
 
 use crate::rvalue::{io, regexp};
+use crate::value::rvalue::fstring;
 use crate::{environ, id_table, preempt};
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{LockResult, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -148,6 +149,7 @@ impl<T: Default + 'static> ForkGuard<T> {
 pub(crate) struct ForkGuards {
     gvl: crate::gvl::GvlForkGuard,
     idents: id_table::ForkLock,
+    strings: fstring::ForkLock,
     regexps: regexp::ForkLocks,
     /// Only for a child that runs Ruby ([`environ::prepare_fork`]).
     environ: Option<ForkGuard<()>>,
@@ -437,6 +439,7 @@ pub(crate) fn prepare(kind: ForkKind) -> ForkGuards {
     // have. Taken first, so no thread changes hands from here on.
     let gvl = crate::scheduler::native::gvl_fork_guard();
     let idents = id_table::prepare_fork();
+    let strings = fstring::prepare_fork();
     let regexps = regexp::prepare_fork();
     let environ = (kind == ForkKind::Continue).then(environ::prepare_fork);
     let streams = io::prepare_fork();
@@ -448,6 +451,7 @@ pub(crate) fn prepare(kind: ForkKind) -> ForkGuards {
     ForkGuards {
         gvl,
         idents,
+        strings,
         regexps,
         environ,
         _streams: streams,
@@ -464,6 +468,7 @@ impl ForkGuards {
         let ForkGuards {
             gvl,
             idents,
+            strings,
             regexps,
             environ,
             _streams,
@@ -474,7 +479,12 @@ impl ForkGuards {
         jit.reset_child();
         gvl.reset_child();
         preempt.reset_child();
+        strings.reset_child();
         idents.reset_child();
+        if jit.kind == ForkKind::Continue {
+            id_table::after_fork();
+            fstring::after_fork();
+        }
         regexps.reset_child();
         environ.into_iter().for_each(ForkGuard::reset_child);
         // `_streams` unlock here, on the thread that took them.

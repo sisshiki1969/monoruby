@@ -1147,7 +1147,7 @@ fn ary_add_new_asked(
     let mut i = start;
     while let Some(elem) = ary.as_array().get(i).copied() {
         i += 1;
-        if !elem.is_packed_value() {
+        if elem.needs_gc_root() {
             vm.temp_set(elem_slot, elem);
         }
         let key = match block {
@@ -1155,12 +1155,12 @@ fn ary_add_new_asked(
             None => elem,
         };
         // The key for the duration of the probe, whatever it answers.
-        if !key.is_packed_value() {
+        if key.needs_gc_root() {
             vm.temp_set(elem_slot + 1, key);
         }
         if seen.insert(key, vm, globals)? {
             res.push(elem);
-            if block.is_some() && !key.is_packed_value() {
+            if block.is_some() && key.needs_gc_root() {
                 // Kept by `seen`, and asked `eql?` by later rounds.
                 vm.temp_push(key);
             }

@@ -562,8 +562,13 @@ R(MrValue v)
     case MR_Qtrue: return Qtrue;
     case MR_UNDEF: return Qundef;
     }
-    if ((v & 0xffffffffu) == MR_SYMBOL_FLAG)
+    if ((v & 0xffffffffu) == MR_SYMBOL_FLAG) {
+        /* Extensions may keep SYM2ID(v) indefinitely. mr_type_of promotes
+         * a runtime Symbol before its ID escapes into native storage. */
+        if ((v >> 32) >= (1u << 28))
+            (void)api->type_of(ctx(), v);
         return ((VALUE)(v >> 32) << RUBY_SPECIAL_SHIFT) | RUBY_SYMBOL_FLAG;
+    }
     return (VALUE)v;
 }
 

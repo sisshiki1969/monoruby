@@ -409,11 +409,10 @@ fn value_to_carg(
                 val = val.coerce_to_rstring(vm, globals)?.into();
                 vm.temp_push(val);
             }
-            let inner = val.as_rstring_inner_mut();
-            if inner.as_bytes().contains(&0) {
+            if val.as_rstring_inner().as_bytes().contains(&0) {
                 return Err(MonorubyErr::argumenterr("string contains null byte"));
             }
-            Ok(CArg::U64(inner.nul_terminated_buf_ptr() as u64))
+            Ok(CArg::U64(fiddle_buffer(val) as u64))
         }
         TYPE_VOIDP => {
             // Accept: nil → NULL, Integer → address, String → raw bytes ptr
@@ -429,8 +428,7 @@ fn value_to_carg(
                     // String stays alive via the args slice in
                     // fiddle_call_inner, so the pointer is valid for
                     // the duration of the call.
-                    let inner = val.as_rstring_inner_mut();
-                    let ptr = inner.nul_terminated_buf_ptr();
+                    let ptr = fiddle_buffer(val);
                     Ok(CArg::U64(ptr as u64))
                 }
                 _ => {
@@ -1544,7 +1542,7 @@ fn fiddle_str_addr(
     globals: &mut Globals,
     _: Lfp,
     _: BytecodePtr,
-    mut val: Value,
+    val: Value,
 ) -> Result<Value> {
     if val.is_rstring_inner().is_none() {
         return Err(MonorubyErr::no_implicit_conversion(
@@ -1553,9 +1551,16 @@ fn fiddle_str_addr(
             crate::STRING_CLASS,
         ));
     }
-    let inner = val.as_rstring_inner_mut();
-    let ptr = inner.nul_terminated_buf_ptr();
+    let ptr = fiddle_buffer(val);
     Ok(Value::integer(ptr as i64))
+}
+
+fn fiddle_buffer(mut v: Value) -> *mut u8 {
+    if v.is_process_string() {
+        crate::rvalue::fstring::native_ptr(v)
+    } else {
+        v.as_rstring_inner_mut().nul_terminated_buf_ptr()
+    }
 }
 
 /// ### Fiddle.___free(ptr)

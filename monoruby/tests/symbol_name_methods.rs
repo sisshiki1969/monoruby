@@ -185,3 +185,24 @@ fn name_error_messages_show_the_name_through_symbol_to_s() {
         "##,
     );
 }
+
+#[test]
+fn symbol_names_survive_gc_and_share_fstrings_across_pages() {
+    run_test_once(
+        r##"
+        names = ["a".encode("US-ASCII"), "日本語", "\xff".b,
+                 "あ".encode("EUC-JP"), "a".encode("UTF-16LE"),
+                 ("long_name_" * 16).encode("US-ASCII")]
+        first = names.map { |s| -s }
+        syms = names.map(&:to_sym)
+        shared = syms.each_with_index.all? { |s, i| s.name.equal?(first[i]) }
+        ids = Array.new(513) { |i| "page_name_#{i}".to_sym }
+        before = ids.map { |s| s.name.object_id }
+        GC.start
+        [shared, ids.each_with_index.all? { |s, i|
+          n = s.name
+          n.object_id == before[i] && n.frozen? && n == s.to_s && n.equal?(-s.to_s)
+        }, syms.map { |s| s.name.encoding.name }]
+        "##,
+    );
+}

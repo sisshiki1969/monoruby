@@ -498,6 +498,53 @@ pub(crate) struct Invokers {
     pub binding: BindingInvoker,
 }
 
+/// Permanent low IdentIds are dense but process-wide. Only allocate pages touched by this VM.
+const SYMBOL_PAGE_SIZE: usize = 128;
+type SymbolPage = [Option<Value>; SYMBOL_PAGE_SIZE];
+
+// Low IDs use a two-level cache. Generated code reloads the vector
+// header from Globals, never retaining a page or buffer across a GC.
+pub(crate) const SYMBOL_PAGE_BITS: u32 = SYMBOL_PAGE_SIZE.ilog2();
+pub(crate) const SYMBOL_PAGES_OFFSET: usize = std::mem::offset_of!(Globals, symbol_names.pages);
+const _: () = assert!(SYMBOL_PAGE_SIZE.is_power_of_two());
+
+pub(crate) struct SymbolNames {
+    pages: MonoVec<Option<Box<SymbolPage>>>,
+    // Only pre-frozen receivers of String#-@ live in the VM arena.
+    local_roots: Vec<Value>,
+}
+
+impl Default for SymbolNames {
+    fn default() -> Self {
+        Self {
+            pages: MonoVec::with_capacity(0),
+            local_roots: Vec::new(),
+        }
+    }
+}
+
+impl SymbolNames {
+    pub(crate) fn get_or_insert(&mut self, sym: IdentId) -> Value {
+        let id = usize::from(sym);
+        let page = id / SYMBOL_PAGE_SIZE;
+        if page >= self.pages.len() {
+            self.pages.resize(page + 1); // zero-filled Option<Box<_>> slots
+        }
+        let slots = self.pages[page].get_or_insert_with(|| Box::new([None; SYMBOL_PAGE_SIZE]));
+        *slots[id % SYMBOL_PAGE_SIZE].get_or_insert_with(|| {
+            let name = fstring::symbol_name(sym);
+            if !name.is_process_string() {
+                self.local_roots.push(name);
+            }
+            name
+        })
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Value> {
+        self.pages.iter().flatten().flat_map(|p| p.iter().flatten())
+    }
+}
+
 ///
 /// Global state.
 ///
@@ -685,7 +732,7 @@ pub struct Globals {
     /// suspended root executor would otherwise be unreachable and swept.
     pub(crate) root_fiber_objs: Vec<Value>,
     /// cache for Symbol#name (frozen strings keyed by IdentId).
-    pub(crate) symbol_names: HashMap<IdentId, Value>,
+    pub(crate) symbol_names: SymbolNames,
     /// Dedup table for the Ruby-3.4 "block may be ignored" warning.
     /// CRuby warns once per callee *method* normally, once per call
     /// site under `Warning[:strict_unused_block]` — the key is the
@@ -1036,7 +1083,14 @@ impl alloc::GC<RValue> for Globals {
         if let Some(v) = &self.argf {
             v.mark(alloc);
         }
-        self.symbol_names.values().for_each(|v| v.mark(alloc));
+        if alloc.collecting_references() {
+            self.symbol_names.values().for_each(|v| v.mark(alloc));
+        } else {
+            self.symbol_names
+                .local_roots
+                .iter()
+                .for_each(|v| v.mark(alloc));
+        }
         // Trap handler Procs are GC roots: they are reachable only from
         // this table, yet may be invoked at any future poll point.
         for disp in &self.signal_handlers {
@@ -1323,7 +1377,7 @@ impl Globals {
             trace: Default::default(),
             random_seed_obj: Value::integer(0),
             root_fiber_objs: vec![],
-            symbol_names: HashMap::default(),
+            symbol_names: SymbolNames::default(),
             unused_block_warned: std::collections::HashSet::default(),
             io_buffer_warned: false,
             // signo runs 1..=32; index by signo directly (slot 0 unused).
