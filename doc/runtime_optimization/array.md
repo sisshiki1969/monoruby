@@ -48,13 +48,12 @@ JIT / VM のアセンブリがペイロードを直接アドレッシングで�
 ### 1.2 フラグ
 
 frozen はヘッダ `flag` のビット 1（`0b10`）。ビット 0 が live、ビット 2 が
-chilled（String 専用）、ビット 3 / 4 / 6 が世代別 GC の OLD / WB_UNPROTECTED /
-WB_ARMED、ビット 8..15 が GC の年齢。Array は Hash と違って型別メタデータ
-バイト `ty_flags` を使わない。
+`MUTATION_CHECK`（String の変更時チェック）、ビット 3 / 4 / 6 が世代別 GC の
+OLD / WB_UNPROTECTED / WB_ARMED、ビット 8..13 が GC の年齢。
+Array では `ty_flags` のビット 1 が共有バッファ用の内部ルートを示す。
 
-`NEWBORN_FLAG_MASK` は JIT と共有していて、リテラル複製の機械語がテンプレート
-のヘッダ語をこのマスクで落とすので、`dup` / `clone` / リテラル評価はすべて
-若く・バリア未装填の状態で始まる。
+`Header::newborn` と JIT の `NEWBORN_LITERAL_MASK` は共通の `NEWBORN_FLAG_MASK`
+を使う。複製したオブジェクトは若く、書き込みバリアが未装填の状態で始まる。
 
 ### 1.3 GC との関係
 
@@ -354,8 +353,7 @@ aarch64 は `cmov` を `csel` で置き換えた同型で、cold ブロックは
   `RValue::inline_copyable_array`。immediate の deep copy は恒等なので語
   コピーで済み、要素は GC ポインタでなくテンプレートも不変なので機械語に
   焼き込める。`emit_deep_copy_lit` は `CellHeader::NewbornOf(template)` で
-  ヘッダを `NEWBORN_FLAG_MASK` で落として写す（`Header::newborn` と同じ
-  マスクなので乖離しない）。それ以外は `value_deep_copy` 呼び出し。
+  ヘッダに `NEWBORN_LITERAL_MASK` を適用して写す。それ以外は `value_deep_copy` 呼び出し。
 - **レシーバとしてだけ使われるリテラルの確保省略**（CRuby の
   `opt_newarray_send` / `opt_duparray_send` に相当）: エスケープ解析
   （[`../escape_analysis.md`](../escape_analysis.md)）。一時スロットに落ちる

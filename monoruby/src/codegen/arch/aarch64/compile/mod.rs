@@ -3772,8 +3772,7 @@ impl Codegen {
                 mov x11, (h);
             ),
             CellHeader::NewbornOf(src) => {
-                // Keep class/type (the upper 48 bits) and the non-GC flags.
-                let mask: u64 = !0xffffu64 | NEWBORN_FLAG_MASK as u64;
+                let mask = crate::rvalue::NEWBORN_LITERAL_MASK;
                 monoasm_arm64!(&mut self.jit,
                     mov x11, (src);
                     ldr x11, [x11];

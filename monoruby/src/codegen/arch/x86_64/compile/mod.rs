@@ -1757,8 +1757,7 @@ impl Codegen {
                 movq rdi, (h);
             },
             CellHeader::NewbornOf(src) => {
-                // Keep class/type (the upper 48 bits) and the non-GC flags.
-                let mask: u64 = !0xffffu64 | NEWBORN_FLAG_MASK as u64;
+                let mask = crate::rvalue::NEWBORN_LITERAL_MASK;
                 monoasm! { &mut self.jit,
                     movq rdi, (src);
                     movq rdi, [rdi];
@@ -2579,7 +2578,7 @@ impl Codegen {
         use crate::rvalue::PROCESS_FSTRING_MASK;
         let slow = slow.clone();
         monoasm! { &mut self.jit,
-            movzxw rcx, [rdx + (RVALUE_OFFSET_FLAG)];
+            movl rcx, [rdx + (RVALUE_OFFSET_FLAG)];
             andq rcx, (PROCESS_FSTRING_MASK);
             cmpq rcx, (PROCESS_FSTRING_MASK);
             jne slow;

@@ -964,7 +964,7 @@ pub(crate) enum CellHeader {
     Imm(u64),
     /// `Header::newborn()` of the template object at this address — its
     /// header word with the generational-GC state masked off
-    /// (`NEWBORN_FLAG_MASK`). Used by literal instantiation, where the
+    /// (`NEWBORN_LITERAL_MASK`). Used for String and Array literals, where the
     /// copy inherits the template's class, type and frozen/chilled bits
     /// but must start young. Read at run time rather than baked, so a
     /// template whose bits change later can never desync the copies.

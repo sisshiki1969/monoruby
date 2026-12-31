@@ -104,20 +104,11 @@ mod thread;
 mod weakmap;
 
 pub const OBJECT_INLINE_IVAR: usize = 6;
-/// Header flag bit 7: marks a chilled string as literal-born (see
-/// `Header::is_chilled_literal`). Must stay inside the low byte — bits
-/// 8..13 are the generational-GC age field, which `set_age` overwrites
-/// wholesale (issue #975: this bit previously sat on bit 8 and
-/// corrupted / was corrupted by the age counter).
-const CHILLED_LITERAL_BIT: u16 = 0b1000_0000;
-/// Flag bits a newborn copy inherits from its source (see
-/// `Header::newborn`): everything except the generational-GC state. Shared
-/// with the JIT, whose inline literal copy masks the template's header word
-/// with exactly this, so the two cannot drift apart.
-pub const NEWBORN_FLAG_MASK: u16 = 0b0001_0111 | CHILLED_LITERAL_BIT;
-/// Header flag bit 5: the String is an fstring (see `Header::is_fstr`).
-/// Not in `NEWBORN_FLAG_MASK`: a copy is an ordinary String.
-const FSTR_BIT: u16 = 0b0010_0000;
+/// Common bit 2 makes JIT stores take the checked path for chilled and
+/// temporarily locked Strings. Keep it next to FROZEN (bit 1).
+const MUTATION_CHECK: u16 = 1 << 2;
+/// LIVE, FROZEN, MUTATION_CHECK and WB_UNPROTECTED survive a newborn copy.
+pub const NEWBORN_FLAG_MASK: u16 = 0b0001_0011 | MUTATION_CHECK;
 /// Header flag bit 15: the object has an entry in the finalizer table
 /// (`globals::FinalizerTable`; CRuby's `FL_FINALIZE`), so `dup` / `clone`
 /// know without a lookup whether there are finalizers to hand to the
@@ -149,11 +140,20 @@ const STR_TMPLOCK: u8 = 0b01;
 /// buffer (`ensure_shared_root`), which no program made. A copy is an
 /// object like any other.
 const SHARED_ROOT: u8 = 0b10;
+/// String-only ty_flags. Other types (notably Hash) reuse these bits.
+const FSTR_BIT: u8 = 1 << 2;
+const CHILLED_LITERAL_BIT: u8 = 1 << 3;
+const TY_FLAGS_SHIFT: usize = 8 * std::mem::offset_of!(Metadata, ty_flags);
+const HEADER_FSTR_BIT: u32 = (FSTR_BIT as u32) << TY_FLAGS_SHIFT;
+/// NewbornOf only instantiates String and Array literal templates.
+/// Preserve literal provenance but never copy fstring membership.
+pub(crate) const NEWBORN_LITERAL_MASK: u64 =
+    (!0xffffu64 | NEWBORN_FLAG_MASK as u64) & !(HEADER_FSTR_BIT as u64);
 /// The age counter's share of the flag word: bits 8..13.
 const AGE_MAX: u8 = 0x3f;
-/// All these bits must be set for the JIT to use a process fstring
-/// as a shared root. Mirrors is_process_string and Header::is_fstr.
-pub(crate) const PROCESS_FSTRING_MASK: u16 = ((AGE_MAX as u16) << 8) | FSTR_BIT | 0b10;
+/// Used only after a String guard. FROZEN and age are in the first
+/// halfword, FSTR_BIT in the fourth byte.
+pub(crate) const PROCESS_FSTRING_MASK: u32 = ((AGE_MAX as u32) << 8) | HEADER_FSTR_BIT | 0b10;
 /// The bits of the age's byte that are not the age.
 const AGE_BYTE_FLAGS: u16 = FINALIZER_BIT | OBJECT_ID_BIT;
 const _: () = {
@@ -1119,7 +1119,7 @@ impl RValue {
                 // A view owns nothing, and neither does an inline buffer.
                 self.kind.array.owns_buffer()
             } else if ty == ObjTy::STRING.0.get() {
-                header as u16 & FSTR_BIT != 0 || self.kind.string.owns_buffer()
+                header as u32 & HEADER_FSTR_BIT != 0 || self.kind.string.owns_buffer()
             } else if ty == ObjTy::HASH.0.get() {
                 // Inline pairs are plain Values (see `drop_hash_body`).
                 hash::flags_is_boxed((header >> 24) as u8)
@@ -2155,7 +2155,8 @@ impl RValue {
     pub(super) fn dup(&self) -> Self {
         let mut v = self.clone_value();
         // dup does not copy the frozen or chilled flag (clone does).
-        unsafe { v.header.meta.flag &= !(0b110 | CHILLED_LITERAL_BIT) };
+        v.header.clear_frozen();
+        v.header.clear_chilled();
         v
     }
 
@@ -3429,10 +3430,7 @@ struct Metadata {
     /// `hash::HashFlags`), which frees the whole 48-byte payload for
     /// three inline key-value pairs. All JIT type checks read `ty` with
     /// 1-byte loads (x86-64 `cmpb`, aarch64 `ldrb`), so this byte may
-    /// hold arbitrary values. Copied verbatim by `Header::newborn` and
-    /// the JIT literal-copy path (`CellHeader::NewbornOf`) — dup/clone
-    /// preserve it — and rewritten wholesale when a freed cell is
-    /// reused.
+    /// hold arbitrary values. Copies sanitize the bits according to ty.
     ty_flags: u8,
     class: Option<ClassId>,
 }
@@ -3547,6 +3545,9 @@ impl Header {
     fn newborn(&self) -> Header {
         let mut header = *self;
         unsafe { header.meta.flag &= NEWBORN_FLAG_MASK };
+        if header.ty() == ObjTy::STRING {
+            header.set_ty_flags(header.ty_flags() & !FSTR_BIT);
+        }
         header
     }
 
@@ -3574,7 +3575,7 @@ impl Header {
     }
 
     fn is_plainly_mutable(&self) -> bool {
-        unsafe { self.meta.flag & 0b110 == 0 }
+        unsafe { self.meta.flag & (0b10 | MUTATION_CHECK) == 0 }
     }
 
     fn set_frozen(&mut self) {
@@ -3582,7 +3583,10 @@ impl Header {
     }
 
     fn clear_frozen(&mut self) {
-        unsafe { self.meta.flag &= !(0b10 | FSTR_BIT) }
+        unsafe { self.meta.flag &= !0b10 }
+        if self.ty() == ObjTy::STRING {
+            self.set_ty_flags(self.ty_flags() & !FSTR_BIT);
+        }
     }
 
     /// A String the interpreter shares by content or by owner — CRuby's
@@ -3593,53 +3597,55 @@ impl Header {
     /// which gets a frozen one — it cannot be given a singleton class
     /// (`rb_singleton_class`: "can't define singleton").
     ///
-    /// The bit is outside `NEWBORN_FLAG_MASK`, so a `dup` / `clone` of
-    /// such a String is an ordinary one.
+    /// Both newborn paths clear membership even if the copy stays frozen.
     fn is_fstr(&self) -> bool {
-        unsafe { self.meta.flag & (0b10 | FSTR_BIT) == (0b10 | FSTR_BIT) }
+        self.is_frozen() && self.ty() == ObjTy::STRING && self.ty_flags() & FSTR_BIT != 0
     }
 
     fn set_fstr(&mut self) {
-        unsafe { self.meta.flag |= 0b10 | FSTR_BIT }
+        debug_assert_eq!(self.ty(), ObjTy::STRING);
+        self.set_frozen();
+        self.set_ty_flags(self.ty_flags() | FSTR_BIT);
     }
 
-    ///
     /// A "chilled" string behaves like a mutable String but emits a
     /// deprecation warning (gated by `Warning[:deprecated]`) the first time
     /// it is mutated. monoruby produces chilled strings from `Symbol#to_s`
     /// and from source string literals in files without a
-    /// `frozen_string_literal` pragma (bit 8 marks the latter kind, whose
+    /// `frozen_string_literal` pragma (ty_flags bit 3 marks the latter kind, whose
     /// warning wording differs). The flags are cleared on first mutation so
     /// the warning fires at most once per string. Only Strings are chilled.
     ///
     fn is_chilled(&self) -> bool {
-        unsafe { self.meta.flag & 0b100 != 0 }
+        unsafe { self.meta.flag & MUTATION_CHECK != 0 }
     }
 
     fn set_chilled(&mut self) {
-        unsafe { self.meta.flag |= 0b100 }
+        debug_assert_eq!(self.ty(), ObjTy::STRING);
+        unsafe { self.meta.flag |= MUTATION_CHECK }
     }
 
     fn clear_chilled(&mut self) {
-        unsafe { self.meta.flag &= !(0b100 | CHILLED_LITERAL_BIT) }
+        if self.ty() == ObjTy::STRING {
+            unsafe { self.meta.flag &= !MUTATION_CHECK }
+            self.set_ty_flags(self.ty_flags() & !CHILLED_LITERAL_BIT);
+        }
     }
 
     fn is_chilled_literal(&self) -> bool {
-        unsafe { self.meta.flag & CHILLED_LITERAL_BIT != 0 }
+        self.ty() == ObjTy::STRING && self.ty_flags() & CHILLED_LITERAL_BIT != 0
     }
 
     fn set_chilled_literal(&mut self) {
-        unsafe { self.meta.flag |= 0b100 | CHILLED_LITERAL_BIT }
+        self.set_chilled();
+        self.set_ty_flags(self.ty_flags() | CHILLED_LITERAL_BIT);
     }
 
     // --- Generational GC flags (flag bits 3, 4, 6) ---
     //
     // bit3 `0b000_1000` = OLD            (promoted to old generation)
     // bit4 `0b001_0000` = WB_UNPROTECTED (shady; never promoted)
-    // bit5 `0b010_0000` = FSTR_BIT — not a GC flag (see `is_fstr`); the
-    //                     bit was REMEMBERED once: "in the remembered
-    //                     set" is now derived as `OLD && !WB_ARMED`,
-    //                     and the set itself is `Allocator::remembered`
+    // bits 5 and 7 are free. Remembered membership is OLD && !WB_ARMED.
     // bit6 `0b100_0000` = WB_ARMED       (see `is_wb_armed`)
     //
     // A freshly allocated object has `flag == 1`, so all these bits
@@ -3762,11 +3768,45 @@ mod header_flag_tests {
         Header::new(STRING_CLASS, ObjTy::STRING)
     }
 
-    // Issue #975: CHILLED_LITERAL_BIT must not overlap the generational-GC
-    // age field (flag bits 8..15).
     #[test]
-    fn chilled_literal_bit_is_outside_the_age_byte() {
-        assert_eq!(CHILLED_LITERAL_BIT & 0xff00, 0);
+    fn string_flags_and_jit_masks_agree() {
+        let mut h = string_header();
+        h.set_fstr();
+        h.set_old();
+        h.set_age(AGE_MAX);
+        assert_eq!(h.ty_flags(), 1 << 2);
+        assert_eq!(h.bits() as u32 & PROCESS_FSTRING_MASK, PROCESS_FSTRING_MASK);
+        let copy = h.newborn();
+        assert_eq!(copy.bits(), h.bits() & NEWBORN_LITERAL_MASK);
+        assert!(copy.is_frozen());
+        assert!(!copy.is_fstr());
+        h.clear_frozen();
+        h.set_frozen();
+        assert!(!h.is_fstr());
+
+        let mut literal = string_header();
+        literal.set_chilled_literal();
+        assert_eq!(literal.ty_flags(), 1 << 3);
+        assert!(!literal.is_plainly_mutable());
+        assert_eq!(literal.newborn().bits(), literal.bits() & NEWBORN_LITERAL_MASK);
+        literal.clear_chilled();
+        assert!(literal.is_plainly_mutable());
+    }
+
+    #[test]
+    fn string_flags_do_not_alias_hash_metadata() {
+        let mut h = Header::new(HASH_CLASS, ObjTy::HASH);
+        // Boxed representation and ruby2_keywords overlap both String bits.
+        h.set_ty_flags(0x0f);
+        h.set_frozen();
+        assert!(!h.is_fstr());
+        assert!(!h.is_chilled_literal());
+        assert_eq!(h.newborn().ty_flags(), 0x0f);
+        h.clear_frozen();
+        h.clear_chilled();
+        assert_eq!(h.ty_flags(), 0x0f);
+        h.sanitize_copied_ty_flags(Some(ObjTy::HASH));
+        assert_eq!(h.ty_flags(), 7);
     }
 
     #[test]
