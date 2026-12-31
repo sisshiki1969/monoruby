@@ -1895,10 +1895,7 @@ fn shl(
     arg0: Value,
 ) -> Result<Value> {
     let bytes = bytes_for_write(vm, globals, lfp.self_val(), arg0)?;
-    let mut done = 0;
-    blocking_io_region(vm, globals, lfp.self_val(), libc::POLLOUT, |_store| {
-        lfp.self_val().as_io_inner_mut().write(&bytes, &mut done, _store)
-    })?;
+    write_region(vm, globals, lfp.self_val(), &bytes)?;
     Ok(lfp.self_val())
 }
 
@@ -2213,12 +2210,7 @@ fn printf(
     };
     let out = vm.sprintf(globals, &fmt_inner, args)?;
     let buf = bytes_for_write(vm, globals, lfp.self_val(), out)?;
-    let mut done = 0;
-    blocking_io_region(vm, globals, lfp.self_val(), libc::POLLOUT, |_store| {
-        lfp.self_val()
-            .as_io_inner_mut()
-            .write(&buf, &mut done, _store)
-    })?;
+    write_region(vm, globals, lfp.self_val(), &buf)?;
 
     Ok(Value::nil())
 }
@@ -2916,7 +2908,37 @@ pub(crate) fn blocking_io_region<T>(
     events: i16,
     f: impl FnMut(&Store) -> Result<T>,
 ) -> Result<T> {
-    io_region(vm, globals, io, events, true, Limit::Call, f)
+    io_region(vm, globals, io, events, true, Limit::Call, None, f)
+}
+
+/// [`blocking_io_region`] for the write of `data` to `io`
+/// (`IoInner::write`). What the descriptor does not take at once, the
+/// wait for it writes by itself where it can, without the GVL
+/// ([`unlocked`]): `data` is the caller's own, out of the reach of any
+/// Ruby thread.
+pub(crate) fn write_region(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    mut io: Value,
+    data: &[u8],
+) -> Result<()> {
+    let done = std::cell::Cell::new(0);
+    let unsent = unlocked::Unsent { data, done: &done };
+    io_region(
+        vm,
+        globals,
+        io,
+        libc::POLLOUT,
+        true,
+        Limit::Call,
+        Some(&unsent),
+        |store| {
+            let mut progress = done.get();
+            let res = io.as_io_inner_mut().write(data, &mut progress, store);
+            done.set(progress);
+            res
+        },
+    )
 }
 
 /// [`blocking_io_region`] for writing out what `io` has buffered.
@@ -2926,7 +2948,7 @@ fn flush_region<T>(
     io: Value,
     f: impl FnMut(&Store) -> Result<T>,
 ) -> Result<T> {
-    io_region(vm, globals, io, libc::POLLOUT, true, Limit::Flush, f)
+    io_region(vm, globals, io, libc::POLLOUT, true, Limit::Flush, None, f)
 }
 
 /// [`blocking_io_region`] for `IO#readpartial` and `IO#sysread`, which
@@ -2937,7 +2959,7 @@ fn partial_read_region<T>(
     io: Value,
     f: impl FnMut(&Store) -> Result<T>,
 ) -> Result<T> {
-    io_region(vm, globals, io, libc::POLLIN, true, Limit::Never, f)
+    io_region(vm, globals, io, libc::POLLIN, true, Limit::Never, None, f)
 }
 
 /// [`blocking_io_region`] for an operation CRuby does not hand to a fiber
@@ -2951,7 +2973,7 @@ fn plain_io_region<T>(
     limit: Limit,
     f: impl FnMut(&Store) -> Result<T>,
 ) -> Result<T> {
-    io_region(vm, globals, io, events, false, limit, f)
+    io_region(vm, globals, io, events, false, limit, None, f)
 }
 
 /// What a [`blocking_io_region`] keeps while a fiber scheduler does its
@@ -3043,6 +3065,7 @@ fn io_region<T>(
     events: i16,
     hooked: bool,
     limit: Limit,
+    unsent: Option<&unlocked::Unsent>,
     mut f: impl FnMut(&Store) -> Result<T>,
 ) -> Result<T> {
     if events & libc::POLLIN != 0 {
@@ -3059,6 +3082,9 @@ fn io_region<T>(
     // `IO#timeout` bounds each wait, not the whole operation.
     let timeout = limit.of(vm, globals, io, events)?;
     let mut deadline = None;
+    // What a read that went on during the wait ended with ([`unlocked`]):
+    // the operation's next read meets it.
+    let mut read_ended: Option<crate::value::rvalue::io::Fed> = None;
     loop {
         // Asked once per attempt (#3303); a trap handler run below can
         // start a thread, so that path asks again.
@@ -3135,10 +3161,25 @@ fn io_region<T>(
         };
         #[cfg(test)]
         crate::scheduler::native::before_block_hook(crate::scheduler::native::BlockSite::IoCall);
-        if let Some(hooks) = &mut hooks {
-            hooks.begin();
-        }
+        let fed = match &mut hooks {
+            Some(hooks) => {
+                hooks.begin();
+                false
+            }
+            None => match read_ended.take() {
+                Some(fed) => {
+                    crate::value::rvalue::io::feed_next_read(fed);
+                    true
+                }
+                None => false,
+            },
+        };
+        // The run leaves a note of where it stopped, for the wait.
+        crate::value::rvalue::io::take_wait_hint();
         let res = f(&globals.store);
+        if fed {
+            crate::value::rvalue::io::sched_end();
+        }
         #[cfg(feature = "prof")]
         crate::prof::wait_end(wait, crate::prof::Wait::Io);
         // Restore the fd's blocking mode *before* parking: while this
@@ -3172,7 +3213,23 @@ fn io_region<T>(
                     continue;
                 }
                 match timeout {
-                    None => crate::scheduler::wait_fd(vm, globals, fd, events, None)?,
+                    None => {
+                        // The only thread has the GVL to itself: its
+                        // wait needs no more than to be woken.
+                        let hint = crate::value::rvalue::io::take_wait_hint();
+                        if !others || hint == crate::value::rvalue::io::WaitHint::None {
+                            crate::scheduler::wait_fd(vm, globals, fd, events, None)?;
+                            continue;
+                        }
+                        match unlocked::wait(vm, globals, io, fd, events, hint, unsent) {
+                            Ok(unlocked::Waited::Not) => {
+                                crate::scheduler::wait_fd(vm, globals, fd, events, None)?
+                            }
+                            Ok(unlocked::Waited::Done) => {}
+                            Ok(unlocked::Waited::ReadEnded(fed)) => read_ended = Some(fed),
+                            Err(err) => return Err(errnoify(globals, err)),
+                        }
+                    }
                     Some(dur) => wait_limited(vm, globals, io, events, dur, limit, &mut deadline)?,
                 }
             }
@@ -6935,10 +6992,7 @@ fn io_write_method(
     for v in args.iter().cloned() {
         let bytes = bytes_for_write(vm, globals, lfp.self_val(), v)?;
         total += bytes.len() as i64;
-        let mut done = 0;
-        blocking_io_region(vm, globals, lfp.self_val(), libc::POLLOUT, |_store| {
-            lfp.self_val().as_io_inner_mut().write(&bytes, &mut done, _store)
-        })?;
+        write_region(vm, globals, lfp.self_val(), &bytes)?;
     }
     Ok(Value::integer(total))
 }
@@ -10655,6 +10709,8 @@ fn copy_stream_fds(
     }
     Ok(copied)
 }
+
+mod unlocked;
 
 #[cfg(test)]
 mod tests;

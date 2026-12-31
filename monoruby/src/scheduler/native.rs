@@ -134,6 +134,128 @@ impl Drop for Parker {
     }
 }
 
+/// What a wait for a descriptor goes on with by itself, with the GVL
+/// released: the system calls of the operation that waits ([`park`]).
+///
+/// An operation that finds its descriptor empty or full ends, parks its
+/// thread and runs again when the descriptor is ready, and it can only
+/// run under the GVL. Two threads at the ends of one pipe hand the GVL
+/// to each other for every 64 KiB that way, and next to a thread that
+/// computes, every 64 KiB waits for the end of that thread's time slice
+/// (#3311, #3344). With a continuation, the bytes move while the thread
+/// is parked, and the operation runs again once, to pick them up.
+///
+/// `step` runs without the GVL: it must touch nothing of the
+/// interpreter, only the descriptor and buffers that nothing else can
+/// reach.
+pub(crate) trait Continuation {
+    /// Under the GVL, right before it is released: whether the wait is
+    /// to go on with the operation at all. What a pending interrupt ran
+    /// (a trap handler) has run by now.
+    fn begin(&mut self) -> bool;
+
+    /// One system call on the descriptor, which poll(2) reported with
+    /// `revents` (0 when the call follows another without a poll in
+    /// between).
+    fn step(&mut self, revents: i16) -> Step;
+}
+
+/// What [`Continuation::step`] answers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Step {
+    /// The descriptor took or gave bytes and may have more: the next
+    /// call is worth making right away. A reader or a writer at the
+    /// other end that keeps pace is met without a sleep and a wake-up
+    /// for every piece.
+    Again,
+    /// The descriptor is empty or full: wait for it.
+    Wait,
+    /// The wait ends, and the operation runs again.
+    Done,
+}
+
+/// How many system calls a [`Continuation`] makes on end before the wait
+/// looks at what else may have ended it (a wake-up, a signal).
+const STEPS_PER_POLL: usize = 16;
+
+/// What stands between a thread that goes on with its descriptor in a
+/// wait and a thread that closes that descriptor: each system call of
+/// the first is made with `stop` locked and unset, and the second sets
+/// it before close(2). A call on the descriptor's number after another
+/// file took it is therefore not possible.
+#[derive(Debug)]
+pub(crate) struct Gate {
+    stop: std::sync::Mutex<bool>,
+    /// Somebody woke the waiting thread: it makes no further call before
+    /// it has looked at its wake pipe.
+    wanted: std::sync::atomic::AtomicBool,
+    /// The kernel thread that waits.
+    tid: libc::pthread_t,
+}
+
+impl Gate {
+    fn new() -> Self {
+        Gate {
+            stop: std::sync::Mutex::new(false),
+            wanted: std::sync::atomic::AtomicBool::new(false),
+            // SAFETY: `pthread_self` has no preconditions.
+            tid: unsafe { libc::pthread_self() },
+        }
+    }
+
+    fn stopped(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.stop.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wanted(&self) -> bool {
+        self.wanted.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Have the waiting thread look at its wake pipe before its next
+    /// system call, and end the one it may be blocked in: its descriptor
+    /// was not blocking when the wait began, but a child that inherited
+    /// it can have made it so since.
+    fn interrupt(&self) {
+        self.wanted.store(true, std::sync::atomic::Ordering::Relaxed);
+        ensure_ubf_handler();
+        // SAFETY: the waiting thread takes its gate off its `Thread`
+        // under the GVL, which the caller holds, before it can exit; the
+        // signal has a no-op handler.
+        unsafe { libc::pthread_kill(self.tid, UBF_SIGNAL) };
+    }
+
+    /// No system call of the waiting thread on its descriptor from here
+    /// on. Called under the GVL by the thread that closes it.
+    fn shut(&self) {
+        let mut tries = 0;
+        loop {
+            match self.stop.try_lock() {
+                Ok(mut stop) => {
+                    *stop = true;
+                    return;
+                }
+                Err(std::sync::TryLockError::Poisoned(e)) => {
+                    *e.into_inner() = true;
+                    return;
+                }
+                // In its system calls, which are over within
+                // microseconds.
+                Err(std::sync::TryLockError::WouldBlock) if tries < 64 => {
+                    tries += 1;
+                    std::thread::yield_now();
+                }
+                // Unless the descriptor has become a blocking one. Not a
+                // signal per turn of the loop: a thread that takes one
+                // every few microseconds gets nowhere.
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    self.interrupt();
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            }
+        }
+    }
+}
+
 thread_local! {
     /// This kernel thread's handle on the GVL, for a thread spawned by
     /// [`spawn`]. The main thread's handle lives in the `Vm`.
@@ -216,7 +338,13 @@ pub(super) fn wake_parked(mut thread: Thread) -> bool {
         ThreadState::Sleeping | ThreadState::Joining | ThreadState::IoWaiting
     ) {
         inner.state = ThreadState::Runnable;
+        let gate = inner.gate.clone();
         unpark(thread);
+        // A thread that goes on with its descriptor is to stop at its
+        // next system call, and one that blocks is ended.
+        if let Some(gate) = gate {
+            gate.interrupt();
+        }
         true
     } else {
         false
@@ -452,7 +580,13 @@ pub(super) fn fd_closing(fd: i32) {
         let inner = &mut *t;
         if inner.state() == ThreadState::IoWaiting && inner.park_fds.contains(&fd) {
             inner.park_fd_closed = true;
+            let gate = inner.gate.clone();
             wake_parked(t);
+            // The descriptor's number can name another file once it is
+            // closed: the waiting thread makes no further call on it.
+            if let Some(gate) = gate {
+                gate.shut();
+            }
         }
     }
 }
@@ -809,8 +943,12 @@ fn park(
     fds: &[(i32, i16)],
     deadline: Option<Instant>,
     deadly: bool,
+    mut cont: Option<&mut dyn Continuation>,
 ) -> Result<bool> {
     let indefinite = deadly && fds.is_empty() && deadline.is_none();
+    // The descriptor a continuation works on is the last one polled.
+    debug_assert!(cont.is_none() || fds.len() == 1);
+    let gate = cont.is_some().then(|| std::sync::Arc::new(Gate::new()));
     let is_main = SCHEDULER.with(|s| s.borrow().main == Some(cur));
     let wake_fd = {
         let inner = &mut *cur;
@@ -821,6 +959,7 @@ fn park(
         inner.park_indefinite = indefinite;
         inner.park_fds = fds.iter().map(|(fd, _)| *fd).collect();
         inner.resume_exec = Some(std::ptr::NonNull::from(&mut *vm));
+        inner.gate = gate.clone();
         inner.parker.as_ref().unwrap().fd()
     };
     if is_main {
@@ -831,6 +970,7 @@ fn park(
         inner.state = ThreadState::Runnable;
         inner.park_indefinite = false;
         inner.resume_exec = None;
+        inner.gate = None;
         return Err(err);
     }
     // Main converts the signals, so main's poll also watches the pipe
@@ -869,7 +1009,45 @@ fn park(
         before_poll_hook(is_main);
         #[cfg(feature = "prof")]
         let wait = crate::prof::wait_begin();
-        let ret = poll_until(&mut pfds, deadline);
+        let ret = loop {
+            let ret = poll_until(&mut pfds, deadline);
+            let (Some(cont), Some(gate)) = (cont.as_mut(), gate.as_ref()) else {
+                break ret;
+            };
+            // Only the descriptor ended the poll: nobody woke the thread
+            // and no signal is there for it to convert.
+            if ret <= 0 || pfds[0].revents != 0 || (signal_fd.is_some() && pfds[1].revents != 0) {
+                break ret;
+            }
+            let mut revents = pfds[pfds.len() - 1].revents;
+            let stop = gate.stopped();
+            if *stop {
+                break ret;
+            }
+            let mut last = Step::Wait;
+            for _ in 0..STEPS_PER_POLL {
+                // Woken, or a signal for the main thread to convert: the
+                // wait is over, as when the poll had said so.
+                if gate.wanted()
+                    || (is_main && crate::codegen::signal_table::has_pending_signals())
+                {
+                    last = Step::Done;
+                    break;
+                }
+                last = cont.step(revents);
+                if last != Step::Again {
+                    break;
+                }
+                revents = 0;
+            }
+            if last == Step::Done {
+                break ret;
+            }
+            drop(stop);
+            for pfd in pfds.iter_mut() {
+                pfd.revents = 0;
+            }
+        };
         let err = (ret < 0).then(std::io::Error::last_os_error);
         #[cfg(feature = "prof")]
         crate::prof::wait_end(
@@ -907,6 +1085,7 @@ fn park(
         inner.park_indefinite = false;
         inner.park_fds.clear();
         inner.resume_exec = None;
+        inner.gate = None;
         woken
     };
     if let Some(err) = err {
@@ -1079,6 +1258,7 @@ pub(super) fn sleep(
             &[],
             deadline,
             deadly,
+            None,
         )? {
             break true;
         }
@@ -1171,6 +1351,7 @@ pub(super) fn join(
             &[],
             park_deadline,
             true,
+            None,
         );
         // Finalization takes the joiners it wakes; a timeout or a signal
         // leaves ours behind.
@@ -1200,6 +1381,37 @@ pub(super) fn wait_fds(
         fds,
         deadline,
         false,
+        None,
+    );
+    let closed = std::mem::take(&mut cur.park_fd_closed);
+    parked?;
+    deliver_pending_now(vm, globals, cur, true)?;
+    Ok(closed)
+}
+
+/// [`wait_fds`] for one descriptor, with what the wait goes on with by
+/// itself while the GVL is released ([`Continuation`]).
+pub(super) fn wait_fd_with(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    fd: i32,
+    events: i16,
+    cont: &mut dyn Continuation,
+) -> Result<bool> {
+    ensure_main(vm);
+    let mut cur = current();
+    deliver_pending_now(vm, globals, cur, true)?;
+    cur.park_fd_closed = false;
+    let cont = if cont.begin() { Some(cont) } else { None };
+    let parked = park(
+        vm,
+        globals,
+        cur,
+        ThreadState::IoWaiting,
+        &[(fd, events)],
+        None,
+        false,
+        cont,
     );
     let closed = std::mem::take(&mut cur.park_fd_closed);
     parked?;
@@ -1350,6 +1562,38 @@ pub(super) fn fork_child_reset_threads(cur: Option<Thread>) {
 mod tests {
     use super::*;
     use crate::tests::run_test_no_result_check;
+
+    /// A thread that is in its system call, its gate locked, holds up
+    /// the one that is about to close the descriptor until the call is
+    /// over; no call is made after that.
+    #[test]
+    fn a_gate_is_shut_once_the_call_in_progress_is_over() {
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        let (shut_tx, shut_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let gate = Arc::new(Gate::new());
+            let stop = gate.stopped();
+            gate_tx.send(gate.clone()).unwrap();
+            // "In a system call" that takes its time. The closing thread
+            // signals this one meanwhile (not asleep, then: every signal
+            // would lengthen a relative sleep by the timer slack).
+            let until = Instant::now() + Duration::from_millis(30);
+            while Instant::now() < until {
+                std::thread::yield_now();
+            }
+            let during = *stop;
+            drop(stop);
+            shut_rx.recv().unwrap();
+            (during, *gate.stopped())
+        });
+        let gate: Arc<Gate> = gate_rx.recv().unwrap();
+        gate.shut();
+        shut_tx.send(()).unwrap();
+        assert_eq!(waiter.join().unwrap(), (false, true));
+        // A stream of two descriptors shuts the gate for each.
+        gate.shut();
+        assert!(*gate.stopped());
+    }
     use std::sync::atomic::{AtomicI32, Ordering};
 
     /// The process the test runs in: the hook fires in its forked child.

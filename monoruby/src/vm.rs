@@ -238,66 +238,120 @@ pub(crate) fn other_threads() -> &'static Cell<bool> {
     &vm().other_threads
 }
 
+/// What a [`VmField`] names: a field of [`Vm`], as a *type*.
+///
+/// The projection is an associated function, not a function pointer kept
+/// in the static, so `VmField::with` is monomorphized per field and the
+/// projection is an `#[inline(always)]` function that every code unit
+/// using the field has its own copy of.
+///
+/// With a pointer in the static, the projection's body existed in this
+/// module's code unit alone. Elsewhere the call through the pointer
+/// became a direct one only once ThinLTO had imported the static's
+/// initializer, and by then nothing imported the body, because function
+/// import follows the call graph and this edge was not in it. Whether a
+/// hot caller sat in a unit that had the body depended on how the crate
+/// was partitioned, so the getters of `CODEGEN` and `ALLOC` were inlined
+/// in one build and calls in the next, with unrelated edits (#3312).
+pub(crate) trait Field: 'static {
+    type T: 'static;
+    fn project(vm: &Vm) -> &Self::T;
+}
+
 /// A field of the current thread's [`Vm`], with the `with` / `try_with`
 /// surface of a `std::thread::LocalKey` so the former `thread_local!`
 /// singletons keep their call sites.
-pub(crate) struct VmField<T: 'static> {
-    get: fn(&Vm) -> &T,
-}
+pub(crate) struct VmField<K: Field>(std::marker::PhantomData<fn() -> K>);
 
-impl<T: 'static> VmField<T> {
-    pub(crate) const fn new(get: fn(&Vm) -> &T) -> Self {
-        Self { get }
+impl<K: Field> VmField<K> {
+    #[coverage(off)] // runs at compile time only, in the statics `vm_field!` makes
+    pub(crate) const fn new() -> Self {
+        Self(std::marker::PhantomData)
     }
 
-    #[inline]
-    pub(crate) fn with<R>(&'static self, f: impl FnOnce(&T) -> R) -> R {
-        f((self.get)(vm()))
+    #[inline(always)]
+    pub(crate) fn with<R>(&'static self, f: impl FnOnce(&K::T) -> R) -> R {
+        f(K::project(vm()))
     }
 
     /// `None` when this thread has no interpreter (or is tearing it
     /// down) — a `LocalKey::try_with` that failed.
-    #[inline]
-    pub(crate) fn try_with<R>(&'static self, f: impl FnOnce(&T) -> R) -> Option<R> {
-        vm_try().map(|vm| f((self.get)(vm)))
+    #[inline(always)]
+    pub(crate) fn try_with<R>(&'static self, f: impl FnOnce(&K::T) -> R) -> Option<R> {
+        vm_try().map(|vm| f(K::project(vm)))
     }
 }
 
-impl<T: 'static> VmField<RefCell<T>> {
+impl<T: 'static, K: Field<T = RefCell<T>>> VmField<K> {
+    #[inline]
     pub(crate) fn with_borrow<R>(&'static self, f: impl FnOnce(&T) -> R) -> R {
         self.with(|c| f(&c.borrow()))
     }
 
+    #[inline]
     pub(crate) fn with_borrow_mut<R>(&'static self, f: impl FnOnce(&mut T) -> R) -> R {
         self.with(|c| f(&mut c.borrow_mut()))
     }
 }
 
-impl<T: Copy + 'static> VmField<Cell<T>> {
+impl<T: Copy + 'static, K: Field<T = Cell<T>>> VmField<K> {
+    #[inline]
     pub(crate) fn get(&'static self) -> T {
         self.with(|c| c.get())
     }
 
+    #[inline]
     pub(crate) fn set(&'static self, v: T) {
         self.with(|c| c.set(v))
     }
 }
 
+/// Declares a field's static:
+///
+/// ```ignore
+/// vm_field! {
+///     static NAME(Key): Type = |vm| projection;
+/// }
+/// ```
+///
+/// makes `Key`, the field as a type, and `static NAME: VmField<Key>`.
+macro_rules! vm_field {
+    ($(#[$attr:meta])* static $name:ident($key:ident): $ty:ty = |$vm:ident| $get:expr;) => {
+        pub(crate) struct $key;
+        impl $crate::vm::Field for $key {
+            type T = $ty;
+            #[inline(always)]
+            fn project($vm: &$crate::vm::Vm) -> &$ty {
+                $get
+            }
+        }
+        $(#[$attr])*
+        pub(crate) static $name: $crate::vm::VmField<$key> = $crate::vm::VmField::new();
+    };
+}
+pub(crate) use vm_field;
+
 // The fields, as the statics their modules export. Each getter is a
 // plain field projection (or a `get_or_init` for the lazy ones).
 
-pub(crate) static ALLOC: VmField<RefCell<Allocator<RValue>>> =
-    VmField::new(|vm| vm.alloc.get_or_init(|| RefCell::new(Allocator::new())));
+vm_field! {
+    static ALLOC(AllocField): RefCell<Allocator<RValue>> =
+        |vm| vm.alloc.get_or_init(|| RefCell::new(Allocator::new()));
+}
 
-pub(crate) static GC_FORCE_MAJOR: VmField<Cell<bool>> = VmField::new(|vm| &vm.gc_force_major);
+vm_field! {
+    static GC_FORCE_MAJOR(GcForceMajorField): Cell<bool> = |vm| &vm.gc_force_major;
+}
 
-pub(crate) static CODEGEN: VmField<RefCell<Codegen>> = VmField::new(|vm| {
-    vm.codegen.get_or_init(|| {
-        let codegen = Codegen::new();
-        vm.class_version_word.set(codegen.class_version_word());
-        RefCell::new(codegen)
-    })
-});
+vm_field! {
+    static CODEGEN(CodegenField): RefCell<Codegen> = |vm| {
+        vm.codegen.get_or_init(|| {
+            let codegen = Codegen::new();
+            vm.class_version_word.set(codegen.class_version_word());
+            RefCell::new(codegen)
+        })
+    };
+}
 
 /// The VM's class version: `Codegen::class_version`, without the
 /// `RefCell` borrow.
@@ -320,22 +374,31 @@ pub(crate) fn class_version() -> u32 {
     unsafe { *word }
 }
 
-pub(crate) static SCHEDULER: VmField<RefCell<Scheduler>> =
-    VmField::new(|vm| vm.scheduler.get_or_init(|| RefCell::new(Scheduler::new())));
+vm_field! {
+    static SCHEDULER(SchedulerField): RefCell<Scheduler> =
+        |vm| vm.scheduler.get_or_init(|| RefCell::new(Scheduler::new()));
+}
 
-pub(crate) static PREEMPT_STATE: VmField<RefCell<crate::preempt::State>> =
-    VmField::new(|vm| vm.preempt.get_or_init(|| RefCell::new(crate::preempt::State::new())));
+vm_field! {
+    static PREEMPT_STATE(PreemptStateField): RefCell<crate::preempt::State> =
+        |vm| vm.preempt.get_or_init(|| RefCell::new(crate::preempt::State::new()));
+}
 
-pub(crate) static STRING_STATE: VmField<RefCell<crate::rvalue::fstring::Local>> =
-    VmField::new(|vm| &vm.string_state);
+vm_field! {
+    static WEAKMAPS(WeakmapsField): RefCell<Vec<*mut RValue>> = |vm| &vm.weakmaps;
+}
 
-pub(crate) static WEAKMAPS: VmField<RefCell<Vec<*mut RValue>>> = VmField::new(|vm| &vm.weakmaps);
+vm_field! {
+    static STRING_STATE(StringStateField): RefCell<crate::rvalue::fstring::Local> =
+        |vm| &vm.string_state;
+}
 
-/// The JIT hash-probe key memos (see `gen_hash_probe`): addresses of the
-/// per-site `last_key` words, zeroed at every collection so a dead key's
-/// recycled address can never alias a later hit.
-pub(crate) static PROBE_MEMOS: VmField<RefCell<Vec<Box<[u64; 2]>>>> =
-    VmField::new(|vm| &vm.probe_memos);
+vm_field! {
+    /// The JIT hash-probe key memos (see `gen_hash_probe`): addresses of the
+    /// per-site `last_key` words, zeroed at every collection so a dead key's
+    /// recycled address can never alias a later hit.
+    static PROBE_MEMOS(ProbeMemosField): RefCell<Vec<Box<[u64; 2]>>> = |vm| &vm.probe_memos;
+}
 
 /// Allocate one probe-memo word pair `(last_key, last_digest)` and
 /// return its address, to be baked into the emitting probe. The Vm owns
@@ -363,32 +426,48 @@ pub(crate) fn zero_probe_memos() {
     });
 }
 
-pub(crate) static BRANCH_MARKERS: VmField<Cell<bool>> = VmField::new(|vm| &vm.branch_markers);
+vm_field! {
+    static BRANCH_MARKERS(BranchMarkersField): Cell<bool> = |vm| &vm.branch_markers;
+}
 
-pub(crate) static JSON_STATE_CLASS: VmField<Cell<Option<ClassId>>> =
-    VmField::new(|vm| &vm.json_state_class);
+vm_field! {
+    static JSON_STATE_CLASS(JsonStateClassField): Cell<Option<ClassId>> = |vm| &vm.json_state_class;
+}
 
-pub(crate) static JSON_FRAGMENT_CLASS: VmField<Cell<Option<ClassId>>> =
-    VmField::new(|vm| &vm.json_fragment_class);
+vm_field! {
+    static JSON_FRAGMENT_CLASS(JsonFragmentClassField): Cell<Option<ClassId>> =
+        |vm| &vm.json_fragment_class;
+}
 
-/// `Fiddle::ClosureHandle` and `Fiddle::BlockHandle`, once `fiddle` is
-/// loaded (`Kernel.__fiddle_setup`).
-pub(crate) static FIDDLE_HANDLE_CLASSES: VmField<Cell<Option<(ClassId, ClassId)>>> =
-    VmField::new(|vm| &vm.fiddle_handle_classes);
+vm_field! {
+    /// `Fiddle::ClosureHandle` and `Fiddle::BlockHandle`, once `fiddle` is
+    /// loaded (`Kernel.__fiddle_setup`).
+    static FIDDLE_HANDLE_CLASSES(FiddleHandleClassesField): Cell<Option<(ClassId, ClassId)>> =
+        |vm| &vm.fiddle_handle_classes;
+}
 
-pub(crate) static CONST_EPOCH_WILDCARD: VmField<Cell<u64>> =
-    VmField::new(|vm| &vm.const_epoch_wildcard);
+vm_field! {
+    static CONST_EPOCH_WILDCARD(ConstEpochWildcardField): Cell<u64> = |vm| &vm.const_epoch_wildcard;
+}
 
-pub(crate) static CONST_EPOCH_NAMES: VmField<RefCell<HashMap<IdentId, u64>>> =
-    VmField::new(|vm| vm.const_epoch_names.get_or_init(|| RefCell::new(HashMap::new())));
+vm_field! {
+    static CONST_EPOCH_NAMES(ConstEpochNamesField): RefCell<HashMap<IdentId, u64>> =
+        |vm| vm.const_epoch_names.get_or_init(|| RefCell::new(HashMap::new()));
+}
 
-pub(crate) static REGEXP_GLOBAL_TIMEOUT: VmField<Cell<u64>> =
-    VmField::new(|vm| &vm.regexp_global_timeout);
+vm_field! {
+    static REGEXP_GLOBAL_TIMEOUT(RegexpGlobalTimeoutField): Cell<u64> =
+        |vm| &vm.regexp_global_timeout;
+}
 
-pub(crate) static REGEXP_MESSAGE_RESENC: VmField<Cell<Option<crate::value::Encoding>>> =
-    VmField::new(|vm| &vm.regexp_message_resenc);
+vm_field! {
+    static REGEXP_MESSAGE_RESENC(RegexpMessageResencField): Cell<Option<crate::value::Encoding>> =
+        |vm| &vm.regexp_message_resenc;
+}
 
-pub(crate) static OWNED_FDS: VmField<RefCell<crate::HashSet<i32>>> = VmField::new(|vm| &vm.owned_fds);
+vm_field! {
+    static OWNED_FDS(OwnedFdsField): RefCell<crate::HashSet<i32>> = |vm| &vm.owned_fds;
+}
 
 #[cfg(test)]
 mod tests {
@@ -426,11 +505,13 @@ mod tests {
 }
 
 /// Field projection for [`crate::ivar_ty::IVAR_TYS`].
+#[inline(always)]
 pub(crate) fn ivar_tys(vm: &Vm) -> &RefCell<crate::ivar_ty::IvarTyTable> {
     &vm.ivar_tys
 }
 
 /// Field projection for [`crate::ancestry::ANCESTRY`].
+#[inline(always)]
 pub(crate) fn ancestry(vm: &Vm) -> &RefCell<crate::ancestry::AncestryTable> {
     &vm.ancestry
 }

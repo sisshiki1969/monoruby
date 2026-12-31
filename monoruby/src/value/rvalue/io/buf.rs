@@ -181,6 +181,60 @@ pub(crate) fn sched_end() -> SchedDone {
     })
 }
 
+// ---------------------------------------------------------------------
+// what an operation that stopped with `WouldBlock` was at
+// ---------------------------------------------------------------------
+//
+// The wait that follows can go on with the system calls of some
+// operations by itself, without the GVL (`scheduler::native::Continuation`,
+// `builtins::io::unlocked`). The place that stops is deep inside the
+// operation, so it leaves a note for the wait, as a read for a fiber
+// scheduler does.
+
+/// What the operation that just stopped with `WouldBlock` was at.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum WaitHint {
+    /// Nothing the wait can go on with.
+    #[default]
+    None,
+    /// A read that takes this many more bytes of the stream, or all there
+    /// are to its end (`usize::MAX`), whatever they are.
+    Read(usize),
+    /// The write of the rest of the caller's bytes straight to the
+    /// descriptor, with nothing buffered ahead of them.
+    Write,
+}
+
+thread_local! {
+    static WAIT_HINT: std::cell::Cell<WaitHint> = const { std::cell::Cell::new(WaitHint::None) };
+}
+
+#[inline]
+fn set_wait_hint(hint: WaitHint) {
+    WAIT_HINT.set(hint);
+}
+
+/// What the operation that just ran left as its note, which is taken.
+/// Called before a run as well, so that a run finds no note of another.
+#[inline]
+pub(crate) fn take_wait_hint() -> WaitHint {
+    WAIT_HINT.replace(WaitHint::None)
+}
+
+/// A read stopped with `WouldBlock` short of `rest` bytes.
+#[cold]
+pub(crate) fn read_stopped_short_of(rest: usize) {
+    set_wait_hint(WaitHint::Read(rest));
+}
+
+/// The read that comes next on this thread ends as `fed` says: the end
+/// of the stream, or an error, that a read made during the wait met
+/// (`builtins::io::unlocked`). [`sched_end`] after the operation.
+#[cold]
+pub(crate) fn feed_next_read(fed: Fed) {
+    sched_begin(true, false, Some(fed));
+}
+
 /// One `read(2)` of a stream, which is the scheduler's where reads are.
 #[inline]
 pub(crate) fn raw_read(inner: &mut impl Read, out: &mut [u8]) -> std::io::Result<usize> {
@@ -738,6 +792,9 @@ fn write_direct(
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // What is left is the caller's own bytes, with nothing of
+                // the buffer ahead of them: the wait can write them.
+                set_wait_hint(WaitHint::Write);
                 return Err(DrainErr::WouldBlock);
             }
             Err(e) => return Err(DrainErr::Io(e)),
