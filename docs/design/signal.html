@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-ec09940a.js";
+            window.path_to_searchindex_js = "../searchindex-696de21b.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -430,6 +430,10 @@ disposition ごとに <code>install_signal_handler</code> / <code>install_signal
 設定したあとでも <code>nil</code>、<code>Handler</code> / <code>Command</code> はそのオブジェクト、<code>"EXIT"</code> は <code>"EXIT"</code>。
 EXIT トラップが上げた例外は報告されて終了ステータスを 1 にするが、後続の <code>at_exit</code>
 ハンドラの <code>$!</code> にはならない(<code>$!</code> は nil になる。CRuby と同じ)。</p>
+<p>EXIT トラップと <code>at_exit</code> ハンドラの <code>$!</code> は、プログラムを終わらせた例外である。
+未捕捉の例外だけでなく、<code>exit</code> / <code>abort</code> / メインスレッドの kill / <code>trap(sig, "EXIT")</code>
+の <code>SystemExit</code> も入る(<code>$!.status</code> で失敗終了かどうかを見るライブラリがある。#3336)。
+ハンドラの中の <code>exit</code> が上げた <code>SystemExit</code> は、それ以降のハンドラの <code>$!</code> になる。</p>
 <p><code>"DEFAULT"</code> に戻したシグナル(と一度も trap していないシグナル)が次の <code>trap</code> で何と
 返るかは、そのシグナルの既定が何であるかで決まる(<code>signal_table::default_disposition</code>、
 CRuby の <code>default_handler</code> に対応。#3315):</p>

@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-ec09940a.js";
+            window.path_to_searchindex_js = "../searchindex-696de21b.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -477,7 +477,9 @@ locked、戻ると解放される)、得たバイト列を次の実行に渡し�
 他の負数は操作ごとの CRuby の関数名(<code>io_fread</code> / <code>io_fillbuf</code> / <code>io_getpartial</code> /
 <code>rb_io_sysread</code> / <code>io_read_nonblock</code>)で Errno。<code>pread</code> / <code>pwrite</code> は <code>io_pread</code> /
 <code>io_pwrite(io, buffer, from, 0, 0)</code>、<code>syswrite</code> は 1 回の <code>io_write</code>、<code>read_nonblock</code> は
-1 回の <code>io_read</code>(<code>-EAGAIN</code> は待たずに <code>IO::EAGAINWaitReadable</code>)。バッファ済みの書き込みは
+1 回の <code>io_read</code>(<code>-EAGAIN</code> は待たずに <code>IO::EAGAINWaitReadable</code>)。<code>sysread</code> も 1 回の
+<code>io_read</code> で、負数は <code>-EAGAIN</code> / <code>-EINTR</code> も含めてそのまま Errno になる(<code>rb_io_sysread</code> が
+答えを <code>rb_sys_fail</code> に渡すため。<code>scheduler_sysread</code>、#3310)。バッファ済みの書き込みは
 CRuby と同じく flush の時点で渡り、<code>seek</code> / <code>pos</code> / <code>rewind</code> / <code>fsync</code> の前にも flush する
 (<code>flush_for_scheduler</code>)。<code>File.read</code> / <code>File.binread</code> はクラスメソッド側の専用経路
 (<code>scheduler_read_onto</code>)。スケジューラを通らないもの: <code>write_nonblock</code>、<code>IO.copy_stream</code>
