@@ -898,7 +898,7 @@ pub(crate) extern "C" fn io_buffer_alloc_func(class_id: ClassId, _: &mut Globals
 /// even while the category is off. CRuby says it in the alloc function;
 /// that has no `Executor` here, so the class methods that make a buffer
 /// say it (a buffer made by an instance method is never the first).
-fn experimental(vm: &mut Executor, globals: &mut Globals) -> Result<()> {
+pub(super) fn experimental(vm: &mut Executor, globals: &mut Globals) -> Result<()> {
     if std::mem::replace(&mut globals.io_buffer_warned, true)
         || !globals.warning_category_enabled(crate::globals::WarningCategory::Experimental)
     {

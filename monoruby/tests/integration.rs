@@ -153,6 +153,7 @@ mod exit_before_regions_value;
 mod exit_handler_error_roots;
 mod exit_landing_join;
 mod exit_order;
+mod exit_reports_hookless_scheduler_core_proc_binding;
 mod extend_shared_class;
 mod extend_special_singletons;
 mod far_branch_relaxation;

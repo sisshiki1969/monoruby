@@ -138,6 +138,9 @@ pub(crate) struct SchedDone {
     pub(crate) unread: Vec<u8>,
     /// The writes the operation made, in order.
     pub(crate) outbox: Vec<Vec<u8>>,
+    /// The operation stopped, with `WouldBlock`, at a write that was
+    /// only asked about ([`sched_probe_writes`]).
+    pub(crate) write_asked: bool,
 }
 
 #[derive(Default)]
@@ -145,10 +148,12 @@ struct SchedState {
     asked: Option<usize>,
     fed: Option<Fed>,
     outbox: Vec<Vec<u8>>,
+    write_asked: bool,
 }
 
 thread_local! {
-    /// Bit 0: reads are the scheduler's; bit 1: writes are.
+    /// Bit 0: reads are the scheduler's; bit 1: writes are; bit 2: a
+    /// write is not made, the operation stops at it.
     static SCHED_HOOKS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     static SCHED_STATE: std::cell::RefCell<SchedState> =
         std::cell::RefCell::new(SchedState::default());
@@ -156,6 +161,7 @@ thread_local! {
 
 const SCHED_READ: u8 = 1;
 const SCHED_WRITE: u8 = 2;
+const SCHED_ASK_WRITE: u8 = 4;
 
 /// The operation that follows on this thread reads and / or writes
 /// through a fiber scheduler; `fed` answers the read its last run asked
@@ -168,6 +174,16 @@ pub(crate) fn sched_begin(read: bool, write: bool, fed: Option<Fed>) {
     });
 }
 
+/// After [`sched_begin`]: the first `write(2)` the operation comes to is
+/// not made. The operation stops there with `WouldBlock`, nothing
+/// written, and [`SchedDone::write_asked`] says so: for a caller that
+/// has something to do before the first write of a stream, the way a
+/// read that is the scheduler's stops before it.
+#[cold]
+pub(crate) fn sched_probe_writes() {
+    SCHED_HOOKS.set(SCHED_HOOKS.get() | SCHED_WRITE | SCHED_ASK_WRITE);
+}
+
 /// The operation is through, or stopped.
 pub(crate) fn sched_end() -> SchedDone {
     SCHED_HOOKS.set(0);
@@ -178,6 +194,7 @@ pub(crate) fn sched_end() -> SchedDone {
             _ => vec![],
         },
         outbox: std::mem::take(&mut st.outbox),
+        write_asked: std::mem::take(&mut st.write_asked),
     })
 }
 
@@ -264,22 +281,27 @@ fn sched_read(out: &mut [u8]) -> std::io::Result<usize> {
     })
 }
 
-/// Whether the `write(2)` of `data` that would come next is the
-/// scheduler's: it is queued then, and counts as written in full.
+/// Whether the `write(2)` that would come next is not the stream's own
+/// to make ([`sched_queue`] says what becomes of it).
 #[inline]
-pub(crate) fn sched_write(data: &[u8]) -> bool {
-    if SCHED_HOOKS.get() & SCHED_WRITE == 0 {
-        return false;
-    }
-    sched_queue(data);
-    true
+pub(crate) fn sched_writes() -> bool {
+    SCHED_HOOKS.get() & SCHED_WRITE != 0
 }
 
+/// The `write(2)` of `data` where [`sched_writes`]: the scheduler's, so
+/// the bytes are queued and count as written in full (`true`), or one
+/// that is not made, the operation stopping here with `WouldBlock`
+/// ([`sched_probe_writes`]).
 #[cold]
-fn sched_queue(data: &[u8]) {
+fn sched_queue(data: &[u8]) -> bool {
+    if SCHED_HOOKS.get() & SCHED_ASK_WRITE != 0 {
+        SCHED_STATE.with_borrow_mut(|st| st.write_asked = true);
+        return false;
+    }
     if !data.is_empty() {
         SCHED_STATE.with_borrow_mut(|st| st.outbox.push(data.to_vec()));
     }
+    true
 }
 
 /// A stream read by [`raw_read`]: for a read that goes around the buffer
@@ -700,7 +722,10 @@ impl WriteBuf {
             if signal_pending() {
                 break Err(DrainErr::Signal);
             }
-            if sched_write(&self.buf[written..]) {
+            if sched_writes() {
+                if !sched_queue(&self.buf[written..]) {
+                    break Err(DrainErr::WouldBlock);
+                }
                 written = self.buf.len();
                 continue;
             }
@@ -777,7 +802,10 @@ fn write_direct(
         if signal_pending() {
             return Err(DrainErr::Signal);
         }
-        if sched_write(&data[*progress..]) {
+        if sched_writes() {
+            if !sched_queue(&data[*progress..]) {
+                return Err(DrainErr::WouldBlock);
+            }
             *progress = data.len();
             continue;
         }

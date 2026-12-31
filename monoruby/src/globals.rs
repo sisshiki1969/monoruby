@@ -1756,11 +1756,14 @@ impl Globals {
     /// program replaced it, as CRuby's `rb_write_error_str` does (only
     /// the original `STDERR` is written to fd 2 directly, #2253). Answers
     /// whether it did; the caller then reports nothing itself. An
-    /// uncaught signal exception keeps its own path.
+    /// uncaught signal exception keeps its own path. The causes in
+    /// `shown` are left out, and those the report shows join them
+    /// ([`MonorubyErr::show_error_message_and_unshown_causes`]).
     pub(crate) fn report_through_replaced_stderr(
         &mut self,
         executor: &mut Executor,
         err: &MonorubyErr,
+        shown: &mut Vec<u64>,
     ) -> bool {
         if matches!(
             err.kind(),
@@ -1781,7 +1784,7 @@ impl Globals {
         {
             return false;
         }
-        let report = err.render_report(&self.store);
+        let report = err.render_report(&self.store, shown);
         let report = match String::from_utf8(report) {
             Ok(s) => Value::string(s),
             Err(e) => Value::bytes(e.into_bytes()),
@@ -1853,7 +1856,12 @@ impl Globals {
             let err_val = executor.take_ex_obj(self);
             executor.set_errinfo(err_val);
         }
-        let handler_status = executor.run_at_exit_handlers(self);
+        let by_handlers = executor.run_at_exit_handlers(self);
+        let (mut signal, handler_status) = match by_handlers {
+            Some(ExitBy::Signal(signo)) => (Some(signo), None),
+            Some(ExitBy::Status(status)) => (None, Some(status)),
+            None => (None, None),
+        };
         let status = match &res {
             Ok(_) => 0,
             Err(err) => match err.kind() {
@@ -1863,14 +1871,14 @@ impl Globals {
                         if is_interrupt {
                             err.show_error_message_and_all_loc(&self.store);
                         }
-                        crate::rvalue::io::flush_std_streams();
-                        crate::executor::terminate_with_signal(signo);
-                    }
-                    if let Some(obj) = err.original {
-                        MonorubyErr::render_report_messages(executor, self, obj);
-                    }
-                    if !self.report_through_replaced_stderr(executor, err) {
-                        err.show_error_message_and_all_loc(&self.store);
+                        signal = Some(signo);
+                    } else {
+                        if let Some(obj) = err.original {
+                            MonorubyErr::render_report_messages(executor, self, obj);
+                        }
+                        if !self.report_through_replaced_stderr(executor, err, &mut vec![]) {
+                            err.show_error_message_and_all_loc(&self.store);
+                        }
                     }
                     1
                 }
@@ -1880,6 +1888,10 @@ impl Globals {
         executor.run_finalizers(self);
         crate::rvalue::io::flush_open_files();
         executor.temp_clear(root_len);
+        if let Some(signo) = signal {
+            crate::rvalue::io::flush_std_streams();
+            crate::executor::terminate_with_signal(signo);
+        }
         crate::rvalue::io::finish_std_streams();
         std::process::exit(handler_status.unwrap_or(status))
     }
@@ -1982,7 +1994,7 @@ impl Globals {
             let err_val = executor.take_ex_obj(self);
             executor.set_errinfo(err_val);
         }
-        let handler_status = executor.run_at_exit_handlers(self);
+        let by_handlers = executor.run_at_exit_handlers(self);
         executor.set_errinfo(unwind_errinfo);
         // CRuby kills the remaining threads *after* the `at_exit`
         // handlers and *before* the uncaught-exception report: each
@@ -2049,33 +2061,47 @@ impl Globals {
         // A replaced `$stderr` gets the report now, while Ruby can still
         // run; the process then just exits with 1 (#2253).
         let res = match res {
-            Err(err) if self.report_through_replaced_stderr(&mut executor, &err) => Err(
-                MonorubyErr::new(MonorubyErrKind::SystemExit(1), "exit"),
-            ),
+            Err(err) if self.report_through_replaced_stderr(&mut executor, &err, &mut vec![]) => {
+                Err(MonorubyErr::new(MonorubyErrKind::SystemExit(1), "exit"))
+            }
             other => other,
         };
         // Nothing Ruby-level runs past this point, so the roots taken
         // before the exit handlers can go.
         executor.temp_clear(root_len);
-        // An exit status chosen by the handlers themselves (a
-        // `SystemExit` raised in one, or status 1 after an uncaught
-        // handler exception) overrides the script's own. The script's
-        // non-SystemExit error is still reported first, as CRuby
-        // prints both.
-        match handler_status {
-            Some(status) => {
-                if let Err(err) = res
-                    && !matches!(err.kind(), MonorubyErrKind::SystemExit(_))
-                {
-                    err.show_error_message_and_all_loc(&self.store);
+        // How the process ends is chosen by the last error of the exit
+        // sequence, where there was one (a `SystemExit` raised there, or
+        // status 1 after an uncaught exception), over the script's own
+        // end. The script's own error is still reported, as CRuby prints
+        // both, and a signal exception among the two kills the process,
+        // the script's first (`rb_ec_cleanup`).
+        let Some(by_handlers) = by_handlers else {
+            return res;
+        };
+        let (mut signal, status) = match by_handlers {
+            ExitBy::Signal(signo) => (Some(signo), 1),
+            ExitBy::Status(status) => (None, status),
+        };
+        if let Err(err) = res
+            && !matches!(err.kind(), MonorubyErrKind::SystemExit(_))
+        {
+            match err.signal_exception_signo(&self.store) {
+                Some((signo, is_interrupt)) => {
+                    if is_interrupt {
+                        err.show_error_message_and_all_loc(&self.store);
+                    }
+                    signal = Some(signo);
                 }
-                Err(MonorubyErr::new(
-                    MonorubyErrKind::SystemExit(status as i64),
-                    "exit",
-                ))
+                None => err.show_error_message_and_all_loc(&self.store),
             }
-            None => res,
         }
+        if let Some(signo) = signal {
+            crate::executor::terminate_with_signal(signo);
+        }
+        Err(MonorubyErr::new(
+            MonorubyErrKind::SystemExit(status as i64),
+            "exit",
+        ))
     }
 
     pub(crate) fn compile_script_eval(

@@ -34,8 +34,9 @@ class IO
     # builtins/io_buffer.rs calls this once), at the caller's line.
     def self.__experimental
       # The line of the program: a buffer made for a fiber scheduler's
-      # `io_read` is made under methods of the core.
-      at = caller.find { |line| !line.start_with?("<internal:") }&.sub(/:in .*\z/, "")
+      # `io_read` is made under methods of the core, the native ones
+      # among them (`<internal>:in 'IO#write'` under `puts`).
+      at = caller.find { |line| !line.start_with?("<internal") }&.sub(/:in .*\z/, "")
       Kernel.warn("#{at}#{": " if at}warning: IO::Buffer is experimental and both the Ruby and C " \
                   "interface may change in the future!", category: :experimental)
     end

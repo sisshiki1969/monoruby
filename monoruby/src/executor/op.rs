@@ -1496,6 +1496,39 @@ pub(crate) fn cmp_teq_values_bool(
     Ok(b)
 }
 
+/// How the process ends for an error of its exit sequence (CRuby's
+/// `exiting_split`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ExitBy {
+    /// With this status: a `SystemExit`'s own, 1 for any other error.
+    Status(i32),
+    /// Killed by this signal, as a `SignalException` that nothing
+    /// rescued ends it.
+    Signal(i32),
+}
+
+/// An error of the scheduler's `close`, the EXIT trap or an `at_exit`
+/// handler ([`Executor::run_at_exit_handlers`]).
+struct ExitSequenceError {
+    /// The exception, rooted on the temp stack.
+    exception: Value,
+    by: ExitBy,
+    /// What its report is made of, where it has one.
+    report: Option<MonorubyErr>,
+}
+
+impl ExitSequenceError {
+    /// The report, with the causes that are not in `shown`: through
+    /// `$stderr` where the program replaced it, as every report.
+    fn report(&self, vm: &mut Executor, globals: &mut Globals, shown: &mut Vec<u64>) {
+        if let Some(report) = &self.report
+            && !globals.report_through_replaced_stderr(vm, report, shown)
+        {
+            report.show_error_message_and_unshown_causes(&globals.store, shown);
+        }
+    }
+}
+
 /// How many dead objects' finalizers one safepoint has to run before it
 /// asks for another collection (`Executor::run_pending_finalizers`): an
 /// eighth of the cells a collection's budget of pages holds.
@@ -1510,97 +1543,126 @@ impl Executor {
     /// Each handler is dispatched via `#call`, matching CRuby: at_exit
     /// blocks are Procs.
     ///
-    /// Errors raised inside a handler do not abort the remaining ones,
-    /// but they do affect the process exit status, which is what the
-    /// returned value reports (`None` = leave the script's own status
-    /// alone):
+    /// The order is CRuby's `rb_ec_teardown`: the main thread's fiber
+    /// scheduler is closed, what `Signal.trap(:EXIT)` set runs, then the
+    /// handlers. An error in any of them does not stop the others:
     ///
-    /// - `SystemExit` (`exit` called from within a handler) makes its
-    ///   status the process exit status, overriding the main script's.
-    /// - Any other exception is printed like an uncaught exception, is
-    ///   exposed as `$!` to the handlers that run after it, and makes
-    ///   the process fail with status 1 (unless a `SystemExit` chose a
-    ///   status explicitly).
+    /// - The scheduler's is reported at once, as an uncaught exception
+    ///   is, and is `$!` from then on.
+    /// - The trap's is kept until the handlers are through and reported
+    ///   then, with its `#cause` chain (which starts at the exception the
+    ///   program ended with, the trap's `$!`). The handlers see no `$!`
+    ///   at all after it, not even the program's.
+    /// - A handler's is reported at once and is `$!` for the handlers
+    ///   that follow. Its causes are shown, up to the exception that was
+    ///   `$!` before it and to any cause an earlier handler's report
+    ///   showed (`rb_ec_exec_end_proc`).
     ///
-    /// Before any of them, the main thread's fiber scheduler is closed
-    /// (CRuby's `rb_ec_fiber_scheduler_finalize`, the first step of
-    /// `rb_ec_teardown`), with the same rules for an exception its
-    /// `close` raises — except that its report, like that of an uncaught
-    /// exception, carries the `#cause` chain (CRuby reports it with
-    /// `error_handle`, the at_exit handlers' errors without causes).
-    pub(crate) fn run_at_exit_handlers(&mut self, globals: &mut Globals) -> Option<i32> {
-        let mut status_override = None;
-        let mut handler_failed = false;
+    /// A `SystemExit` has no report, nor has a plain `SignalException`.
+    ///
+    /// What is returned is how the process ends for the *last* of these
+    /// errors (`None`: there was none, the script's own end decides): the
+    /// trap's when it raised, whatever the handlers did after it, else
+    /// the last handler's, else the scheduler's. CRuby takes it from the
+    /// `$!` the sequence leaves behind (`rb_ec_cleanup`, `mode0`).
+    pub(crate) fn run_at_exit_handlers(&mut self, globals: &mut Globals) -> Option<ExitBy> {
+        // The exceptions are in Rust locals across Ruby calls.
+        let root_len = self.temp_len();
+        let mut last = None;
         if let Err(err) = crate::builtins::close_scheduler(self, globals) {
-            if let MonorubyErrKind::SystemExit(status) = err.kind() {
-                status_override = Some(*status as i32);
-            } else {
-                self.set_error(err);
-                let err_val = self.take_ex_obj(globals);
-                self.set_errinfo(err_val);
-                if let Some(inner) = err_val.is_exception() {
-                    MonorubyErr::new_from_exception(inner)
-                        .with_original(err_val)
-                        .show_error_message_and_all_loc(&globals.store);
-                }
-                handler_failed = true;
-            }
+            let err = self.exit_sequence_error(globals, err);
+            err.report(self, globals, &mut vec![]);
+            self.set_errinfo(err.exception);
+            last = Some(err.by);
         }
         let call = IdentId::get_id("call");
         // What `Signal.trap(:EXIT)` set runs before the at_exit handlers
-        // (CRuby order), once, with the same error semantics: a handler
-        // is called with the pseudo-signal's number, a String command is
-        // evaluated.
+        // (CRuby order), once: a handler is called with the pseudo-
+        // signal's number, a String command is evaluated.
         use crate::codegen::signal_table::SignalDisposition;
-        let mut exit_trap =
-            match std::mem::replace(&mut globals.exit_trap, SignalDisposition::Default) {
-                trap @ (SignalDisposition::Handler(_) | SignalDisposition::Command(_)) => {
-                    Some(trap)
-                }
-                _ => None,
-            };
+        let trap_res = match std::mem::replace(&mut globals.exit_trap, SignalDisposition::Default) {
+            SignalDisposition::Command(command) => self.eval_trap_command(globals, command, 0),
+            SignalDisposition::Handler(handler) => {
+                let signo = Value::integer(0);
+                self.invoke_method_inner(globals, call, handler, &[signo], None, None)
+            }
+            _ => Ok(Value::nil()),
+        };
+        let trap_error = match trap_res {
+            Ok(_) => None,
+            Err(err) => {
+                // Made an exception while `$!` is still what the trap
+                // saw: that is its cause.
+                let err = self.exit_sequence_error(globals, err);
+                self.set_errinfo(Value::nil());
+                Some(err)
+            }
+        };
+        // The exceptions a handler's report does not show as causes.
+        let mut shown = vec![];
         // at_exit handlers run in reverse registration order.
-        loop {
-            let from_trap = exit_trap.is_some();
-            let res = match exit_trap.take() {
-                Some(SignalDisposition::Command(command)) => {
-                    self.eval_trap_command(globals, command, 0)
+        while let Some(handler) = globals.at_exit_handlers.pop() {
+            if let Err(err) = self.invoke_method_inner(globals, call, handler, &[], None, None) {
+                let before = self.errinfo();
+                let err = self.exit_sequence_error(globals, err);
+                if !before.is_nil() {
+                    shown.push(before.id());
                 }
-                Some(SignalDisposition::Handler(handler)) => {
-                    let signo = Value::integer(0);
-                    self.invoke_method_inner(globals, call, handler, &[signo], None, None)
-                }
-                _ => match globals.at_exit_handlers.pop() {
-                    Some(handler) => {
-                        self.invoke_method_inner(globals, call, handler, &[], None, None)
-                    }
-                    None => break,
-                },
-            };
-            if let Err(err) = res {
-                if let MonorubyErrKind::SystemExit(status) = err.kind() {
-                    status_override = Some(*status as i32);
-                } else {
-                    err.show_error_message_and_all_loc(&globals.store);
-                    handler_failed = true;
-                }
-                // Expose the exception as `$!` to the remaining
-                // handlers (mirrors CRuby, and is what the
-                // `$!.message` at_exit specs rely on), the SystemExit
-                // of an `exit` in a handler included. Not the one the
-                // EXIT trap raised: after that one the at_exit handlers
-                // see no `$!` at all, not even the exception the program
-                // ended with (CRuby).
-                if from_trap {
-                    self.set_errinfo(Value::nil());
-                } else {
-                    self.set_error(err);
-                    let err_val = self.take_ex_obj(globals);
-                    self.set_errinfo(err_val);
-                }
+                err.report(self, globals, &mut shown);
+                // `$!` for the handlers that remain (the `$!.message`
+                // at_exit specs rely on it), the SystemExit of an `exit`
+                // in a handler included.
+                self.set_errinfo(err.exception);
+                last = Some(err.by);
             }
         }
-        status_override.or(if handler_failed { Some(1) } else { None })
+        if let Some(err) = trap_error {
+            err.report(self, globals, &mut vec![]);
+            last = Some(err.by);
+        }
+        self.temp_clear(root_len);
+        last
+    }
+
+    /// An error of the exit sequence as the exception it is, which is
+    /// left on the temp stack: its cause is the `$!` of this moment, and
+    /// the texts of its report are rendered while Ruby can still run
+    /// ([`MonorubyErr::render_report_messages`]).
+    fn exit_sequence_error(
+        &mut self,
+        globals: &mut Globals,
+        err: MonorubyErr,
+    ) -> ExitSequenceError {
+        let exit_status = match err.kind() {
+            MonorubyErrKind::SystemExit(status) => Some(*status as i32),
+            _ => None,
+        };
+        self.set_error(err);
+        let exception = self.take_ex_obj(globals);
+        self.temp_push(exception);
+        if let Some(status) = exit_status {
+            return ExitSequenceError {
+                exception,
+                by: ExitBy::Status(status),
+                report: None,
+            };
+        }
+        let report = MonorubyErr::new_from_exception(exception.is_exception().unwrap())
+            .with_original(exception);
+        // CRuby's `exiting_split`: a signal exception ends the process
+        // by its signal, with a report unless it is a plain one.
+        let (by, shows) = match report.signal_exception_signo(&globals.store) {
+            Some((signo, is_interrupt)) => (ExitBy::Signal(signo), is_interrupt),
+            None => (ExitBy::Status(1), true),
+        };
+        if shows {
+            MonorubyErr::render_report_messages(self, globals, exception);
+        }
+        ExitSequenceError {
+            exception,
+            by,
+            report: shows.then_some(report),
+        }
     }
 
     /// Run the `ObjectSpace` finalizers at program termination — last,
@@ -1749,7 +1811,7 @@ impl Executor {
             MonorubyErr::render_report_messages(self, globals, obj);
             let err =
                 MonorubyErr::new_from_exception(obj.is_exception().unwrap()).with_original(obj);
-            if !globals.report_through_replaced_stderr(self, &err) {
+            if !globals.report_through_replaced_stderr(self, &err, &mut vec![]) {
                 err.show_error_message_and_all_loc(&globals.store);
             }
         }
