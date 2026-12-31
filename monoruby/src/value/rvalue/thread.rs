@@ -145,6 +145,10 @@ pub struct ThreadInner {
     /// (`native::fd_closing`): what the wait reports as "stream closed
     /// in another thread".
     pub(crate) park_fd_closed: bool,
+    /// While the thread is parked on a descriptor and goes on with its
+    /// operation there (`native::Continuation`): what a thread that
+    /// closes the descriptor stops it with.
+    pub(crate) gate: Option<std::sync::Arc<crate::scheduler::native::Gate>>,
     /// The kernel thread this thread is running on while it
     /// is inside a GVL-less region (`scheduler::without_gvl`: a syscall
     /// or foreign call that blocks in the kernel). `Some` only for the
@@ -301,6 +305,7 @@ impl ThreadInner {
             park_indefinite: false,
             park_fds: vec![],
             park_fd_closed: false,
+            gate: None,
             blocking_tid: None,
             blocking_ubf: None,
             native_tid: None,
@@ -349,6 +354,7 @@ impl ThreadInner {
             park_indefinite: false,
             park_fds: vec![],
             park_fd_closed: false,
+            gate: None,
             blocking_tid: None,
             blocking_ubf: None,
             native_tid: Some(crate::scheduler::current_kernel_tid()),
@@ -389,6 +395,7 @@ impl ThreadInner {
             park_indefinite: false,
             park_fds: vec![],
             park_fd_closed: false,
+            gate: None,
             blocking_tid: None,
             blocking_ubf: None,
             native_tid: None,

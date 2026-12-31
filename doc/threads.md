@@ -474,6 +474,55 @@ fd を持たない旧 `blocking_region` は全サイトが `blocking_io_region` 
   先にゼロで埋めない。以前は 8192 バイトずつ `resize(.., 0)` してから読んでいたので、
   20 MB の `f.read` が 2,442 回の `read(2)` と同数の `memset` になっていた。
 
+### 待ちの中で続ける read / write(#3311、#3344)
+
+would-block で止まった操作は、スレッドを park して fd の準備を待ち、操作を最初からやり直す。
+やり直しには GVL が要る。パイプは 64 KiB しか持たないので、数 MB の read / write は 64 KiB ごとに
+1 往復になる: パイプの両端に居る 2 スレッドは 1 GB で GVL を 16,000 回受け渡し(#3311)、
+計算し続けるスレッドが隣に居ると 1 往復ごとにそのタイムスライス(10 ms)を待つ
+(50 MB に 6 秒、#3344)。
+
+そこで、待ち(`native::park` の GVL を手放している区間)が操作のシステムコールを自分で続ける
+(`native::Continuation`、`builtins/io/unlocked.rs`)。`poll(2)` が fd を報告したら
+`read(2)` / `write(2)` を fd が空 / 満杯になるまで(最大 16 回)呼び、また poll する。
+頼まれた分が揃うか、ストリームが終わるか失敗するか、スレッドが起こされたら待ちを終え、
+操作は 1 回だけやり直されて、先に読まれたバイト(書き終えたバイト数)を受け取る。
+
+- **read**: 「中身に関係なく決まったバイト数を取る」read(`IO#read` の長さ付き / EOF まで。
+  `read_upto_by`)だけ。止まるときに残りのバイト数を `WaitHint::Read(n)` として残す。
+  待ちはストリームの pushback バッファ(操作がそれまでに読んだ分が入っている)を
+  取り出し、その後ろに直接読み足して、終わったら戻す(`IoInner::begin_read_on` /
+  `end_read_on`)。待ちの中の read が EOF かエラーに当たったら、やり直された操作の
+  次の read にそれを渡す(fiber scheduler のフックと同じ `Fed`)。
+- **write**: 呼び出し側のバイト列を fd に直接書く write(`write_region`: `IO#write` /
+  `#<<` / `#printf`)だけ。`bytes_for_write` が String を builtin のフレームの `Vec` に
+  写してあるので、GVL 無しで読んでも Ruby のスレッドからは届かない。バッファ越しの
+  書き込み(`WriteBuf::drain`)は対象外。
+- **対象の待ち**: fd が 3 以上で、それ自身が non-blocking(パイプ、popen の端、ソケット。
+  領域が一時的に立てた `NonblockGuard` は待ちの前に戻してあるので対象にならない)、
+  `IO#timeout` 無し、fiber scheduler 無し、macOS の名前付き FIFO でない、かつ
+  **他のスレッドが生きている**とき。スレッドが 1 本だけなら GVL は取り合いにならず、
+  続けても得が無い(fd に数 µs 早く反応して少ししか読めず、眠る回数が増える。子プロセス
+  から 1 GB 読むのが 6% 遅くなった)。
+- **割り込み**: `Thread#kill` / `#raise` / join の完了などは wake パイプで poll を終わらせる。
+  main スレッドへのシグナルも同じ(signal の wake fd)。システムコールを続けている最中の
+  スレッドのために、起こす側(`wake_parked`)は gate に印を付け(`Gate::wanted`)て
+  `SIGVTALRM` も送る。待つスレッドは各システムコールの前に、その印と(main なら)保留中の
+  シグナルを見て、あれば待ちを終える。シグナルは、fd が途中で blocking に変わっていた場合
+  (同じ open file description を標準ストリームとして継いだ子プロセスが exec でフラグを
+  落とす)にカーネルの中で止まっている呼び出しを `EINTR` で終わらせるため。
+- **close との競合**(`native::Gate`): 待つスレッドは各システムコールを gate のロックの下で
+  呼び、`fd_closing` は unpark に続けて gate を閉じて(`Gate::shut`: ロックが取れるまで
+  CPU を譲りながら待ち、それでも取れなければ 200 µs おきに `SIGVTALRM` を送る)から
+  `close(2)` に進む。閉じられた fd 番号を別のファイルが
+  取ったあとで読み書きすることは無い。popen の端を閉じるときも `fd_closing` を呼ぶ
+  (以前は呼んでおらず、待っていたスレッドは子プロセスの終了で起きて "closed stream" に
+  なっていた。CRuby は File と同じ "stream closed in another thread")。
+
+待ちの中の read は CRuby の「GVL 無しの blocking read」と同じく、相手が小刻みに書くと
+その都度起きる(1,000 バイトずつの write 30 万回で、読む側の `read(2)` が 4 万回 → 45 万回、
+sys 時間 0.45 → 0.9 秒。実時間は変わらない。CRuby は同じ負荷で 3 倍かかる)。
+
 ## 8. タイムスライス・プリエンプション(`preempt.rs`)
 
 協調型だけでは、busy-loop するスレッドが `Thread.pass` を呼ばない限り CPU を独占し、
