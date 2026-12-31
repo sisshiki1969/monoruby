@@ -254,6 +254,11 @@ jobs:
           end
           RUBY
 
+      - name: Patch yjit-bench's warmup harness not to load the benchmark gem
+        # It would activate a version other than the one erubi-rails and
+        # rubocop lock, and both would fail in Bundler.setup.
+        run: ruby .github/scripts/patch_warmup_harness.rb ../ruby-bench
+
       - name: bundle install yjit-bench
         working-directory: ../ruby-bench
         run: |
@@ -517,6 +522,11 @@ jobs:
             puts "patched: writes <output_path>.failures.json"
           end
           RUBY
+
+      - name: Patch yjit-bench's warmup harness not to load the benchmark gem
+        # It would activate a version other than the one erubi-rails and
+        # rubocop lock, and both would fail in Bundler.setup.
+        run: ruby .github/scripts/patch_warmup_harness.rb ../ruby-bench
 
       - name: bundle install yjit-bench
         working-directory: ../ruby-bench
