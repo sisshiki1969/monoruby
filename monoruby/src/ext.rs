@@ -244,7 +244,7 @@ impl ExtState {
             // `MrValue` slot and keeps it valid until it unregisters it.
             let bits = unsafe { std::ptr::read_volatile(*addr as *const MrValue) };
             if let Some(v) = val(bits)
-                && !v.is_packed_value()
+                && (!v.is_packed_value() || v.symbol_word().is_some())
             {
                 v.mark(alloc);
             }
@@ -2154,6 +2154,7 @@ unsafe extern "C" fn mr_type_of(_: *mut MrContext, v: MrValue) -> MrType {
     if v.is_float() {
         return MrType::Float;
     }
+    // capi.c R() relies on try_symbol promoting IDs exposed to C.
     if v.try_symbol().is_some() {
         return MrType::Symbol;
     }
@@ -2987,7 +2988,7 @@ unsafe extern "C" fn mr_temp_truncate(ctx: *mut MrContext, len: usize) {
 unsafe extern "C" fn mr_gc_pin(ctx: *mut MrContext, v: MrValue) {
     // SAFETY: the table's contract.
     let (_, globals) = unsafe { parts(ctx) };
-    if val(v).is_some_and(|v| !v.is_packed_value()) {
+    if val(v).is_some_and(|v| !v.is_packed_value() || v.symbol_word().is_some()) {
         *globals.ext.pins.entry(v).or_insert(0) += 1;
     }
 }
@@ -3832,7 +3833,11 @@ unsafe extern "C" fn mr_str_cptr(ctx: *mut MrContext, v: MrValue, len: *mut usiz
     let Some(mut s) = string_arg(vm, globals, v) else {
         return std::ptr::null_mut();
     };
-    let (ptr, n) = s.as_rstring_inner_mut().c_str_ptr();
+    let (ptr, n) = if s.is_process_string() {
+        (crate::rvalue::fstring::native_ptr(s), s.as_rstring_inner().len())
+    } else {
+        s.as_rstring_inner_mut().c_str_ptr()
+    };
     if !len.is_null() {
         // SAFETY: `len` is the caller's slot.
         unsafe { *len = n };
@@ -3921,7 +3926,11 @@ unsafe extern "C" fn mr_str_rptr(ctx: *mut MrContext, v: MrValue, len: *mut usiz
     let Some(mut s) = string_arg(vm, globals, v) else {
         return std::ptr::null_mut();
     };
-    let (ptr, n) = s.as_rstring_inner_mut().c_rptr();
+    let (ptr, n) = if s.is_process_string() {
+        (crate::rvalue::fstring::native_ptr(s), s.as_rstring_inner().len())
+    } else {
+        s.as_rstring_inner_mut().c_rptr()
+    };
     if !len.is_null() {
         // SAFETY: `len` is the caller's slot.
         unsafe { *len = n };
@@ -4056,6 +4065,9 @@ unsafe extern "C" fn mr_str_capacity(ctx: *mut MrContext, v: MrValue) -> i64 {
     let Some(mut s) = string_arg(vm, globals, v) else {
         return -1;
     };
+    if s.is_process_string() {
+        return s.as_rstring_inner().len().max(23) as i64;
+    }
     s.as_rstring_inner_mut().c_capacity() as i64
 }
 

@@ -492,7 +492,10 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     globals.store.set_kernel_hash_fid(kernel_hash);
     let kernel_eql = globals.define_builtin(kernel_class, builtin_sig("eql?", EQL__SIG));
     globals.store.set_kernel_eql_fid(kernel_eql);
-    globals.define_builtin_func(kernel_class, "dup", dup, 0);
+    globals.define_builtin(
+        kernel_class,
+        builtin("dup", dup, 0).inline(inline_gen2!(string_dup_inline)),
+    );
     globals.define_builtin(kernel_class, builtin_sig("clone", CLONE_VAL_SIG));
     let init_copy_fid = globals.define_builtin(
         kernel_class,
@@ -6907,6 +6910,41 @@ fn builtin_enumerator_kw(
 #[monoruby_builtin]
 fn dup(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     dup_object(vm, globals, lfp.self_val())
+}
+
+/// Keep Kernel as the method owner. Only specialize an exact String:
+/// subclasses and singleton classes need dup_object's class and hook logic.
+fn string_dup_inline(
+    state: &mut AbstractState,
+    ir: &mut AsmIr,
+    _: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    recv_class: Option<CachedClass>,
+    _: Option<CachedClass>,
+) -> bool {
+    use crate::codegen::jitgen::deopt_log::DeoptCause;
+
+    let site = &store[callid];
+    if !matches!(recv_class, Some(CachedClass::STRING)) || !site.is_simple() || site.pos_num != 0 {
+        return false;
+    }
+    state.load(ir, site.recv, GP::Rdx);
+    let using_fpr = state.get_using_fpr(ir);
+    let deopt = ir.new_deopt(state);
+    ir.inline(move |r#gen, _, labels, _| {
+        let exit = r#gen.deopt_label(labels, deopt, DeoptCause::Value(GP::Rdx));
+        r#gen.emit_string_dup(using_fpr, &exit);
+    });
+    state.def_reg2acc_class(ir, GP::Rax, site.dst, STRING_CLASS);
+    true
+}
+
+/// Ordinary bare Strings and allocator refills. As in dup_object, a bare
+/// String runs no copy hooks and does not inherit finalizers.
+pub(crate) extern "C" fn dup_bare_string(receiver: Value) -> Value {
+    debug_assert!(is_bare_string(receiver));
+    receiver.dup()
 }
 
 /// `Kernel#dup` for a class with a faster `dup` of its own for the plain

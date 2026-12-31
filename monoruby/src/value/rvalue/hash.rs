@@ -1662,10 +1662,10 @@ impl<'a> HashRef<'a> {
                         None => return Ok(false),
                     },
                 };
-                if !k.is_packed_value() {
+                if k.needs_gc_root() {
                     vm.temp_set(slot, k);
                 }
-                if !v.is_packed_value() {
+                if v.needs_gc_root() {
                     vm.temp_set(slot + 1, v);
                 }
                 if f(vm, globals, i, k, v)? {

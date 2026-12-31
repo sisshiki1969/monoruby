@@ -23,8 +23,14 @@ pub(super) fn init(globals: &mut Globals) {
         builtin_sig("==", EQ_SIG).inline(inline_gen2!(symbol_eq)),
     );
     globals.store.set_symbol_eq_fid(eq_fid);
-    globals.define_builtin_func(SYMBOL_CLASS, "to_s", sym_to_s, 0);
-    globals.define_builtin_func(SYMBOL_CLASS, "name", sym_name, 0);
+    globals.define_builtin(
+        SYMBOL_CLASS,
+        builtin("to_s", sym_to_s, 0).inline(inline_gen2!(symbol_to_s_gen)),
+    );
+    globals.define_builtin(
+        SYMBOL_CLASS,
+        builtin("name", sym_name, 0).inline(inline_gen2!(symbol_name_gen)),
+    );
     globals.define_builtin_func(SYMBOL_CLASS, "inspect", sym_inspect, 0);
     let to_proc_fid = globals.define_builtin_func(SYMBOL_CLASS, "to_proc", sym_to_proc, 0);
     globals.store.set_symbol_to_proc_fid(to_proc_fid);
@@ -88,35 +94,95 @@ pub(super) fn init(globals: &mut Globals) {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Symbol/i/to_s.html]
 #[monoruby_builtin]
-fn sym_to_s(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let inner = symbol_string_inner(lfp.self_val().as_symbol());
+fn sym_to_s(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(runtime_symbol_to_string(globals, lfp.self_val(), None))
+}
+
+/// Also the JIT fallback for non-local IDs, long names and allocator refill.
+pub(crate) extern "C" fn runtime_symbol_to_string(
+    globals: &mut Globals,
+    receiver: Value,
+    local: Option<Value>,
+) -> Value {
+    let name = local.unwrap_or_else(|| symbol_name(globals, receiver.symbol_word().unwrap()));
+    // A fresh String, sharing the frozen name until the first write.
+    // string_copy_inner copies inline names and fstrings without room
+    // for a C terminator, and records the GC root for shared buffers.
+    chilled_string(crate::value::rvalue::string_copy_inner(name))
+}
+
+/// Allocation fallback used only by the JIT for inline-sized literals.
+pub(crate) extern "C" fn symbol_to_string(receiver: Value) -> Value {
+    chilled_string(symbol_string_inner(receiver.symbol_word().unwrap()))
+}
+
+#[inline]
+fn chilled_string(inner: RStringInner) -> Value {
     let mut result = Value::string_from_inner(inner);
     result.set_chilled();
-    Ok(result)
+    result
+}
+
+fn symbol_to_s_gen(
+    state: &mut AbstractState,
+    ir: &mut AsmIr,
+    _: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    _: Option<CachedClass>,
+    _: Option<CachedClass>,
+) -> bool {
+    let site = &store[callid];
+    if !site.is_simple() || site.pos_num != 0 || crate::value::debug_frozen_string_log() {
+        return false;
+    }
+    // Short literals need no lookup. Long literals use the same
+    // VM-local cache as a variable, including pre-registered names.
+    if let Some(sym) = state.is_symbol_literal(site.recv)
+        && let Some(data) = sym.with_symbol_bytes(|bytes, enc| {
+            if bytes.len() > STRING_INLINE_CAP {
+                return None;
+            }
+            RStringInner::from_encoding(bytes, enc).inline_copyable()
+        })
+    {
+        let using_fpr = state.get_using_fpr(ir);
+        ir.inline(move |r#gen, _, _, _| r#gen.emit_symbol_to_s(Value::symbol(sym), data, using_fpr));
+        state.def_reg2acc_class(ir, GP::Rax, site.dst, STRING_CLASS);
+    } else {
+        inline_symbol_name(state, ir, site, true);
+    }
+    true
+}
+
+fn symbol_name_gen(
+    state: &mut AbstractState,
+    ir: &mut AsmIr,
+    _: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    _: Option<CachedClass>,
+    _: Option<CachedClass>,
+) -> bool {
+    let site = &store[callid];
+    if !site.is_simple() || site.pos_num != 0 {
+        return false;
+    }
+    inline_symbol_name(state, ir, site, false);
+    true
+}
+
+fn inline_symbol_name(state: &mut AbstractState, ir: &mut AsmIr, site: &CallSiteInfo, copy: bool) {
+    state.load(ir, site.recv, GP::Rsi);
+    let using_fpr = state.get_using_fpr(ir);
+    ir.inline(move |r#gen, _, _, _| r#gen.emit_symbol_name(copy, using_fpr));
+    state.def_reg2acc_class(ir, GP::Rax, site.dst, STRING_CLASS);
 }
 
 /// The String content of `Symbol#to_s`, without the object: the name's
 /// bytes under the symbol's encoding.
 pub(crate) fn symbol_string_inner(sym: IdentId) -> RStringInner {
-    // Borrow the name in place: cloning it cost a `String` malloc + free
-    // on every `Symbol#to_s` on top of the result's own buffer.
-    sym.with_ident_name(|ident_name, recorded| {
-        let (bytes, default_enc) = match ident_name {
-            IdentName::Utf8(s) => {
-                let enc = if s.is_ascii() {
-                    Encoding::UsAscii
-                } else {
-                    Encoding::UTF8
-                };
-                (s.as_bytes(), enc)
-            }
-            IdentName::Bytes(b) => (b.as_slice(), Encoding::Ascii8),
-        };
-        // A recorded source encoding (set by `String#to_sym` for
-        // UTF-16/32 etc.) overrides the byte-derived default.
-        let enc = recorded.unwrap_or(default_enc);
-        RStringInner::from_encoding(bytes, enc)
-    })
+    sym.with_symbol_bytes(RStringInner::from_encoding)
 }
 
 ///
@@ -130,32 +196,20 @@ pub(crate) fn symbol_string_inner(sym: IdentId) -> RStringInner {
 /// [https://docs.ruby-lang.org/ja/latest/method/Symbol/i/name.html]
 #[monoruby_builtin]
 fn sym_name(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(symbol_name(globals, lfp.self_val().as_symbol()))
+    Ok(runtime_symbol_name(globals, lfp.self_val()))
 }
 
-/// The frozen String of *sym*'s name, one object per Symbol (CRuby's
-/// `rb_sym2str`).
+pub(crate) extern "C" fn runtime_symbol_name(globals: &mut Globals, receiver: Value) -> Value {
+    symbol_name(globals, receiver.symbol_word().unwrap())
+}
+
+#[inline]
 pub(crate) fn symbol_name(globals: &mut Globals, sym: IdentId) -> Value {
-    if let Some(&v) = globals.symbol_names.get(&sym) {
-        return v;
+    if sym.high() {
+        sym.runtime_name()
+    } else {
+        globals.symbol_names.get_or_insert(sym)
     }
-    let ident_name = sym.get_ident_name_clone();
-    let (bytes, default_enc) = match &ident_name {
-        IdentName::Utf8(s) => {
-            let enc = if s.is_ascii() {
-                Encoding::UsAscii
-            } else {
-                Encoding::UTF8
-            };
-            (s.as_bytes(), enc)
-        }
-        IdentName::Bytes(b) => (b.as_slice(), Encoding::Ascii8),
-    };
-    let enc = sym.symbol_encoding().unwrap_or(default_enc);
-    // The fstring of the name (`rb_sym2str`), held by `symbol_names`.
-    let v = fstring::fstr(bytes, enc);
-    globals.symbol_names.insert(sym, v);
-    v
 }
 
 ///
@@ -170,7 +224,7 @@ pub(crate) fn symbol_name(globals: &mut Globals, sym: IdentId) -> Value {
 /// [https://docs.ruby-lang.org/ja/latest/method/Symbol/i/inspect.html]
 #[monoruby_builtin]
 fn sym_inspect(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let sym = lfp.self_val().as_symbol();
+    let sym = lfp.self_val().symbol_word().unwrap();
     if let Some(inner) = crate::value::inspect_symbol_in_resenc(sym, &globals.store) {
         return Ok(Value::string_from_inner(inner));
     }
@@ -256,7 +310,7 @@ pub(crate) const SYMBOL_STRING_METHODS: [&str; 12] = [
 /// encoding. What `Symbol#to_s` answers while nobody has redefined it,
 /// less the chilled flag.
 fn sym_string(sym: Value) -> Value {
-    Value::string_from_inner(symbol_string_inner(sym.as_symbol()))
+    Value::string_from_inner(symbol_string_inner(sym.symbol_word().unwrap()))
 }
 
 /// Run String's builtin `which` on the name of `sym`.
@@ -291,7 +345,7 @@ fn sym_string_map(
     args: &[Value],
 ) -> Result<Value> {
     let s = sym_string_call(vm, globals, sym, which, args, None)?;
-    Ok(Value::symbol(crate::builtins::string::intern_string(
+    Ok(Value::symbol(crate::builtins::string::runtime_symbol(
         &globals.store,
         s.as_rstring_inner(),
     )?))
@@ -412,7 +466,7 @@ fn sym_match_p(
 /// [https://docs.ruby-lang.org/ja/latest/method/Symbol/i/length.html]
 #[monoruby_builtin]
 fn sym_length(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let inner = symbol_string_inner(lfp.self_val().as_symbol());
+    let inner = symbol_string_inner(lfp.self_val().symbol_word().unwrap());
     Ok(Value::integer(inner.char_length() as i64))
 }
 
@@ -426,11 +480,9 @@ fn sym_length(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 fn sym_empty(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let empty = lfp
         .self_val()
-        .as_symbol()
-        .with_ident_name(|name, _| match name {
-            IdentName::Utf8(s) => s.is_empty(),
-            IdentName::Bytes(b) => b.is_empty(),
-        });
+        .symbol_word()
+        .unwrap()
+        .with_symbol_bytes(|bytes, _| bytes.is_empty());
     Ok(Value::bool(empty))
 }
 
@@ -546,7 +598,7 @@ fn sym_casecmp(
     _: BytecodePtr,
     arg0: Value,
 ) -> Result<Value> {
-    if arg0.try_symbol().is_none() {
+    if arg0.symbol_word().is_none() {
         return Ok(Value::nil());
     }
     let other = sym_string(arg0);
@@ -569,7 +621,7 @@ fn sym_casecmp_p(
     _: BytecodePtr,
     arg0: Value,
 ) -> Result<Value> {
-    if arg0.try_symbol().is_none() {
+    if arg0.symbol_word().is_none() {
         return Ok(Value::nil());
     }
     let other = sym_string(arg0);
@@ -601,7 +653,7 @@ fn sym_start_with(
     _: BytecodePtr,
     #[variadic] prefixes: &[Value],
 ) -> Result<Value> {
-    let inner = symbol_string_inner(lfp.self_val().as_symbol());
+    let inner = symbol_string_inner(lfp.self_val().symbol_word().unwrap());
     crate::builtins::string::string_start_with(vm, globals, &inner, Value::nil(), prefixes)
 }
 
@@ -622,7 +674,7 @@ fn sym_end_with(
     _: BytecodePtr,
     #[variadic] suffixes: &[Value],
 ) -> Result<Value> {
-    let inner = symbol_string_inner(lfp.self_val().as_symbol());
+    let inner = symbol_string_inner(lfp.self_val().symbol_word().unwrap());
     crate::builtins::string::string_end_with(vm, globals, &inner, suffixes)
 }
 
@@ -650,7 +702,7 @@ fn all_symbols(_: &mut Executor, _: &mut Globals, _lfp: Lfp, _: BytecodePtr) -> 
 #[monoruby_builtin]
 fn cmp(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr, rhs: Value) -> Result<Value> {
     let lhs = lfp.self_val();
-    match (lhs.as_symbol(), rhs.try_symbol()) {
+    match (lhs.symbol_word().unwrap(), rhs.symbol_word()) {
         (lhs, Some(rhs)) => Ok(Value::from_ord(lhs.compare(&rhs))),
         (_, None) => Ok(Value::nil()),
     }
@@ -665,7 +717,7 @@ fn cmp(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr, rhs: Value) 
 #[monoruby_builtin]
 fn eq(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr, rhs: Value) -> Result<Value> {
     let lhs = lfp.self_val();
-    match (lhs.as_symbol(), rhs.try_symbol()) {
+    match (lhs.symbol_word().unwrap(), rhs.symbol_word()) {
         (lhs, Some(rhs)) => Ok(Value::bool(lhs == rhs)),
         (_, None) => Ok(Value::bool(false)),
     }

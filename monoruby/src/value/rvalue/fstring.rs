@@ -1,67 +1,173 @@
-//! The fstring table.
-//!
-//! CRuby keeps one String per content (`rb_fstring`): `-str`, a frozen
-//! string literal, `Symbol#name`, `Module#name`, and the copy a Hash
-//! makes of an unfrozen String key (`rb_hash_key_str`) all answer it, so
-//! `h.keys[0].equal?(-"k")`. This is that table: content (bytes and
-//! encoding) → the fstring of that content.
-//!
-//! The table is *weak*: the collector does not trace it. An entry is
-//! found by content while its String is alive and taken out when the
-//! String's cell is freed (`RValue::release_owned`, the way CRuby's
-//! `rb_str_free` deletes from its table). Whoever wants an fstring to
-//! stay has to hold it like any other object: a literal is held by the
-//! bytecode that names it (`Store::push_literal`), a name by its Symbol
-//! (`Globals::symbol_names`) or its class, while what a program
-//! makes as it runs — `-str`, a Hash key, a key of a JSON object — goes
-//! when the program lets go of it. (Such Strings were rooted by a pool
-//! of their own once, and a process that parsed JSON keyed by ids grew
-//! for as long as it ran: #3063.)
-//!
-//! An entry may name a String nothing references any more. Until a
-//! collection finds it dead, handing it out again is sound: an fstring
-//! is a bare frozen String, with nothing behind it to trace. Once a
-//! collection has found it dead it must not be: the sweep is lazy
-//! (`Allocator::lazy_sweep_step`), so Ruby code runs between the mark
-//! that condemned the String and the sweep that frees it, and a String
-//! handed out in between would be freed under its new holder. Such an
-//! entry is treated as absent (`alloc::is_unswept_garbage`), and an
-//! entry for a new String goes in next to it; `forget` removes only the
-//! entry naming the cell it is given, so the sweep that frees the old
-//! String leaves the new one alone.
-//!
-//! `forget` finds the entry by hashing the String's content, so an
-//! fstring this table holds must own its bytes: a view's root may be
-//! freed earlier in the same sweep, and the content `forget` would hash
-//! is then gone, leaving an entry for a freed cell (#2559). The Strings
-//! made here are copied out of a view (`RStringInner::fstring_copy`), and
-//! `string_substring` never turns an fstring into a view.
-//!
-//! A sweep can run inside any allocation, and so drop an fstring (and
-//! call `forget`) there: nothing may allocate while it holds the table's
-//! borrow.
-//!
-//! An entry keeps the 64-bit hash of its content, computed once per
-//! operation and never again. Two contents with one hash are two
-//! entries, told apart by comparing the contents.
+//! Each process fstring is a frozen RValue outside the arena, with a
+//! precomputed coderange and no outgoing GC edges. Ruby uses its address
+//! directly. Major collections trace these leaves in a per-VM side table.
+//! A cell lives until every VM releases it, or forever once a permanent ID pins it.
+//! A pre-frozen receiver registered by unary minus keeps its own identity
+//! within that VM. Only these arena strings participate in lazy sweeping.
 
 use super::*;
-use crate::vm::FSTRINGS;
+use crate::fork::ForkableRwLock;
 use hashbrown::HashTable;
 use std::convert::Infallible;
 use std::hash::{Hash, Hasher};
 
-/// The hash of the content and the fstring of that content, as a raw
-/// cell (not a root).
-type Entry = (u64, Value);
+static POOL: ForkableRwLock<FstringTable> = ForkableRwLock::new(FstringTable::default);
+pub(crate) type ForkLock = crate::fork::ForkGuard<FstringTable>;
 
-/// The live fstrings, by content.
+pub(crate) fn prepare_fork() -> ForkLock {
+    POOL.prepare_fork()
+}
+
+fn vm_id() -> usize {
+    crate::vm::vm() as *const _ as usize
+}
+
+struct Entry {
+    hash: u64,
+    canonical: Value,
+    permanent: bool,
+    // The identifier table owns a reference until every VM has dropped
+    // this immediate symbol, independently of String references.
+    dynamic: Option<IdentId>,
+    handles: smallvec::SmallVec<[(usize, Value); 1]>,
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        // SAFETY: created by Box::into_raw in entry(). The last VM has
+        // released the cell. Pinned entries are never removed. RValue's union
+        // needs its active field dropped explicitly, without calling forget.
+        unsafe {
+            let mut cell = Box::from_raw(self.canonical.id() as *mut RValue);
+            ManuallyDrop::drop(&mut cell.kind.string);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct FstringTable {
     table: HashTable<Entry, (), (), Infallible>,
 }
 
-fn content_hash(bytes: &[u8], enc: Encoding) -> u64 {
+impl FstringTable {
+    fn entry(&mut self, hash: u64, bytes: &[u8], enc: Encoding) -> &mut Entry {
+        let Ok(found) = self.table.find_entry(
+            hash,
+            |e, _, _| Ok(e.hash == hash && has_content(e.canonical, bytes, enc)),
+            &mut (),
+            &mut (),
+        );
+        match found {
+            Ok(e) => e.into_mut(),
+            Err(_) => {
+                let inner = RStringInner::fstring_from_bytes(bytes, enc, enc.classify(bytes));
+                let mut cell = Box::new(RValue::new_string_from_inner(inner));
+                cell.set_fstr();
+                cell.header.set_age(AGE_MAX);
+                cell.set_old();
+                let entry = Entry {
+                    hash,
+                    canonical: Value::from_ptr(Box::into_raw(cell)),
+                    permanent: false,
+                    dynamic: None,
+                    handles: Default::default(),
+                };
+                self.table.insert_unique(hash, entry, |e| e.hash).into_mut()
+            }
+        }
+    }
+}
+
+/// The identifier table borrows bytes for reverse lookup. Pinned cells
+/// never move or disappear. Only expose read-only operations on them:
+/// even frozen Ruby objects normally have mutable metadata.
+#[repr(transparent)]
+#[derive(Copy, Clone)]
+pub(crate) struct Pinned(Value);
+
+impl Pinned {
+    pub(crate) fn bytes(self) -> &'static [u8] {
+        // SAFETY: the pool permanently owns this immutable cell and buffer.
+        let cell = unsafe { &*(self.0.id() as *const RValue) };
+        unsafe { cell.as_rstring() }.as_bytes()
+    }
+
+    pub(crate) fn encoding(self) -> Encoding {
+        self.0.as_rstring_inner().encoding()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn id(self) -> u64 {
+        self.0.id()
+    }
+}
+
+pub(crate) fn pin(bytes: &[u8], enc: Encoding) -> Pinned {
+    let mut pool = POOL.write().unwrap();
+    let entry = pool.entry(content_hash(bytes, enc), bytes, enc);
+    entry.permanent = true;
+    Pinned(entry.canonical)
+}
+
+// Called only with the identifier lock held. Lock order is ID -> POOL.
+pub(crate) fn dynamic(
+    bytes: &[u8],
+    enc: Encoding,
+    hash: u64,
+    candidate: IdentId,
+) -> (IdentId, Value, Value) {
+    let mut pool = POOL.write().unwrap();
+    let entry = pool.entry(hash, bytes, enc);
+    let id = *entry.dynamic.get_or_insert(candidate);
+    // Establish the VM's handle while the bucket is already in hand.
+    // Symbol#name can then return it directly, including on the first call.
+    (id, entry.canonical, expose(entry, None))
+}
+
+pub(crate) fn dynamic_id(bytes: &[u8], enc: Encoding) -> Option<IdentId> {
+    let hash = content_hash(bytes, enc);
+    let pool = POOL.read().unwrap();
+    let Ok(found) = pool.table.find(
+        hash,
+        |e, _, _| Ok(e.hash == hash && has_content(e.canonical, bytes, enc)),
+        &mut (),
+        &mut (),
+    );
+    found?.dynamic
+}
+
+pub(crate) fn detach_symbol(id: IdentId, v: Value) {
+    let inner = v.as_rstring_inner();
+    let hash = content_hash(inner.as_bytes(), inner.encoding());
+    let mut pool = POOL.write().unwrap();
+    let Ok(found) =
+        pool.table
+            .find_entry(hash, |e, _, _| Ok(e.dynamic == Some(id)), &mut (), &mut ());
+    let mut slot = found.ok().expect("symbol owns its fstring");
+    let e = slot.get_mut();
+    e.dynamic = None;
+    if !e.permanent && e.handles.is_empty() {
+        slot.remove();
+    }
+}
+
+pub(crate) fn remove_vm(vm: &crate::vm::Vm) {
+    retain_vms(|id| id != vm as *const _ as usize);
+}
+
+pub(crate) fn after_fork() {
+    let current = vm_id();
+    retain_vms(|id| id == current);
+}
+
+fn retain_vms(keep: impl Fn(usize) -> bool) {
+    POOL.write().unwrap().table.retain(|entry| {
+        entry.handles.retain(|(id, _)| keep(*id));
+        entry.permanent || entry.dynamic.is_some() || !entry.handles.is_empty()
+    });
+}
+
+pub(crate) fn content_hash(bytes: &[u8], enc: Encoding) -> u64 {
     let mut hasher = fxhash::FxHasher::default();
     hasher.write(bytes);
     enc.hash(&mut hasher);
@@ -72,118 +178,329 @@ fn content_hash(bytes: &[u8], enc: Encoding) -> u64 {
 }
 
 #[inline]
-fn has_content(v: Value, bytes: &[u8], enc: Encoding) -> bool {
+pub(crate) fn has_content(v: Value, bytes: &[u8], enc: Encoding) -> bool {
     let s = v.as_rstring_inner();
     s.encoding() == enc && s.as_bytes() == bytes
 }
 
-/// Whether the table's entry `v` is garbage a lazy sweep has yet to
-/// free: such an entry is no longer there.
-fn is_dead(v: Value) -> bool {
-    crate::alloc::is_unswept_garbage(v.rvalue())
+#[derive(Default)]
+pub(crate) struct Local {
+    // canonical address -> the frozen receiver of unary minus in this VM.
+    registered: fxhash::FxHashMap<u64, Value>,
+    // Foreign code may write through a pointer. Never expose the shared
+    // buffer, even to nominally read-only calls. Keep each address stable.
+    buffers: fxhash::FxHashMap<u64, Box<[u8]>>,
 }
 
-#[inline]
-fn lookup(hash: u64, bytes: &[u8], enc: Encoding) -> Option<Value> {
-    FSTRINGS.with_borrow(|t| {
-        let Ok(found) = t.table.find(
-            hash,
-            |(h, v), _, _| Ok(*h == hash && !is_dead(*v) && has_content(*v, bytes, enc)),
-            &mut (),
-            &mut (),
-        );
-        found.map(|(_, v)| *v)
+pub(crate) fn native_ptr(v: Value) -> *mut u8 {
+    debug_assert!(v.is_process_string());
+    crate::vm::STRING_STATE.with_borrow_mut(|local| {
+        local
+            .buffers
+            .entry(v.id())
+            .or_insert_with(|| {
+                let bytes = v.as_rstring_inner().as_bytes();
+                let mut buf = vec![0; bytes.len().max(23) + 4];
+                buf[..bytes.len()].copy_from_slice(bytes);
+                buf.into_boxed_slice()
+            })
+            .as_mut_ptr()
     })
 }
 
-/// Enter `v`, whose content `lookup` has not found.
-fn insert(hash: u64, v: Value) {
-    debug_assert!(v.rvalue().is_fstr());
-    debug_assert!(!v.as_rstring_inner().is_shared(), "an fstring must own its bytes");
-    FSTRINGS.with_borrow_mut(|t| {
-        t.table.insert_unique(hash, (hash, v), |(h, _)| *h);
-    });
+fn registered(canonical: Value) -> Option<Value> {
+    crate::vm::STRING_STATE.with_borrow(|local| {
+        local
+            .registered
+            .get(&canonical.id())
+            .copied()
+            .filter(|v| !crate::alloc::is_unswept_garbage(v.rvalue()))
+    })
 }
 
-/// The fstring of `(bytes, enc)`: the one that is alive, or the String
-/// `make` answers — a frozen bare String of that content with the
-/// fstring bit set — which becomes it.
-///
-/// `make` runs outside the table's borrow: it allocates, and an
-/// allocation may sweep, which drops dead fstrings and so calls `forget`
-/// on the table. A sweep only takes entries out, so what `lookup` did not
-/// find is still not there afterwards.
-pub(crate) fn intern(bytes: &[u8], enc: Encoding, make: impl FnOnce() -> Value) -> Value {
-    let hash = content_hash(bytes, enc);
-    if let Some(v) = lookup(hash, bytes, enc) {
-        return v;
+/// Pinned names need neither a pool lookup nor a VM-specific String.
+pub(crate) fn symbol_name(sym: IdentId) -> Value {
+    let v = sym.canonical_name().0;
+    if let Some(receiver) = registered(v) {
+        return receiver;
     }
-    let v = make();
-    insert(hash, v);
+    crate::alloc::ALLOC.with_borrow_mut(|a| a.expose_permanent(v));
     v
 }
 
-/// The fstring of `(bytes, enc)` (`rb_fstring_new`), made if there is
-/// none. Nothing but the caller holds it.
 pub(crate) fn fstr(bytes: &[u8], enc: Encoding) -> Value {
-    intern(bytes, enc, || {
-        // With a spare byte, so that its substrings can share its buffer
-        // (`RStringInner::fstring_copy`).
-        let inner = RStringInner::from_encoding_scanned(bytes, enc).fstring_copy();
-        let mut v = Value::string_from_inner(inner);
-        v.set_fstring();
+    intern(bytes, enc, None)
+}
+
+pub(crate) fn register(s: Value) -> Value {
+    if s.rvalue().is_fstr() {
+        return s;
+    }
+    let inner = s.as_rstring_inner();
+    intern(inner.as_bytes(), inner.encoding(), Some(s))
+}
+
+fn intern(bytes: &[u8], enc: Encoding, receiver: Option<Value>) -> Value {
+    let hash = content_hash(bytes, enc);
+    let mut pool = POOL.write().unwrap();
+    expose(pool.entry(hash, bytes, enc), receiver)
+}
+
+fn expose(e: &mut Entry, receiver: Option<Value>) -> Value {
+    let vm = vm_id();
+    let v = e.canonical;
+    if let Some(s) = registered(v) {
+        return s;
+    }
+    crate::alloc::ALLOC.with_borrow_mut(|a| {
+        if a.has_fstring(v) {
+            return v;
+        }
+        if let Some(mut s) = receiver {
+            // A view's root might otherwise be swept before forget (#2559).
+            s.as_rstring_inner_mut().detach();
+            s.set_fstring();
+            crate::vm::STRING_STATE.with_borrow_mut(|local| {
+                local.registered.insert(v.id(), s);
+            });
+            e.handles.push((vm, s));
+            return s;
+        }
+        if e.permanent {
+            a.expose_permanent(v);
+        } else {
+            e.handles.push((vm, v));
+            a.expose_fstring(v);
+        }
         v
     })
 }
 
-/// The fstring of the content of `s`, a frozen, bare String: when there
-/// is none yet, `s` itself becomes it instead of a copy, as CRuby's
-/// `rb_fstring` registers an already frozen receiver.
-pub(crate) fn register(mut s: Value) -> Value {
-    debug_assert!(s.is_frozen());
-    let inner = s.as_rstring_inner();
-    let hash = content_hash(inner.as_bytes(), inner.encoding());
-    if let Some(v) = lookup(hash, inner.as_bytes(), inner.encoding()) {
-        return v;
-    }
-    // An fstring owns its bytes (#2559): a view is made independent
-    // first, as CRuby's `str_make_independent`.
-    s.as_rstring_inner_mut().detach();
-    s.set_fstring();
-    insert(hash, s);
-    s
+/// Remove the reference of a VM that no longer reaches a shared cell.
+pub(crate) fn release(addr: usize) {
+    crate::vm::STRING_STATE.with_borrow_mut(|local| {
+        local.buffers.remove(&(addr as u64));
+    });
+    let v = Value::from_u64(addr as u64);
+    let inner = v.as_rstring_inner();
+    remove_handle(
+        vm_id(),
+        v.id(),
+        content_hash(inner.as_bytes(), inner.encoding()),
+    );
 }
 
-/// `cell`, an fstring, is being freed: it stops being findable. During
-/// the interpreter's teardown there is no table left to update.
+/// Only arena-allocated registered receivers pass through lazy sweep.
 pub(crate) fn forget(cell: &RValue) {
+    let Some(vm) = crate::vm::vm_try() else {
+        return;
+    };
     // SAFETY: the caller hands in a String cell.
     let s = unsafe { cell.as_rstring() };
-    let hash = content_hash(s.as_bytes(), s.encoding());
-    let _ = FSTRINGS.try_with(|t| {
-        let mut t = t.borrow_mut();
-        let Ok(found) = t.table.find_entry(
-            hash,
-            |(_, v), _, _| Ok(std::ptr::eq(v.rvalue(), cell)),
-            &mut (),
-            &mut (),
-        );
-        if let Ok(entry) = found {
-            entry.remove();
-        }
-    });
+    remove_handle(
+        vm as *const _ as usize,
+        cell as *const _ as u64,
+        content_hash(s.as_bytes(), s.encoding()),
+    );
 }
 
-/// How many Strings the table holds, for the tests.
+fn remove_handle(vm: usize, addr: u64, hash: u64) {
+    let mut pool = POOL.write().unwrap();
+    let Ok(found) = pool.table.find_entry(
+        hash,
+        |e, _, _| {
+            Ok(e.hash == hash
+                && (e.canonical.id() == addr
+                    || e.handles.iter().any(|(id, v)| *id == vm && v.id() == addr)))
+        },
+        &mut (),
+        &mut (),
+    );
+    if let Ok(mut slot) = found {
+        let e = slot.get_mut();
+        if addr != e.canonical.id() {
+            crate::vm::STRING_STATE.with_borrow_mut(|local| {
+                if local
+                    .registered
+                    .get(&e.canonical.id())
+                    .is_some_and(|v| v.id() == addr)
+                {
+                    local.registered.remove(&e.canonical.id());
+                }
+            });
+        }
+        e.handles.retain(|(id, v)| *id != vm || v.id() != addr);
+        if !e.permanent && e.dynamic.is_none() && e.handles.is_empty() {
+            slot.remove();
+        }
+    }
+}
+
 #[cfg(test)]
-pub(crate) fn len() -> usize {
-    FSTRINGS.with_borrow(|t| t.table.len())
+fn len() -> usize {
+    let vm = vm_id();
+    POOL.read()
+        .unwrap()
+        .table
+        .iter()
+        .map(|e| e.handles.iter().filter(|(id, _)| *id == vm).count())
+        .sum()
 }
 
 #[cfg(test)]
 mod tests {
     use crate::tests::*;
     use crate::value::Encoding;
+
+    fn canonical(bytes: &[u8], enc: Encoding) -> Option<u64> {
+        let hash = super::content_hash(bytes, enc);
+        let pool = super::POOL.read().unwrap();
+        let Ok(found) = pool.table.find(
+            hash,
+            |e, _, _| Ok(e.hash == hash && super::has_content(e.canonical, bytes, enc)),
+            &mut (),
+            &mut (),
+        );
+        found.map(|e| e.canonical.id())
+    }
+
+    #[test]
+    fn registered_dynamic_name_survives_minor_gc() {
+        let result = run_test_no_result_check(
+            r##"
+            def register_name(i)
+              str = -("minor_sym_#{i}".encode("US-ASCII").freeze)
+              [str.to_sym, str.object_id]
+            end
+            pairs = Array.new(128) { |i| register_name(i) }
+            GC.start(full_mark: false, immediate_sweep: true)
+            pairs.each_with_index.all? { |(sym, id), i|
+              sym.name.object_id == id && "minor_sym_#{i}".to_sym.equal?(sym)
+            }
+            "##,
+        );
+        assert!(result.as_bool());
+    }
+
+    #[test]
+    fn dynamic_symbol_lasts_until_last_vm_exits() {
+        let bytes = b"__temporary_symbol_two_vm_9321__";
+        let enc = Encoding::UsAscii;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (done, wait) = std::sync::mpsc::channel();
+        let first = std::thread::spawn(move || {
+            let id = crate::IdentId::runtime(bytes, enc, false).unwrap();
+            tx.send((id, id.runtime_name().id())).unwrap();
+            wait.recv().unwrap();
+            assert_eq!(super::dynamic_id(bytes, enc), Some(id));
+        });
+        let (id, name) = rx.recv().unwrap();
+        std::thread::spawn(move || {
+            let other = crate::IdentId::runtime(bytes, enc, false).unwrap();
+            assert_eq!(id, other);
+            assert_eq!(name, other.runtime_name().id());
+        })
+        .join()
+        .unwrap();
+        done.send(()).unwrap();
+        first.join().unwrap();
+        assert_eq!(super::dynamic_id(bytes, enc), None);
+        assert_eq!(canonical(bytes, enc), None);
+    }
+
+    #[test]
+    fn dynamic_symbol_and_string_have_independent_lifetimes() {
+        let res = run_test_no_result_check(
+            r##"
+            def discarded_symbol(text)
+              sym = text.intern
+              [sym.object_id, sym.name]
+            end
+            text = "transient_symbol_#{1738}"
+            id, name = discarded_symbol(text)
+            GC.start
+            GC.start
+            fresh = text.to_sym
+            fresh.object_id != id && fresh.name.equal?(name)
+        "##,
+        );
+        assert!(res.as_bool());
+    }
+
+    #[test]
+    fn promotion_preserves_id_after_last_owner_exits() {
+        let text = "__dynamic_promotion_2317__";
+        let id = std::thread::spawn(move || {
+            let id = crate::IdentId::runtime(text.as_bytes(), Encoding::UsAscii, false).unwrap();
+            assert!(id.high());
+            assert_eq!(crate::IdentId::get_id(text), id);
+            id
+        })
+        .join()
+        .unwrap();
+        assert_eq!(crate::IdentId::try_get_id(text), Some(id));
+        assert_eq!(super::dynamic_id(text.as_bytes(), Encoding::UsAscii), None);
+        assert_eq!(
+            canonical(text.as_bytes(), Encoding::UsAscii),
+            Some(id.canonical_name().id())
+        );
+    }
+
+    #[test]
+    fn process_strings_are_shared_and_released_at_last_vm_exit() {
+        let bytes = b"__fstring_two_vms_teardown_1071__";
+        let enc = Encoding::UsAscii;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (done, wait) = std::sync::mpsc::channel();
+        let first = std::thread::spawn(move || {
+            let v = super::fstr(bytes, enc);
+            tx.send((v.id(), canonical(bytes, enc).unwrap())).unwrap();
+            wait.recv().unwrap();
+            assert_eq!(v.id(), super::fstr(bytes, enc).id());
+        });
+        let (handle, shared) = rx.recv().unwrap();
+        std::thread::spawn(move || {
+            let v = super::fstr(bytes, enc);
+            assert_eq!(v.id(), handle);
+            assert_eq!(v.id(), shared);
+            assert_eq!(canonical(bytes, enc), Some(shared));
+        })
+        .join()
+        .unwrap();
+        assert_eq!(canonical(bytes, enc), Some(shared));
+        done.send(()).unwrap();
+        first.join().unwrap();
+        assert_eq!(canonical(bytes, enc), None);
+    }
+
+    #[test]
+    fn native_buffer_cannot_modify_shared_bytes() {
+        let v = super::fstr(b"native_buffer_probe", Encoding::UsAscii);
+        let ptr = super::native_ptr(v);
+        // SAFETY: the VM owns this private, non-empty, NUL-terminated buffer.
+        unsafe { *ptr = b'X' };
+        assert_eq!(v.as_rstring_inner().as_bytes(), b"native_buffer_probe");
+        assert_eq!(super::native_ptr(v), ptr);
+    }
+
+    #[test]
+    fn interning_pins_the_existing_process_string() {
+        let name = "__fstring_promoted_to_symbol_1071__";
+        let enc = Encoding::UsAscii;
+        let shared = std::thread::spawn(move || {
+            let v = super::fstr(name.as_bytes(), enc);
+            let before = canonical(name.as_bytes(), enc).unwrap();
+            let id = crate::IdentId::get_id(name);
+            assert_eq!(id.canonical_name().id(), before);
+            assert_eq!(v.id(), before);
+            assert_eq!(super::symbol_name(id).id(), v.id());
+            before
+        })
+        .join()
+        .unwrap();
+        assert_eq!(canonical(name.as_bytes(), enc), Some(shared));
+        assert_eq!(crate::IdentId::get_id(name).canonical_name().id(), shared);
+    }
 
     #[test]
     fn key_copies_leave_the_table_when_they_are_collected() {

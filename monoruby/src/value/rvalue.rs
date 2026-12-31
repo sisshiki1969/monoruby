@@ -66,7 +66,7 @@ pub use string::{
     STRING_TY_OFFSET, STRING_TY_PAYLOAD_OFFSET, STRING_TY_PAYLOAD_TAG, map_bytes_to_utf8,
 };
 pub(crate) use string::{
-    STRING_SHARED_TAG, StrSnapshot, StringBuf, buf_append, check_string_not_modified,
+    STRING_SHARED_ROOT_OFFSET, STRING_SHARED_TAG, StrSnapshot, StringBuf, buf_append, check_string_not_modified,
     copy_shares_buffer, share_string_buffer, share_whole, string_copy_inner, string_snapshot,
     string_substring, string_tail_word, take_str_snapshot,
 };
@@ -151,12 +151,15 @@ const STR_TMPLOCK: u8 = 0b01;
 const SHARED_ROOT: u8 = 0b10;
 /// The age counter's share of the flag word: bits 8..13.
 const AGE_MAX: u8 = 0x3f;
+/// All these bits must be set for the JIT to use a process fstring
+/// as a shared root. Mirrors is_process_string and Header::is_fstr.
+pub(crate) const PROCESS_FSTRING_MASK: u16 = ((AGE_MAX as u16) << 8) | FSTR_BIT | 0b10;
 /// The bits of the age's byte that are not the age.
 const AGE_BYTE_FLAGS: u16 = FINALIZER_BIT | OBJECT_ID_BIT;
 const _: () = {
     assert!(NEWBORN_FLAG_MASK & AGE_BYTE_FLAGS == 0);
     assert!(((AGE_MAX as u16) << 8) & AGE_BYTE_FLAGS == 0);
-    assert!(alloc::RGENGC_OLD_AGE <= AGE_MAX);
+    assert!(alloc::RGENGC_OLD_AGE < AGE_MAX);
 };
 pub const RVALUE_OFFSET_FLAG: usize = std::mem::offset_of!(RValue, header.meta.flag);
 pub const RVALUE_OFFSET_TY: usize = std::mem::offset_of!(RValue, header.meta.ty);
@@ -1641,7 +1644,13 @@ impl RValue {
         }
     }
 
-    /// See `Header::is_fstr`.
+    /// A frozen leaf in the process pool, outside this VM’s arena.
+    pub(crate) fn is_process_string(&self) -> bool {
+        // Arena cells stop ageing at RGENGC_OLD_AGE. Copies clear age
+        // and FSTR_BIT together, including those made by the JIT.
+        self.header.is_fstr() && self.header.age() == AGE_MAX
+    }
+
     pub(crate) fn is_fstr(&self) -> bool {
         self.header.is_fstr()
     }
@@ -2471,6 +2480,18 @@ impl RValue {
             kind: ObjKind::string_from_string_scanned(s),
             var_table: None,
         }
+    }
+
+    /// A mutable String copy carries no frozen, chilled or fstring flags.
+    pub(crate) fn dup_string_header() -> u64 {
+        Header::new(STRING_CLASS, ObjTy::STRING).bits()
+    }
+
+    /// JIT equivalent of a fresh String with Symbol#to_s's mutation warning.
+    pub(crate) fn symbol_string_header() -> u64 {
+        let mut header = Header::new(STRING_CLASS, ObjTy::STRING);
+        header.set_chilled();
+        header.bits()
     }
 
     pub(super) fn new_string_from_inner(inner: RStringInner) -> Self {

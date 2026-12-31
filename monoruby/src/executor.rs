@@ -1666,6 +1666,13 @@ pub(crate) fn root_references(
 
 impl<'a, 'b> alloc::GC<RValue> for Root<'a, 'b> {
     fn mark(&self, alloc: &mut alloc::Allocator<RValue>) {
+        if !alloc.is_full_mark() {
+            for index in 0..alloc.symbols.registered.len() {
+                let id = alloc.symbols.registered[index];
+                let name = alloc.symbols.name(id.get()).unwrap();
+                alloc::GC::mark(&name, alloc);
+            }
+        }
         self.globals.mark(alloc);
         self.mark_contexts(alloc);
     }
@@ -1714,6 +1721,8 @@ impl<'a, 'b> alloc::GCRoot<RValue> for Root<'a, 'b> {
             alloc.scan_resurrected();
         }
         crate::value::rvalue::weakmap_clear_dead(alloc, true);
+        // The resurrected graph and weak references have now been processed.
+        alloc.sweep_external(self.globals);
         crate::vm::zero_probe_memos();
     }
 }

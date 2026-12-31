@@ -413,15 +413,11 @@ static ANY_RAW_CLASS_NAME: std::sync::atomic::AtomicBool =
 
 /// The bytes and encoding of a constant's name that is not UTF-8 text.
 fn raw_class_name(name: IdentId) -> Option<Box<(Vec<u8>, crate::value::Encoding)>> {
-    name.with_ident_name(|ident, enc| match ident {
-        crate::IdentName::Utf8(_) => None,
-        crate::IdentName::Bytes(b) => {
+    name.with_ident_name(|ident, enc| {
+        enc.map(|enc| {
             ANY_RAW_CLASS_NAME.store(true, std::sync::atomic::Ordering::Relaxed);
-            Some(Box::new((
-                b.clone(),
-                enc.unwrap_or(crate::value::Encoding::Ascii8),
-            )))
-        }
+            Box::new((ident.as_bytes().to_vec(), enc))
+        })
     })
 }
 

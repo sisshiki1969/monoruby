@@ -10370,10 +10370,27 @@ pub(super) fn new_frozen(store: &Store, s: Value) -> Value {
 #[monoruby_builtin]
 fn to_sym(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let self_val = lfp.self_val();
-    Ok(Value::symbol(intern_string(
+    Ok(Value::symbol(runtime_symbol(
         &globals.store,
         self_val.as_rstring_inner(),
     )?))
+}
+
+/// Runtime conversions return collectable immediates. Compiled constants
+/// and method/variable names still take the permanent intern_string path.
+pub(crate) fn runtime_symbol(store: &Store, inner: &RStringInner) -> Result<IdentId> {
+    use crate::value::Encoding as E;
+    check_symbol_bytes(store, inner, false)?;
+    let bytes = inner.as_bytes();
+    let src = inner.encoding();
+    let enc = if src.is_ascii_compatible() && bytes.is_ascii() {
+        E::UsAscii
+    } else {
+        src
+    };
+    let raw = enc != E::UTF8 && (enc != E::UsAscii || !bytes.is_ascii());
+    IdentId::runtime(bytes, enc, raw)
+        .ok_or_else(|| MonorubyErr::runtimeerr("symbol id space exhausted"))
 }
 
 /// The Symbol a String's content names (CRuby's `rb_str_intern`):

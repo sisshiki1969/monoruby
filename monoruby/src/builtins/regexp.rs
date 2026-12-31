@@ -998,7 +998,7 @@ fn union_arg_encoding(globals: &Globals, arg: Value) -> ArgEnc {
     // A Symbol is its name (`rb_sym2str`), in the encoding the Symbol
     // carries: US-ASCII for an ASCII one, else its own.
     if let Some(sym) = arg.try_symbol() {
-        let ascii = sym.with_ident_name(|name, _| name.is_ascii());
+        let ascii = sym.with_ident_name(|name, _| name.as_bytes().is_ascii());
         let enc = sym.symbol_encoding().unwrap_or(if ascii {
             crate::value::Encoding::UsAscii
         } else {

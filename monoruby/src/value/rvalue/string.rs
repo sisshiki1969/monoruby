@@ -2969,6 +2969,8 @@ impl Encoding {
 /// route shared strings onto the heap path (where the shared `ptr` /
 /// `len` overlay the spilled SmallVec's fields — see `SharedContent`).
 pub(crate) const STRING_SHARED_TAG: usize = isize::MAX as usize;
+pub(crate) const STRING_SHARED_ROOT_OFFSET: usize =
+    super::RVALUE_OFFSET_KIND + std::mem::offset_of!(SharedContent, root);
 
 /// Payload of a shared (zero-copy substring) `StringContent`. Field
 /// order is layout-critical: it overlays the vendored `SmallVec`
@@ -4481,6 +4483,10 @@ impl RStringInner {
         if self.content.is_shared() {
             // SAFETY: tag-discriminated.
             let sc = unsafe { self.content.shared };
+            // A writable C pointer must not alias process-wide bytes.
+            if sc.root.is_process_string() {
+                return self.c_str_ptr_read();
+            }
             let root = sc.root.as_rstring_inner();
             debug_assert!(root.owned_spilled());
             let base = root.as_ptr();
@@ -4566,18 +4572,7 @@ impl RStringInner {
         self.uniquify();
     }
 
-    /// The content of the String a Hash interns for this key
-    /// (`rb_fstring`): a copy that owns its bytes. An fstring must never
-    /// be a view — the fstring table finds the entry to drop by hashing
-    /// the content when the cell is freed, and a view's root may already
-    /// have been freed by the same sweep (#2559) — so a view is copied
-    /// out, as CRuby's `str_make_independent` does before it registers
-    /// one. A spilled copy gets one spare byte holding a NUL, so that the
-    /// fstring can serve as the root of its own substrings
-    /// (`ensure_shared_root`) instead of moving its buffer to a hidden
-    /// root and becoming a view of it.
-    pub(crate) fn fstring_copy(&self) -> RStringInner {
-        let bytes = self.as_bytes();
+    pub(crate) fn fstring_from_bytes(bytes: &[u8], enc: Encoding, cr: CodeRange) -> Self {
         let content = if bytes.len() > STRING_INLINE_CAP {
             let mut buf = SmallVec::with_capacity(bytes.len() + 1);
             buf.extend_from_slice(bytes);
@@ -4586,7 +4581,7 @@ impl RStringInner {
         } else {
             SmallVec::from_slice(bytes)
         };
-        RStringInner::from(content, self.ty, self.cr.get())
+        RStringInner::from(content, enc, cr)
     }
 
     /// Detach a shared string from its root by copying the viewed
@@ -6104,7 +6099,7 @@ impl RStringInner {
 /// Share only when the copy would have to heap-allocate anyway (an
 /// inline copy is at most STRING_INLINE_CAP bytes and cheaper than a
 /// root allocation + GC edge). An fstring is never turned into a view
-/// (see `RStringInner::fstring_copy`): one whose buffer has no spare
+/// (see `RStringInner::fstring_from_bytes`): one whose buffer has no spare
 /// byte, and so cannot serve as its own root, is copied from instead.
 #[inline]
 fn shares_buffer(parent: Value, len: usize) -> bool {
@@ -6254,7 +6249,9 @@ pub(crate) fn string_snapshot(mut receiver: Value) -> Value {
         let root_inner = root.as_rstring_inner();
         if base == root_inner.as_ptr() && len == root_inner.len() && ty == root_inner.encoding() {
             // `MatchData#string` answers it.
-            root.rvalue_mut().set_hidden_root(false);
+            if root.rvalue().is_hidden_root() {
+                root.rvalue_mut().set_hidden_root(false);
+            }
             return root;
         }
         // The receiver is a sharer viewing a sub-range of the root's
@@ -6498,7 +6495,7 @@ fn ensure_shared_root(parent: &mut Value, grow: bool) -> (Value, *const u8) {
         if parent.is_frozen()
             && (!inner.owned_spilled() || grow || inner.owned_capacity() > inner.len())
         {
-            if inner.owned_spilled() {
+            if inner.owned_spilled() && !parent.is_process_string() {
                 // SAFETY: tag-discriminated; `owned` is the live variant.
                 terminate_root(
                     unsafe { &mut parent.as_rstring_inner_mut().content.owned },

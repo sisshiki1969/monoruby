@@ -288,6 +288,8 @@ impl GC<RValue> for Value {
     fn mark(&self, alloc: &mut Allocator<RValue>) {
         if let Some(rvalue) = self.try_rvalue() {
             rvalue.mark(alloc)
+        } else if self.is_runtime_symbol() {
+            alloc.mark_symbol((self.id() >> 32) as u32);
         }
     }
 }
@@ -1099,7 +1101,9 @@ impl Value {
     /// Panics if `self` is a packed value (they are always frozen).
     ///
     pub(crate) fn set_frozen(&mut self) {
-        self.rvalue_mut().set_frozen()
+        if !self.is_process_string() {
+            self.rvalue_mut().set_frozen()
+        }
     }
 
     /// Make the String `self` an fstring (`Header::is_fstr`): frozen, and
@@ -1886,11 +1890,7 @@ impl Value {
         // its own; any other key gets a plain frozen copy
         // (`rb_str_new_frozen`).
         if bare && !rv.has_var_table() {
-            rvalue::fstring::intern(inner.as_bytes(), inner.encoding(), || {
-                let mut dup = Value::string_from_inner(inner.fstring_copy());
-                dup.set_fstring();
-                dup
-            })
+            rvalue::fstring::fstr(inner.as_bytes(), inner.encoding())
         } else {
             let mut dup = Value::string_from_inner(inner.clone());
             dup.set_frozen();
@@ -3017,8 +3017,8 @@ impl Value {
             None
         } else {
             // SAFETY: Non-packed values contain a valid pointer to an RValue
-            // allocated by the GC allocator. The pointer remains valid as long
-            // as the Value is live and not collected.
+            // in the GC arena or the process fstring pool. The pointer
+            // remains valid while the Value is reachable.
             Some(unsafe { &*(self.id() as *const RValue) })
         }
     }
@@ -3026,10 +3026,10 @@ impl Value {
     ///
     /// Get a mutable reference to RValue from `self`.
     ///
-    /// return None if `self` was a packed value.
+    /// Packed values and immutable process strings have no mutable cell.
     ///
     pub(crate) fn try_rvalue_mut(&mut self) -> Option<&mut RValue> {
-        if self.is_packed_value() {
+        if self.is_packed_value() || self.is_process_string() {
             None
         } else {
             // SAFETY: Non-packed values contain a valid pointer to an RValue
@@ -3281,6 +3281,15 @@ impl Value {
         }
     }
 
+    /// A runtime symbol is immediate, but its identifier can be collected.
+    pub(crate) fn needs_gc_root(self) -> bool {
+        !self.is_packed_value() || self.is_runtime_symbol()
+    }
+
+    fn is_runtime_symbol(self) -> bool {
+        self.is_symbol() && self.id() >> 32 >= crate::id_table::DYNAMIC_BASE as u64
+    }
+
     fn is_symbol(&self) -> bool {
         self.id() & 0xff == TAG_SYMBOL
     }
@@ -3290,6 +3299,12 @@ impl Value {
     }
 
     pub fn try_symbol(&self) -> Option<IdentId> {
+        self.symbol_word().map(IdentId::permanent)
+    }
+
+    /// Read-only, non-escaping use only. If the ID can survive a GC
+    /// independently of this Value, take try_symbol instead.
+    pub(crate) fn symbol_word(&self) -> Option<IdentId> {
         if self.is_symbol() {
             // The interpreter never builds a symbol with id 0; the C API
             // layer can hand one in (`ID2SYM((ID)0)`), and it must come
@@ -3419,6 +3434,10 @@ impl Value {
 
     pub(crate) fn is_array_ty(&self) -> bool {
         self.try_array_ty().is_some()
+    }
+
+    pub(crate) fn is_process_string(&self) -> bool {
+        self.try_rvalue().is_some_and(RValue::is_process_string)
     }
 
     pub(crate) fn as_rstring_inner(&self) -> &RStringInner {

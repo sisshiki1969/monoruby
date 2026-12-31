@@ -3,6 +3,7 @@ use crate::bytecodegen::{BinOpK, UnOpK};
 
 use super::*;
 use crate::fork::ForkableRwLock;
+use crate::value::{Encoding, rvalue::fstring};
 use std::num::NonZeroU32;
 
 /// The table is one per process, shared by every OS thread that runs an
@@ -145,8 +146,7 @@ const _: () = {
     let mut i = 0;
     while i < IdentId::SPECIAL_GVARS.len() {
         assert!(
-            IdentId::SPECIAL_GVARS[i].1.0.get()
-                == IdentId::GVAR_CHILD_STATUS.0.get() + i as u32
+            IdentId::SPECIAL_GVARS[i].1.0.get() == IdentId::GVAR_CHILD_STATUS.0.get() + i as u32
         );
         i += 1;
     }
@@ -454,6 +454,291 @@ impl IdentId {
     }
 }
 
+// Runtime symbols have a disjoint number range. A promoted ID keeps
+// its number, so existing Values, Hash keys and object_ids stay valid.
+// Never recycle a number: _id2ref must reject stale symbol words.
+pub(crate) const DYNAMIC_BASE: u32 = 1 << 28;
+
+struct Dynamic {
+    name: Value, // kept alive by Entry::dynamic, never borrowed as 'static
+    raw: bool,
+    owners: smallvec::SmallVec<[usize; 1]>,
+}
+
+fn vm_id() -> usize {
+    crate::vm::vm() as *const _ as usize
+}
+
+// Three indices cover the monotonically allocated dynamic IDs. Allocate
+// only touched pages, including when a VM first sees a very high ID.
+const PAGE: usize = u64::BITS as usize;
+const CHUNK: usize = 512;
+type SymbolChunk = [Option<Box<SymbolPage>>; CHUNK];
+
+// The JIT walks the same three levels as local_name. Box and Value
+// are non-null, so None is the zero word at every level.
+pub(crate) const PAGE_BITS: u32 = PAGE.ilog2();
+pub(crate) const CHUNK_BITS: u32 = CHUNK.ilog2();
+const _: () = {
+    assert!(PAGE.is_power_of_two() && CHUNK.is_power_of_two());
+    assert!(std::mem::size_of::<Option<Value>>() == 8);
+    assert!(std::mem::offset_of!(SymbolPage, names) == 0);
+};
+
+#[repr(C)]
+struct SymbolPage {
+    names: [Option<Value>; PAGE],
+    // Store the hash alongside the page, not in the hot reverse table.
+    // Each probe then touches only a 4-byte ID. Growth reads this column
+    // without chasing String pointers or rehashing the bytes.
+    hashes: [u64; PAGE],
+    marks: u64,
+}
+
+pub(crate) struct LocalSymbols {
+    // A pre-registered frozen receiver lives in the arena. A minor GC
+    // skips old containers that may hold its only Symbol, so keep these
+    // few names rooted until the next full trace.
+    pub(crate) registered: Vec<IdentId>,
+    chunks: crate::rvalue::MonoVec<Option<Box<SymbolChunk>>>,
+    // Only IDs, never borrowed bytes. The corresponding name stays live
+    // until sweep removes the ID, before the VM releases String handles.
+    reverse: hashbrown::HashTable<IdentId, (), (), std::convert::Infallible>,
+}
+
+#[inline]
+fn indices(id: u32) -> (usize, usize, usize) {
+    let index = (id - DYNAMIC_BASE) as usize;
+    (index / (PAGE * CHUNK), index / PAGE % CHUNK, index % PAGE)
+}
+
+#[inline]
+fn local_name(chunks: &[Option<Box<SymbolChunk>>], id: u32) -> Option<Value> {
+    let (c, p, i) = indices(id);
+    chunks.get(c)?.as_ref()?[p].as_ref()?.names[i]
+}
+
+impl Default for LocalSymbols {
+    fn default() -> Self {
+        Self {
+            registered: Vec::new(),
+            chunks: crate::rvalue::MonoVec::with_capacity(0),
+            reverse: Default::default(),
+        }
+    }
+}
+
+impl LocalSymbols {
+    /// Stable address of the vector header inside this VM's allocator.
+    /// The buffer itself can move on insertion and pages can vanish at GC.
+    pub(crate) fn chunks_addr(&self) -> usize {
+        std::ptr::addr_of!(self.chunks) as usize
+    }
+
+    #[inline]
+    pub(crate) fn name(&self, id: u32) -> Option<Value> {
+        local_name(&self.chunks, id)
+    }
+
+    fn lookup(&self, bytes: &[u8], enc: Encoding, hash: u64) -> Option<IdentId> {
+        let Ok(found) = self.reverse.find(
+            hash,
+            |id, _, _| {
+                Ok(fstring::has_content(
+                    self.name(id.get()).unwrap(),
+                    bytes,
+                    enc,
+                ))
+            },
+            &mut (),
+            &mut (),
+        );
+        found.copied()
+    }
+
+    fn insert(&mut self, id: IdentId, name: Value, hash: u64) {
+        let (c, p, i) = indices(id.get());
+        if c >= self.chunks.len() {
+            self.chunks.resize(c + 1); // zero-filled Option<Box<_>> slots
+        }
+        let chunk = self.chunks[c].get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+        let page = chunk[p].get_or_insert_with(|| {
+            Box::new(SymbolPage {
+                names: [None; PAGE],
+                hashes: [0; PAGE],
+                marks: 0,
+            })
+        });
+        debug_assert!(page.names[i].is_none());
+        if !name.is_process_string() {
+            self.registered.push(id);
+        }
+        page.names[i] = Some(name);
+        page.hashes[i] = hash;
+        page.marks |= 1 << i;
+        let chunks = &self.chunks;
+        self.reverse.insert_unique(hash, id, |id| {
+            let (c, p, i) = indices(id.get());
+            chunks[c].as_ref().unwrap()[p].as_ref().unwrap().hashes[i]
+        });
+    }
+
+    pub(crate) fn clear_marks(&mut self) {
+        for chunk in self.chunks.iter_mut().flatten() {
+            for page in chunk.iter_mut().flatten() {
+                page.marks = 0;
+            }
+        }
+    }
+
+    pub(crate) fn mark(&mut self, id: u32) -> Option<Value> {
+        let (c, p, i) = indices(id);
+        let page = self.chunks.get_mut(c)?.as_mut()?[p].as_mut()?;
+        let bit = 1 << i;
+        if page.marks & bit != 0 {
+            return None;
+        }
+        let name = page.names[i]?;
+        page.marks |= bit;
+        Some(name)
+    }
+
+    pub(crate) fn alive(&self, id: u32) -> bool {
+        let (c, p, i) = indices(id);
+        self.chunks
+            .get(c)
+            .and_then(Option::as_ref)
+            .and_then(|chunk| chunk[p].as_ref())
+            .is_none_or(|page| page.names[i].is_none() || page.marks & (1 << i) != 0)
+    }
+
+    pub(crate) fn sweep(&mut self) {
+        if self.reverse.is_empty() {
+            return;
+        }
+        let vm = vm_id();
+        let mut t = ID.write().unwrap();
+        self.reverse.retain(|&mut id| {
+            let (c, p, i) = indices(id.get());
+            let page = self.chunks[c].as_mut().unwrap()[p].as_mut().unwrap();
+            if page.marks & (1 << i) != 0 {
+                return true;
+            }
+            page.names[i] = None;
+            if let Some(d) = t.dynamic.get_mut(&id) {
+                d.owners.retain(|owner| *owner != vm);
+                if d.owners.is_empty() {
+                    let d = t.dynamic.remove(&id).unwrap();
+                    fstring::detach_symbol(id, d.name);
+                }
+            }
+            false
+        });
+        drop(t);
+        self.registered
+            .retain(|id| local_name(&self.chunks, id.get()).is_some());
+        for slot in self.chunks.iter_mut() {
+            let Some(chunk) = slot else { continue };
+            for page in chunk.iter_mut() {
+                if page.as_ref().is_some_and(|p| p.marks == 0) {
+                    *page = None;
+                }
+            }
+            if chunk.iter().all(Option::is_none) {
+                *slot = None;
+            }
+        }
+        if self.reverse.is_empty() {
+            self.chunks = crate::rvalue::MonoVec::with_capacity(0);
+        }
+    }
+}
+
+pub(crate) fn remove_vm(vm: &crate::vm::Vm) {
+    retain_vms(|owner| owner != vm as *const _ as usize);
+}
+
+pub(crate) fn after_fork() {
+    let vm = vm_id();
+    retain_vms(|owner| owner == vm);
+}
+
+fn retain_vms(keep: impl Fn(usize) -> bool) {
+    ID.write().unwrap().dynamic.retain(|&id, d| {
+        d.owners.retain(|owner| keep(*owner));
+        if d.owners.is_empty() {
+            fstring::detach_symbol(id, d.name);
+            return false;
+        }
+        true
+    });
+}
+
+impl IdentId {
+    pub(crate) fn high(self) -> bool {
+        self.get() >= DYNAMIC_BASE
+    }
+
+    pub(crate) fn promoted(id: u32) -> bool {
+        ID.read().unwrap().promoted.contains_key(&IdentId::from(id))
+    }
+
+    /// Taking an ID for a method, variable, instruction or other untraced
+    /// storage makes it permanent. Ruby-only uses can keep the immediate.
+    pub(crate) fn permanent(self) -> Self {
+        if self.high() && !Self::promoted(self.get()) {
+            ID.write().unwrap().promote(self);
+        }
+        self
+    }
+
+    pub(crate) fn runtime(bytes: &[u8], enc: Encoding, raw: bool) -> Option<Self> {
+        let hash = fstring::content_hash(bytes, enc);
+        if let Some(id) = crate::alloc::ALLOC.with_borrow(|a| a.symbols.lookup(bytes, enc, hash)) {
+            return Some(id);
+        }
+        let vm = vm_id();
+        let mut t = ID.write().unwrap();
+        let existing = if raw {
+            t.rev_table_bytes.get(&enc).and_then(|r| r.get(bytes))
+        } else {
+            t.rev_table
+                .get(std::str::from_utf8(bytes).expect("text symbol"))
+        };
+        if let Some(&id) = existing {
+            return Some(id);
+        }
+        let next = t.next_dynamic;
+        // Keep the immediate object_id representable as a Fixnum.
+        if next >= 1 << 30 && fstring::dynamic_id(bytes, enc).is_none() {
+            return None;
+        }
+        let (id, name, local_name) = fstring::dynamic(bytes, enc, hash, Self::from(next));
+        if id.get() == next {
+            t.next_dynamic += 1;
+        }
+        let d = t.dynamic.entry(id).or_insert_with(|| Dynamic {
+            name,
+            raw,
+            owners: Default::default(),
+        });
+        if !d.owners.contains(&vm) {
+            d.owners.push(vm);
+            crate::alloc::ALLOC.with_borrow_mut(|a| a.symbols.insert(id, local_name, hash));
+        }
+        Some(id)
+    }
+
+    #[inline]
+    pub(crate) fn runtime_name(self) -> Value {
+        if let Some(v) = crate::alloc::ALLOC.with_borrow(|a| a.symbols.name(self.get())) {
+            return v;
+        }
+        // A promoted ID can outlive its original VM-local entry.
+        fstring::symbol_name(self)
+    }
+}
+
 impl IdentId {
     ///
     /// The id for a raw u32, or `None` for 0 (never a valid id).
@@ -466,7 +751,8 @@ impl IdentId {
     /// Whether *id* names an interned identifier.
     ///
     pub(crate) fn exists(id: u32) -> bool {
-        id != 0 && id as usize <= ID.read().unwrap().table.len()
+        let t = ID.read().unwrap();
+        id != 0 && (id as usize <= t.table.len() || t.visible(Self::from(id)))
     }
 
     ///
@@ -504,24 +790,46 @@ impl IdentId {
     ///
     /// A lookup, never an interning. The query APIs — `respond_to?`,
     /// `autoload?`, a named-capture reference, a regex subject — are
-    /// handed arbitrary strings, and a symbol is never collected: interning
+    /// handed arbitrary strings, and an internal ID is permanent: interning
     /// on their behalf grew the table by two entries on every railsbench
     /// request (the request id and the session cookie) and RSS with it.
     /// CRuby's `rb_check_id` draws the same line.
     ///
     pub fn try_get_id(name: &str) -> Option<IdentId> {
-        ID.read().unwrap().rev_table.get(name).copied()
+        if let Some(&id) = ID.read().unwrap().rev_table.get(name) {
+            return Some(id);
+        }
+        let enc = if name.is_ascii() {
+            Encoding::UsAscii
+        } else {
+            Encoding::UTF8
+        };
+        let mut t = ID.write().unwrap();
+        t.rev_table
+            .get(name)
+            .copied()
+            .or_else(|| t.promote_existing(name.as_bytes(), enc, false))
     }
 
     ///
     /// As [`try_get_id`], for the raw-bytes symbols of a non-UTF-8 String.
     ///
     pub fn try_get_id_from_bytes(bytes: &[u8], enc: crate::value::Encoding) -> Option<IdentId> {
-        ID.read()
+        if let Some(&id) = ID
+            .read()
             .unwrap()
             .rev_table_bytes
-            .get(&(bytes.to_vec(), enc))
+            .get(&enc)
+            .and_then(|r| r.get(bytes))
+        {
+            return Some(id);
+        }
+        let mut t = ID.write().unwrap();
+        t.rev_table_bytes
+            .get(&enc)
+            .and_then(|r| r.get(bytes))
             .copied()
+            .or_else(|| t.promote_existing(bytes, enc, true))
     }
 
     ///
@@ -572,7 +880,7 @@ impl IdentId {
     /// Get name as String from *self* (lossy for binary names).
     ///
     pub fn get_name(&self) -> String {
-        ID.read().unwrap().get_ident_name(*self).to_string_lossy()
+        self.with_symbol_bytes(|bytes, _| String::from_utf8_lossy(bytes).into_owned())
     }
 
     /// Whether this names a *hidden* instance variable: one of the
@@ -587,52 +895,58 @@ impl IdentId {
     /// Whether the name begins with `prefix`, without copying it out of
     /// the table.
     pub fn name_starts_with(&self, prefix: &[u8]) -> bool {
-        ID.read()
-            .unwrap()
-            .get_ident_name(*self)
-            .as_bytes()
-            .starts_with(prefix)
+        self.with_symbol_bytes(|bytes, _| bytes.starts_with(prefix))
     }
 
-    ///
-    /// Get the IdentName from *self*.
-    ///
     pub fn get_ident_name_clone(&self) -> IdentName {
-        ID.read().unwrap().get_ident_name(*self).clone()
+        self.with_ident_name(|name, enc| match enc {
+            Some(_) => IdentName::Bytes(name.as_bytes().to_vec()),
+            None => IdentName::Utf8(name.as_str().to_owned()),
+        })
     }
 
-    ///
-    /// `f` on the name, if it is UTF-8 with no recorded source encoding
-    /// (so its `Symbol#to_s` is US-ASCII or UTF-8), under one read of the
-    /// table and with no copy.
-    ///
+    /// A pinned, immutable process String. Only read the bytes, encoding
+    /// and precomputed coderange. It is not a cell in any VM's GC arena.
+    pub(crate) fn canonical_name(self) -> fstring::Pinned {
+        ID.read().unwrap().pinned(self).0
+    }
+
     pub(crate) fn with_utf8_name<R>(self, f: impl FnOnce(&str) -> R) -> Option<R> {
-        let table = ID.read().unwrap();
-        if table.enc_map.contains_key(&self) {
-            return None;
-        }
-        table.get_ident_name(self).as_str().map(f)
+        self.with_ident_name(|name, enc| enc.is_none().then(|| f(name.as_str())))
     }
 
-    ///
-    /// `f` on the name and its recorded source encoding (if any), under one
-    /// read of the table and without copying the name — `get_ident_name_clone`
-    /// allocates a fresh `String` / `Vec` for every call.
-    ///
     pub(crate) fn with_ident_name<R>(
         self,
-        f: impl FnOnce(&IdentName, Option<crate::value::Encoding>) -> R,
+        f: impl FnOnce(BorrowedName<'_>, Option<Encoding>) -> R,
     ) -> R {
-        let table = ID.read().unwrap();
-        let enc = table.enc_map.get(&self).copied();
-        f(table.get_ident_name(self), enc)
+        let (v, raw) = {
+            let table = ID.read().unwrap();
+            if self.high()
+                && let Some(d) = table.dynamic.get(&self)
+            {
+                let s = d.name.as_rstring_inner();
+                return f(BorrowedName(s.as_bytes()), d.raw.then(|| s.encoding()));
+            }
+            table.pinned(self)
+        };
+        f(BorrowedName(v.bytes()), raw.then(|| v.encoding()))
     }
 
-    ///
-    /// The recorded source encoding for this symbol, if any.
-    ///
-    pub(crate) fn symbol_encoding(self) -> Option<crate::value::Encoding> {
-        ID.read().unwrap().enc_map.get(&self).copied()
+    pub(crate) fn with_symbol_bytes<R>(self, f: impl FnOnce(&[u8], Encoding) -> R) -> R {
+        let table = ID.read().unwrap();
+        if self.high()
+            && let Some(d) = table.dynamic.get(&self)
+        {
+            let s = d.name.as_rstring_inner();
+            return f(s.as_bytes(), s.encoding());
+        }
+        let name = table.pinned(self).0;
+        drop(table);
+        f(name.bytes(), name.encoding())
+    }
+
+    pub(crate) fn symbol_encoding(self) -> Option<Encoding> {
+        self.with_ident_name(|_, enc| enc)
     }
 
     ///
@@ -643,9 +957,7 @@ impl IdentId {
             return std::cmp::Ordering::Equal;
         }
         let id = ID.read().unwrap();
-        let lhs = id.get_ident_name(*self);
-        let rhs = id.get_ident_name(*other);
-        lhs.as_bytes().cmp(rhs.as_bytes())
+        id.bytes(*self).cmp(id.bytes(*other))
     }
 
     ///
@@ -669,8 +981,14 @@ impl IdentId {
     /// The ID of this number, if a name has been given it.
     pub(crate) fn try_from_raw(raw: u32) -> Option<IdentId> {
         let table = ID.read().unwrap();
+        if raw >= DYNAMIC_BASE {
+            let id = IdentId::from(raw);
+            let valid = table.visible(id);
+            drop(table);
+            return valid.then(|| id.permanent());
+        }
         let name = table.table.get((raw as usize).checked_sub(1)?)?;
-        (!name.as_bytes().is_empty()).then(|| IdentId::from(raw))
+        (!name.bytes().is_empty()).then(|| IdentId::from(raw))
     }
 
     ///
@@ -682,27 +1000,55 @@ impl IdentId {
         // there are unnamed (see `IdentifierTable::new`).
         (1..=id.table.len() as u32)
             .map(IdentId::from)
-            .filter(|i| !id.table[i.to_usize() - 1].as_bytes().is_empty())
+            .filter(|i| !id.table[i.to_usize() - 1].bytes().is_empty())
+            .chain(id.promoted.keys().copied())
+            .chain(
+                id.dynamic
+                    .iter()
+                    .filter(|(_, d)| d.owners.contains(&vm_id()))
+                    .map(|(&i, _)| i),
+            )
             .collect()
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct BorrowedName<'a>(&'a [u8]);
+
+impl<'a> BorrowedName<'a> {
+    pub(crate) fn as_bytes(&self) -> &'a [u8] {
+        self.0
+    }
+
+    pub(crate) fn as_str(&self) -> &'a str {
+        std::str::from_utf8(self.0).expect("text identifier")
+    }
+}
+
+fn pin_text(name: &str) -> fstring::Pinned {
+    let enc = if name.is_ascii() {
+        Encoding::UsAscii
+    } else {
+        Encoding::UTF8
+    };
+    fstring::pin(name.as_bytes(), enc)
+}
+
+#[derive(Default)]
 pub struct IdentifierTable {
     /// Reverse lookup for UTF-8 names.
-    rev_table: HashMap<String, IdentId>,
+    rev_table: HashMap<&'static str, IdentId>,
     /// Reverse lookup for binary names, keyed by `(bytes, encoding)`
     /// so the same bytes under different (ASCII-incompatible /
     /// non-UTF-8) encodings are distinct symbols.
-    rev_table_bytes: HashMap<(Vec<u8>, crate::value::Encoding), IdentId>,
-    /// Forward table: IdentId -> IdentName.
-    table: Vec<IdentName>,
-    /// The source encoding each byte-interned symbol carries, set
-    /// atomically by `get_id_from_bytes` at intern time. Collision-
-    /// free now that the byte table is keyed by `(bytes, encoding)`.
-    /// String/identifier interning never touches it, so method /
-    /// ivar / constant dispatch is unaffected.
-    enc_map: HashMap<IdentId, crate::value::Encoding>,
+    rev_table_bytes: HashMap<Encoding, HashMap<&'static [u8], IdentId>>,
+    /// Pinned process fstrings, indexed by IdentId - 1.
+    table: Vec<fstring::Pinned>,
+    /// Whether the parser supplied raw bytes. Encoding alone cannot
+    /// distinguish those from text interned with the same encoding.
+    raw: Vec<bool>,
+    next_dynamic: u32,
+    dynamic: HashMap<IdentId, Dynamic>,
+    promoted: HashMap<IdentId, (fstring::Pinned, bool)>,
 }
 
 impl IdentifierTable {
@@ -715,8 +1061,11 @@ impl IdentifierTable {
         let mut table = IdentifierTable {
             rev_table: HashMap::default(),
             rev_table_bytes: HashMap::default(),
-            table: vec![IdentName::Utf8(String::new()); Self::PREDEFINED_LEN],
-            enc_map: HashMap::default(),
+            table: vec![pin_text(""); Self::PREDEFINED_LEN],
+            raw: vec![false; Self::PREDEFINED_LEN],
+            next_dynamic: DYNAMIC_BASE,
+            dynamic: Default::default(),
+            promoted: Default::default(),
         };
         table.set_id("initialize", IdentId::INITIALIZE);
         table.set_id("Object", IdentId::OBJECT);
@@ -792,8 +1141,14 @@ impl IdentifierTable {
         table.set_id("!", IdentId::_NOT);
         table.set_id("`", IdentId::_BACKTICK);
         table.set_id("inspect", IdentId::INSPECT);
-        table.set_id("singleton_method_removed", IdentId::SINGLETON_METHOD_REMOVED);
-        table.set_id("singleton_method_undefined", IdentId::SINGLETON_METHOD_UNDEFINED);
+        table.set_id(
+            "singleton_method_removed",
+            IdentId::SINGLETON_METHOD_REMOVED,
+        );
+        table.set_id(
+            "singleton_method_undefined",
+            IdentId::SINGLETON_METHOD_UNDEFINED,
+        );
         table.set_id("to_int", IdentId::TO_INT);
         table.set_id("to_f", IdentId::TO_F);
         table.set_id("initialize_copy", IdentId::INITIALIZE_COPY);
@@ -832,55 +1187,113 @@ impl IdentifierTable {
         table
     }
 
+    fn visible(&self, id: IdentId) -> bool {
+        self.promoted.contains_key(&id)
+            || self
+                .dynamic
+                .get(&id)
+                .is_some_and(|d| d.owners.contains(&vm_id()))
+    }
+
+    fn pinned(&self, id: IdentId) -> (fstring::Pinned, bool) {
+        if id.high() {
+            self.promoted[&id]
+        } else {
+            let index = id.to_usize() - 1;
+            (self.table[index], self.raw[index])
+        }
+    }
+
+    fn bytes(&self, id: IdentId) -> &[u8] {
+        if id.high()
+            && let Some(d) = self.dynamic.get(&id)
+        {
+            d.name.as_rstring_inner().as_bytes()
+        } else {
+            self.pinned(id).0.bytes()
+        }
+    }
+
+    fn promote_existing(&mut self, bytes: &[u8], enc: Encoding, raw: bool) -> Option<IdentId> {
+        if self.dynamic.is_empty() {
+            return None;
+        }
+        let id = fstring::dynamic_id(bytes, enc)?;
+        if self.dynamic.get(&id)?.raw != raw {
+            return None;
+        }
+        self.promote(id);
+        Some(id)
+    }
+
+    fn promote(&mut self, id: IdentId) {
+        let Some(d) = self.dynamic.remove(&id) else {
+            return;
+        };
+        let inner = d.name.as_rstring_inner();
+        let pinned = fstring::pin(inner.as_bytes(), inner.encoding());
+        fstring::detach_symbol(id, d.name);
+        if d.raw {
+            self.rev_table_bytes
+                .entry(pinned.encoding())
+                .or_default()
+                .insert(pinned.bytes(), id);
+        } else {
+            self.rev_table
+                .insert(std::str::from_utf8(pinned.bytes()).unwrap(), id);
+        }
+        self.promoted.insert(id, (pinned, d.raw));
+    }
+
     fn set_id(&mut self, name: &str, id: IdentId) {
-        self.rev_table.insert(name.to_string(), id);
-        self.table[id.to_usize() - 1] = IdentName::Utf8(name.to_string());
+        let pinned = pin_text(name);
+        self.rev_table
+            .insert(std::str::from_utf8(pinned.bytes()).unwrap(), id);
+        self.table[id.to_usize() - 1] = pinned;
     }
 
     fn get_id(&mut self, name: &str) -> IdentId {
-        match self.rev_table.get(name) {
-            Some(id) => *id,
-            None => {
-                let id = IdentId::from(self.table.len() as u32 + 1);
-                self.rev_table.insert(name.to_string(), id);
-                self.table.push(IdentName::Utf8(name.to_string()));
-                id
-            }
+        if let Some(id) = self.rev_table.get(name) {
+            return *id;
         }
+        let enc = if name.is_ascii() {
+            Encoding::UsAscii
+        } else {
+            Encoding::UTF8
+        };
+        if let Some(id) = self.promote_existing(name.as_bytes(), enc, false) {
+            return id;
+        }
+        assert!(self.table.len() + 1 < DYNAMIC_BASE as usize);
+        let id = IdentId::from(self.table.len() as u32 + 1);
+        let pinned = pin_text(name);
+        self.rev_table
+            .insert(std::str::from_utf8(pinned.bytes()).unwrap(), id);
+        self.table.push(pinned);
+        self.raw.push(false);
+        id
     }
 
     fn get_id_from_string(&mut self, name: String) -> IdentId {
-        match self.rev_table.get(&name) {
-            Some(id) => *id,
-            None => {
-                let id = IdentId::from(self.table.len() as u32 + 1);
-                self.rev_table.insert(name.clone(), id);
-                self.table.push(IdentName::Utf8(name));
-                id
-            }
-        }
+        self.get_id(&name)
     }
 
-    fn get_id_from_bytes(&mut self, bytes: Vec<u8>, enc: crate::value::Encoding) -> IdentId {
-        let key = (bytes, enc);
-        match self.rev_table_bytes.get(&key) {
-            Some(id) => *id,
-            None => {
-                let id = IdentId::from(self.table.len() as u32 + 1);
-                let (bytes, enc) = key;
-                self.rev_table_bytes.insert((bytes.clone(), enc), id);
-                self.table.push(IdentName::Bytes(bytes));
-                self.enc_map.insert(id, enc);
-                id
-            }
+    fn get_id_from_bytes(&mut self, bytes: Vec<u8>, enc: Encoding) -> IdentId {
+        let reverse = self.rev_table_bytes.entry(enc).or_default();
+        if let Some(id) = reverse.get(bytes.as_slice()) {
+            return *id;
         }
-    }
-
-    ///
-    /// Get the IdentName from *id*.
-    ///
-    fn get_ident_name(&self, id: IdentId) -> &IdentName {
-        &self.table[id.to_usize() - 1]
+        if let Some(id) = self.promote_existing(&bytes, enc, true) {
+            return id;
+        }
+        assert!(self.table.len() + 1 < DYNAMIC_BASE as usize);
+        let reverse = self.rev_table_bytes.entry(enc).or_default();
+        let id = IdentId::from(self.table.len() as u32 + 1);
+        let pinned = fstring::pin(&bytes, enc);
+        reverse.insert(pinned.bytes(), id);
+        self.table.push(pinned);
+        self.raw.push(true);
+        id
     }
 
     ///
@@ -898,23 +1311,15 @@ impl IdentifierTable {
     /// bytes and its encoding (`:"@a\x87]"`, `:"a\x87]="`).
     ///
     fn affix(&mut self, id: IdentId, prefix: &str, suffix: &str) -> IdentId {
-        match &self.table[id.to_usize() - 1] {
-            IdentName::Utf8(name) => {
-                let name = format!("{prefix}{name}{suffix}");
-                self.get_id_from_string(name)
-            }
-            IdentName::Bytes(name) => {
-                let mut bytes = Vec::with_capacity(prefix.len() + name.len() + suffix.len());
-                bytes.extend_from_slice(prefix.as_bytes());
-                bytes.extend_from_slice(name);
-                bytes.extend_from_slice(suffix.as_bytes());
-                let enc = self
-                    .enc_map
-                    .get(&id)
-                    .copied()
-                    .unwrap_or(crate::value::Encoding::Ascii8);
-                self.get_id_from_bytes(bytes, enc)
-            }
+        let (name, raw) = self.pinned(id);
+        let mut bytes = Vec::with_capacity(prefix.len() + name.bytes().len() + suffix.len());
+        bytes.extend_from_slice(prefix.as_bytes());
+        bytes.extend_from_slice(name.bytes());
+        bytes.extend_from_slice(suffix.as_bytes());
+        if raw {
+            self.get_id_from_bytes(bytes, name.encoding())
+        } else {
+            self.get_id_from_string(String::from_utf8(bytes).expect("text identifier"))
         }
     }
 
@@ -925,5 +1330,34 @@ impl IdentifierTable {
     ///
     fn add_assign_postfix(&mut self, id: IdentId) -> IdentId {
         self.affix(id, "", "=")
+    }
+}
+
+#[cfg(test)]
+mod local_symbol_tests {
+    use super::*;
+
+    #[test]
+    fn sparse_pages_and_hash_collisions() {
+        let mut table = LocalSymbols::default();
+        let enc = Encoding::UsAscii;
+        let first = IdentId::from(DYNAMIC_BASE + (PAGE * CHUNK - 1) as u32);
+        let last = IdentId::from((1u32 << 30) - 1);
+        let a = fstring::fstr(b"local_a", enc);
+        let b = fstring::fstr(b"local_b", enc);
+        // Force both entries into one probe group.
+        table.insert(first, a, 42);
+        table.insert(last, b, 42);
+        assert_eq!(table.lookup(b"local_b", enc, 42), Some(last));
+        assert_eq!(table.lookup(b"local_a", enc, 42), Some(first));
+        assert_eq!(table.lookup(b"local_c", enc, 42), None);
+        assert_eq!(table.lookup(b"local_a", Encoding::UTF8, 42), None);
+        assert!(table.name(first.get() + 1).is_none());
+        table.clear_marks();
+        assert!(!table.alive(first.get()));
+        assert_eq!(table.mark(first.get()).unwrap().id(), a.id());
+        assert!(table.mark(first.get()).is_none());
+        assert!(table.alive(first.get()));
+        assert!(!table.alive(last.get()));
     }
 }

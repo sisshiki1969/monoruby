@@ -1167,6 +1167,8 @@ pub struct Codegen {
     /// allocated inline from the free list without a runtime call. See
     /// `Allocator::free_list_head_addr`.
     alloc_free_head_addr: *mut usize,
+    /// VM-local MonoVec header, stable for the same lifetime as the allocator.
+    symbol_chunks_addr: usize,
     /// The same allocator state as one base address plus field
     /// displacements, which is how the cell-acquisition code addresses it:
     /// the free-list head and count, the allocation total, and the
@@ -1967,6 +1969,7 @@ impl Codegen {
             jit_const_version_addr,
             const_name_words: HashMap::default(),
             alloc_free_head_addr: std::ptr::null_mut(),
+            symbol_chunks_addr: 0,
             alloc_fast: AllocFastState::default(),
             compilation_unit: Vec::new(),
             asm_return_addr_table: HashMap::default(),
@@ -2116,6 +2119,7 @@ impl Codegen {
             // inline-allocation fast path (stable thread-local; see the
             // Codegen field docs).
             codegen.alloc_free_head_addr = alloc.free_list_head_addr();
+            codegen.symbol_chunks_addr = alloc.symbols.chunks_addr();
             codegen.alloc_fast = AllocFastState::new(
                 &*alloc as *const _ as usize,
                 alloc.free_list_head_addr(),

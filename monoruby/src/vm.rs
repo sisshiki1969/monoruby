@@ -57,8 +57,8 @@ pub(crate) struct Vm {
     preempt: OnceCell<RefCell<crate::preempt::State>>,
     /// Every live `ObjectSpace::WeakMap`, as raw cells (not roots).
     weakmaps: RefCell<Vec<*mut RValue>>,
-    /// The fstrings no root holds (`rvalue::fstring`), as raw cells.
-    fstrings: RefCell<crate::value::rvalue::fstring::FstringTable>,
+    /// VM-specific state for process strings (registered receivers and C buffers).
+    string_state: RefCell<crate::rvalue::fstring::Local>,
     /// See [`PROBE_MEMOS`].
     probe_memos: RefCell<Vec<Box<[u64; 2]>>>,
     /// `JSON::Ext::Generator::State` / `JSON::Fragment`, once loaded.
@@ -110,7 +110,7 @@ impl Vm {
             scheduler: OnceCell::new(),
             preempt: OnceCell::new(),
             weakmaps: RefCell::new(Vec::new()),
-            fstrings: RefCell::new(Default::default()),
+            string_state: Default::default(),
             probe_memos: RefCell::new(Vec::new()),
             json_state_class: Cell::new(None),
             json_fragment_class: Cell::new(None),
@@ -141,6 +141,8 @@ impl Vm {
 
 impl Drop for Vm {
     fn drop(&mut self) {
+        crate::id_table::remove_vm(self);
+        crate::value::rvalue::fstring::remove_vm(self);
         #[cfg(test)]
         DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // The preempt timer (another OS thread) writes into the poll
@@ -387,8 +389,8 @@ vm_field! {
 }
 
 vm_field! {
-    static FSTRINGS(FstringsField): RefCell<crate::value::rvalue::fstring::FstringTable> =
-        |vm| &vm.fstrings;
+    static STRING_STATE(StringStateField): RefCell<crate::rvalue::fstring::Local> =
+        |vm| &vm.string_state;
 }
 
 vm_field! {

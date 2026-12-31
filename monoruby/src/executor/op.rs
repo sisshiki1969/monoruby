@@ -190,7 +190,7 @@ impl EqSearch {
         };
         let decided = if needle.is_fixnum() {
             (!eq_redefined(INTEGER_CLASS)).then_some(EqDecided::Fixnum)
-        } else if needle.try_symbol().is_some() {
+        } else if needle.symbol_word().is_some() {
             (!eq_redefined(SYMBOL_CLASS)).then_some(EqDecided::Symbol)
         } else if is_nil_or_bool(needle) {
             // Three classes answer for this one shape, so all three have
@@ -221,7 +221,7 @@ impl EqSearch {
     fn decide(&self, elem: Value) -> Option<bool> {
         match self.decided {
             Some(EqDecided::Fixnum) => elem.is_fixnum().then_some(false),
-            Some(EqDecided::Symbol) => elem.try_symbol().is_some().then_some(false),
+            Some(EqDecided::Symbol) => elem.symbol_word().is_some().then_some(false),
             Some(EqDecided::NilBool) => is_nil_or_bool(elem).then_some(false),
             Some(EqDecided::String) => {
                 // Only an exact String: a subclass may define its own

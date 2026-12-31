@@ -1164,6 +1164,14 @@ pub struct Allocator<T: GCBox> {
     free_list_count: usize,
     /// Counter of marked objects,
     mark_counter: usize,
+    // Process-owned frozen strings are immutable leaves outside the arena.
+    // Only Allocator<RValue> registers them. A true bit retains this VM's
+    // reference until a full trace proves the string unreachable.
+    external: fxhash::FxHashMap<usize, bool>,
+    // Only for ObjectSpace enumeration and identity. Never swept or reset.
+    permanent: fxhash::FxHashSet<usize>,
+    pub(crate) symbols: crate::id_table::LocalSymbols,
+    tracing_external: bool,
     /// List of free objects.
     free: Option<std::ptr::NonNull<T>>,
     /// Deallocated pages.
@@ -1658,6 +1666,58 @@ impl<T: GCBox> Drop for Allocator<T> {
     }
 }
 
+impl Allocator<RValue> {
+    /// The pool keeps this cell alive until sweep_external or VM teardown.
+    pub(crate) fn expose_fstring(&mut self, value: crate::Value) {
+        debug_assert!(value.rvalue().is_process_string());
+        self.external.insert(value.id() as usize, true);
+    }
+
+    pub(crate) fn collecting_references(&self) -> bool {
+        self.marks_clear
+    }
+
+    pub(crate) fn expose_permanent(&mut self, value: crate::Value) {
+        let addr = value.id() as usize;
+        self.external.remove(&addr);
+        self.permanent.insert(addr);
+    }
+
+    pub(crate) fn mark_symbol(&mut self, id: u32) {
+        if self.tracing_external
+            && let Some(v) = self.symbols.mark(id)
+        {
+            v.mark(self);
+        }
+    }
+
+    pub(crate) fn symbol_alive(&self, id: u32) -> bool {
+        self.symbols.alive(id) || crate::IdentId::promoted(id)
+    }
+
+    pub(crate) fn has_fstring(&self, value: crate::Value) -> bool {
+        self.external.contains_key(&(value.id() as usize))
+            || self.permanent.contains(&(value.id() as usize))
+    }
+
+    pub(crate) fn sweep_external(&mut self, globals: &crate::Globals) {
+        if !self.tracing_external {
+            return;
+        }
+        self.tracing_external = false;
+        self.symbols.sweep();
+        globals.prune_shared_ids(|addr| {
+            self.permanent.contains(&addr) || self.external.get(&addr) == Some(&true)
+        });
+        self.external.retain(|&addr, marked| {
+            if !*marked {
+                crate::rvalue::fstring::release(addr);
+            }
+            *marked
+        });
+    }
+}
+
 impl<T: GCBox> Allocator<T> {
     pub(crate) fn new() -> Self {
         assert_eq!(64, GCBOX_SIZE);
@@ -1687,6 +1747,10 @@ impl<T: GCBox> Allocator<T> {
             total_allocated_objects: 0,
             free_list_count: 0,
             mark_counter: 0,
+            external: Default::default(),
+            permanent: Default::default(),
+            symbols: Default::default(),
+            tracing_external: false,
             free: None,
             free_pages: VecDeque::new(),
             released_pages: VecDeque::new(),
@@ -2113,6 +2177,13 @@ impl<T: GCBox> Allocator<T> {
     /// Call `f` with every cell that has ever been handed out, also those
     /// that are free now ([`Allocator::for_each_live`]).
     pub(crate) fn for_each_cell(&mut self, mut f: impl FnMut(&T)) {
+        // Both each_object and dump_all need the registered process strings.
+        // Roots and arena objects can refer to these cells directly.
+        for &addr in self.external.keys().chain(self.permanent.iter()) {
+            // SAFETY: only registered RValues can enter this map, and the
+            // pool keeps their allocations stable until this VM releases them.
+            f(unsafe { &*(addr as *const T) });
+        }
         self.finish_sweep();
         for pinfo in self.pages.iter() {
             // SAFETY: every page in `pages` is live and fully handed
@@ -2141,6 +2212,10 @@ impl<T: GCBox> Allocator<T> {
     /// The object whose cell starts at `addr`, if there is a live one: the
     /// address may be any number.
     pub(crate) fn live_cell(&self, addr: usize) -> Option<&T> {
+        if self.external.contains_key(&addr) || self.permanent.contains(&addr) {
+            // SAFETY: same lifetime as in for_each_live.
+            return Some(unsafe { &*(addr as *const T) });
+        }
         let start = addr & !(ALLOC_SIZE - 1);
         let (page, used) = if self.current_page.as_ptr() as usize == start {
             (&self.current_page, self.used_in_current.min(DATA_LEN))
@@ -2390,6 +2465,11 @@ impl<T: GCBox> Allocator<T> {
         // Surviving objects may be promoted during the real mark.
         self.promoting = true;
         self.major_mark = kind == GcKind::Major;
+        self.tracing_external = self.major_mark;
+        if self.major_mark {
+            self.external.values_mut().for_each(|mark| *mark = false);
+            self.symbols.clear_marks();
+        }
         // The root walk sets the mark bits of the roots and queues them;
         // the drain scans the graph from there, breadth-first. Nothing may
         // read the mark bits between the two.
@@ -2550,6 +2630,27 @@ impl<T: GCBox> Allocator<T> {
     ///
     pub(crate) fn mark(&mut self, ptr: &T) {
         let p = ptr as *const T;
+        if !self.in_arena(p) {
+            if self.tracing_external {
+                if let Some(mark) = self.external.get_mut(&(p as usize)) {
+                    *mark = true;
+                } else {
+                    debug_assert!(self.permanent.contains(&(p as usize)));
+                }
+            } else if self.marks_clear {
+                // ObjectSpace's direct-reference walk uses the queue as
+                // its result list. Invert the live bit just for this walk.
+                if self.permanent.remove(&(p as usize))
+                    || self
+                        .external
+                        .get_mut(&(p as usize))
+                        .is_some_and(std::mem::take)
+                {
+                    self.mark_queue.push_back(std::ptr::NonNull::from(ptr));
+                }
+            }
+            return;
+        }
         if let Some(addr) = tracked_addr()
             && p as usize == addr
         {
@@ -2690,6 +2791,15 @@ impl<T: GCBox> Allocator<T> {
         self.major_mark = major_mark;
         let found: Vec<_> = self.mark_queue.drain(..).collect();
         for ptr in &found {
+            if !self.in_arena(ptr.as_ptr()) {
+                let addr = ptr.as_ptr() as usize;
+                if let Some(mark) = self.external.get_mut(&addr) {
+                    *mark = true;
+                } else {
+                    self.permanent.insert(addr);
+                }
+                continue;
+            }
             let page_ptr = self.get_page(ptr.as_ptr());
             // SAFETY: `mark` put a cell of one of our pages here.
             unsafe {
@@ -2754,6 +2864,9 @@ impl<T: GCBox> Allocator<T> {
     /// Used by `young_child_exists` for the remember-on-promote check.
     ///
     pub(crate) fn is_old(&self, ptr: &T) -> bool {
+        if !self.in_arena(ptr) {
+            return true;
+        }
         let ptr = ptr as *const T;
         let page_ptr = self.get_page(ptr);
         let index = unsafe { (*page_ptr).get_index(ptr) };
@@ -2927,6 +3040,10 @@ impl<T: GCBox> Allocator<T> {
     }
 
     fn is_marked(&self, ptr: &T) -> bool {
+        if !self.in_arena(ptr) {
+            let addr = ptr as *const T as usize;
+            return self.permanent.contains(&addr) || self.external.get(&addr) == Some(&true);
+        }
         let ptr = ptr as *const T;
         let page_ptr = self.get_page(ptr);
         let index = unsafe { (*page_ptr).get_index(ptr) };
@@ -3354,9 +3471,12 @@ impl<T: GCBox> Allocator<T> {
         self.total_gc_counter
     }
 
-    ///
-    /// Get heap page from a pointer to T.
-    ///
+    #[inline]
+    fn in_arena(&self, ptr: *const T) -> bool {
+        (ptr as usize).wrapping_sub(self.arena_base.as_ptr() as usize)
+            < self.arena_pages * ALLOC_SIZE
+    }
+
     fn get_page(&self, ptr: *const T) -> *mut Page<T> {
         let page_ptr: *mut Page<T> = (ptr as usize & !(ALLOC_SIZE - 1)) as _;
 
