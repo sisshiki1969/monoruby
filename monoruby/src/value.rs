@@ -285,12 +285,35 @@ impl std::borrow::Borrow<RubySymbol> for Value {
 }
 
 impl GC<RValue> for Value {
+    // Inlined into the loops that mark the elements of an Array, the pairs
+    // of a Hash and the instance variables of an object. Most of what
+    // those loops see is immediates, which must cost a test and a branch
+    // there and not a call: with this function out of line, three of four
+    // calls on splay were for a Fixnum, `nil` or a static Symbol, and the
+    // mark phase ran a quarter more instructions (#3365).
+    #[inline]
     fn mark(&self, alloc: &mut Allocator<RValue>) {
         if let Some(rvalue) = self.try_rvalue() {
             rvalue.mark(alloc)
-        } else if self.is_runtime_symbol() {
-            alloc.mark_symbol((self.id() >> 32) as u32);
+        } else if self.is_symbol() {
+            // `cold_path` keeps the two tests of a runtime symbol apart:
+            // folded into one condition they are eight instructions for
+            // every immediate, where the tag alone sends everything but
+            // a Symbol on after two.
+            std::hint::cold_path();
+            if self.id() >> 32 >= crate::id_table::DYNAMIC_BASE as u64 {
+                self.mark_runtime_symbol(alloc);
+            }
         }
+    }
+}
+
+impl Value {
+    /// A runtime symbol is the one immediate a collection has something
+    /// to do for: its identifier is collected with its last reference.
+    #[inline(never)]
+    fn mark_runtime_symbol(self, alloc: &mut Allocator<RValue>) {
+        alloc.mark_symbol((self.id() >> 32) as u32);
     }
 }
 
@@ -3290,6 +3313,7 @@ impl Value {
         self.is_symbol() && self.id() >> 32 >= crate::id_table::DYNAMIC_BASE as u64
     }
 
+    #[inline]
     fn is_symbol(&self) -> bool {
         self.id() & 0xff == TAG_SYMBOL
     }
