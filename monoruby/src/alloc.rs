@@ -891,6 +891,52 @@ fn old_major_threshold_after(old: usize, previous: usize) -> usize {
         .max(OLD_OBJECT_FLOOR)
 }
 
+/// A minor collection that leaves this much more alive than the last
+/// major did is followed by a major at once: half as much again
+/// (`1/LIVE_GROWTH_DIVISOR`), and at least `LIVE_GROWTH_MIN_CELLS`.
+///
+/// What a minor leaves alive is what is live plus what only a major can
+/// tell is dead: old objects nothing refers to any more, and the young
+/// objects those still point at (which a minor must keep, and which age
+/// and are promoted in their turn). `old_major_threshold` alone waits
+/// for the old generation to double, and by then:
+///
+/// - splay (#3342), whose tree of a million objects is promoted whole and
+///   then replaced node by node, had minors keeping 3.97 million cells
+///   for 1.02 million live ones, and a heap of 1,071 pages (peak RSS
+///   455 MiB; 260 MiB with this rule, and 53.8% of the run in the
+///   collector instead of 59.0%).
+/// - hexapdf (#3343), which builds a document of 430,000 objects per
+///   iteration and drops it, held two to three documents (858,000 dead
+///   old objects at most, 423,000 with this rule; peak RSS 298 MiB to
+///   244 MiB).
+///
+/// The major runs right behind the minor that saw the growth
+/// (`follow_up_major`), not at the next trigger: hexapdf loads a
+/// document within two or three collections, and a major that came one
+/// collection later found the new document already spread over the
+/// free cells of the dead one's pages, so no page emptied, the heap
+/// stayed at twice its live cells and every lazy sweep walked twice the
+/// free cells (sweep time 480 ms to 970 ms).
+///
+/// The floor is one allocation budget of cells (`PAGES_PER_GC_TRIGGER`
+/// pages): a small heap grows by more than half between two collections
+/// as a matter of course, and a major for each would be most of its
+/// collections. Half as much again is the measured middle: a quarter
+/// took splay's RSS 25 MiB further down for 13% more collector time
+/// there and 10% more on hexapdf; as much again did nothing for hexapdf
+/// (peak 303 MiB).
+const LIVE_GROWTH_DIVISOR: usize = 2;
+const LIVE_GROWTH_MIN_CELLS: usize = PAGES_PER_GC_TRIGGER as usize * DATA_LEN;
+
+/// Whether a minor collection that left `live` cells alive should be
+/// followed by a major, `after_major` being what the last major left
+/// (0 before the first one). See [`LIVE_GROWTH_DIVISOR`].
+fn live_growth_calls_for_major(live: usize, after_major: usize) -> bool {
+    let room = (after_major / LIVE_GROWTH_DIVISOR).max(LIVE_GROWTH_MIN_CELLS);
+    live >= after_major.saturating_add(room)
+}
+
 /// How many salvaged (all-dead) pages stay resident for reuse before the
 /// rest are handed back to the OS: `1/FREE_PAGE_RESERVE_FRACTION` of the
 /// pages in service, never fewer than `FREE_PAGE_RESERVE_MIN`, and never
@@ -1235,6 +1281,18 @@ pub struct Allocator<T: GCBox> {
     /// GC is a major. Recomputed at the end of each major by
     /// `old_major_threshold_after`.
     old_major_threshold: usize,
+    /// How many cells the last collection found alive (`prepare_sweep`:
+    /// every marked cell of the pages in service, so after a minor the
+    /// old generation, dead or not, and the young survivors). Without
+    /// the cells of `current_page`, which is swept on its own.
+    live_after_gc: usize,
+    /// `live_after_gc` as the last major collection left it: what was
+    /// really alive then. 0 before the first major.
+    live_after_major: usize,
+    /// The minor collection that just ran left enough more alive than
+    /// the last major did (`live_growth_calls_for_major`) and asked for a
+    /// major: the next collection is that major, at the next safepoint.
+    follow_up_major: bool,
     /// Whether the current mark phase should promote surviving
     /// promotable objects to the old generation. Set only during the
     /// real mark of a GC cycle; cleared so the `gc-verify` re-mark has
@@ -1767,6 +1825,9 @@ impl<T: GCBox> Allocator<T> {
             minors_since_major: 0,
             old_count: 0,
             old_major_threshold: OLD_OBJECT_FLOOR,
+            live_after_gc: 0,
+            live_after_major: 0,
+            follow_up_major: false,
             promoting: false,
             major_mark: false,
             marks_clear: false,
@@ -2336,6 +2397,11 @@ impl<T: GCBox> Allocator<T> {
     /// remembered set is rebuilt and old garbage reclaimed even if the
     /// adaptive trigger never fires.
     ///
+    /// A third trigger is not decided here, because it is known only
+    /// once a minor has marked: what the minor left alive has grown by
+    /// half since the last major (`live_growth_calls_for_major`). That
+    /// minor asks for a major to follow it (`follow_up_major`).
+    ///
     /// A malloc-pressure-triggered collection (see `request_gc_if_malloc_over`)
     /// is intentionally not forced major here: transient buffers die young and
     /// are reclaimed by a minor GC, and old-generation buffer garbage is still
@@ -2358,6 +2424,8 @@ impl<T: GCBox> Allocator<T> {
     }
 
     pub(crate) fn gc(&mut self, root: &impl GCRoot<T>) {
+        // The collection a minor asked to be followed by, if this is it.
+        let follow_up = std::mem::take(&mut self.follow_up_major);
         if !self.gc_enabled {
             // Void the request (`--no-gc`): leaving the GC lane armed
             // would send every subsequent safepoint through this no-op.
@@ -2365,6 +2433,8 @@ impl<T: GCBox> Allocator<T> {
             return;
         }
         let explicit = std::mem::take(&mut self.explicit_request);
+        // A collection the program asked for is the one it asked for.
+        let follow_up = follow_up && !explicit && self.allow_full_mark;
         let pressure = self.pages_since_gc >= self.gc_trigger_pages();
         let had_garbage = self.garbage_pending();
         // The mark below resets the mark bits the pending sweep reads.
@@ -2376,6 +2446,7 @@ impl<T: GCBox> Allocator<T> {
         // dead. Free those first; that may be all the request needed.
         if had_garbage
             && !explicit
+            && !follow_up
             && !pressure
             && !self.stress
             && !cfg!(feature = "gc-stress")
@@ -2396,6 +2467,8 @@ impl<T: GCBox> Allocator<T> {
         crate::value::release_idle_fiber_stacks();
         // A pending `GC.start` request forces a Major collection.
         let kind = if GC_FORCE_MAJOR.with(|f| f.replace(false)) || all_major_forced() {
+            GcKind::Major
+        } else if follow_up {
             GcKind::Major
         } else {
             self.decide_gc_kind()
@@ -2462,8 +2535,13 @@ impl<T: GCBox> Allocator<T> {
             GcKind::Major => self.clear_mark(),
             GcKind::Minor => self.seed_marks(),
         }
-        // Surviving objects may be promoted during the real mark.
-        self.promoting = true;
+        // Surviving objects may be promoted during the real mark. Not in
+        // the major a minor asked for: it runs right behind that minor,
+        // which aged the same survivors a moment ago. Two ages for one
+        // collection's worth of allocation promoted 2.3 times the
+        // objects on splay (6.6 million for 2.9 million), and what is
+        // promoted early is what floats.
+        self.promoting = !follow_up;
         self.major_mark = kind == GcKind::Major;
         self.tracing_external = self.major_mark;
         if self.major_mark {
@@ -2533,6 +2611,7 @@ impl<T: GCBox> Allocator<T> {
         if kind == GcKind::Major {
             self.old_major_threshold =
                 old_major_threshold_after(self.old_count, self.old_major_threshold);
+            self.live_after_major = self.live_after_gc;
         }
         #[cfg(feature = "gc-debug")]
         debug_assert_eq!(self.old_count, self.old_count_popcount());
@@ -2560,6 +2639,19 @@ impl<T: GCBox> Allocator<T> {
             eprintln!("free list: {}", self.free_list_count);
         }
         self.ack_gc_request();
+        // A minor that left half as much again alive as the last major
+        // did is mostly keeping what only a major can free: have one
+        // follow at the next safepoint. Not behind a collection the
+        // program asked for (`GC.start(full_mark: false)`), which is to
+        // be the one collection it asked for.
+        if kind == GcKind::Minor
+            && !explicit
+            && self.allow_full_mark
+            && live_growth_calls_for_major(self.live_after_gc, self.live_after_major)
+        {
+            self.follow_up_major = true;
+            crate::poll_flag::set_gc();
+        }
         if let Some((invoke_time, started)) = clock {
             let total = started.elapsed().as_nanos() as u64;
             let mark = mark_elapsed.map_or(0, |d| d.as_nanos() as u64).min(total);
@@ -3097,6 +3189,7 @@ impl<T: GCBox> Allocator<T> {
         let mut unswept_free = 0;
         let mut salvaged = std::mem::take(&mut self.salvage_pending);
         let before = salvaged.len();
+        let mut live_cells = 0;
         self.pages.retain_mut(|pref| {
             // SAFETY: every page in `pages` is live and owned.
             let page = unsafe { pref.as_mut() };
@@ -3106,6 +3199,7 @@ impl<T: GCBox> Allocator<T> {
                 demoted += retire_dead_old(&mut page.old_bits[w], map);
                 live += map.count_ones() as usize;
             }
+            live_cells += live;
             if live == 0 {
                 page.sweep_pending = true;
                 salvaged.push_back(*pref);
@@ -3120,6 +3214,7 @@ impl<T: GCBox> Allocator<T> {
             }
             true
         });
+        self.live_after_gc = live_cells;
         self.total_freed_pages += salvaged.len() - before;
         self.salvage_pending = salvaged;
         self.unswept = unswept;
@@ -4160,6 +4255,84 @@ mod old_generation_tests {
         } else {
             assert!(-n <= RGENGC_OLD_AGE as i64 && n != 0, "{n}");
         }
+    }
+
+    /// A minor is followed by a major once it leaves half as much again
+    /// alive as the last major did, and at least one allocation budget
+    /// more (#3342, #3343).
+    #[test]
+    fn live_growth_asks_for_a_major() {
+        let floor = LIVE_GROWTH_MIN_CELLS;
+        assert_eq!(floor, 32 * DATA_LEN);
+        // Before the first major, and on a small heap: the floor.
+        assert!(!live_growth_calls_for_major(floor - 1, 0));
+        assert!(live_growth_calls_for_major(floor, 0));
+        assert!(!live_growth_calls_for_major(20_000 + floor - 1, 20_000));
+        assert!(live_growth_calls_for_major(20_000 + floor, 20_000));
+        // hexapdf: 440,000 cells alive after a major. The next document
+        // is half loaded when a minor sees 660,000.
+        assert!(!live_growth_calls_for_major(659_999, 440_000));
+        assert!(live_growth_calls_for_major(660_000, 440_000));
+        // splay: 1,023,200 alive; its minors see 1.09, 1.24, 1.47 million
+        // in the steady state (no major), and 1.6 million and more while
+        // the tree built at the start is replaced.
+        assert!(!live_growth_calls_for_major(1_471_093, 1_023_200));
+        assert!(live_growth_calls_for_major(1_606_729, 1_023_200));
+        assert!(!live_growth_calls_for_major(usize::MAX - 1, usize::MAX));
+    }
+
+    /// The number of major collections that ran while a promoted
+    /// structure of 400,000 objects was dropped and built again with no
+    /// `GC.start`, and whether the old generation ended below one such
+    /// structure.
+    fn majors_while_rebuilding(config: &str) -> (i64, bool) {
+        let res = crate::tests::run_test_no_result_check(&format!(
+            r#"
+            build = -> {{ Array.new(400_000) {{ |i| [i] }} }}
+            doc = build.call
+            # Old, all of it.
+            8.times {{ GC.start }}
+            one = GC.stat(:old_objects)
+            {config}
+            majors = GC.stat(:major_gc_count)
+            doc = nil
+            doc = build.call
+            majors = GC.stat(:major_gc_count) - majors
+            below = GC.stat(:old_objects) < one
+            GC.config(rgengc_allow_full_mark: true)
+            (one >= 400_000 && doc.size == 400_000 ? 1 : -1) * (majors * 2 + (below ? 1 : 0) + 1000)
+            "#
+        ));
+        let n = res.try_fixnum().unwrap();
+        assert!(n > 0, "the first structure was not promoted: {n}");
+        ((n - 1000) / 2, (n - 1000) % 2 == 1)
+    }
+
+    /// The old generation's trigger is twice what is old: a structure
+    /// that is dropped and built again used to stay, dead, until its
+    /// replacement had been promoted as well. Now the minor that sees
+    /// both asks for a major.
+    #[test]
+    fn a_replaced_old_structure_is_collected_while_its_replacement_is_built() {
+        // Under gc-stress every safepoint collects, majors among them.
+        if cfg!(feature = "gc-stress") {
+            return;
+        }
+        let (majors, below) = majors_while_rebuilding("");
+        assert!(majors >= 1, "{majors}");
+        assert!(below);
+    }
+
+    /// `GC.config(rgengc_allow_full_mark: false)` takes this major off
+    /// the table like the others.
+    #[test]
+    fn no_major_follows_a_minor_when_full_marks_are_off() {
+        if cfg!(feature = "gc-stress") {
+            return;
+        }
+        let (majors, below) = majors_while_rebuilding("GC.config(rgengc_allow_full_mark: false)");
+        assert_eq!(majors, 0);
+        assert!(!below);
     }
 }
 
