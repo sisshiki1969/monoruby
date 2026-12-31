@@ -1475,6 +1475,31 @@ pub(crate) fn source_path_value(source: &SourceInfoRef) -> Value {
     }
 }
 
+/// *source*'s path as the String `SyntaxError#path` answers: the name
+/// the parse was given, in the encoding that name has before a parsed
+/// source gives it one. So the name made up for an `eval` that was given
+/// none is BINARY (`rb_sprintf` with no encoding) unless the file in it
+/// is not ASCII, and a name an `eval` was given is in that String's
+/// encoding, whatever its bytes (#3331).
+pub(crate) fn syntax_error_path_value(source: &SourceInfoRef) -> Value {
+    use std::os::unix::ffi::OsStrExt;
+    if is_internal_source(source) {
+        return source_path_value(source);
+    }
+    Value::string_from_source_bytes(source.path.as_os_str().as_bytes(), path_encoding(source))
+}
+
+/// *source*'s path as the String `ObjectSpace.allocation_sourcefile`
+/// answers: the bytes of the name, BINARY whatever they are (CRuby keeps
+/// a C string and answers `rb_str_new2` of it, #3331).
+pub(crate) fn source_path_binary_value(source: &SourceInfoRef) -> Value {
+    let name = match non_utf8_path(source) {
+        Some(bytes) => bytes.to_vec(),
+        None => display_path(source).into_owned().into_bytes(),
+    };
+    Value::bytes(name)
+}
+
 /// *source*'s path as the String CRuby's iseq holds (`pathobj`, an
 /// fstring): frozen, and the same object for whoever asks while one of
 /// them still has it — `source_location` of a Method, a Proc or a Binding,

@@ -1790,15 +1790,14 @@ impl Globals {
     pub(crate) fn exit_forked_child(&mut self, executor: &mut Executor, res: Result<Value>) -> ! {
         let res = self.deliver_signals_at_exit(executor, res);
         // Root the error's Values across the handlers (see
-        // `run_with_prelude`), and expose the exception as `$!`.
+        // `run_with_prelude`), and expose the exception as `$!`, the
+        // SystemExit of an `exit` included.
         let root_len = executor.temp_len();
         if let Err(err) = &res {
             err.for_each_value(|v| executor.temp_push(v));
-            if !matches!(err.kind(), MonorubyErrKind::SystemExit(_)) {
-                executor.set_error(err.clone());
-                let err_val = executor.take_ex_obj(self);
-                executor.set_errinfo(err_val);
-            }
+            executor.set_error(err.clone());
+            let err_val = executor.take_ex_obj(self);
+            executor.set_errinfo(err_val);
         }
         let handler_status = executor.run_at_exit_handlers(self);
         let status = match &res {
@@ -1883,8 +1882,11 @@ impl Globals {
         // `Kernel#exit!` / `Process.exit!` bypass this by calling
         // `std::process::exit` directly and never returning here.
         //
-        // The script's uncaught exception is visible to the handlers as
-        // `$!` (CRuby: at_exit blocks inspect the dying exception). The
+        // The exception the script ends with is visible to the handlers
+        // as `$!` (CRuby: at_exit blocks inspect the dying exception),
+        // and that includes the SystemExit of `exit`, `abort` and a
+        // killed main thread: `$!.status` in a handler is how a library
+        // tells a failing exit from a clean one (#3336). The
         // unwind-time `$!` is restored afterwards — the top-level report
         // re-materializes the exception and derives its implicit cause
         // from it, so the handler-time materialization must not replace it.
@@ -1922,11 +1924,9 @@ impl Globals {
         executor.temp_push(unwind_errinfo);
         if let Err(err) = &res {
             err.for_each_value(|v| executor.temp_push(v));
-            if !matches!(err.kind(), MonorubyErrKind::SystemExit(_)) {
-                executor.set_error(err.clone());
-                let err_val = executor.take_ex_obj(self);
-                executor.set_errinfo(err_val);
-            }
+            executor.set_error(err.clone());
+            let err_val = executor.take_ex_obj(self);
+            executor.set_errinfo(err_val);
         }
         let handler_status = executor.run_at_exit_handlers(self);
         executor.set_errinfo(unwind_errinfo);

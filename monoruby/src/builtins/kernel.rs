@@ -1220,7 +1220,9 @@ fn binding(vm: &mut Executor, globals: &mut Globals, _: Lfp, pc: BytecodePtr) ->
     // and the JIT inlines the same way. Any other builtin refuses here
     // whether or not CRuby implements it in C — `Proc#call`, or a Ruby
     // block reached through `Array#map`, can differ from CRuby.
-    let mut caller = vm.cfp().prev();
+    let mut callee = vm.cfp();
+    let mut caller = callee.prev();
+    let mut pc = pc;
     while let Some(cfp) = caller
         && cfp.lfp().meta().is_native()
     {
@@ -1229,7 +1231,14 @@ fn binding(vm: &mut Executor, globals: &mut Globals, _: Lfp, pc: BytecodePtr) ->
                 "Cannot create Binding object for non-Ruby caller",
             ));
         }
-        caller = cfp.prev();
+        (callee, caller) = (cfp, cfp.prev());
+    }
+    // The Binding is at the call the Ruby frame made, which is the
+    // `send` when `binding` was reached through one (#3333).
+    if callee != vm.cfp()
+        && let Some(site) = crate::codegen::runtime::suspended_pc(globals, callee)
+    {
+        pc = site;
     }
     if let Some(target) = caller {
         crate::codegen::runtime::convert_frame_for_capture(vm, vm.cfp(), target)?;
@@ -7865,12 +7874,24 @@ pub(crate) fn yields_pair_as_values(
 /// - the block parameter of a block (`define_method(:each) { |&b| .. }`),
 ///   which CRuby makes a Proc when the block is entered;
 /// - a method frame that CRuby has moved to the heap and monoruby has
-///   not (`Lfp::set_block_made_proc`).
+///   not (`Lfp::set_block_made_proc`);
+/// - a `Method#call` (`#[]`, `#===`), an `UnboundMethod#bind_call` or
+///   the Proc of a `Method#to_proc`, which make a Proc of their block
+///   before they call the method with it (#3281). That is the builtin's
+///   own frame (`Store::calls_method_object_with_proc`, asked of the
+///   function the frame runs), or, where JIT code turned the `call`
+///   into a call of the Method's function, the frame of that function,
+///   on which the compiled call left the same note as above
+///   (`Meta::BLOCK_MADE_PROC_MASK`). That frame can be the one that
+///   holds the block here, *cfp* itself.
 ///
 /// The frames between *cfp* and the one the block is written in are the
 /// ones it came through; one that holds the same block has a handler
 /// that counts the rest of the way.
 fn handed_on_as_proc(vm: &Executor, globals: &Globals, cfp: Cfp, fid: FuncId, depth: u16) -> bool {
+    if cfp.lfp().meta().block_made_proc() {
+        return true;
+    }
     let (mut vm, mut cfp, mut left) = (vm, cfp, depth);
     while left > 1
         && let Some(prev) = Executor::try_prev_cfp(vm, cfp)
@@ -7882,7 +7903,7 @@ fn handed_on_as_proc(vm: &Executor, globals: &Globals, cfp: Cfp, fid: FuncId, de
             continue;
         }
         let meta = lfp.meta();
-        if meta.block_made_proc() {
+        if meta.block_made_proc() || globals.store.calls_method_object_with_proc(meta.func_id()) {
             return true;
         }
         let info = &globals.store[meta.func_id()];

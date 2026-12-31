@@ -276,7 +276,7 @@ Rust の builtin が要素ごとにブロックを起動すると 1 要素ごと
   する。
 - 問い合わせの答えは「CRuby でそのブロックがどう渡っているか」で決まるので、
   monoruby がブロックのまま運んでいても CRuby では Proc になっている場合は
-  Proc の規則で答える（#3280）。該当するのは 3 つ。(1) ブロックの `&b`
+  Proc の規則で答える（#3280）。該当するのは 4 つ。(1) ブロックの `&b`
   引数（`define_method(:each) { |&b| h.each(&b) }`）。CRuby はブロックに
   入った時点で Proc にする。(2) `Enumerator::Chain#each` にブロックを書いた
   メソッドのフレーム。CRuby の `rb_block_proc` はフレームをヒープへ移し、
@@ -285,9 +285,19 @@ Rust の builtin が要素ごとにブロックを起動すると 1 要素ごと
   の `Meta` に印を付ける（`Lfp::set_block_made_proc`）。(3)
   `Enumerator::Lazy` のメソッドにブロックを書いた場合。`lazy.rb` の
   `# monoruby-block-procs: true` が「このファイルのメソッドが作る Proc は
-  CRuby でも作られる」ことを示す（`SourceInfo::block_procs`）。問い合わせは
-  ブロックが通ってきたフレームを辿り、(1) か (2) を見つけたら Proc の規則に
-  切り替える（`kernel::handed_on_as_proc`）。
+  CRuby でも作られる」ことを示す（`SourceInfo::block_procs`）。(4)
+  `Method#call`（`#[]`、`#===`）、`UnboundMethod#bind_call`、`Method#to_proc`
+  の Proc にブロックを渡した場合（#3281）。CRuby はどれもブロックを Proc に
+  してからメソッドを呼ぶ（`rb_block_proc`）。インタプリタではその組み込みの
+  フレーム自身が目印になる（`Store::calls_method_object_with_proc`、名前では
+  なくフレームが実行している `FuncId` で判定）。JIT は `Method#call` を
+  メソッド本体への直接呼び出しに展開してフレームを残さないので、ブロックを
+  渡す呼び出しサイトでは、展開したコードが本体のフレームの `Meta` に (2) と
+  同じ印を付けて入る（`Meta::BLOCK_MADE_PROC_MASK`、2 命令）。呼び出し元の
+  pc から呼び出しサイトを復元して調べる方式は、フレーム 1 枚あたり約 150
+  命令かかり、`each(&b)` 経由の `find` を 1 回あたり +24% 遅くしたので採ら
+  なかった。問い合わせはブロックが通ってきたフレームを辿り、(1)・(2)・(4) を
+  見つけたら Proc の規則に切り替える（`kernel::handed_on_as_proc`）。
 - `Enumerable#all?` / `any?` / `none?` / `one?`（と `Hash#all?`）は、自分に
   渡されたブロックが 2 値を受け取るものなら（同じ問い合わせ）、`each` に
   渡す内部ブロックも値を 1 つずつ受け取ってそのまま渡す（`__each_values`、

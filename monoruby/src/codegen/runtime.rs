@@ -4955,7 +4955,10 @@ fn left_receiving_call(globals: &Globals, callee: executor::Cfp, block_fid: Func
 
 /// The pc `callee`'s caller is suspended at, when `callee`'s cont-frame
 /// slot holds a pc of the caller's own bytecode.
-fn suspended_pc(globals: &Globals, callee: executor::Cfp) -> Option<crate::bytecode::BytecodePtr> {
+pub(crate) fn suspended_pc(
+    globals: &Globals,
+    callee: executor::Cfp,
+) -> Option<crate::bytecode::BytecodePtr> {
     let slot = callee.caller_pc_slot();
     (slot != 0 && slot % 8 == 0).then_some(())?;
     let iseq = globals.store[callee.prev()?.lfp().func_id()].is_iseq()?;

@@ -1580,13 +1580,14 @@ impl Executor {
             if let Err(err) = res {
                 if let MonorubyErrKind::SystemExit(status) = err.kind() {
                     status_override = Some(*status as i32);
-                    continue;
+                } else {
+                    err.show_error_message_and_all_loc(&globals.store);
+                    handler_failed = true;
                 }
-                err.show_error_message_and_all_loc(&globals.store);
-                handler_failed = true;
                 // Expose the exception as `$!` to the remaining
                 // handlers (mirrors CRuby, and is what the
-                // `$!.message` at_exit specs rely on). Not the one the
+                // `$!.message` at_exit specs rely on), the SystemExit
+                // of an `exit` in a handler included. Not the one the
                 // EXIT trap raised: after that one the at_exit handlers
                 // see no `$!` at all, not even the exception the program
                 // ended with (CRuby).

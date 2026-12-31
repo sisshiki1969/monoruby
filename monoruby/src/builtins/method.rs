@@ -46,7 +46,9 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(UMETHOD_CLASS, "arity", uarity, 0);
     globals.define_builtin(UMETHOD_CLASS, builtin_sig("bind", BIND_SIG));
     // rest + kw_rest, like Method#call: keywords forward as keywords.
-    globals.define_builtin(UMETHOD_CLASS, builtin_sig("bind_call", BIND_CALL_SIG));
+    let bind_call_fid =
+        globals.define_builtin(UMETHOD_CLASS, builtin_sig("bind_call", BIND_CALL_SIG));
+    globals.store.set_bind_call_fid(bind_call_fid);
     globals.define_builtin_func(UMETHOD_CLASS, "source_location", usource_location, 0);
     globals.define_builtin_func(UMETHOD_CLASS, "name", uname, 0);
     globals.define_builtin_func(UMETHOD_CLASS, "original_name", uoriginal_name, 0);

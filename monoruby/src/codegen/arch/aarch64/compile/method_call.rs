@@ -908,6 +908,15 @@ impl Codegen {
         monoasm_arm64!(&mut self.jit, mov x9, #0;);
         self.a64_store_x9_below_sp((RSP_LOCAL_FRAME + LFP_OUTER) as u32);
         monoasm_arm64!(&mut self.jit, ldr x9, [x26, #(FUNCDATA_META as u32)];);
+        // The block `Method#call` is given is a Proc by the time CRuby
+        // calls the method with it (`rb_block_proc`); the builtin's
+        // frame says so by being there, this one by the bit (#3281).
+        if block_fid.is_some() || block_arg.is_some() {
+            monoasm_arm64!(&mut self.jit,
+                mov x10, (Meta::BLOCK_MADE_PROC_MASK);
+                orr x9, x9, x10;
+            );
+        }
         self.a64_store_x9_below_sp((RSP_LOCAL_FRAME + LFP_META) as u32);
         monoasm_arm64!(&mut self.jit, mov x9, #0;);
         self.a64_store_x9_below_sp((RSP_LOCAL_FRAME + LFP_SVAR) as u32);

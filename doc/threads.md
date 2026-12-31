@@ -306,7 +306,9 @@ Mutex / Queue / SizedQueue / ConditionVariable は **thread.rb の純 Ruby 実�
   他の負数は操作ごとの CRuby の関数名(`io_fread` / `io_fillbuf` / `io_getpartial` /
   `rb_io_sysread` / `io_read_nonblock`)で Errno。`pread` / `pwrite` は `io_pread` /
   `io_pwrite(io, buffer, from, 0, 0)`、`syswrite` は 1 回の `io_write`、`read_nonblock` は
-  1 回の `io_read`(`-EAGAIN` は待たずに `IO::EAGAINWaitReadable`)。バッファ済みの書き込みは
+  1 回の `io_read`(`-EAGAIN` は待たずに `IO::EAGAINWaitReadable`)。`sysread` も 1 回の
+  `io_read` で、負数は `-EAGAIN` / `-EINTR` も含めてそのまま Errno になる(`rb_io_sysread` が
+  答えを `rb_sys_fail` に渡すため。`scheduler_sysread`、#3310)。バッファ済みの書き込みは
   CRuby と同じく flush の時点で渡り、`seek` / `pos` / `rewind` / `fsync` の前にも flush する
   (`flush_for_scheduler`)。`File.read` / `File.binread` はクラスメソッド側の専用経路
   (`scheduler_read_onto`)。スケジューラを通らないもの: `write_nonblock`、`IO.copy_stream`

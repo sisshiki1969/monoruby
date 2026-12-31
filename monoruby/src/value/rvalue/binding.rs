@@ -24,6 +24,16 @@ impl Binding {
     pub(crate) fn from_outer(outer_lfp: Lfp, call_site_pc: BytecodePtr) -> Self {
         Binding(Value::new_binding(outer_lfp, Some(call_site_pc)))
     }
+
+    /// The Binding of a Proc (`Proc#binding`) whose block is the body
+    /// *body*, written in the frame *outer_lfp*: its place is where that
+    /// block begins (CRuby's `proc_binding`: the first line of the
+    /// block's iseq), wherever the Proc was made of it.
+    pub(crate) fn of_block(outer_lfp: Lfp, body: FuncId) -> Self {
+        let mut binding = Value::new_binding(outer_lfp, None);
+        binding.as_binding_inner_mut().body = Some(body);
+        Binding(binding)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +42,8 @@ pub struct BindingInner {
     binding_lfp: Option<Lfp>,
     outer_lfp: Lfp,
     pub(crate) pc: Option<BytecodePtr>,
+    /// The block the Binding was made of a Proc of (`Binding::of_block`).
+    pub(crate) body: Option<FuncId>,
 }
 
 const _: () = assert!(std::mem::size_of::<BindingInner>() <= 48);
@@ -52,6 +64,7 @@ impl BindingInner {
             binding_lfp: None,
             outer_lfp,
             pc,
+            body: None,
         }
     }
 

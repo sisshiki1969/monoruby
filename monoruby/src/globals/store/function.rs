@@ -209,6 +209,14 @@ impl Meta {
     /// `LFP_META` so that `handle_error` can recognize the frame.
     pub(crate) const PROC_METHOD_MASK: u64 = 1 << 61;
 
+    /// u64 bit mask for the `block_made_proc` flag (bit 0 of the `kind`
+    /// byte). A `Method#call` that JIT code turned into a call of the
+    /// Method's function sets it on the frame it builds, when it passes
+    /// a block: CRuby's `Method#call` makes a Proc of its block before
+    /// it calls the method (#3281), and here no frame of the builtin is
+    /// left to tell (`kernel::yields_pair_as_values`).
+    pub(crate) const BLOCK_MADE_PROC_MASK: u64 = 1 << 56;
+
     fn vm_method(func_id: FuncId, reg_num: u16, is_block_style: bool, is_simple: bool) -> Self {
         Self::new(func_id, reg_num, is_simple, false, is_block_style)
     }
