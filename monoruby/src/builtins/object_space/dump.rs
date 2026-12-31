@@ -107,8 +107,8 @@ fn dump_all(
         dumper.root(name, &references);
     }
     for cell in cells {
-        // SAFETY: a cell of the arena, which the walk above reached, and
-        // nothing has been collected or allocated since.
+        // SAFETY: a registered process string or arena cell from the walk above.
+        // Nothing has been collected or allocated since.
         dumper.cell(unsafe { cell.as_ref() });
         if let Some(file) = &mut file
             && dumper.out.len() >= CHUNK

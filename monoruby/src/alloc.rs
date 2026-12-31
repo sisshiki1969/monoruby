@@ -1684,7 +1684,9 @@ impl Allocator<RValue> {
     }
 
     pub(crate) fn mark_symbol(&mut self, id: u32) {
-        if self.tracing_external && let Some(v) = self.symbols.mark(id) {
+        if self.tracing_external
+            && let Some(v) = self.symbols.mark(id)
+        {
             v.mark(self);
         }
     }
@@ -2165,11 +2167,6 @@ impl<T: GCBox> Allocator<T> {
     /// handed out again.
     ///
     pub(crate) fn for_each_live(&mut self, mut f: impl FnMut(&T)) {
-        for &addr in self.external.keys().chain(self.permanent.iter()) {
-            // SAFETY: only registered RValues can enter this map, and the
-            // pool keeps their allocations stable until this VM releases them.
-            f(unsafe { &*(addr as *const T) });
-        }
         self.for_each_cell(|cell| {
             if cell.is_alive() {
                 f(cell);
@@ -2180,6 +2177,13 @@ impl<T: GCBox> Allocator<T> {
     /// Call `f` with every cell that has ever been handed out, also those
     /// that are free now ([`Allocator::for_each_live`]).
     pub(crate) fn for_each_cell(&mut self, mut f: impl FnMut(&T)) {
+        // Both each_object and dump_all need the registered process strings.
+        // Roots and arena objects can refer to these cells directly.
+        for &addr in self.external.keys().chain(self.permanent.iter()) {
+            // SAFETY: only registered RValues can enter this map, and the
+            // pool keeps their allocations stable until this VM releases them.
+            f(unsafe { &*(addr as *const T) });
+        }
         self.finish_sweep();
         for pinfo in self.pages.iter() {
             // SAFETY: every page in `pages` is live and fully handed
@@ -3469,7 +3473,8 @@ impl<T: GCBox> Allocator<T> {
 
     #[inline]
     fn in_arena(&self, ptr: *const T) -> bool {
-        (ptr as usize).wrapping_sub(self.arena_base.as_ptr() as usize) < self.arena_pages * ALLOC_SIZE
+        (ptr as usize).wrapping_sub(self.arena_base.as_ptr() as usize)
+            < self.arena_pages * ALLOC_SIZE
     }
 
     fn get_page(&self, ptr: *const T) -> *mut Page<T> {
