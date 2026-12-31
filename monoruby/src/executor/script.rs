@@ -5,6 +5,21 @@
 
 use super::*;
 
+/// Where the String command of a `trap` is evaluated
+/// ([`Executor::trap_command_scope`]).
+pub(crate) enum TrapScope {
+    /// As an `eval` in this frame of the program, which is stopped at
+    /// *line*.
+    Frame { cfp: Cfp, line: i64 },
+    /// As a top-level body of its own, with none of the program's
+    /// locals, at *line* of *path* and under the frame label *label*.
+    Detached {
+        path: std::path::PathBuf,
+        line: i64,
+        label: String,
+    },
+}
+
 impl Executor {
     ///
     /// Build the `TOPLEVEL_BINDING` object on its first read, and store
@@ -67,36 +82,153 @@ impl Executor {
     }
 
     ///
-    /// Evaluate the String *command* that `trap` was given for *signo*
-    /// (0: the EXIT pseudo-signal), as it reads now.
+    /// Where the String command of a `trap` runs, for a signal that the
+    /// poll at *site* delivers ([`PollSite::Runtime`] for the EXIT
+    /// pseudo-signal, which the exit sequence runs).
     ///
-    /// It runs as a top-level body of its own, with the main object as
-    /// `self`: a `def` in it is a private method of Object, and it sees
-    /// no local variable of the program. CRuby evaluates it as an `eval`
-    /// written in the Ruby frame the signal happened to interrupt (with
-    /// the main object as `self` all the same), so there it reads and
-    /// writes that frame's locals and takes its file and line. Which
-    /// frame that is is a matter of timing, and here it would often be
-    /// one of a core method written in Ruby, or a compiled frame whose
-    /// locals are in registers at the poll; the file is named after the
-    /// signal instead, `(trap SIGUSR1)`.
+    /// CRuby evaluates the command as an `eval` written in the Ruby frame
+    /// the signal interrupted (`rb_eval_cmd_kw`: the frame's locals, its
+    /// constant scopes, its `__method__`, its file and the line it is
+    /// stopped at; `self` is the main object all the same). That frame is
+    /// the nearest one of the program here: a method of the core written
+    /// in Ruby is a C function there, and is passed over like a native
+    /// one.
+    ///
+    /// The frame has to be one an `eval` can be given, as for
+    /// `Kernel#binding` reached through a call the JIT did not take for
+    /// it (`Codegen::convert_caller_for_capture`):
+    ///
+    /// - stopped at a call (the signal came while a method it called
+    ///   waits, the common case): a compiled frame is converted to an
+    ///   interpreter frame first;
+    /// - at the interpreter's own poll: it is in its slots;
+    /// - at a compiled poll, its own or that of a core frame above it:
+    ///   not here (`None`: the signal stays pending until the frame is an
+    ///   interpreter frame, `executor::POLL_DEOPT`);
+    /// - in the middle of an instruction that entered a method through
+    ///   an invoker (an operator, a conversion): it goes on using the
+    ///   frame where it left it, so the command runs beside it
+    ///   ([`TrapScope::Detached`]), as it does with no frame of the
+    ///   program left at all.
+    ///
+    pub(crate) fn trap_command_scope(
+        &self,
+        globals: &Globals,
+        site: PollSite,
+    ) -> Option<TrapScope> {
+        let is_program_frame = |cfp: Cfp| {
+            globals.store[cfp.lfp().func_id()]
+                .is_iseq()
+                .is_some_and(|iseq| {
+                    !crate::globals::is_builtins_path(&globals.store[iseq].sourceinfo.path)
+                })
+        };
+        // The frame, and the frame it called (`None`: it polls itself).
+        let mut callee = None;
+        let mut frame = self.try_cfp();
+        let target = loop {
+            match frame {
+                Some(cfp) if is_program_frame(cfp) => break Some(cfp),
+                Some(cfp) => {
+                    callee = Some(cfp);
+                    frame = cfp.prev();
+                }
+                None => break None,
+            }
+        };
+        let Some(target) = target else {
+            // The program has run to its end (CRuby: its top frame, at no
+            // line).
+            let path = globals.store.main_script_fid().map(|fid| {
+                let iseq = globals.store[fid].as_iseq();
+                globals.store[iseq].sourceinfo.path.clone()
+            });
+            return Some(TrapScope::Detached {
+                path: path.unwrap_or_else(|| "(trap)".into()),
+                line: 0,
+                label: "<main>".to_string(),
+            });
+        };
+        // The frame's own pc, where it is the interpreter that polls.
+        let own_pc = match site {
+            PollSite::Compiled => return None,
+            PollSite::Interpreter(pc) => Some(pc),
+            PollSite::Runtime => None,
+        };
+        let pc = callee.map_or(own_pc, |callee| {
+            crate::codegen::runtime::suspended_pc(globals, callee)
+        });
+        let (source, line) = globals
+            .store
+            .get_caller_loc(target, pc)
+            .expect("a frame of the program has a source");
+        let capturable = match callee {
+            Some(callee) => {
+                CODEGEN.with(|codegen| codegen.borrow_mut().convert_caller_for_capture(callee))
+            }
+            None => own_pc.is_some(),
+        };
+        Some(if capturable {
+            TrapScope::Frame { cfp: target, line }
+        } else {
+            TrapScope::Detached {
+                path: source.path.clone(),
+                line,
+                label: globals
+                    .store
+                    .func_description_for(target.lfp().func_id(), Some(target.lfp().self_val())),
+            }
+        })
+    }
+
+    ///
+    /// Evaluate the String *command* that `trap` was given, as it reads
+    /// now, in *scope* ([`Self::trap_command_scope`]). `self` is the main
+    /// object in every case.
     ///
     pub(crate) fn eval_trap_command(
         &mut self,
         globals: &mut Globals,
         command: Value,
-        signo: i32,
+        scope: TrapScope,
     ) -> Result<Value> {
         let code = command.as_rstring_inner().as_bytes().to_vec();
-        let name = match signo {
-            0 => "EXIT".to_string(),
-            _ => match crate::builtins::process::signal_number_to_name(signo as i64) {
-                Some(name) => format!("SIG{name}"),
-                None => format!("SIG{signo}"),
-            },
-        };
-        let path = format!("(trap {name})");
-        self.exec_script(globals, code, std::path::Path::new(&path))
+        let src_encoding = crate::builtins::eval_src_encoding(command);
+        let main_object = globals.main_object;
+        match scope {
+            TrapScope::Frame { cfp, line } => {
+                // The eval'd code's file is the frame's own.
+                let iseq = globals.store[cfp.lfp().func_id()].as_iseq();
+                let source = globals.store[iseq].sourceinfo.clone();
+                crate::parser::set_eval_name_encoding(Some(source.path_encoding()));
+                let fid = globals.compile_script_eval(
+                    code,
+                    source.path.clone(),
+                    cfp,
+                    None,
+                    line,
+                    src_encoding,
+                );
+                let fid = self.flush_compile_warnings_with(globals, fid)?;
+                let proc = ProcData::new(cfp.lfp(), fid);
+                let scope = ScopeWord::eval_in(&self.def_scope(globals, cfp.lfp()));
+                self.invoke_block_with_self(globals, &proc, main_object, scope, &[], None)
+            }
+            TrapScope::Detached { path, line, label } => {
+                let res =
+                    crate::parser::parse_program_eval(code, path, None, line - 1, src_encoding);
+                let res = self.warned(globals, res)?;
+                let fid = bytecodegen::bytecode_compile_script(globals, res);
+                let fid = self.warned(globals, fid)?;
+                self.flush_compile_warnings(globals);
+                // Its frame reads as the one it runs beside.
+                let name = IdentId::get_id(&label);
+                globals.store[fid].set_name(name);
+                let iseq = globals.store[fid].as_iseq();
+                globals.store[iseq].set_name(name);
+                self.eval_toplevel(globals, fid)
+            }
+        }
     }
 
     ///

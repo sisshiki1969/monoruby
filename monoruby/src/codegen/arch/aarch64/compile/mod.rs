@@ -3525,7 +3525,7 @@ impl Codegen {
         cont: &DestLabel,
     ) {
         self.a64_gen_write_back_for_deopt(write_back, base);
-        let f = crate::executor::execute_gc as *const () as u64;
+        let f = crate::executor::execute_gc_from_code as *const () as u64;
         // Preserve the caller-saved halves of BOTH allocation pools across the
         // call: the GP pool (x5-x8 = GP::R8-R11) and the FP pool (d2-d7).
         // Both are AAPCS64 caller-saved and hold live pool values, and the
@@ -3559,6 +3559,8 @@ impl Codegen {
         monoasm_arm64!(&mut self.jit,
             mov x0, x19;
             mov x1, x20;
+            // `executor::PollSite`: a compiled poll.
+            mov x2, (crate::executor::POLL_SITE_COMPILED as u64);
             str x30, [sp, #-16]!;
             mov x9, (f);
             blr x9;

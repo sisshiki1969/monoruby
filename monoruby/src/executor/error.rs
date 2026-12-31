@@ -852,10 +852,11 @@ impl Executor {
     /// (`MethodReturn` / `BlockBreak` / `Throw`) never reach this path,
     /// so they pay nothing.
     ///
-    pub(crate) fn complete_backtrace_for_rescue(&mut self, store: &Store) {
+    pub(crate) fn complete_backtrace_for_rescue(&mut self, globals: &Globals) {
         if self.exception.is_none() {
             return;
         }
+        let store = &globals.store;
         // Start at the rescuing frame (already recorded); walk its
         // callers via each inner frame's saved call-site pc, exactly
         // like `Kernel#caller`.
@@ -898,6 +899,14 @@ impl Executor {
                         cfp.lfp().self_val(),
                     );
                 }
+            } else if store[func_id].is_iseq().is_none()
+                && let Some(err) = &mut self.exception
+            {
+                // A native method among the callers (`Kernel#catch`,
+                // `BasicObject#instance_exec`, `Kernel#fork` around the
+                // block that rescues) is a frame of the raise-time stack
+                // like the others, as in `Kernel#caller`.
+                crate::builtins::kernel::push_native_frame_trace(globals, err, cfp, func_id);
             }
             match cfp.prev() {
                 Some(prev) => {

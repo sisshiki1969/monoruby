@@ -1053,8 +1053,9 @@ class Thread
           @__path = $1
           @__lineno = $2.to_i
           @__label = Kernel.__location_label($3)
-        elsif @__frame =~ /\A(<.+>):in ['`](.+)'\z/
-          # Native frame without a resolvable call site.
+        elsif @__frame =~ /\A(.+):in ['`](.+)'\z/
+          # A frame at line 0 (an `eval` given that line), or a native
+          # frame without a resolvable call site.
           @__path = $1
           @__lineno = 0
           @__label = Kernel.__location_label($2)

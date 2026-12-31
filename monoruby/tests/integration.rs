@@ -458,6 +458,7 @@ mod to_hash_conversion;
 mod tr_delete_squeeze_error_order;
 mod tr_wide_replacement;
 mod tracepoint;
+mod trap_command_frame_exit_report_order_fork_backtrace;
 mod type_error_names;
 mod uncaught_report_bytes_tty_locale;
 mod uninitialized_time_regexp;

@@ -1735,11 +1735,63 @@ impl<'a, 'b> alloc::GCRoot<RValue> for Root<'a, 'b> {
 /// "zero is an error" test is unaffected): its body was evicted by a
 /// basic-op redefinition while it was suspended at the poll. See
 /// `ISeqJitState::bop_evictions`.
+///
+/// A trap command hands it back too ([`Executor::trap_command_scope`]): the command
+/// is an `eval` in the frame the signal interrupted, which a compiled
+/// frame at its own poll cannot give it.
 pub(crate) const POLL_DEOPT: i64 = 1;
 
+/// Where a safepoint poll was made from.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PollSite {
+    /// Rust code: a native method that waits, the scheduler, the end of
+    /// the main thread. The current frame is that method's, or a Ruby
+    /// frame in the middle of an instruction.
+    Runtime,
+    /// A poll instruction of the interpreter, which is at this pc (a
+    /// method's entry, `LoopStart`, a `retry` / `redo` back edge): the
+    /// current frame is in its slots.
+    Interpreter(BytecodePtr),
+    /// A poll of compiled code: the current frame may have locals in
+    /// registers.
+    Compiled,
+}
+
+/// [`PollSite::Compiled`] as [`execute_gc_from_code`] is handed it. Not a
+/// pc, which is the address of an instruction.
+pub(crate) const POLL_SITE_COMPILED: usize = 1;
+
+/// [`poll`] from Rust code.
 pub(crate) extern "C" fn execute_gc(
+    executor: &mut Executor,
+    globals: &mut Globals,
+) -> Option<Value> {
+    poll(executor, globals, PollSite::Runtime)
+}
+
+/// [`poll`] from the interpreter's poll (*site* is its pc) or from a
+/// compiled one ([`POLL_SITE_COMPILED`]).
+pub(crate) extern "C" fn execute_gc_from_code(
+    executor: &mut Executor,
+    globals: &mut Globals,
+    site: usize,
+) -> Option<Value> {
+    let site = if site == POLL_SITE_COMPILED {
+        PollSite::Compiled
+    } else {
+        // SAFETY: the interpreter's pc register, in the bytecode of the
+        // frame that polls; it is only used once checked against that
+        // (`Store::get_caller_loc`).
+        let pc = unsafe { BytecodePtr::from_raw(site as *mut _) };
+        pc.map_or(PollSite::Runtime, PollSite::Interpreter)
+    };
+    poll(executor, globals, site)
+}
+
+pub(crate) fn poll(
     mut executor: &mut Executor,
     globals: &mut Globals,
+    site: PollSite,
 ) -> Option<Value> {
     // Reaching the poll point counts as interpreter progress: reset the
     // hang watchdog's countdown (no-op unless armed). See
@@ -1834,9 +1886,23 @@ pub(crate) extern "C" fn execute_gc(
                     return None;
                 }
             }
-            // A String command: Ruby source, evaluated here.
+            // A String command: Ruby source, evaluated here as an `eval`
+            // in the frame of the program the signal interrupted.
             SignalDisposition::Command(command) => {
-                if let Err(err) = executor.eval_trap_command(globals, command, signo) {
+                let Some(scope) = executor.trap_command_scope(globals, site) else {
+                    // That frame, or a frame of the core above it, is a
+                    // compiled frame at its own poll. The signal stays
+                    // pending; every compiled frame on the chain becomes
+                    // an interpreter frame, the callers by the chain walk
+                    // and this one by the poll's own exit, as for a
+                    // basic-op redefinition. The interpreter's next poll
+                    // runs the command.
+                    signal_table::put_back_pending_signals(pending);
+                    let cfp = executor.cfp();
+                    CODEGEN.with(|codegen| codegen.borrow_mut().chain_deopt_into(cfp, None));
+                    return Some(Value::integer(POLL_DEOPT));
+                };
+                if let Err(err) = executor.eval_trap_command(globals, command, scope) {
                     executor.set_error(err);
                     return None;
                 }

@@ -161,7 +161,8 @@ fn handle_error_inner(
             let iseq_id = *info;
             if let MonorubyErrKind::Retry | MonorubyErrKind::Redo = vm.exception().unwrap().kind() {
                 vm.take_error();
-                if !crate::poll_flag::armed() || crate::executor::execute_gc(vm, globals).is_some()
+                if !crate::poll_flag::armed()
+                    || crate::executor::poll(vm, globals, PollSite::Interpreter(pc)).is_some()
                 {
                     let disp = pc.op1() as i32;
                     let dest = pc + (1 + disp as isize);
@@ -349,7 +350,7 @@ fn handle_error_inner(
                 // backtrace matches CRuby's raise-time stack even when
                 // the exception is raised and rescued in the same
                 // method. Cheap tuple walk; formatting stays lazy.
-                vm.complete_backtrace_for_rescue(&globals.store);
+                vm.complete_backtrace_for_rescue(globals);
                 let err_val = vm.take_ex_obj(globals);
                 vm.set_errinfo(err_val);
                 if let Some(err_reg) = err_reg {

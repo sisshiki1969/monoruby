@@ -1747,7 +1747,7 @@ unsafe extern "C" fn mr_error_take(ctx: *mut MrContext) -> MrValue {
     let fid = vm.cfp().lfp().func_id();
     crate::builtins::kernel::push_builtin_trace(vm, globals, &mut err, fid);
     vm.set_error(err);
-    vm.complete_backtrace_for_rescue(&globals.store);
+    vm.complete_backtrace_for_rescue(globals);
     // The raised object itself (`raise e`), or one carrying what
     // its kind needs (`NameError#name`, `KeyError#key`,
     // `LoadError#path`, ...), with its `cause`.
