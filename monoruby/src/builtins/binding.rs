@@ -64,6 +64,15 @@ fn source_location(
     let self_val = lfp.self_val();
     let binding = self_val.as_binding_inner();
     let fid = binding.outer_fid();
+    // The Binding of a Proc is at the first line of the Proc's block,
+    // which need not be a line of the frame the block was made a Proc
+    // in: `def m(&b) = b.binding` (#3333).
+    if let Some(iseq) = binding.body.and_then(|body| globals.store[body].is_iseq()) {
+        let iseq = &globals.store[iseq];
+        let file_name = crate::globals::source_path_fstring(&iseq.sourceinfo);
+        let line = Value::integer(iseq.sourceinfo.get_line(&iseq.loc) as i64);
+        return Ok(Value::array2(file_name, line));
+    }
     if let Some(pc) = binding.pc {
         if let Some(iseq) = globals.store[fid].is_iseq() {
             let iseq_info = &globals.store[iseq];

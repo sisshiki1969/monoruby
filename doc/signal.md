@@ -254,6 +254,11 @@ non-blocking な fd への `write(2)` 1 回(`errno` は保存して戻す)だけ
 EXIT トラップが上げた例外は報告されて終了ステータスを 1 にするが、後続の `at_exit`
 ハンドラの `$!` にはならない(`$!` は nil になる。CRuby と同じ)。
 
+EXIT トラップと `at_exit` ハンドラの `$!` は、プログラムを終わらせた例外である。
+未捕捉の例外だけでなく、`exit` / `abort` / メインスレッドの kill / `trap(sig, "EXIT")`
+の `SystemExit` も入る(`$!.status` で失敗終了かどうかを見るライブラリがある。#3336)。
+ハンドラの中の `exit` が上げた `SystemExit` は、それ以降のハンドラの `$!` になる。
+
 `"DEFAULT"` に戻したシグナル(と一度も trap していないシグナル)が次の `trap` で何と
 返るかは、そのシグナルの既定が何であるかで決まる(`signal_table::default_disposition`、
 CRuby の `default_handler` に対応。#3315):

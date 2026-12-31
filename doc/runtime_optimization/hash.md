@@ -276,7 +276,7 @@ Rust の builtin が要素ごとにブロックを起動すると 1 要素ごと
   する。
 - 問い合わせの答えは「CRuby でそのブロックがどう渡っているか」で決まるので、
   monoruby がブロックのまま運んでいても CRuby では Proc になっている場合は
-  Proc の規則で答える（#3280）。該当するのは 3 つ。(1) ブロックの `&b`
+  Proc の規則で答える（#3280）。該当するのは 4 つ。(1) ブロックの `&b`
   引数（`define_method(:each) { |&b| h.each(&b) }`）。CRuby はブロックに
   入った時点で Proc にする。(2) `Enumerator::Chain#each` にブロックを書いた
   メソッドのフレーム。CRuby の `rb_block_proc` はフレームをヒープへ移し、
@@ -285,8 +285,18 @@ Rust の builtin が要素ごとにブロックを起動すると 1 要素ごと
   の `Meta` に印を付ける（`Lfp::set_block_made_proc`）。(3)
   `Enumerator::Lazy` のメソッドにブロックを書いた場合。`lazy.rb` の
   `# monoruby-block-procs: true` が「このファイルのメソッドが作る Proc は
-  CRuby でも作られる」ことを示す（`SourceInfo::block_procs`）。問い合わせは
-  ブロックが通ってきたフレームを辿り、(1) か (2) を見つけたら Proc の規則に
+  CRuby でも作られる」ことを示す（`SourceInfo::block_procs`）。(4)
+  `Method#call`（`#[]`、`#===`）、`UnboundMethod#bind_call`、`Method#to_proc`
+  の Proc にブロックを渡した場合（#3281）。CRuby はどれもブロックを Proc に
+  してからメソッドを呼ぶ（`rb_block_proc`）。インタプリタではその組み込みの
+  フレーム自身が目印になる（`Store::calls_method_object_with_proc`、名前では
+  なくフレームが実行している `FuncId` で判定）。JIT が `Method#call` を
+  メソッド本体への直接呼び出しに展開してこのフレームを省くのは、ブロックを
+  その場に書いた呼び出し（`m.call { }`）だけで、`m.call(&b)` のように
+  ブロックを引き渡す呼び出しサイトは展開しない（`method::method_object_call`
+  の `is_simple`）。その場に書いたブロックは「引き渡されてきたブロック」では
+  ないので、展開された呼び出しに目印は要らない。問い合わせはブロックが
+  通ってきたフレームを辿り、(1)・(2)・(4) を見つけたら Proc の規則に
   切り替える（`kernel::handed_on_as_proc`）。
 - `Enumerable#all?` / `any?` / `none?` / `one?`（と `Hash#all?`）は、自分に
   渡されたブロックが 2 値を受け取るものなら（同じ問い合わせ）、`each` に

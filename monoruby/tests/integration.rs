@@ -270,6 +270,7 @@ mod malloc_gc_trigger;
 mod marshal_exception_fields;
 mod match_data_char_offsets;
 mod method_call;
+mod method_call_proc_sysread_once_paths_binding_place_exit_errinfo;
 mod method_defining_class;
 mod method_inspect_send_frames;
 mod method_lists;

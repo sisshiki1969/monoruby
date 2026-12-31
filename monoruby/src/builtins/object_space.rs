@@ -917,7 +917,7 @@ fn alloc_info(
     let store = &globals.store;
     let (path, line) = match &info.source {
         Some((source, line)) => (
-            crate::globals::source_path_value(source),
+            crate::globals::source_path_binary_value(source),
             Value::integer(*line as i64),
         ),
         None => (Value::nil(), Value::nil()),

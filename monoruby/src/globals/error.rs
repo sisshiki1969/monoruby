@@ -1413,7 +1413,7 @@ impl MonorubyErr {
             }
             if level == ErrorLevel::Syntax {
                 err.payload = Some((
-                    crate::globals::source_path_value(&error.source_info),
+                    crate::globals::syntax_error_path_value(&error.source_info),
                     SYNTAX_PATH_PAYLOAD,
                 ));
             }
@@ -1457,7 +1457,7 @@ impl MonorubyErr {
         let mut err = MonorubyErr::new(MonorubyErrKind::Syntax, String::from_utf8_lossy(&message));
         // CRuby formats it with no encoding given, whatever the name is in.
         err.raw_message = Some((message, crate::value::Encoding::Ascii8));
-        let mut path = crate::globals::source_path_value(&source);
+        let mut path = crate::globals::syntax_error_path_value(&source);
         path.set_frozen();
         err.payload = Some((path, COMPILE_ERROR_PAYLOAD));
         err
@@ -1492,7 +1492,7 @@ impl MonorubyErr {
             err.raw_message = Some((message, crate::value::Encoding::Ascii8));
         }
         err.payload = Some((
-            crate::globals::source_path_value(&source),
+            crate::globals::syntax_error_path_value(&source),
             SYNTAX_PATH_PAYLOAD,
         ));
         err

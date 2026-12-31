@@ -138,6 +138,8 @@ pub(super) struct WellKnown {
     public_send_fid: Option<FuncId>,
     /// The builtin `Method#call` (`#[]` and `#===` are the same function).
     method_object_call_fid: Option<FuncId>,
+    /// The builtin `UnboundMethod#bind_call`.
+    bind_call_fid: Option<FuncId>,
     /// The native builtins that have a block form, each with the name of
     /// the form; see [`Store::block_form_of`].
     block_forms: HashMap<FuncId, IdentId>,
@@ -238,6 +240,7 @@ impl WellKnown {
             object_send_fids: vec![],
             public_send_fid: None,
             method_object_call_fid: None,
+            bind_call_fid: None,
             block_forms: HashMap::default(),
             block_form_names: BLOCK_FORMS
                 .iter()
@@ -516,6 +519,24 @@ impl Store {
     /// Whether `fid` is the builtin `Method#call`.
     pub(crate) fn is_method_object_call(&self, fid: FuncId) -> bool {
         self.well_known.method_object_call_fid == Some(fid)
+    }
+
+    /// Record the builtin `UnboundMethod#bind_call`.
+    pub(crate) fn set_bind_call_fid(&mut self, fid: FuncId) {
+        self.well_known.bind_call_fid = Some(fid);
+    }
+
+    /// Whether `fid` is a builtin that calls the function of a Method
+    /// object with the block it was given: `Method#call` (`#[]`, `#===`),
+    /// `UnboundMethod#bind_call`, and the body of the Proc that
+    /// `Method#to_proc` makes. CRuby's (`rb_method_call_pass_called_kw`,
+    /// `umethod_bind_call`, `bmcall` in proc.c) make a Proc of that block
+    /// first (`rb_block_proc`), so the method called is passed a Proc,
+    /// never the block.
+    pub(crate) fn calls_method_object_with_proc(&self, fid: FuncId) -> bool {
+        self.well_known.method_object_call_fid == Some(fid)
+            || self.well_known.bind_call_fid == Some(fid)
+            || fid == METHOD_TO_PROC_BODY_FUNCID
     }
 
     ///

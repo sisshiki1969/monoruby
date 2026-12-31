@@ -7437,6 +7437,12 @@ fn io_sysread(
         if let Some(b) = buffer {
             vm.temp_push(b);
         }
+        if let Some(scheduler) = current_scheduler(vm)
+            && let Some(bytes) =
+                scheduler_sysread(vm, globals, lfp.self_val(), scheduler, maxlen as usize)?
+        {
+            return Ok(bytes);
+        }
         partial_read_region(vm, globals, lfp.self_val(), |_store| {
             lfp.self_val().as_io_inner_mut().sysread(maxlen as usize)
         })
@@ -9503,6 +9509,35 @@ fn scheduler_read(
             Err(errno) => Some(Fed::Fail(errno)),
         },
     )
+}
+
+/// `IO#sysread` of up to `size` bytes of `io` where the fiber scheduler
+/// reads: one `io_read`, whose answer is the outcome. `rb_io_sysread`
+/// hands a negative one to `rb_sys_fail` as it is, so an `-EAGAIN` or an
+/// `-EINTR` raises there, where the buffered reads wait or ask again
+/// ([`scheduler_read`], #3310). `None` where the scheduler has no
+/// `io_read`.
+#[cold]
+fn scheduler_sysread(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    io: Value,
+    scheduler: Value,
+    size: usize,
+) -> Result<Option<Vec<u8>>> {
+    if !scheduler_responds(vm, globals, scheduler, "io_read")? {
+        return Ok(None);
+    }
+    flush_before_read(vm, globals, io)?;
+    match scheduler_read_once(vm, globals, io, scheduler, size, None)? {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(errno) => {
+            let err = std::io::Error::from_raw_os_error(errno);
+            Err(io
+                .as_io_inner()
+                .errno_for(&globals.store, &err, "rb_io_sysread"))
+        }
+    }
 }
 
 /// One `io_read` (or, with `from`, `io_pread`) of the fiber scheduler for
