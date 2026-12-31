@@ -379,8 +379,8 @@ impl JitModule {
     pub(in crate::codegen) fn block_invoker(&mut self, at_site: bool) -> BlockInvoker {
         self.a64_block_invoker(false, at_site)
     }
-    pub(in crate::codegen) fn block_invoker_with_self(&mut self) -> BlockInvoker {
-        self.a64_block_invoker(true, false)
+    pub(in crate::codegen) fn block_invoker_with_self(&mut self, at_site: bool) -> BlockInvoker {
+        self.a64_block_invoker(true, at_site)
     }
 
     /// Fiber invoker (first resume). AAPCS64 in: x0 vm, x1 globals,

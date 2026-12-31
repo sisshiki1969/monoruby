@@ -710,6 +710,74 @@ and the backtrace of what it raises then name the operator's line for the
 calling frame, where an invoker boundary used to leave the line of the
 `def`.
 
+### The root of a Fiber's or a Thread's stack (#3360, #3364)
+
+A backtrace is the stack the exception was raised on, and no more. An error
+that leaves a Fiber (`executor::fiber_on_terminate`) or a Thread
+(`scheduler::native::thread_main`) is **sealed** there
+(`MonorubyErr::seal_trace`): the frames of the code it goes on through —
+`Fiber#resume` and its callers, `Thread#join` — are not added, however
+often it is rescued and raised again on the way (`push_trace` and its
+relatives do nothing for a sealed error).
+
+A C frame normally takes the file and line of the Ruby frame that called
+it. At the root of such a stack there is none below, and CRuby shows the
+frame at the **program's name** (`location_to_str`: `GET_VM()->progname`,
+which is `$0` as it is when the line is made), at no line, with a Location
+that has neither a path nor an absolute path:
+
+```
+lib/gen.rb:4:in 'block in <top (required)>'
+main.rb:in 'Enumerator::Generator#each'
+main.rb:in 'Enumerator#each'
+```
+
+It is not the file of the frames above: `main.rb` is what the program was
+started as, `$0 = "renamed"` turns both lines into `renamed:in '...'`, and
+a stack with no Ruby frame at all (`Thread.new(&method(:sleep))`) reads
+`main.rb:in 'Kernel#sleep'`.
+
+Such an entry is simply one that never got a position: `(None, Some(fid),
+_)` in an error's trace, which no `push_trace` came to place
+(`locate_native_frames`) before the seal or before
+`complete_backtrace_for_rescue` reached the root. `Store::root_frame_line`
+renders it, from the name `$0` was last given (`Store::set_program_name`,
+called by `Executor::init` and by the setter of `$0` / `$PROGRAM_NAME`) in
+that String's encoding; a name that is not UTF-8 text goes into the line as
+the bytes it is. `Exception#__raise_backtrace_sites` answers `false` for
+it, on which `Thread::Backtrace::Location` takes the label off the line
+without reading a path out of it. `kernel::walk_backtrace` and
+`collect_frames` (`caller`, `caller_locations`, `Thread#backtrace`,
+`Thread#backtrace_locations` through `Thread#__backtrace_frames`) apply the
+same rule to the frames they collected with no Ruby frame below.
+
+An exception that left its stack with no frame shown at all
+(`Fiber.new(&method(:raise))`) has the backtrace `[]`, not nil: the object
+keeps the seal (`ErrorBody::trace_sealed`), which is what tells it from an
+exception that was never raised.
+
+Three kinds of native function are told apart there, each by its `FuncId`
+or by having none of a method's attributes, never by its name:
+
+- The functions of the core that are no method — the body of a
+  `Symbol#to_proc` or `Method#to_proc` Proc, the block an Enumerator hands
+  on, the dispatcher below — have neither an owner nor a name
+  (`define_anonymous_builtin`) and no frame in a backtrace
+  (`is_transparent_native_frame`).
+- The body of the Fiber that `Enumerator#next` iterates on calls `each` on
+  the Enumerator, as CRuby's `next_i` does. While `each` is the builtin
+  (`Store::enumerator_producer`, one probe of the method cache when the
+  Fiber is made) the body is `enum_each_producer`, a function of its own
+  that reads `Enumerator#each` in a backtrace
+  (`Globals::define_frame_builtin`) and skips the method's argument
+  handling; with an `each` of a subclass or a singleton it is the
+  anonymous `enum_yielder`, which calls that method.
+- The raise machinery — `Kernel#raise`, `Kernel#fail`,
+  `Module#const_missing`, `BasicObject#method_missing` — has no frame
+  (`is_raise_like`, `Store::raises_for_caller`). `Thread#raise` and
+  `Fiber#raise` are ordinary C functions and do have one when they raise
+  in their caller's own context.
+
 ### Cost summary for the hot paths
 
 | scenario                              | backtrace cost in monoruby                          |

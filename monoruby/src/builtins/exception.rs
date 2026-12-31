@@ -963,10 +963,13 @@ fn backtrace(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
     if let Some(bt) = globals.store.get_ivar(self_, IdentId::get_id("/backtrace")) {
         return Ok(bt);
     }
-    let traces = self_.is_exception().unwrap().trace_values(globals);
-    if traces.is_empty() {
+    let ex = self_.is_exception().unwrap();
+    let traces = ex.trace_values(globals);
+    if traces.is_empty() && !ex.trace_sealed {
         // Exception was constructed (e.g. `Exception.new`) but never
-        // raised, so there is no backtrace to report.
+        // raised, so there is no backtrace to report. (One that left a
+        // Fiber or a Thread none of whose frames is shown, as
+        // `Fiber.new(&method(:raise))`, has an empty one.)
         return Ok(Value::nil());
     }
     // Memoize the built array so repeated `#backtrace` calls return the
@@ -1025,8 +1028,9 @@ fn raise_backtrace(
     _: BytecodePtr,
 ) -> Result<Value> {
     let self_ = lfp.self_val();
-    let traces = self_.is_exception().unwrap().trace_values(globals);
-    if traces.is_empty() {
+    let ex = self_.is_exception().unwrap();
+    let traces = ex.trace_values(globals);
+    if traces.is_empty() && !ex.trace_sealed {
         return Ok(Value::nil());
     }
     Ok(Value::array_from_vec(traces))
@@ -1036,8 +1040,10 @@ fn raise_backtrace(
 /// ### Exception#__raise_backtrace_sites (monoruby intrinsic)
 ///
 /// What the raise-time capture knows of each frame beyond its
-/// backtrace line, in the order of `#__raise_backtrace`: nil for a
-/// frame without a source position, else `[absolute_path, extent]` —
+/// backtrace line, in the order of `#__raise_backtrace`: false for a
+/// frame without a source position, a C frame at the root of
+/// its stack (shown at the program's name, which is not a path its
+/// Location has: `Store::root_frame_line`), else `[absolute_path, extent]` —
 /// the canonical path the source was loaded from (nil for eval'd code
 /// and `-e`), and the extent of the node the frame was executing
 /// (`kernel::node_extent_value`). `#backtrace_locations` hands them to
@@ -1073,7 +1079,7 @@ fn raise_backtrace_sites(
                 };
                 Value::array2(absolute, super::kernel::node_extent_value(loc))
             }
-            None => Value::nil(),
+            None => Value::bool(false),
         })
         .collect();
     Ok(Value::array_from_vec(sites))

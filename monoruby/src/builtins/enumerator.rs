@@ -57,7 +57,10 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin_func(ENUMERATOR_CLASS, "next", next, 0);
     globals.define_builtin_func(ENUMERATOR_CLASS, "next_values", next_values, 0);
-    globals.define_builtin(ENUMERATOR_CLASS, builtin_sig("each", EACH_SIG));
+    let each_fid = globals.define_builtin(ENUMERATOR_CLASS, builtin_sig("each", EACH_SIG));
+    let producer =
+        globals.define_frame_builtin(ENUMERATOR_CLASS, "each", crate::globals::enum_each_producer);
+    globals.store.set_enumerator_each(each_fid, producer);
     globals.define_builtin_func(ENUMERATOR_CLASS, "peek", peek, 0);
     globals.define_builtin_func(ENUMERATOR_CLASS, "peek_values", peek_values, 0);
     globals.define_builtin_func(ENUMERATOR_CLASS, "rewind", rewind, 0);

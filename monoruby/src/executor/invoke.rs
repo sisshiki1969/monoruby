@@ -1201,8 +1201,15 @@ impl Executor {
             globals.store[iseq].late_toggle = None;
             globals.store[iseq].set_standing_toggle(None);
         }
+        // The eval of a trap command in the frame that polls
+        // (`Self::at_poll_site`) is that frame's callee, at the poll.
+        let invoker = if std::mem::take(&mut self.armed_site) {
+            globals.invokers.block_with_self_at_site
+        } else {
+            globals.invokers.block_with_self
+        };
         let mark = self.jit_helper_cfp;
-        let res = (globals.invokers.block_with_self)(
+        let res = invoker(
             self,
             globals,
             data as _,
@@ -1591,6 +1598,22 @@ impl Executor {
     pub(crate) fn at_site_pc<T>(&mut self, site_pc: usize, f: impl FnOnce(&mut Self) -> T) -> T {
         self.site_pc = site_pc;
         self.at_site(f)
+    }
+
+    ///
+    /// Run `f`, which calls what a safepoint poll runs in place — a
+    /// signal handler, the String command of a `trap`, a finalizer — so
+    /// that the frame that polls is its caller at the poll's instruction
+    /// (*site*), as a frame is at the call it makes: `caller` in the
+    /// handler shows the interrupted line for it (#3361). A poll from
+    /// Rust code leaves the callee no call site; the frame below it is
+    /// then a native method's, which has the pc of its own call.
+    ///
+    pub(crate) fn at_poll_site<T>(&mut self, site: PollSite, f: impl FnOnce(&mut Self) -> T) -> T {
+        match site.pc() {
+            Some(pc) => self.at_site_pc(pc.as_ptr() as usize, f),
+            None => f(self),
+        }
     }
 
     /// [`Self::invoke_method_op`] under [`Self::at_site`].

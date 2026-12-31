@@ -1412,11 +1412,21 @@ impl AbstractFrame {
     /// one after it where it is not (`InitMethod` fills and destructures
     /// arguments; the poll follows the prologue, so the state at the poll
     /// is exactly "about to run the next instruction").
-    pub fn exec_gc(&self, ir: &mut AsmIr, check_stack: bool, deopt_pc: BytecodePtr) {
+    ///
+    /// `site` is the poll's own instruction, which the poll hands over
+    /// (`executor::PollSite::Compiled`): where the frame is, for the
+    /// `caller` of a signal handler or a finalizer that runs at the poll.
+    pub fn exec_gc(
+        &self,
+        ir: &mut AsmIr,
+        check_stack: bool,
+        site: BytecodePtr,
+        deopt_pc: BytecodePtr,
+    ) {
         let wb = ir.gc_write_back(self);
         let error = ir.new_error(self);
         let deopt = ir.new_poll_deopt(self, deopt_pc);
-        ir.exec_gc(wb, error, deopt, check_stack);
+        ir.exec_gc(wb, error, deopt, site, check_stack);
     }
 
     ///

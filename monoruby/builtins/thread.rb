@@ -310,9 +310,9 @@ class Thread
       frames.each { |f| locs << Thread::Backtrace::Location.new(f) }
       return Thread::Backtrace.__slice(locs, args)
     end
-    bt = __backtrace
-    return nil if bt.nil?
-    sliced = Thread::Backtrace.__slice(bt, args)
+    frames = __backtrace_frames
+    return nil if frames.nil?
+    sliced = Thread::Backtrace.__slice(frames, args)
     sliced && sliced.map { |f| Thread::Backtrace::Location.new(f) }
   end
 
@@ -1036,10 +1036,20 @@ class Thread
       # `site` comes with the string form of a frame an exception
       # captured (`Exception#__raise_backtrace_sites`):
       # `[absolute_path, node_extent]`, the two things the structured
-      # form carries that a backtrace line does not.
+      # form carries that a backtrace line does not; false for a C frame
+      # with no Ruby frame below it on its stack, which has no path of
+      # either kind and no line: its line starts with the program's name,
+      # `$0`, which can be any bytes.
       def initialize(frame, site = nil)
         if frame.is_a?(Array)
           @__frame, @__path, @__absolute_path, @__lineno, @__label, @__node_extent = frame
+          return
+        end
+        @__frame = frame.to_s
+        if site == false
+          @__lineno = 0
+          at = @__frame.b.rindex(":in '")
+          @__label = Kernel.__location_label(at ? @__frame.byteslice(at + 5...-1) : "")
           return
         end
         if site
@@ -1048,7 +1058,6 @@ class Thread
           # Not known: worked out from the path when asked for.
           @__absolute_path = false
         end
-        @__frame = frame.to_s
         if @__frame =~ /\A(.+):(\d+):in ['`](.+)'\z/
           @__path = $1
           @__lineno = $2.to_i

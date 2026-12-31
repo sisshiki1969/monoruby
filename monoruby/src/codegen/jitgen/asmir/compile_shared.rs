@@ -200,6 +200,7 @@ impl Codegen {
                 write_back,
                 error,
                 deopt,
+                site,
             } => {
                 let error = labels[error].clone();
                 let deopt = self.deopt_label(
@@ -208,7 +209,7 @@ impl Codegen {
                     DeoptCause::Static("basic op redefined (evicted at a poll)"),
                 );
                 let base = frame.base_stack_offset;
-                self.emit_exec_gc(*write_back, &error, &deopt, base);
+                self.emit_exec_gc(*write_back, &error, &deopt, site, base);
             }
             // Constant base-class guard: deopt if the constant's base class (in
             // the accumulator) is not the cached one.

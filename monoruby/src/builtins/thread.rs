@@ -78,6 +78,12 @@ pub(super) fn init(globals: &mut Globals) {
     // #backtrace_locations (argument slicing, Location wrapping) are
     // Ruby (builtins/thread.rb).
     globals.define_builtin_func(THREAD_CLASS, "__backtrace", thread_backtrace, 0);
+    globals.define_builtin_func(
+        THREAD_CLASS,
+        "__backtrace_frames",
+        thread_backtrace_frames,
+        0,
+    );
     globals.define_builtin_func(THREAD_CLASS, "alive?", thread_alive, 0);
     globals.define_builtin_func(THREAD_CLASS, "native_thread_id", thread_native_thread_id, 0);
     globals.define_builtin_func(THREAD_CLASS, "stop?", thread_stop_p, 0);
@@ -1089,44 +1095,84 @@ fn status_value(self_: Thread, detail: bool) -> Value {
 /// - backtrace -> [String] | nil
 ///
 /// The target thread's current Ruby backtrace: `nil` for a dead
-/// thread, `[]` for one not yet started. For the current thread the
-/// live frame chain is walked (like `Kernel#caller`); for a parked
-/// thread the frames come from its suspended executor, and for the
-/// parked main thread from the scheduler's published main executor.
-/// Native frames (e.g. the parked `TCPServer#accept`) render as
-/// `<internal>:in 'label'` — mspec's TimeoutAction and specs that
-/// match `/in 'accept'/` rely on the label being present.
+/// thread, `[]` for one not yet started (`frames_start`). A native frame
+/// with no Ruby frame below it (a thread whose body is a method object of
+/// a C function, `Thread.new(&method(:sleep))`) is at the program's name,
+/// `-e:in 'Kernel#sleep'` (`Store::root_frame_line`).
 #[monoruby_builtin]
-fn thread_backtrace(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let self_ = Thread::new(lfp.self_val());
-    match self_.state() {
-        ThreadState::Dead => return Ok(Value::nil()),
-        ThreadState::Created => return Ok(Value::array_from_vec(vec![])),
-        _ => {}
+fn thread_backtrace(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    Ok(thread_frames(vm, globals, lfp.self_val(), false))
+}
+
+///
+/// ### Thread#__backtrace_frames (monoruby intrinsic)
+///
+/// [`thread_backtrace`] as the rows `Kernel.__caller_frames` has, which
+/// `Thread#backtrace_locations` makes its Locations of.
+///
+#[monoruby_builtin]
+fn thread_backtrace_frames(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    Ok(thread_frames(vm, globals, lfp.self_val(), true))
+}
+
+/// The frames of *thread*, as lines or (*rows*) as the rows of
+/// `kernel::collect_frames`: nil for a dead thread.
+fn thread_frames(vm: &mut Executor, globals: &mut Globals, thread: Value, rows: bool) -> Value {
+    let thread = Thread::new(thread);
+    if thread.state() == ThreadState::Dead {
+        return Value::nil();
     }
-    let frames = if scheduler::current_thread(vm) == self_ {
-        // Skip this builtin's own frame.
-        super::kernel::collect_backtrace(globals, vm.cfp(), 1, None, 64, true)
-    } else if let Some(exec) = self_.resume_exec {
-        // SAFETY: we hold the GVL — a parked thread's executor is
-        // quiescent until it gets the GVL back, so its frame chain cannot
-        // change under us.
-        let cfp = unsafe { exec.as_ref() }.cfp();
-        super::kernel::collect_backtrace(globals, cfp, 0, None, 64, true)
-    } else if self_ == scheduler::main_thread(vm)
-        && let Some(exec) = scheduler::main_exec_ptr()
-    {
-        // Main without the GVL: its root executor is published whenever
-        // it lets go of the lock.
-        // SAFETY: as above — main is quiescent while we hold the GVL.
-        let cfp = unsafe { exec.as_ref() }.cfp();
-        super::kernel::collect_backtrace(globals, cfp, 0, None, 64, true)
-    } else {
-        // Runnable-but-not-current, waiting for the GVL with no context
-        // published — report no frames rather than guess.
-        vec![]
+    let frames = match frames_start(vm, thread) {
+        Some((cfp, level, pc)) if rows => {
+            super::kernel::collect_frames(globals, cfp, level, false, None, pc)
+        }
+        Some((cfp, level, pc)) => {
+            super::kernel::collect_backtrace(globals, cfp, level, None, 64, true, pc)
+        }
+        None => vec![],
     };
-    Ok(Value::array_from_vec(frames))
+    Value::array_from_vec(frames)
+}
+
+/// Where the walk of *thread*'s frames starts: the innermost frame, how
+/// many frames to skip, and the pc that frame is stopped at when it is
+/// known (0 otherwise). `None` for a thread with no frames to show: one
+/// not yet started, or one waiting for the GVL with no context published
+/// (no frames are reported rather than guessed).
+///
+/// For the current thread the live frame chain is walked, past the
+/// builtin that asks; for a parked thread the frames come from its
+/// suspended executor, and for the parked main thread from the
+/// scheduler's published main executor.
+fn frames_start(vm: &mut Executor, thread: Thread) -> Option<(crate::executor::Cfp, usize, u64)> {
+    if thread.state() == ThreadState::Created {
+        return None;
+    }
+    if scheduler::current_thread(vm) == thread {
+        return Some((vm.cfp(), 1, 0));
+    }
+    // Main without the GVL: its root executor is published whenever it
+    // lets go of the lock.
+    let exec = thread.resume_exec.or_else(|| {
+        (thread == scheduler::main_thread(vm))
+            .then(scheduler::main_exec_ptr)
+            .flatten()
+    })?;
+    // SAFETY: we hold the GVL — a parked thread's executor is quiescent
+    // until it gets the GVL back, so its frame chain cannot change under
+    // us.
+    let exec = unsafe { exec.as_ref() };
+    Some((exec.cfp(), 0, exec.polling_pc()))
 }
 
 ///

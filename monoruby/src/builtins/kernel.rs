@@ -91,17 +91,19 @@ pub(super) fn init(globals: &mut Globals) -> Module {
             .module_function()
             .effect(Effect::CAPTURE),
     );
-    globals.define_builtin(
+    let raise_fid = globals.define_builtin(
         kernel_class,
         builtin_sig("raise", RAISE_SIG).module_function(),
     );
+    globals.store.record_raise_fid(raise_fid);
     // CRuby aliases `fail` to the same `rb_f_raise` callback (variadic).
     // Use the identical signature so `cause:` ends up at the same
     // `lfp.try_arg(3)` slot in the shared trampoline.
-    globals.define_builtin(
+    let fail_fid = globals.define_builtin(
         kernel_class,
         builtin_sig("fail", RAISE_SIG).module_function(),
     );
+    globals.store.record_raise_fid(fail_fid);
     globals.define_builtin(
         kernel_class,
         builtin("iterator?", iterator_p, 0).module_function(),
@@ -1686,7 +1688,7 @@ fn caller(
     // (`instance_exec { caller(1) }` reports the instance_exec frame).
     // CRuby walks the whole stack, so the cap is only a runaway guard —
     // a visible truncation breaks `caller(2..) == caller(0)[2..-1]`.
-    let v = collect_backtrace(globals, cfp, level, length, 65536, true);
+    let v = collect_backtrace(globals, cfp, level, length, 65536, true, 0);
     Ok(Value::array_from_vec(v))
 }
 
@@ -1726,15 +1728,20 @@ fn caller_frames(
 /// code ran in line), else 0.
 pub(crate) fn collect_frames(
     globals: &mut Globals,
-    mut cfp: crate::executor::Cfp,
+    start_cfp: crate::executor::Cfp,
     level: usize,
     raw: bool,
     // Consumed by the first frame whose pc the walk cannot recover.
     mut hook_site: Option<crate::executor::HookSite>,
     suspended: u64,
 ) -> Vec<Value> {
+    let mut cfp = start_cfp;
     let mut v = Vec::new();
     let mut inner_cfp: Option<crate::executor::Cfp> = None;
+    // As in `walk_backtrace`: the frames collected that found no Ruby
+    // frame below to be shown at.
+    let mut waiting: Vec<(usize, String)> = vec![];
+    let mut at_root = false;
     // The frame walk mirrors `collect_backtrace` (including the
     // transparent-trampoline skip); see there for the pc-slot
     // mechanics.
@@ -1821,63 +1828,30 @@ pub(crate) fn collect_frames(
                     } else {
                         prev_cfp
                     };
-                    start
+                    let site = start
                         .and_then(|c| caller_site_outside_builtins(globals, c))
                         .map(|(loc, source)| {
                             let line = source.get_line(&loc);
                             (source, line, Some(loc))
-                        })
-                        .or(Some(r))
+                        });
+                    if site.is_none() {
+                        waiting.push((v.len(), label.clone()));
+                    }
+                    site.or(Some(r))
                 }
-                r => r,
+                None if !raw => {
+                    waiting.push((v.len(), label.clone()));
+                    None
+                }
+                r => {
+                    // A frame with a line of its own: the frames above it
+                    // are shown at it.
+                    waiting.clear();
+                    r
+                }
             };
             let frame = match resolved {
-                Some((source, line, site)) => {
-                    let path = crate::globals::display_path(&source).into_owned();
-                    // The path and the real path are the iseq's own
-                    // Strings in CRuby: frozen.
-                    let absolute = if path.starts_with('<') {
-                        Value::nil()
-                    } else {
-                        match &source.absolute_path {
-                            Some(p) => crate::value::rvalue::fstring::fstr(
-                                p.as_os_str().as_encoded_bytes(),
-                                source.realpath_encoding(),
-                            ),
-                            None => Value::nil(),
-                        }
-                    };
-                    let enc = crate::globals::path_encoding(&source);
-                    // The frame line is ASCII when its path and label are.
-                    let path_ascii = enc != crate::value::Encoding::UTF8 && path.is_ascii();
-                    let line_ascii = path_ascii && label.is_ascii();
-                    // A name that is not UTF-8 text is shown as the
-                    // bytes it is (#2235).
-                    // A frame at line 0 has no line part (`located`).
-                    let rest = match line {
-                        0 => format!(":in '{label}'"),
-                        line => format!(":{line}:in '{label}'"),
-                    };
-                    let frame_line = match crate::globals::non_utf8_path(&source) {
-                        Some(raw) => {
-                            Value::string_from_source_bytes(&[raw, rest.as_bytes()].concat(), enc)
-                        }
-                        None => crate::globals::backtrace_string(
-                            format!("{path}{rest}"),
-                            enc,
-                            line_ascii,
-                        ),
-                    };
-                    let path = crate::globals::source_path_fstring(&source);
-                    vec![
-                        frame_line,
-                        path,
-                        absolute,
-                        Value::integer(line as i64),
-                        location_label(label),
-                        site.map_or(Value::nil(), |loc| node_extent_value(&loc)),
-                    ]
-                }
+                Some((source, line, site)) => located_frame_row(&source, line, site, label),
                 None => vec![
                     Value::string(format!("<internal>:in '{label}'")),
                     Value::string_from_str("<internal>"),
@@ -1892,10 +1866,72 @@ pub(crate) fn collect_frames(
             inner_cfp = Some(cfp);
             cfp = prev_cfp;
         } else {
+            at_root = true;
             break;
         }
     }
+    // The frames with no Ruby frame below them on their stack are at the
+    // program's name, at no line (`-e:in 'Enumerator#each'`, lineno 0), in
+    // the text only: such a Location has no path.
+    if at_root {
+        for (i, label) in waiting {
+            v[i] = Value::array_from_vec(vec![
+                globals.store.root_frame_line(&label),
+                Value::nil(),
+                Value::nil(),
+                Value::integer(0),
+                location_label(label),
+            ]);
+        }
+    }
     v
+}
+
+/// The row of [`collect_frames`] for a frame shown at *line* of *source*.
+#[inline(always)]
+fn located_frame_row(
+    source: &crate::ast::SourceInfoRef,
+    line: i64,
+    site: Option<crate::ast::Loc>,
+    label: String,
+) -> Vec<Value> {
+    let path = crate::globals::display_path(source).into_owned();
+    // The path and the real path are the iseq's own Strings in CRuby:
+    // frozen.
+    let absolute = if path.starts_with('<') {
+        Value::nil()
+    } else {
+        match &source.absolute_path {
+            Some(p) => crate::value::rvalue::fstring::fstr(
+                p.as_os_str().as_encoded_bytes(),
+                source.realpath_encoding(),
+            ),
+            None => Value::nil(),
+        }
+    };
+    let enc = crate::globals::path_encoding(source);
+    // The frame line is ASCII when its path and label are.
+    let path_ascii = enc != crate::value::Encoding::UTF8 && path.is_ascii();
+    let line_ascii = path_ascii && label.is_ascii();
+    // A name that is not UTF-8 text is shown as the bytes it is (#2235).
+    // A frame at line 0 has no line part (`located`).
+    let rest = match line {
+        0 => format!(":in '{label}'"),
+        line => format!(":{line}:in '{label}'"),
+    };
+    let frame_line = match crate::globals::non_utf8_path(source) {
+        Some(raw) => Value::string_from_source_bytes(&[raw, rest.as_bytes()].concat(), enc),
+        None => crate::globals::backtrace_string(format!("{path}{rest}"), enc, line_ascii),
+    };
+    let path = crate::globals::source_path_fstring(source);
+    vec![
+        frame_line,
+        path,
+        absolute,
+        Value::integer(line),
+        location_label(label),
+        site.map_or(Value::nil(), |loc| node_extent_value(&loc)),
+    ]
 }
 
 /// The extent of the node a frame is suspended in, as the one Integer a
@@ -2096,6 +2132,11 @@ pub(crate) fn is_transparent_native_frame(globals: &Globals, func_id: FuncId) ->
         return false;
     };
     match info.owner_class().first().copied() {
+        // A function of the core that is no method (the body of a
+        // `Symbol#to_proc` or `Method#to_proc` Proc, the block an
+        // Enumerator hands on, the body of an Enumerator's Fiber): CRuby
+        // has no frame for it.
+        None => name.with_symbol_bytes(|name, _| name.is_empty()),
         Some(PROC_CLASS) => name.with_symbol_bytes(|name, _| {
             matches!(name, b"call" | b"===" | b"yield" | b"[]" | b"()")
         }),
@@ -2232,15 +2273,13 @@ pub(crate) fn is_hidden_builtin_helper(globals: &Globals, cfp: crate::executor::
 /// as a missing constant does. So does the default
 /// `BasicObject#method_missing` (`raise_method_missing`): the error of a
 /// missing method starts at the call.
+///
+/// Those functions and no other of their names: `Thread#raise` and
+/// `Fiber#raise` are ordinary C functions, whose frame an error they
+/// raise in their caller's own context does show (`Fiber#raise` on a
+/// Fiber that has not started, `Thread.current.raise`).
 pub(crate) fn is_raise_like(globals: &Globals, func_id: FuncId) -> bool {
-    if globals.store.method_missing_fid() == Some(func_id) {
-        return true;
-    }
-    let info = &globals.store[func_id];
-    info.is_iseq().is_none()
-        && info.name().is_some_and(|n| {
-            n.with_symbol_bytes(|n, _| matches!(n, b"raise" | b"fail" | b"const_missing"))
-        })
+    globals.store.raises_for_caller(func_id)
 }
 
 /// Attach the native frame `fid` to `err`'s backtrace as the error
@@ -2318,6 +2357,10 @@ pub(crate) fn push_native_frame_trace(
 /// `<internal>:in 'label'` (Thread#backtrace wants the parked builtin —
 /// e.g. `TCPServer#accept` — visible), while `Kernel#caller` skips
 /// them, keeping its established output.
+///
+/// *suspended* is the pc `start_cfp` itself is at when it is a Ruby frame
+/// with no callee to have left it with (another thread's frame waiting in
+/// its own safepoint poll, `Executor::polling_pc`), else 0.
 pub(crate) fn collect_backtrace(
     globals: &Globals,
     start_cfp: crate::executor::Cfp,
@@ -2325,6 +2368,7 @@ pub(crate) fn collect_backtrace(
     length: Option<usize>,
     max_frames: usize,
     include_native: bool,
+    suspended: u64,
 ) -> Vec<Value> {
     walk_backtrace(
         globals,
@@ -2334,6 +2378,7 @@ pub(crate) fn collect_backtrace(
         max_frames,
         include_native,
         false,
+        suspended,
     )
 }
 
@@ -2345,7 +2390,7 @@ pub(crate) fn collect_backtrace(
 /// warnings that carry a backtrace (a circular require, #2300).
 ///
 pub(crate) fn old_style_backtrace(globals: &Globals, cfp: crate::executor::Cfp) -> Vec<Value> {
-    let mut v = walk_backtrace(globals, cfp, 0, None, 65536, true, true);
+    let mut v = walk_backtrace(globals, cfp, 0, None, 65536, true, true, 0);
     v.reverse();
     v
 }
@@ -2360,6 +2405,7 @@ fn walk_backtrace(
     max_frames: usize,
     include_native: bool,
     old_style: bool,
+    suspended: u64,
 ) -> Vec<Value> {
     let label = |func_id: FuncId, frame_self: Value| {
         if old_style {
@@ -2379,6 +2425,10 @@ fn walk_backtrace(
     };
     let mut cfp = start_cfp;
     let mut v = Vec::new();
+    // The frames collected that found no Ruby frame below to be shown at
+    // (index in `v`, description, the frame).
+    let mut waiting: Vec<(usize, String)> = vec![];
+    let mut at_root = false;
     // The frame iterated in the previous step (this frame's callee),
     // whose cont-frame slot holds this frame's suspended pc.
     let mut inner_cfp: Option<crate::executor::Cfp> = None;
@@ -2412,14 +2462,14 @@ fn walk_backtrace(
             let frame_self = cfp.lfp().self_val();
             if let Some(iseq) = globals.store[func_id].is_iseq() {
                 let info = &globals.store[iseq];
+                let unlocated = is_unlocated_source(&info.sourceinfo);
                 // The frame's *current* line: the pc it saved into its
                 // callee's cont-frame slot when it suspended (one past
                 // the call instruction). Falls back to the method's
                 // start location when the slot is absent (invoker
                 // boundary, unaudited dispatch path) or out of range.
-                let loc = inner_cfp
-                    .and_then(|inner| {
-                        let slot = inner.caller_pc_slot();
+                let loc = Some(inner_cfp.map_or(suspended, |inner| inner.caller_pc_slot()))
+                    .and_then(|slot| {
                         if slot == 0 || slot % 8 != 0 {
                             return None;
                         }
@@ -2449,17 +2499,24 @@ fn walk_backtrace(
                 // A frame of builtins/*.rb or of an `<internal:...>` source
                 // shows where the Ruby code outside them called in (see
                 // `caller_site_outside_builtins`).
-                let loc = match is_unlocated_source(&info.sourceinfo)
+                let site = unlocated
                     .then(|| caller_site_outside_builtins(globals, cfp))
-                    .flatten()
-                {
+                    .flatten();
+                let desc = label(func_id, frame_self);
+                if !unlocated {
+                    // A frame with a line of its own: the frames above
+                    // it are shown at it.
+                    waiting.clear();
+                } else if site.is_none() {
+                    waiting.push((v.len(), desc.clone()));
+                }
+                let loc = match site {
                     Some((l, source)) => {
                         enc = crate::globals::path_encoding(&source);
                         crate::globals::located(&source, &l)
                     }
                     None => loc,
                 };
-                let desc = label(func_id, frame_self);
                 // CRuby 3.4+ delimits the label with single quotes
                 // ("…:in '<main>'") instead of the legacy backticks;
                 // monoruby targets Ruby 4.0 so we follow suit. Keeps
@@ -2481,6 +2538,9 @@ fn walk_backtrace(
                         crate::globals::path_encoding(&source),
                     )
                 });
+                if loc.is_none() {
+                    waiting.push((v.len(), desc.clone()));
+                }
                 v.push(match loc {
                     Some((l, enc)) => crate::globals::backtrace_line(line(&l, &desc), enc),
                     None => crate::globals::backtrace_line(
@@ -2494,7 +2554,16 @@ fn walk_backtrace(
             inner_cfp = Some(cfp);
             cfp = prev_cfp;
         } else {
+            at_root = true;
             break;
+        }
+    }
+    // The frames with no Ruby frame below them on their stack: CRuby
+    // shows a C frame there at the program's name, with no line
+    // (`-e:in 'Enumerator#each'`).
+    if at_root {
+        for (i, desc) in waiting {
+            v[i] = globals.store.at_program_name(|name| line(name, &desc));
         }
     }
     v

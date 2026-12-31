@@ -108,10 +108,11 @@ pub(super) fn init(globals: &mut Globals) {
         builtin_sig("const_defined?", CONST_DEFINED_SIG),
     );
     globals.define_builtin(MODULE_CLASS, builtin_sig("const_get", CONST_GET_SIG));
-    globals.define_builtin(
+    let const_missing_fid = globals.define_builtin(
         MODULE_CLASS,
         builtin_sig("const_missing", CONST_MISSING_SIG),
     );
+    globals.store.record_raise_fid(const_missing_fid);
     globals.define_builtin(MODULE_CLASS, builtin_sig("const_set", CONST_SET_SIG));
     globals.define_builtin(
         MODULE_CLASS,

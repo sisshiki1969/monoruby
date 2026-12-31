@@ -9,8 +9,9 @@ use super::*;
 /// ([`Executor::trap_command_scope`]).
 pub(crate) enum TrapScope {
     /// As an `eval` in this frame of the program, which is stopped at
-    /// *line*.
-    Frame { cfp: Cfp, line: i64 },
+    /// *line*: by the poll *site* when the poll is its own, in a call
+    /// otherwise.
+    Frame { cfp: Cfp, line: i64, site: PollSite },
     /// As a top-level body of its own, with none of the program's
     /// locals, at *line* of *path* and under the frame label *label*.
     Detached {
@@ -151,7 +152,7 @@ impl Executor {
         };
         // The frame's own pc, where it is the interpreter that polls.
         let own_pc = match site {
-            PollSite::Compiled => return None,
+            PollSite::Compiled(_) => return None,
             PollSite::Interpreter(pc) => Some(pc),
             PollSite::Runtime => None,
         };
@@ -169,7 +170,13 @@ impl Executor {
             None => own_pc.is_some(),
         };
         Some(if capturable {
-            TrapScope::Frame { cfp: target, line }
+            TrapScope::Frame {
+                cfp: target,
+                line,
+                // What the frame called is the eval's caller then, and
+                // has the frame's pc.
+                site: callee.map_or(site, |_| PollSite::Runtime),
+            }
         } else {
             TrapScope::Detached {
                 path: source.path.clone(),
@@ -196,7 +203,7 @@ impl Executor {
         let src_encoding = crate::builtins::eval_src_encoding(command);
         let main_object = globals.main_object;
         match scope {
-            TrapScope::Frame { cfp, line } => {
+            TrapScope::Frame { cfp, line, site } => {
                 // The eval'd code's file is the frame's own.
                 let iseq = globals.store[cfp.lfp().func_id()].as_iseq();
                 let source = globals.store[iseq].sourceinfo.clone();
@@ -212,7 +219,9 @@ impl Executor {
                 let fid = self.flush_compile_warnings_with(globals, fid)?;
                 let proc = ProcData::new(cfp.lfp(), fid);
                 let scope = ScopeWord::eval_in(&self.def_scope(globals, cfp.lfp()));
-                self.invoke_block_with_self(globals, &proc, main_object, scope, &[], None)
+                self.at_poll_site(site, |vm| {
+                    vm.invoke_block_with_self(globals, &proc, main_object, scope, &[], None)
+                })
             }
             TrapScope::Detached { path, line, label } => {
                 let res =

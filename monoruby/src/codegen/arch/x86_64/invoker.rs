@@ -113,7 +113,10 @@ impl JitModule {
         unsafe { std::mem::transmute(codeptr.as_ptr()) }
     }
 
-    pub(in crate::codegen) fn block_invoker_with_self(&mut self) -> BlockInvoker {
+    /// `at_site`: as for [`Self::block_invoker`], for the String command
+    /// of a `trap` evaluated in the frame that polls
+    /// (`Executor::at_poll_site`).
+    pub(in crate::codegen) fn block_invoker_with_self(&mut self, at_site: bool) -> BlockInvoker {
         let codeptr = self.jit.get_current_address();
 
         #[cfg(feature = "perf")]
@@ -127,18 +130,33 @@ impl JitModule {
         // r9:  len: usize
         // r10: Option<Hashmap>
         let error_exit = self.jit.label();
+        let site_exit = self.jit.label();
         monoasm! { &mut self.jit,
             movq r10, [rsp + 8];
         }
         self.invoker_prologue(&error_exit);
+        if at_site {
+            monoasm! { &mut self.jit,
+                // The cont frame: pad, then the poll's pc.
+                movq rax, [rbx + (EXECUTOR_SITE_PC)];
+                pushq rax;
+                pushq rax;
+            }
+        }
         self.invoker_frame_setup(true, true);
         monoasm! { &mut self.jit,
             // The definition scope of the frame (`ScopeWord`).
             movq rax, [rbx + (EXECUTOR_BLOCK_SCOPE)];
             movq [rsp - (RSP_LOCAL_FRAME + LFP_SVAR)], rax;
         }
-        self.invoker_args_setup(&error_exit, true);
+        self.invoker_args_setup(if at_site { &site_exit } else { &error_exit }, true);
         self.call_invoker();
+        if at_site {
+            monoasm! { &mut self.jit,
+            site_exit:
+                addq rsp, 16;
+            }
+        }
         self.invoker_epilogue(&error_exit);
 
         #[cfg(feature = "perf")]

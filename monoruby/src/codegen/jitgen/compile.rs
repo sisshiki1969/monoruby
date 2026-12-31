@@ -648,7 +648,7 @@ impl<'a> JitContext<'a> {
                 // makes no call: its caller's own polls cover it, and its
                 // loops' heads leave through an exit when one is due.
                 if !self.in_frameless_frame() {
-                    state.exec_gc(ir, false, pc + 1isize);
+                    state.exec_gc(ir, false, pc, pc + 1isize);
                 } else {
                     // No poll, no call: the entry is transparent to the
                     // unfrozen proofs (a fresh `self`, `AsmInfo::self_fresh`).
@@ -688,7 +688,7 @@ impl<'a> JitContext<'a> {
                     // Another thread may run at the poll and widen an ivar
                     // type; the poll deopts then (`ivar_ty::poison_epoch`),
                     // so the typed loads after it need no new guard.
-                    state.exec_gc(ir, false, pc);
+                    state.exec_gc(ir, false, pc, pc);
                 }
             }
             // Touches no slot and no allocated register. But a counted
