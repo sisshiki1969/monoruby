@@ -26,11 +26,12 @@ impl Binding {
     }
 
     /// The Binding of a Proc (`Proc#binding`) whose block is the body
-    /// *body*, written in the frame *outer_lfp*: its place is where that
-    /// block begins (CRuby's `proc_binding`: the first line of the
-    /// block's iseq), wherever the Proc was made of it.
-    pub(crate) fn of_block(outer_lfp: Lfp, body: FuncId) -> Self {
-        let mut binding = Value::new_binding(outer_lfp, None);
+    /// *body*, written in the frame *outer_lfp* and made a Proc at
+    /// *pc*: its place is where that block begins (CRuby's
+    /// `proc_binding`: the first line of the block's iseq), wherever the
+    /// Proc was made of it.
+    pub(crate) fn of_block(outer_lfp: Lfp, pc: BytecodePtr, body: FuncId) -> Self {
+        let mut binding = Value::new_binding(outer_lfp, Some(pc));
         binding.as_binding_inner_mut().body = Some(body);
         Binding(binding)
     }

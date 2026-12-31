@@ -725,10 +725,7 @@ fn binding_(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
         return Ok(Binding::new(frame).as_val());
     }
     let outer_lfp = proc.outer_lfp().unwrap();
-    if globals.store[proc.func_id()].is_iseq().is_some() {
-        return Ok(Binding::of_block(outer_lfp, proc.func_id()).as_val());
-    }
-    Ok(Binding::from_outer(outer_lfp, proc.source()).as_val())
+    Ok(Binding::of_block(outer_lfp, proc.source(), proc.func_id()).as_val())
 }
 
 ///

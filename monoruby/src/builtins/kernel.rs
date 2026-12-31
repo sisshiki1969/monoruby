@@ -7878,20 +7878,16 @@ pub(crate) fn yields_pair_as_values(
 /// - a `Method#call` (`#[]`, `#===`), an `UnboundMethod#bind_call` or
 ///   the Proc of a `Method#to_proc`, which make a Proc of their block
 ///   before they call the method with it (#3281). That is the builtin's
-///   own frame (`Store::calls_method_object_with_proc`, asked of the
-///   function the frame runs), or, where JIT code turned the `call`
-///   into a call of the Method's function, the frame of that function,
-///   on which the compiled call left the same note as above
-///   (`Meta::BLOCK_MADE_PROC_MASK`). That frame can be the one that
-///   holds the block here, *cfp* itself.
+///   own frame, told by the function it runs
+///   (`Store::calls_method_object_with_proc`). JIT code calls the
+///   Method's function without that frame only where the block is
+///   written at the `call` (`method::method_object_call`), and a block
+///   written there is not one that is handed on.
 ///
 /// The frames between *cfp* and the one the block is written in are the
 /// ones it came through; one that holds the same block has a handler
 /// that counts the rest of the way.
 fn handed_on_as_proc(vm: &Executor, globals: &Globals, cfp: Cfp, fid: FuncId, depth: u16) -> bool {
-    if cfp.lfp().meta().block_made_proc() {
-        return true;
-    }
     let (mut vm, mut cfp, mut left) = (vm, cfp, depth);
     while left > 1
         && let Some(prev) = Executor::try_prev_cfp(vm, cfp)

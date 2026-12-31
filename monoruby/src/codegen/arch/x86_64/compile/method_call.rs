@@ -1295,17 +1295,6 @@ impl Codegen {
         monoasm! { &mut self.jit,
             movq [rsp - (RSP_LOCAL_FRAME + LFP_OUTER)], 0;
             movq rax, [r15 + (FUNCDATA_META)];
-        }
-        // The block `Method#call` is given is a Proc by the time CRuby
-        // calls the method with it (`rb_block_proc`); the builtin's
-        // frame says so by being there, this one by the bit (#3281).
-        if block_fid.is_some() || block_arg.is_some() {
-            monoasm! { &mut self.jit,
-                movq rdi, (Meta::BLOCK_MADE_PROC_MASK);
-                orq  rax, rdi;
-            }
-        }
-        monoasm! { &mut self.jit,
             movq [rsp - (RSP_LOCAL_FRAME + LFP_META)], rax;
             // Zero SVAR — method-introducing frame's lazy `$~`
             // container is allocated on first MatchData write.

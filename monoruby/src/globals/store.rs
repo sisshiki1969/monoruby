@@ -1483,9 +1483,6 @@ pub(crate) fn source_path_value(source: &SourceInfoRef) -> Value {
 /// encoding, whatever its bytes (#3331).
 pub(crate) fn syntax_error_path_value(source: &SourceInfoRef) -> Value {
     use std::os::unix::ffi::OsStrExt;
-    if is_internal_source(source) {
-        return source_path_value(source);
-    }
     Value::string_from_source_bytes(source.path.as_os_str().as_bytes(), path_encoding(source))
 }
 

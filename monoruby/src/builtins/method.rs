@@ -248,6 +248,9 @@ pub fn method_object_call(
         return false;
     }
     let callsite = &store[callid];
+    // A site that hands a block on (`m.call(&b)`) is not simple and
+    // keeps the builtin's frame, which is what tells that the block is
+    // a Proc from there on (`kernel::handed_on_as_proc`, #3281).
     if !callsite.is_simple() {
         return false;
     }
