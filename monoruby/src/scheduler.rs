@@ -1057,6 +1057,27 @@ pub(crate) fn wait_fd(
     wait_io_fds(vm, globals, &[(fd, events)], deadline)
 }
 
+/// [`wait_fd`] that goes on with the waiting operation's system calls
+/// while the thread is parked (`native::Continuation`).
+pub(crate) fn wait_fd_with(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    fd: i32,
+    events: i16,
+    cont: &mut dyn native::Continuation,
+) -> Result<()> {
+    // The wait for a FIFO of the file system is cut in slices there
+    // (`wait_fds_or_close`).
+    #[cfg(target_os = "macos")]
+    if is_named_fifo(fd) {
+        return wait_fd(vm, globals, fd, events, None);
+    }
+    if native::wait_fd_with(vm, globals, fd, events, cont)? {
+        return Err(MonorubyErr::ioerr("stream closed in another thread"));
+    }
+    Ok(())
+}
+
 /// [`wait_fd`] for a stream of more than one descriptor (a two-way
 /// `popen`): the close of any of them is the same IOError.
 pub(crate) fn wait_io_fds(

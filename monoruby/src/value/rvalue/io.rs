@@ -11,7 +11,9 @@ use std::{
 };
 
 use buf::{DrainErr, IoReader, IoWriter, RawRead, ReadOnto, StdFd, WriteBuf};
-pub(crate) use buf::{Fed, IO_BUF_CAPA, sched_begin, sched_end};
+pub(crate) use buf::{
+    Fed, IO_BUF_CAPA, WaitHint, feed_next_read, sched_begin, sched_end, take_wait_hint,
+};
 pub(crate) use writeconv::WriteConv;
 
 use super::*;
@@ -456,7 +458,14 @@ fn read_upto_by(
         // asks for a single byte. On an error `out` holds what was read
         // before it, so the caller can push that back before the
         // interrupt propagates.
-        let n = read_step_onto(reader, out, want)?;
+        let n = match read_step_onto(reader, out, want) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // The wait can read the rest (`builtins::io::unlocked`).
+                buf::read_stopped_short_of(left);
+                return Err(e);
+            }
+            res => res?,
+        };
         if n == 0 {
             break;
         }
@@ -887,14 +896,18 @@ impl PopenDescriptor {
     /// Take the read side out, for it to be closed.
     fn take_reader(&mut self) -> Option<IoReader<std::process::ChildStdout>> {
         let reader = self.reader.take()?;
-        unregister_owned_fd(reader.get_ref().as_raw_fd());
+        let fd = reader.get_ref().as_raw_fd();
+        unregister_owned_fd(fd);
+        crate::scheduler::fd_closing(fd);
         Some(reader)
     }
 
     /// Take the write side out, for it to be closed.
     fn take_writer(&mut self) -> Option<PopenWriter> {
         let writer = self.writer.take()?;
-        unregister_owned_fd(writer.as_raw_fd());
+        let fd = writer.as_raw_fd();
+        unregister_owned_fd(fd);
+        crate::scheduler::fd_closing(fd);
         Some(writer)
     }
 
@@ -2368,6 +2381,44 @@ impl IoInner {
         } else {
             let _ = self.unget(&bytes);
         }
+    }
+
+    /// A read of this stream stopped at an empty descriptor, and the wait
+    /// is to go on reading by itself (`builtins::io::unlocked`): what was
+    /// read so far, for the wait to read the next bytes onto.
+    /// [`Self::end_read_on`] puts it back.
+    ///
+    /// `None` when the bytes the descriptor gives next are not the ones
+    /// that follow those: the reader holds some in its own buffer.
+    pub(crate) fn begin_read_on(&mut self) -> Option<Vec<u8>> {
+        let drained = match &self.kind {
+            IoKind::File(f) => f.readable && f.reader.buffer().is_empty(),
+            IoKind::Popen(p) => p.reader.as_ref().is_some_and(|r| r.buffer().is_empty()),
+            _ => false,
+        };
+        if !drained {
+            return None;
+        }
+        let cell = self.pushback_cell()?;
+        Some(std::mem::take(&mut *cell.borrow_mut()))
+    }
+
+    /// What [`Self::begin_read_on`] handed out, with what the wait read
+    /// onto it: the next bytes of the stream again. Dropped when the
+    /// stream was closed meanwhile.
+    pub(crate) fn end_read_on(&mut self, bytes: Vec<u8>) {
+        if !bytes.is_empty() && self.pushback_cell().is_some() {
+            self.unget_owned(bytes);
+        }
+    }
+
+    /// The error of a `write(2)` of this stream that failed with `errno`,
+    /// as [`Self::write`] reports it.
+    pub(crate) fn write_failure(&self, store: &Store, errno: i32) -> MonorubyErr {
+        let e = DrainErr::Io(std::io::Error::from_raw_os_error(errno));
+        drain_err(e, self.signal_on_epipe, |err| {
+            self.errno_for(store, err, ON_WRITE)
+        })
     }
 
     pub fn read(&mut self, length: Option<usize>) -> Result<Vec<u8>> {
