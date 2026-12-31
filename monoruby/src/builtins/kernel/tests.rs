@@ -5711,3 +5711,66 @@ fn regexp_and_string_render_themselves() {
         "##,
     );
 }
+
+#[test]
+fn dup_process_fstrings_inline_and_shared() {
+    let result = run_test_no_result_check(
+        r##"
+        def duplicate(s) = s.dup
+        def mutable_name(sym) = sym.name.dup
+        symbols = [("a"*32).to_sym, ("b"*33).to_sym, ("あ"*40).to_sym, ("\xff".b*64).to_sym]
+        4000.times { |i|
+          s = symbols[i % 4]
+          duplicate(s.name)
+          mutable_name(s)
+        }
+        groups = symbols.map { |sym|
+          name = sym.name
+          a = duplicate(name)
+          b = mutable_name(sym)
+          raise unless a == name && b == name && !a.equal?(b) && !a.equal?(name)
+          raise unless a.encoding == name.encoding && b.encoding == name.encoding
+          a.setbyte(0, 0)
+          raise unless b == name && b != a && name.frozen? && !b.frozen?
+          [name, a, b]
+        }
+        GC.start
+        groups
+        "##,
+    );
+    for (i, group) in result.as_array().iter().enumerate() {
+        let values = group.as_array();
+        let (name, changed, peer) = (values[0], values[1], values[2]);
+        assert!(!peer.is_chilled());
+        assert!(!peer.rvalue().is_fstr());
+        assert!(!changed.as_rstring_inner().is_shared());
+        assert_eq!(peer.as_rstring_inner().shared_root(), (i != 0).then_some(name));
+    }
+}
+
+#[test]
+fn dup_string_fallback_and_redefinition() {
+    let result = run_test_no_result_check(
+        r##"
+        def duplicate(s) = s.dup
+        name = ("dup_hot_" * 8).to_sym.name
+        4000.times { duplicate(name) }
+        plain = +"mutable"
+        raise unless (duplicate(plain) << "!") == "mutable!" && plain == "mutable"
+        plain.instance_variable_set(:@v, 57)
+        raise unless duplicate(plain).instance_variable_get(:@v) == 57
+        class DupSub < String
+          def initialize_dup(s)
+            super
+            self << "!"
+          end
+        end
+        raise unless duplicate(DupSub.new("sub")) == "sub!"
+        class String
+          def dup = :changed
+        end
+        duplicate(name) == :changed
+        "##,
+    );
+    assert!(result.as_bool());
+}

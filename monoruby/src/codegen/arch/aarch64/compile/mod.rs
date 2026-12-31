@@ -4559,7 +4559,6 @@ impl Codegen {
     pub(crate) fn emit_symbol_name(&mut self, copy: bool, using_fpr: UsingFpr) {
         use crate::globals::{SYMBOL_PAGE_BITS, SYMBOL_PAGES_OFFSET};
         use crate::id_table::{CHUNK_BITS, DYNAMIC_BASE, PAGE_BITS};
-        use crate::rvalue::{PROCESS_FSTRING_MASK, STRING_SHARED_ROOT_OFFSET, STRING_SHARED_TAG};
         let resolved = self.jit.label();
         let slow = self.jit.label();
         let done = self.jit.label();
@@ -4609,55 +4608,8 @@ impl Codegen {
                 cbz x2, slow;
             );
             if copy {
-                let long = self.jit.label();
-                let tail = self.jit.label();
-                monoasm_arm64!(&mut self.jit,
-                    ldr x9, [x2, #(RVALUE_OFFSET_ARY_CAPA as u32)];
-                    cmp x9, #(STRING_INLINE_CAP as u32 + 1);
-                    b.hs long;
-                );
-                // The non-collecting stub preserves x2 (name) and x3.
-                self.emit_alloc_cell(CellHeader::Imm(RValue::symbol_string_header()), &resolved);
-                monoasm_arm64!(&mut self.jit,
-                    mov x9, #0;
-                    str x9, [x0, #(RVALUE_OFFSET_VAR as u32)];
-                );
-                for off in (RVALUE_OFFSET_ARY_CAPA..crate::rvalue::STRING_TY_OFFSET).step_by(8) {
-                    monoasm_arm64!(&mut self.jit,
-                        ldr x9, [x2, #(off as u32)];
-                        str x9, [x0, #(off as u32)];
-                    );
-                }
-                monoasm_arm64!(&mut self.jit, b tail;);
-                self.jit.bind_label(long);
-                // Only process fstrings are guaranteed to own terminated buffers.
-                monoasm_arm64!(&mut self.jit,
-                    ldr x9, [x2];
-                    mov x11, (PROCESS_FSTRING_MASK as u64);
-                    and x9, x9, x11;
-                    cmp x9, x11;
-                    b.ne resolved;
-                );
-                self.emit_alloc_cell(CellHeader::Imm(RValue::symbol_string_header()), &resolved);
-                monoasm_arm64!(&mut self.jit,
-                    mov x9, #0;
-                    str x9, [x0, #(RVALUE_OFFSET_VAR as u32)];
-                    mov x9, (STRING_SHARED_TAG as u64);
-                    str x9, [x0, #(RVALUE_OFFSET_ARY_CAPA as u32)];
-                    ldr x9, [x2, #(RVALUE_OFFSET_HEAP_PTR as u32)];
-                    str x9, [x0, #(RVALUE_OFFSET_HEAP_PTR as u32)];
-                    ldr x9, [x2, #(RVALUE_OFFSET_HEAP_LEN as u32)];
-                    str x9, [x0, #(RVALUE_OFFSET_HEAP_LEN as u32)];
-                    str x2, [x0, #(STRING_SHARED_ROOT_OFFSET as u32)];
-                );
-                self.jit.bind_label(tail);
-                monoasm_arm64!(&mut self.jit,
-                    ldr x9, [x2, #(crate::rvalue::STRING_TY_OFFSET as u32)];
-                    mov x11, (0xffffffu64);
-                    and x9, x9, x11;
-                    str x9, [x0, #(crate::rvalue::STRING_TY_OFFSET as u32)];
-                    b done;
-                );
+                self.emit_fstring_copy(true, &resolved);
+                monoasm_arm64!(&mut self.jit, b done;);
             } else {
                 monoasm_arm64!(&mut self.jit,
                     mov x0, x2;
@@ -4684,6 +4636,103 @@ impl Codegen {
         );
         self.emit_fpr_restore(using_fpr, false);
         self.jit.bind_label(done);
+    }
+
+    /// GP::Rdx holds an exact String. A var table requires generic dup
+    /// (copy hooks and finalizers), so exit before clobbering any state.
+    pub(crate) fn emit_string_dup(&mut self, using_fpr: UsingFpr, deopt: &DestLabel) {
+        let slow = self.jit.label();
+        let done = self.jit.label();
+        let f = crate::builtins::kernel::dup_bare_string as *const () as u64;
+        let deopt = deopt.clone();
+        monoasm_arm64!(&mut self.jit,
+            ldr x9, [x2, #(RVALUE_OFFSET_VAR as u32)];
+            cbnz x9, deopt;
+        );
+        if !self.alloc_free_head_addr.is_null() {
+            self.emit_fstring_copy(false, &slow);
+            monoasm_arm64!(&mut self.jit, b done;);
+        }
+        self.jit.bind_label(slow);
+        self.emit_fpr_save(using_fpr, false);
+        monoasm_arm64!(&mut self.jit,
+            mov x0, x2;
+            str x30, [sp, #-16]!;
+            mov x9, (f);
+            blr x9;
+            ldr x30, [sp], #16;
+        );
+        self.emit_fpr_restore(using_fpr, false);
+        self.jit.bind_label(done);
+    }
+
+    /// Only process fstrings are guaranteed to own terminated buffers.
+    fn guard_process_fstring(&mut self, slow: &DestLabel) {
+        use crate::rvalue::PROCESS_FSTRING_MASK;
+        let slow = slow.clone();
+        monoasm_arm64!(&mut self.jit,
+            ldr x9, [x2];
+            mov x11, (PROCESS_FSTRING_MASK as u64);
+            and x9, x9, x11;
+            cmp x9, x11;
+            b.ne slow;
+        );
+    }
+
+    /// Copy GP::Rdx into a new String in GP::Rax. Symbol#to_s also
+    /// accepts inline VM-local names. For dup, require a process fstring
+    /// even on the inline path. The source survives allocator refill.
+    fn emit_fstring_copy(&mut self, chilled: bool, slow: &DestLabel) {
+        use crate::rvalue::{STRING_SHARED_ROOT_OFFSET, STRING_SHARED_TAG};
+        let header = if chilled {
+            RValue::symbol_string_header()
+        } else {
+            self.guard_process_fstring(slow);
+            RValue::dup_string_header()
+        };
+        let long = self.jit.label();
+        let tail = self.jit.label();
+        monoasm_arm64!(&mut self.jit,
+            ldr x9, [x2, #(RVALUE_OFFSET_ARY_CAPA as u32)];
+            cmp x9, #(STRING_INLINE_CAP as u32 + 1);
+            b.hs long;
+        );
+        // The non-collecting stub preserves x2 (name) and x3.
+        self.emit_alloc_cell(CellHeader::Imm(header), slow);
+        monoasm_arm64!(&mut self.jit,
+            mov x9, #0;
+            str x9, [x0, #(RVALUE_OFFSET_VAR as u32)];
+        );
+        for off in (RVALUE_OFFSET_ARY_CAPA..crate::rvalue::STRING_TY_OFFSET).step_by(8) {
+            monoasm_arm64!(&mut self.jit,
+                ldr x9, [x2, #(off as u32)];
+                str x9, [x0, #(off as u32)];
+            );
+        }
+        monoasm_arm64!(&mut self.jit, b tail;);
+        self.jit.bind_label(long);
+        if chilled {
+            self.guard_process_fstring(slow);
+        }
+        self.emit_alloc_cell(CellHeader::Imm(header), slow);
+        monoasm_arm64!(&mut self.jit,
+            mov x9, #0;
+            str x9, [x0, #(RVALUE_OFFSET_VAR as u32)];
+            mov x9, (STRING_SHARED_TAG as u64);
+            str x9, [x0, #(RVALUE_OFFSET_ARY_CAPA as u32)];
+            ldr x9, [x2, #(RVALUE_OFFSET_HEAP_PTR as u32)];
+            str x9, [x0, #(RVALUE_OFFSET_HEAP_PTR as u32)];
+            ldr x9, [x2, #(RVALUE_OFFSET_HEAP_LEN as u32)];
+            str x9, [x0, #(RVALUE_OFFSET_HEAP_LEN as u32)];
+            str x2, [x0, #(STRING_SHARED_ROOT_OFFSET as u32)];
+        );
+        self.jit.bind_label(tail);
+        monoasm_arm64!(&mut self.jit,
+            ldr x9, [x2, #(crate::rvalue::STRING_TY_OFFSET as u32)];
+            mov x11, (0xffffffu64);
+            and x9, x9, x11;
+            str x9, [x0, #(crate::rvalue::STRING_TY_OFFSET as u32)];
+        );
     }
 
     pub(crate) fn emit_symbol_to_s(

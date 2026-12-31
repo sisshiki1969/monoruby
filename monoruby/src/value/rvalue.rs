@@ -2482,6 +2482,11 @@ impl RValue {
         }
     }
 
+    /// A mutable String copy carries no frozen, chilled or fstring flags.
+    pub(crate) fn dup_string_header() -> u64 {
+        Header::new(STRING_CLASS, ObjTy::STRING).bits()
+    }
+
     /// JIT equivalent of a fresh String with Symbol#to_s's mutation warning.
     pub(crate) fn symbol_string_header() -> u64 {
         let mut header = Header::new(STRING_CLASS, ObjTy::STRING);
