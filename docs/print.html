@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-7252e989.js";
+            window.path_to_searchindex_js = "searchindex-ec09940a.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -7786,6 +7786,52 @@ non-blocking なら待たずに <code>-EAGAIN</code> を返す(CRuby と同じ)�
 先にゼロで埋めない。以前は 8192 バイトずつ <code>resize(.., 0)</code> してから読んでいたので、
 20 MB の <code>f.read</code> が 2,442 回の <code>read(2)</code> と同数の <code>memset</code> になっていた。</li>
 </ul>
+<h3 id="待ちの中で続ける-read--write33113344"><a class="header" href="#待ちの中で続ける-read--write33113344">待ちの中で続ける read / write(#3311、#3344)</a></h3>
+<p>would-block で止まった操作は、スレッドを park して fd の準備を待ち、操作を最初からやり直す。
+やり直しには GVL が要る。パイプは 64 KiB しか持たないので、数 MB の read / write は 64 KiB ごとに
+1 往復になる: パイプの両端に居る 2 スレッドは 1 GB で GVL を 16,000 回受け渡し(#3311)、
+計算し続けるスレッドが隣に居ると 1 往復ごとにそのタイムスライス(10 ms)を待つ
+(50 MB に 6 秒、#3344)。</p>
+<p>そこで、待ち(<code>native::park</code> の GVL を手放している区間)が操作のシステムコールを自分で続ける
+(<code>native::Continuation</code>、<code>builtins/io/unlocked.rs</code>)。<code>poll(2)</code> が fd を報告したら
+<code>read(2)</code> / <code>write(2)</code> を fd が空 / 満杯になるまで(最大 16 回)呼び、また poll する。
+頼まれた分が揃うか、ストリームが終わるか失敗するか、スレッドが起こされたら待ちを終え、
+操作は 1 回だけやり直されて、先に読まれたバイト(書き終えたバイト数)を受け取る。</p>
+<ul>
+<li><strong>read</strong>: 「中身に関係なく決まったバイト数を取る」read(<code>IO#read</code> の長さ付き / EOF まで。
+<code>read_upto_by</code>)だけ。止まるときに残りのバイト数を <code>WaitHint::Read(n)</code> として残す。
+待ちはストリームの pushback バッファ(操作がそれまでに読んだ分が入っている)を
+取り出し、その後ろに直接読み足して、終わったら戻す(<code>IoInner::begin_read_on</code> /
+<code>end_read_on</code>)。待ちの中の read が EOF かエラーに当たったら、やり直された操作の
+次の read にそれを渡す(fiber scheduler のフックと同じ <code>Fed</code>)。</li>
+<li><strong>write</strong>: 呼び出し側のバイト列を fd に直接書く write(<code>write_region</code>: <code>IO#write</code> /
+<code>#&lt;&lt;</code> / <code>#printf</code>)だけ。<code>bytes_for_write</code> が String を builtin のフレームの <code>Vec</code> に
+写してあるので、GVL 無しで読んでも Ruby のスレッドからは届かない。バッファ越しの
+書き込み(<code>WriteBuf::drain</code>)は対象外。</li>
+<li><strong>対象の待ち</strong>: fd が 3 以上で、それ自身が non-blocking(パイプ、popen の端、ソケット。
+領域が一時的に立てた <code>NonblockGuard</code> は待ちの前に戻してあるので対象にならない)、
+<code>IO#timeout</code> 無し、fiber scheduler 無し、macOS の名前付き FIFO でない、かつ
+<strong>他のスレッドが生きている</strong>とき。スレッドが 1 本だけなら GVL は取り合いにならず、
+続けても得が無い(fd に数 µs 早く反応して少ししか読めず、眠る回数が増える。子プロセス
+から 1 GB 読むのが 6% 遅くなった)。</li>
+<li><strong>割り込み</strong>: <code>Thread#kill</code> / <code>#raise</code> / join の完了などは wake パイプで poll を終わらせる。
+main スレッドへのシグナルも同じ(signal の wake fd)。システムコールを続けている最中の
+スレッドのために、起こす側(<code>wake_parked</code>)は gate に印を付け(<code>Gate::wanted</code>)て
+<code>SIGVTALRM</code> も送る。待つスレッドは各システムコールの前に、その印と(main なら)保留中の
+シグナルを見て、あれば待ちを終える。シグナルは、fd が途中で blocking に変わっていた場合
+(同じ open file description を標準ストリームとして継いだ子プロセスが exec でフラグを
+落とす)にカーネルの中で止まっている呼び出しを <code>EINTR</code> で終わらせるため。</li>
+<li><strong>close との競合</strong>(<code>native::Gate</code>): 待つスレッドは各システムコールを gate のロックの下で
+呼び、<code>fd_closing</code> は unpark に続けて gate を閉じて(<code>Gate::shut</code>: ロックが取れるまで
+CPU を譲りながら待ち、それでも取れなければ 200 µs おきに <code>SIGVTALRM</code> を送る)から
+<code>close(2)</code> に進む。閉じられた fd 番号を別のファイルが
+取ったあとで読み書きすることは無い。popen の端を閉じるときも <code>fd_closing</code> を呼ぶ
+(以前は呼んでおらず、待っていたスレッドは子プロセスの終了で起きて “closed stream” に
+なっていた。CRuby は File と同じ “stream closed in another thread”)。</li>
+</ul>
+<p>待ちの中の read は CRuby の「GVL 無しの blocking read」と同じく、相手が小刻みに書くと
+その都度起きる(1,000 バイトずつの write 30 万回で、読む側の <code>read(2)</code> が 4 万回 → 45 万回、
+sys 時間 0.45 → 0.9 秒。実時間は変わらない。CRuby は同じ負荷で 3 倍かかる)。</p>
 <h2 id="8-タイムスライスプリエンプションpreemptrs"><a class="header" href="#8-タイムスライスプリエンプションpreemptrs">8. タイムスライス・プリエンプション(<code>preempt.rs</code>)</a></h2>
 <p>協調型だけでは、busy-loop するスレッドが <code>Thread.pass</code> を呼ばない限り CPU を独占し、
 他スレッドの飢餓・<code>Thread#kill</code> 未配送・mspec の <code>--timeout</code> watchdog スレッドが
