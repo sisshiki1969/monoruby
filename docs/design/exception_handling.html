@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-53c77ad8.js";
+            window.path_to_searchindex_js = "../searchindex-2858abd9.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -813,6 +813,65 @@ as the callee’s cont frame (<code>Executor::at_site</code>). <code>caller</cod
 and the backtrace of what it raises then name the operator’s line for the
 calling frame, where an invoker boundary used to leave the line of the
 <code>def</code>.</p>
+<h3 id="the-root-of-a-fibers-or-a-threads-stack-3360-3364"><a class="header" href="#the-root-of-a-fibers-or-a-threads-stack-3360-3364">The root of a Fiber’s or a Thread’s stack (#3360, #3364)</a></h3>
+<p>A backtrace is the stack the exception was raised on, and no more. An error
+that leaves a Fiber (<code>executor::fiber_on_terminate</code>) or a Thread
+(<code>scheduler::native::thread_main</code>) is <strong>sealed</strong> there
+(<code>MonorubyErr::seal_trace</code>): the frames of the code it goes on through —
+<code>Fiber#resume</code> and its callers, <code>Thread#join</code> — are not added, however
+often it is rescued and raised again on the way (<code>push_trace</code> and its
+relatives do nothing for a sealed error).</p>
+<p>A C frame normally takes the file and line of the Ruby frame that called
+it. At the root of such a stack there is none below, and CRuby shows the
+frame at the <strong>program’s name</strong> (<code>location_to_str</code>: <code>GET_VM()-&gt;progname</code>,
+which is <code>$0</code> as it is when the line is made), at no line, with a Location
+that has neither a path nor an absolute path:</p>
+<pre><code>lib/gen.rb:4:in 'block in &lt;top (required)&gt;'
+main.rb:in 'Enumerator::Generator#each'
+main.rb:in 'Enumerator#each'
+</code></pre>
+<p>It is not the file of the frames above: <code>main.rb</code> is what the program was
+started as, <code>$0 = "renamed"</code> turns both lines into <code>renamed:in '...'</code>, and
+a stack with no Ruby frame at all (<code>Thread.new(&amp;method(:sleep))</code>) reads
+<code>main.rb:in 'Kernel#sleep'</code>.</p>
+<p>Such an entry is simply one that never got a position: <code>(None, Some(fid), _)</code> in an error’s trace, which no <code>push_trace</code> came to place
+(<code>locate_native_frames</code>) before the seal or before
+<code>complete_backtrace_for_rescue</code> reached the root. <code>Store::root_frame_line</code>
+renders it, from the name <code>$0</code> was last given (<code>Store::set_program_name</code>,
+called by <code>Executor::init</code> and by the setter of <code>$0</code> / <code>$PROGRAM_NAME</code>) in
+that String’s encoding; a name that is not UTF-8 text goes into the line as
+the bytes it is. <code>Exception#__raise_backtrace_sites</code> answers <code>false</code> for
+it, on which <code>Thread::Backtrace::Location</code> takes the label off the line
+without reading a path out of it. <code>kernel::walk_backtrace</code> and
+<code>collect_frames</code> (<code>caller</code>, <code>caller_locations</code>, <code>Thread#backtrace</code>,
+<code>Thread#backtrace_locations</code> through <code>Thread#__backtrace_frames</code>) apply the
+same rule to the frames they collected with no Ruby frame below.</p>
+<p>An exception that left its stack with no frame shown at all
+(<code>Fiber.new(&amp;method(:raise))</code>) has the backtrace <code>[]</code>, not nil: the object
+keeps the seal (<code>ErrorBody::trace_sealed</code>), which is what tells it from an
+exception that was never raised.</p>
+<p>Three kinds of native function are told apart there, each by its <code>FuncId</code>
+or by having none of a method’s attributes, never by its name:</p>
+<ul>
+<li>The functions of the core that are no method — the body of a
+<code>Symbol#to_proc</code> or <code>Method#to_proc</code> Proc, the block an Enumerator hands
+on, the dispatcher below — have neither an owner nor a name
+(<code>define_anonymous_builtin</code>) and no frame in a backtrace
+(<code>is_transparent_native_frame</code>).</li>
+<li>The body of the Fiber that <code>Enumerator#next</code> iterates on calls <code>each</code> on
+the Enumerator, as CRuby’s <code>next_i</code> does. While <code>each</code> is the builtin
+(<code>Store::enumerator_producer</code>, one probe of the method cache when the
+Fiber is made) the body is <code>enum_each_producer</code>, a function of its own
+that reads <code>Enumerator#each</code> in a backtrace
+(<code>Globals::define_frame_builtin</code>) and skips the method’s argument
+handling; with an <code>each</code> of a subclass or a singleton it is the
+anonymous <code>enum_yielder</code>, which calls that method.</li>
+<li>The raise machinery — <code>Kernel#raise</code>, <code>Kernel#fail</code>,
+<code>Module#const_missing</code>, <code>BasicObject#method_missing</code> — has no frame
+(<code>is_raise_like</code>, <code>Store::raises_for_caller</code>). <code>Thread#raise</code> and
+<code>Fiber#raise</code> are ordinary C functions and do have one when they raise
+in their caller’s own context.</li>
+</ul>
 <h3 id="cost-summary-for-the-hot-paths"><a class="header" href="#cost-summary-for-the-hot-paths">Cost summary for the hot paths</a></h3>
 <div class="table-wrapper">
 <table>

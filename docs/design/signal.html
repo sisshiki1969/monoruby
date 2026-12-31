@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-53c77ad8.js";
+            window.path_to_searchindex_js = "../searchindex-2858abd9.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -418,7 +418,8 @@ disposition ごとに <code>install_signal_handler</code> / <code>install_signal
 (<code>Executor::trap_command_scope</code>)。ネイティブメソッドのフレームと、<code>builtins/*.rb</code> の
 メソッドのフレーム(CRuby では C 関数)は飛ばす。そのフレームに <code>eval</code> を与えられるかどうかは、
 poll がどこから来たか(<code>executor::PollSite</code>。VM とコンパイル済みコードの poll は
-<code>execute_gc_from_code</code> に、VM なら pc を、コンパイル済みなら <code>POLL_SITE_COMPILED</code> を渡す)と、
+<code>execute_gc_from_code</code> に自分の命令の pc を渡し、コンパイル済みならそれに
+<code>POLL_SITE_COMPILED</code> のビットを立てる)と、
 フレームがどう止まっているかで決まる(<code>Option&lt;TrapScope&gt;</code>):</p>
 <div class="table-wrapper">
 <table>
@@ -440,6 +441,27 @@ poll がどこから来たか(<code>executor::PollSite</code>。VM とコンパ�
 <code>Integer#times</code>、<code>Thread::SizedQueue#push</code> など、<code>&lt;internal:...&gt;</code> のフレーム)に割り込んだ
 場合、CRuby はそのフレームで評価する(<code>__method__</code> が <code>:loop</code> になり、プログラムのローカル
 変数は見えない)。monoruby はその下のプログラムのフレームで評価する。</p>
+<h4 id="poll-から呼ぶものの呼び出し位置3361"><a class="header" href="#poll-から呼ぶものの呼び出し位置3361">poll から呼ぶものの呼び出し位置(#3361)</a></h4>
+<p>ハンドラ(<code>call</code>)、文字列コマンドの <code>eval</code>、ファイナライザは、poll の中から invoker 経由で
+呼ぶ。invoker で入ったフレームは呼び出し元の pc を持たないので、そのままでは <code>caller</code> が
+割り込まれたフレームを <code>def</code> の行で表示してしまう。poll は自分の位置を知っている: VM の poll は
+pc を、コンパイル済みコードの poll はその poll をコンパイルした命令の pc に
+<code>POLL_SITE_COMPILED</code>(最下位ビット)を立てたものを <code>execute_gc_from_code</code> に渡す
+(<code>PollSite::Interpreter(pc)</code> / <code>PollSite::Compiled(pc)</code>)。<code>Executor::at_poll_site</code> は
+その pc を呼び出し位置として(<code>at_site_pc</code>)呼ぶので、呼ばれた側のフレームの cont-frame
+スロットに pc が入り(<code>Invokers::method_at_site</code>、文字列コマンドは
+<code>block_with_self_at_site</code>)、<code>caller</code> / <code>caller_locations</code> は割り込まれた行を示す。
+Rust コードからの poll(<code>PollSite::Runtime</code>。<code>sleep</code> などネイティブメソッドの待ち)は
+何も渡さない。その下のフレームはネイティブメソッドのもので、自分の呼び出し位置を持っている。</p>
+<p>ループの poll(<code>LoopStart</code>)の位置は<strong>ループの条件式</strong>にしてある(<code>gen_while</code> /
+<code>gen_while_begin_postfix</code>)。CRuby は後退分岐でシグナルを確認するので、
+<code>begin ... end until cond</code> では最後の行になる。本体に分岐があるループでは、CRuby は
+通った分岐ごとに確認するため、どの行で割り込まれるかはタイミング次第で、monoruby は常に
+条件式の行を示す。</p>
+<p>poll の中でスレッドを切り替える間(<code>scheduler::pass</code>)、そのスレッドの一番内側のフレームは
+呼び出しの途中ではないので、他スレッドから <code>Thread#backtrace</code> を取ると同じ理由で <code>def</code> の行に
+なる。poll は自分のフレームと pc を <code>Executor::polling</code> に置き、<code>Thread#backtrace</code> は
+それを一番内側のフレームの位置として使う(<code>Executor::polling_pc</code>)。</p>
 <h4 id="exit-擬似シグナル"><a class="header" href="#exit-擬似シグナル">EXIT 擬似シグナル</a></h4>
 <p><code>trap("EXIT", ...)</code>(signo 0)は <code>Globals::exit_trap</code> に同じ <code>SignalDisposition</code> を持つ。
 <code>Handler</code> は <code>call(0)</code>、<code>Command</code> は評価を、<code>at_exit</code> ハンドラより前に 1 回だけ行う

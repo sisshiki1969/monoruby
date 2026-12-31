@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-53c77ad8.js";
+            window.path_to_searchindex_js = "searchindex-2858abd9.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -8997,7 +8997,8 @@ disposition ごとに <code>install_signal_handler</code> / <code>install_signal
 (<code>Executor::trap_command_scope</code>)。ネイティブメソッドのフレームと、<code>builtins/*.rb</code> の
 メソッドのフレーム(CRuby では C 関数)は飛ばす。そのフレームに <code>eval</code> を与えられるかどうかは、
 poll がどこから来たか(<code>executor::PollSite</code>。VM とコンパイル済みコードの poll は
-<code>execute_gc_from_code</code> に、VM なら pc を、コンパイル済みなら <code>POLL_SITE_COMPILED</code> を渡す)と、
+<code>execute_gc_from_code</code> に自分の命令の pc を渡し、コンパイル済みならそれに
+<code>POLL_SITE_COMPILED</code> のビットを立てる)と、
 フレームがどう止まっているかで決まる(<code>Option&lt;TrapScope&gt;</code>):</p>
 <div class="table-wrapper">
 <table>
@@ -9019,6 +9020,27 @@ poll がどこから来たか(<code>executor::PollSite</code>。VM とコンパ�
 <code>Integer#times</code>、<code>Thread::SizedQueue#push</code> など、<code>&lt;internal:...&gt;</code> のフレーム)に割り込んだ
 場合、CRuby はそのフレームで評価する(<code>__method__</code> が <code>:loop</code> になり、プログラムのローカル
 変数は見えない)。monoruby はその下のプログラムのフレームで評価する。</p>
+<h4 id="poll-から呼ぶものの呼び出し位置3361"><a class="header" href="#poll-から呼ぶものの呼び出し位置3361">poll から呼ぶものの呼び出し位置(#3361)</a></h4>
+<p>ハンドラ(<code>call</code>)、文字列コマンドの <code>eval</code>、ファイナライザは、poll の中から invoker 経由で
+呼ぶ。invoker で入ったフレームは呼び出し元の pc を持たないので、そのままでは <code>caller</code> が
+割り込まれたフレームを <code>def</code> の行で表示してしまう。poll は自分の位置を知っている: VM の poll は
+pc を、コンパイル済みコードの poll はその poll をコンパイルした命令の pc に
+<code>POLL_SITE_COMPILED</code>(最下位ビット)を立てたものを <code>execute_gc_from_code</code> に渡す
+(<code>PollSite::Interpreter(pc)</code> / <code>PollSite::Compiled(pc)</code>)。<code>Executor::at_poll_site</code> は
+その pc を呼び出し位置として(<code>at_site_pc</code>)呼ぶので、呼ばれた側のフレームの cont-frame
+スロットに pc が入り(<code>Invokers::method_at_site</code>、文字列コマンドは
+<code>block_with_self_at_site</code>)、<code>caller</code> / <code>caller_locations</code> は割り込まれた行を示す。
+Rust コードからの poll(<code>PollSite::Runtime</code>。<code>sleep</code> などネイティブメソッドの待ち)は
+何も渡さない。その下のフレームはネイティブメソッドのもので、自分の呼び出し位置を持っている。</p>
+<p>ループの poll(<code>LoopStart</code>)の位置は<strong>ループの条件式</strong>にしてある(<code>gen_while</code> /
+<code>gen_while_begin_postfix</code>)。CRuby は後退分岐でシグナルを確認するので、
+<code>begin ... end until cond</code> では最後の行になる。本体に分岐があるループでは、CRuby は
+通った分岐ごとに確認するため、どの行で割り込まれるかはタイミング次第で、monoruby は常に
+条件式の行を示す。</p>
+<p>poll の中でスレッドを切り替える間(<code>scheduler::pass</code>)、そのスレッドの一番内側のフレームは
+呼び出しの途中ではないので、他スレッドから <code>Thread#backtrace</code> を取ると同じ理由で <code>def</code> の行に
+なる。poll は自分のフレームと pc を <code>Executor::polling</code> に置き、<code>Thread#backtrace</code> は
+それを一番内側のフレームの位置として使う(<code>Executor::polling_pc</code>)。</p>
 <h4 id="exit-擬似シグナル"><a class="header" href="#exit-擬似シグナル">EXIT 擬似シグナル</a></h4>
 <p><code>trap("EXIT", ...)</code>(signo 0)は <code>Globals::exit_trap</code> に同じ <code>SignalDisposition</code> を持つ。
 <code>Handler</code> は <code>call(0)</code>、<code>Command</code> は評価を、<code>at_exit</code> ハンドラより前に 1 回だけ行う
@@ -9892,6 +9914,65 @@ as the callee’s cont frame (<code>Executor::at_site</code>). <code>caller</cod
 and the backtrace of what it raises then name the operator’s line for the
 calling frame, where an invoker boundary used to leave the line of the
 <code>def</code>.</p>
+<h3 id="the-root-of-a-fibers-or-a-threads-stack-3360-3364"><a class="header" href="#the-root-of-a-fibers-or-a-threads-stack-3360-3364">The root of a Fiber’s or a Thread’s stack (#3360, #3364)</a></h3>
+<p>A backtrace is the stack the exception was raised on, and no more. An error
+that leaves a Fiber (<code>executor::fiber_on_terminate</code>) or a Thread
+(<code>scheduler::native::thread_main</code>) is <strong>sealed</strong> there
+(<code>MonorubyErr::seal_trace</code>): the frames of the code it goes on through —
+<code>Fiber#resume</code> and its callers, <code>Thread#join</code> — are not added, however
+often it is rescued and raised again on the way (<code>push_trace</code> and its
+relatives do nothing for a sealed error).</p>
+<p>A C frame normally takes the file and line of the Ruby frame that called
+it. At the root of such a stack there is none below, and CRuby shows the
+frame at the <strong>program’s name</strong> (<code>location_to_str</code>: <code>GET_VM()-&gt;progname</code>,
+which is <code>$0</code> as it is when the line is made), at no line, with a Location
+that has neither a path nor an absolute path:</p>
+<pre><code>lib/gen.rb:4:in 'block in &lt;top (required)&gt;'
+main.rb:in 'Enumerator::Generator#each'
+main.rb:in 'Enumerator#each'
+</code></pre>
+<p>It is not the file of the frames above: <code>main.rb</code> is what the program was
+started as, <code>$0 = "renamed"</code> turns both lines into <code>renamed:in '...'</code>, and
+a stack with no Ruby frame at all (<code>Thread.new(&amp;method(:sleep))</code>) reads
+<code>main.rb:in 'Kernel#sleep'</code>.</p>
+<p>Such an entry is simply one that never got a position: <code>(None, Some(fid), _)</code> in an error’s trace, which no <code>push_trace</code> came to place
+(<code>locate_native_frames</code>) before the seal or before
+<code>complete_backtrace_for_rescue</code> reached the root. <code>Store::root_frame_line</code>
+renders it, from the name <code>$0</code> was last given (<code>Store::set_program_name</code>,
+called by <code>Executor::init</code> and by the setter of <code>$0</code> / <code>$PROGRAM_NAME</code>) in
+that String’s encoding; a name that is not UTF-8 text goes into the line as
+the bytes it is. <code>Exception#__raise_backtrace_sites</code> answers <code>false</code> for
+it, on which <code>Thread::Backtrace::Location</code> takes the label off the line
+without reading a path out of it. <code>kernel::walk_backtrace</code> and
+<code>collect_frames</code> (<code>caller</code>, <code>caller_locations</code>, <code>Thread#backtrace</code>,
+<code>Thread#backtrace_locations</code> through <code>Thread#__backtrace_frames</code>) apply the
+same rule to the frames they collected with no Ruby frame below.</p>
+<p>An exception that left its stack with no frame shown at all
+(<code>Fiber.new(&amp;method(:raise))</code>) has the backtrace <code>[]</code>, not nil: the object
+keeps the seal (<code>ErrorBody::trace_sealed</code>), which is what tells it from an
+exception that was never raised.</p>
+<p>Three kinds of native function are told apart there, each by its <code>FuncId</code>
+or by having none of a method’s attributes, never by its name:</p>
+<ul>
+<li>The functions of the core that are no method — the body of a
+<code>Symbol#to_proc</code> or <code>Method#to_proc</code> Proc, the block an Enumerator hands
+on, the dispatcher below — have neither an owner nor a name
+(<code>define_anonymous_builtin</code>) and no frame in a backtrace
+(<code>is_transparent_native_frame</code>).</li>
+<li>The body of the Fiber that <code>Enumerator#next</code> iterates on calls <code>each</code> on
+the Enumerator, as CRuby’s <code>next_i</code> does. While <code>each</code> is the builtin
+(<code>Store::enumerator_producer</code>, one probe of the method cache when the
+Fiber is made) the body is <code>enum_each_producer</code>, a function of its own
+that reads <code>Enumerator#each</code> in a backtrace
+(<code>Globals::define_frame_builtin</code>) and skips the method’s argument
+handling; with an <code>each</code> of a subclass or a singleton it is the
+anonymous <code>enum_yielder</code>, which calls that method.</li>
+<li>The raise machinery — <code>Kernel#raise</code>, <code>Kernel#fail</code>,
+<code>Module#const_missing</code>, <code>BasicObject#method_missing</code> — has no frame
+(<code>is_raise_like</code>, <code>Store::raises_for_caller</code>). <code>Thread#raise</code> and
+<code>Fiber#raise</code> are ordinary C functions and do have one when they raise
+in their caller’s own context.</li>
+</ul>
 <h3 id="cost-summary-for-the-hot-paths"><a class="header" href="#cost-summary-for-the-hot-paths">Cost summary for the hot paths</a></h3>
 <div class="table-wrapper">
 <table>
