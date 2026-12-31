@@ -1696,10 +1696,11 @@ pub(super) fn read_onto(
     let fd = file.as_raw_fd();
     // In a non-blocking fiber whose scheduler defines `io_read`, the reads
     // are the scheduler's.
-    if let Some(hooks) = super::io::scheduler_io_hooks(vm, globals)?
-        && hooks.read
-    {
-        return super::io::scheduler_read_onto(vm, globals, &hooks, fd, path, limit, buf);
+    if let Some(hooks) = super::io::scheduler_io_hooks(vm, globals)? {
+        if hooks.read {
+            return super::io::scheduler_read_onto(vm, globals, &hooks, fd, path, limit, buf);
+        }
+        super::io::scheduler_has_no_hook(vm, globals)?;
     }
     let regular = file.metadata().ok().filter(|m| m.is_file());
     if let Some(regular) = regular {

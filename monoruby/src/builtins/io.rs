@@ -2984,11 +2984,16 @@ struct HookedRegion {
     /// What the scheduler answered to the read the last run of the
     /// operation asked for.
     fed: Option<Fed>,
+    /// The scheduler lacks `io_read` or `io_write`, and no IO::Buffer was
+    /// made in the process so far: the first system call the operation
+    /// would make for the lack of the hook is held back, for the warning
+    /// CRuby gives there ([`scheduler_has_no_hook`]).
+    probe: bool,
 }
 
 impl HookedRegion {
     /// The region of the current fiber, where its scheduler defines
-    /// `io_read` or `io_write`.
+    /// `io_read` or `io_write`, or still has to be warned about.
     #[inline]
     fn of(vm: &mut Executor, globals: &mut Globals) -> Result<Option<Box<Self>>> {
         match current_scheduler(vm) {
@@ -3005,7 +3010,14 @@ impl HookedRegion {
         scheduler: Value,
     ) -> Result<Option<Box<Self>>> {
         let hooks = scheduler_io_hooks_of(vm, globals, scheduler)?;
-        Ok(hooks.map(|hooks| Box::new(HookedRegion { hooks, fed: None })))
+        let probe = !(hooks.read && hooks.write) && !globals.io_buffer_warned;
+        Ok((hooks.read || hooks.write || probe).then(|| {
+            Box::new(HookedRegion {
+                hooks,
+                fed: None,
+                probe,
+            })
+        }))
     }
 
     /// Before a run of the operation: its `read(2)`s and `write(2)`s are
@@ -3013,7 +3025,16 @@ impl HookedRegion {
     #[cold]
     #[inline(never)]
     fn begin(&mut self) {
-        crate::value::rvalue::io::sched_begin(self.hooks.read, self.hooks.write, self.fed.take());
+        use crate::value::rvalue::io::{sched_begin, sched_probe_writes};
+        // A read that is only asked about is one that is not fed.
+        sched_begin(
+            self.hooks.read || self.probe,
+            self.hooks.write,
+            self.fed.take(),
+        );
+        if self.probe && !self.hooks.write {
+            sched_probe_writes();
+        }
     }
 
     /// After a run of the operation, which stopped at a read it could
@@ -3036,6 +3057,13 @@ impl HookedRegion {
         }
         if !done.outbox.is_empty() {
             scheduler_write(vm, globals, io, self.hooks.scheduler, done.outbox)?;
+        }
+        if would_block && (done.write_asked || done.asked.is_some() && !self.hooks.read) {
+            // The system call is the stream's own to make, the next time
+            // round.
+            self.probe = false;
+            scheduler_has_no_hook(vm, globals)?;
+            return Ok(true);
         }
         if let Some(size) = done.asked
             && would_block
@@ -7615,7 +7643,12 @@ fn io_read_nonblock(
         });
     }
     let mut self_ = lfp.self_val();
-    let scheduler = scheduler_defining(vm, globals, "io_read")?;
+    // What is buffered is answered with no read, so with no hook.
+    let scheduler = if current_scheduler(vm).is_some() && !self_.as_io_inner().has_buffered_data() {
+        scheduler_defining(vm, globals, "io_read")?
+    } else {
+        None
+    };
     let mut outcome = self_.as_io_inner_mut().read_nonblock(
         maxlen as usize,
         &globals.store,
@@ -9431,7 +9464,7 @@ pub(super) fn scheduler_io_hooks(
     globals: &mut Globals,
 ) -> Result<Option<SchedulerIo>> {
     match current_scheduler(vm) {
-        Some(scheduler) => scheduler_io_hooks_of(vm, globals, scheduler),
+        Some(scheduler) => Ok(Some(scheduler_io_hooks_of(vm, globals, scheduler)?)),
         None => Ok(None),
     }
 }
@@ -9441,14 +9474,27 @@ fn scheduler_io_hooks_of(
     vm: &mut Executor,
     globals: &mut Globals,
     scheduler: Value,
-) -> Result<Option<SchedulerIo>> {
+) -> Result<SchedulerIo> {
     let read = scheduler_responds(vm, globals, scheduler, "io_read")?;
     let write = scheduler_responds(vm, globals, scheduler, "io_write")?;
-    Ok((read || write).then_some(SchedulerIo {
+    Ok(SchedulerIo {
         scheduler,
         read,
         write,
-    }))
+    })
+}
+
+/// A read or a write of a non-blocking fiber that its scheduler has no
+/// hook for, and that is about to be made by a system call.
+///
+/// CRuby makes the IO::Buffer of the memory before it asks the scheduler
+/// (`rb_fiber_scheduler_io_read_memory` and its relatives call
+/// `rb_io_buffer_new`, then the function that looks for the hook), so the
+/// first such read or write of a process says that IO::Buffer is
+/// experimental although no buffer is seen by anyone (#3352).
+#[cold]
+pub(super) fn scheduler_has_no_hook(vm: &mut Executor, globals: &mut Globals) -> Result<()> {
+    super::io_buffer::experimental(vm, globals)
 }
 
 /// `rb_respond_to(scheduler, name)`.
@@ -9526,6 +9572,10 @@ fn scheduler_sysread(
     size: usize,
 ) -> Result<Option<Vec<u8>>> {
     if !scheduler_responds(vm, globals, scheduler, "io_read")? {
+        // A read with bytes buffered is refused, with no system call.
+        if !io.as_io_inner().has_buffered_data() {
+            scheduler_has_no_hook(vm, globals)?;
+        }
         return Ok(None);
     }
     flush_before_read(vm, globals, io)?;
@@ -9696,7 +9746,8 @@ fn scheduler_write_at(
 
 /// The fiber scheduler of the current fiber where it defines `name`, a
 /// hook for one operation (`io_pread`, `io_pwrite`, the `io_write` of
-/// `syswrite`).
+/// `syswrite`), which the caller is about to make itself otherwise
+/// ([`scheduler_has_no_hook`]).
 fn scheduler_defining(
     vm: &mut Executor,
     globals: &mut Globals,
@@ -9705,7 +9756,11 @@ fn scheduler_defining(
     let Some(scheduler) = current_scheduler(vm) else {
         return Ok(None);
     };
-    Ok(scheduler_responds(vm, globals, scheduler, name)?.then_some(scheduler))
+    if scheduler_responds(vm, globals, scheduler, name)? {
+        return Ok(Some(scheduler));
+    }
+    scheduler_has_no_hook(vm, globals)?;
+    Ok(None)
 }
 
 /// What `io` has buffered for writing goes out before an operation that

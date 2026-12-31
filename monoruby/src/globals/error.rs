@@ -1095,17 +1095,30 @@ impl MonorubyErr {
         }
     }
 
-    /// The text [`show_error_message_and_all_loc`](Self::show_error_message_and_all_loc)
+    /// The text [`show_error_message_and_unshown_causes`](Self::show_error_message_and_unshown_causes)
     /// writes, collected rather than written.
-    pub(crate) fn render_report(&self, store: &Store) -> Vec<u8> {
+    pub(crate) fn render_report(&self, store: &Store, shown: &mut Vec<u64>) -> Vec<u8> {
         let saved = REPORT_SINK.with(|sink| sink.replace(Some(vec![])));
-        self.show_error_message_and_all_loc(store);
+        self.show_error_message_and_unshown_causes(store, shown);
         REPORT_SINK
             .with(|sink| sink.replace(saved))
             .unwrap_or_default()
     }
 
     pub fn show_error_message_and_all_loc(&self, store: &Store) {
+        self.show_error_message_and_unshown_causes(store, &mut vec![]);
+    }
+
+    /// [`Self::show_error_message_and_all_loc`] for one of several
+    /// reports that share their causes: the chain stops at an exception
+    /// of `shown`, which is given the causes this report shows. CRuby
+    /// reports the errors of the `at_exit` handlers so
+    /// (`rb_ec_exec_end_proc`, "to avoid repeated causes").
+    pub(crate) fn show_error_message_and_unshown_causes(
+        &self,
+        store: &Store,
+        shown: &mut Vec<u64>,
+    ) {
         // A string backtrace installed via `raise ..., bt` /
         // `#set_backtrace` replaces the runtime capture in CRuby's
         // report: its first entry becomes the header location.
@@ -1122,21 +1135,21 @@ impl MonorubyErr {
         // exists on a materialized exception object (`original` — set
         // for every uncaught exception at top level).
         if let Some(obj) = self.original {
-            self.show_cause_chain(store, obj);
+            self.show_cause_chain(store, obj, shown);
         }
     }
 
     /// Print the `#cause` chain hanging off `obj` (already-printed
-    /// exception), one `header + from-lines` block per cause.
-    fn show_cause_chain(&self, store: &Store, obj: Value) {
+    /// exception), one `header + from-lines` block per cause, up to one
+    /// that is in `shown` or is `obj` again.
+    fn show_cause_chain(&self, store: &Store, obj: Value, shown: &mut Vec<u64>) {
         let cause_id = IdentId::get_id("/cause");
-        let mut seen = vec![obj.id()];
         let mut cur = obj;
         while let Some(cause) = store.get_ivar(cur, cause_id) {
-            if cause.is_nil() || seen.contains(&cause.id()) {
+            if cause.is_nil() || cause.id() == obj.id() || shown.contains(&cause.id()) {
                 break;
             }
-            seen.push(cause.id());
+            shown.push(cause.id());
             let Some(inner) = cause.is_exception() else {
                 break;
             };

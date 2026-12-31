@@ -12,7 +12,8 @@ use std::{
 
 use buf::{DrainErr, IoReader, IoWriter, RawRead, ReadOnto, StdFd, WriteBuf};
 pub(crate) use buf::{
-    Fed, IO_BUF_CAPA, WaitHint, feed_next_read, sched_begin, sched_end, take_wait_hint,
+    Fed, IO_BUF_CAPA, WaitHint, feed_next_read, sched_begin, sched_end, sched_probe_writes,
+    take_wait_hint,
 };
 pub(crate) use writeconv::WriteConv;
 

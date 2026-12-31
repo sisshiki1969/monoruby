@@ -280,9 +280,9 @@ fn curry(
             ));
         }
     }
-    if arity <= 0 {
-        return Ok(self_val);
-    }
+    // An arity of 0 makes a curried lambda as well (CRuby's `proc_curry`
+    // has no short cut): one call, with whatever it is given, calls the
+    // Proc.
     Ok(make_curry_proc(
         globals,
         self_val,
@@ -705,8 +705,15 @@ fn binding_(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
     // one matters beyond compatibility: its frame is shared by every
     // `:sym.to_proc`, so a Binding onto it would hand out a handle to
     // state the next `to_proc` returns as well.
+    //
+    // The same goes for a Proc whose body is a block written in a file
+    // of the core (`Hash#to_proc`, `Proc#>>`, `Method#<<`, a block the
+    // core hands to a program's `each`): it is a C function in CRuby,
+    // and a Binding onto it would be one onto the locals of the core
+    // method that made it.
     if proc.func_id() == PROC_CURRY_BODY_FUNCID
         || proc.func_id() == SYMBOL_TO_PROC_BODY_FUNCID
+        || globals.store[proc.func_id()].meta().is_internal_builtin()
     {
         return Err(MonorubyErr::argumenterr("Can't create Binding from C level Proc"));
     }

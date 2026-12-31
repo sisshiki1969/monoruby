@@ -313,7 +313,15 @@ Mutex / Queue / SizedQueue / ConditionVariable は **thread.rb の純 Ruby 実�
   (`flush_for_scheduler`)。`File.read` / `File.binread` はクラスメソッド側の専用経路
   (`scheduler_read_onto`)。スケジューラを通らないもの: `write_nonblock`、`IO.copy_stream`
   (`plain_io_region`)、警告(`write_error_str`。CRuby も標準エラーへ自分で書く)、
-  blocking fiber。`IO::Buffer#read` / `#write` / `#pread` / `#pwrite` は non-blocking fiber
+  blocking fiber。フックを持たないスケジューラでも、non-blocking fiber の読み書きが
+  システムコールに行く最初の 1 回は「IO::Buffer is experimental」の警告を出す(#3352。
+  CRuby の `rb_fiber_scheduler_io_read_memory` などは、フックの有無を `respond_to?` で問う
+  前に IO::Buffer を作るため。`scheduler_has_no_hook`)。警告はシステムコールの前、それを
+  行う操作の行に出す(バッファに溜めるだけの `write` ではなく flush する `close` の行)ので、
+  プロセスでまだ警告を出していない間だけ、フックの無い側にも目印を置く
+  (`HookedRegion::probe`): 読み込みはフックがある場合と同じ would-block、書き込みは
+  何も書かずに would-block(`sched_probe_writes`)を返し、領域が警告を出してから `f` を
+  やり直す。`IO::Buffer#read` / `#write` / `#pread` / `#pwrite` は non-blocking fiber
   ならスケジューラに、そうでなければ fd への 1 回の `read(2)` / `write(2)`(`IO#__read_raw` /
   `__write_raw`。IO 自身のバッファは通らない。フックの中で `Fiber.blocking { buffer.read(io, ..) }`
   と書くのが定石なので、ここが IO のバッファを通ると読んだ分が二重になる)。CRuby と違うのは
