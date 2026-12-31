@@ -2723,24 +2723,7 @@ impl<T: GCBox> Allocator<T> {
     pub(crate) fn mark(&mut self, ptr: &T) {
         let p = ptr as *const T;
         if !self.in_arena(p) {
-            if self.tracing_external {
-                if let Some(mark) = self.external.get_mut(&(p as usize)) {
-                    *mark = true;
-                } else {
-                    debug_assert!(self.permanent.contains(&(p as usize)));
-                }
-            } else if self.marks_clear {
-                // ObjectSpace's direct-reference walk uses the queue as
-                // its result list. Invert the live bit just for this walk.
-                if self.permanent.remove(&(p as usize))
-                    || self
-                        .external
-                        .get_mut(&(p as usize))
-                        .is_some_and(std::mem::take)
-                {
-                    self.mark_queue.push_back(std::ptr::NonNull::from(ptr));
-                }
-            }
+            self.mark_outside_arena(ptr);
             return;
         }
         if let Some(addr) = tracked_addr()
@@ -2766,9 +2749,41 @@ impl<T: GCBox> Allocator<T> {
             .push_back(unsafe { std::ptr::NonNull::new_unchecked(p as *mut T) });
     }
 
+    ///
+    /// `mark` for a cell that is not in the arena: a process-owned frozen
+    /// string. Out of line, so that the two hash tables it looks into do
+    /// not weigh on the frame of `mark`, which every reference to a heap
+    /// object goes through (#3365).
+    ///
+    #[cold]
+    #[inline(never)]
+    fn mark_outside_arena(&mut self, ptr: &T) {
+        let p = ptr as *const T;
+        if self.tracing_external {
+            if let Some(mark) = self.external.get_mut(&(p as usize)) {
+                *mark = true;
+            } else {
+                debug_assert!(self.permanent.contains(&(p as usize)));
+            }
+        } else if self.marks_clear {
+            // ObjectSpace's direct-reference walk uses the queue as
+            // its result list. Invert the live bit just for this walk.
+            if self.permanent.remove(&(p as usize))
+                || self
+                    .external
+                    .get_mut(&(p as usize))
+                    .is_some_and(std::mem::take)
+            {
+                self.mark_queue.push_back(std::ptr::NonNull::from(ptr));
+            }
+        }
+    }
+
     /// Forensics (`MONORUBY_GC_TRACK=addr`): the tracked cell is being
     /// marked; say by whom.
     #[coverage(off)] // forensics only, uncoverable in-test
+    #[cold]
+    #[inline(never)]
     fn report_tracked_mark(&self) {
         eprintln!(
             "[GC-TRACK] mark hit at GC #{} ({}):\n{}",
