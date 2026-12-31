@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-136be2ab.js";
+            window.path_to_searchindex_js = "../searchindex-af35b43a.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -484,7 +484,15 @@ CRuby と同じく flush の時点で渡り、<code>seek</code> / <code>pos</cod
 (<code>flush_for_scheduler</code>)。<code>File.read</code> / <code>File.binread</code> はクラスメソッド側の専用経路
 (<code>scheduler_read_onto</code>)。スケジューラを通らないもの: <code>write_nonblock</code>、<code>IO.copy_stream</code>
 (<code>plain_io_region</code>)、警告(<code>write_error_str</code>。CRuby も標準エラーへ自分で書く)、
-blocking fiber。<code>IO::Buffer#read</code> / <code>#write</code> / <code>#pread</code> / <code>#pwrite</code> は non-blocking fiber
+blocking fiber。フックを持たないスケジューラでも、non-blocking fiber の読み書きが
+システムコールに行く最初の 1 回は「IO::Buffer is experimental」の警告を出す(#3352。
+CRuby の <code>rb_fiber_scheduler_io_read_memory</code> などは、フックの有無を <code>respond_to?</code> で問う
+前に IO::Buffer を作るため。<code>scheduler_has_no_hook</code>)。警告はシステムコールの前、それを
+行う操作の行に出す(バッファに溜めるだけの <code>write</code> ではなく flush する <code>close</code> の行)ので、
+プロセスでまだ警告を出していない間だけ、フックの無い側にも目印を置く
+(<code>HookedRegion::probe</code>): 読み込みはフックがある場合と同じ would-block、書き込みは
+何も書かずに would-block(<code>sched_probe_writes</code>)を返し、領域が警告を出してから <code>f</code> を
+やり直す。<code>IO::Buffer#read</code> / <code>#write</code> / <code>#pread</code> / <code>#pwrite</code> は non-blocking fiber
 ならスケジューラに、そうでなければ fd への 1 回の <code>read(2)</code> / <code>write(2)</code>(<code>IO#__read_raw</code> /
 <code>__write_raw</code>。IO 自身のバッファは通らない。フックの中で <code>Fiber.blocking { buffer.read(io, ..) }</code>
 と書くのが定石なので、ここが IO のバッファを通ると読んだ分が二重になる)。CRuby と違うのは
