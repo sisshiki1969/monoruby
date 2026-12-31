@@ -154,7 +154,9 @@ impl JitModule {
         monoasm! { &mut self.jit,
             movq rdi, rbx;
             movq rsi, r12;
-            movq rax, (executor::execute_gc);
+            // Who polls (`execute_gc_inner`).
+            movq rdx, rax;
+            movq rax, (executor::execute_gc_from_code);
             call rax;
         }
         self.restore_registers();
@@ -524,7 +526,8 @@ impl JitModule {
     /// `WriteBack` type out of this VM-tier helper's signature.
     ///
     /// `deopt` is the compiled poll's exit for `executor::POLL_DEOPT`
-    /// (the frame's body was evicted while it waited at the poll); the
+    /// (the frame's body was evicted while it waited at the poll, or a
+    /// trap command waits for the frame to be an interpreter frame); the
     /// VM passes `None` and ignores that answer, its frame being an
     /// interpreter frame already.
     pub(in crate::codegen) fn execute_gc_inner(
@@ -548,6 +551,18 @@ impl JitModule {
         self.jit.select_page(1);
         self.jit.bind_label(gc);
         write_back(self);
+        // `executor::PollSite`, in rax for the `exec_gc` stub: the
+        // interpreter's poll hands over its instruction, a compiled one
+        // `POLL_SITE_COMPILED`.
+        if deopt.is_some() {
+            monoasm! { &mut self.jit,
+                movl rax, (executor::POLL_SITE_COMPILED as i32);
+            }
+        } else {
+            monoasm! { &mut self.jit,
+                lea  rax, [r13 - 16];
+            }
+        }
         monoasm! { &mut self.jit,
             call exec_gc;
             testq rax, rax;
@@ -562,6 +577,10 @@ impl JitModule {
                 jmp  deopt;
             }
         } else {
+            // A trap command the poll ran is an `eval` in this frame, and
+            // what it made (a Proc, a Binding) may have moved the frame
+            // to the heap.
+            self.restore_lfp();
             monoasm! { &mut self.jit,
                 jmp  exit;
             }

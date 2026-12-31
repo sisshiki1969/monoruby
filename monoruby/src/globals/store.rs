@@ -1340,13 +1340,16 @@ impl Store {
             && let Some(path) = non_utf8_path(source)
         {
             // The line starts with the file's name as the bytes it is.
+            let line = match source.get_line(loc) {
+                0 => String::new(),
+                line => format!(":{line}"),
+            };
             let rest = match func_id {
                 Some(func_id) => format!(
-                    ":{}:in '{}'",
-                    source.get_line(loc),
+                    "{line}:in '{}'",
                     self.func_description_hinted(*func_id, *hint)
                 ),
-                None => format!(":{}", source.get_line(loc)),
+                None => line,
             };
             return Value::string_from_source_bytes(&[path, rest.as_bytes()].concat(), enc);
         }
@@ -1357,14 +1360,11 @@ impl Store {
         let (source_loc, func_id, hint) = entry;
         match (source_loc, func_id) {
             (Some((loc, source)), Some(func_id)) => format!(
-                "{}:{}:in '{}'",
-                display_path(source),
-                source.get_line(loc),
+                "{}:in '{}'",
+                located(source, loc),
                 self.func_description_hinted(*func_id, *hint)
             ),
-            (Some((loc, source)), None) => {
-                format!("{}:{}", display_path(source), source.get_line(loc))
-            }
+            (Some((loc, source)), None) => located(source, loc),
             (None, Some(func_id)) => format!(
                 "<internal>:in '{}'",
                 self.func_description_hinted(*func_id, *hint)
@@ -1412,8 +1412,16 @@ pub(crate) fn is_internal_source(source: &SourceInfoRef) -> bool {
 /// Both sides are canonical: a builtin is loaded from
 /// `globals::builtins_dir()` (startup.rb) or by `require_relative` from a
 /// file that was, and the install root may be reached through a symlink.
+///
+/// So this is a comparison of bytes, up to the end of a component.
+/// `Path::starts_with` walks the components of both (some 250
+/// instructions), and every frame a backtrace gets is asked.
 pub(crate) fn is_builtins_path(path: &std::path::Path) -> bool {
-    path.starts_with(crate::globals::builtins_dir())
+    let dir = crate::globals::builtins_dir()
+        .as_os_str()
+        .as_encoded_bytes();
+    let path = path.as_os_str().as_encoded_bytes();
+    path.starts_with(dir) && matches!(path.get(dir.len()), None | Some(b'/'))
 }
 
 /// Whether *path* names a source as CRuby names its own: `<internal:...>`.
@@ -1427,6 +1435,18 @@ pub(crate) fn is_internal_named_path(path: &std::path::Path) -> bool {
     path.as_os_str()
         .as_encoded_bytes()
         .starts_with(b"<internal:")
+}
+
+/// Where a frame is, as a backtrace shows it: `path:line`, and the path
+/// alone for line 0 (CRuby's `location_format`). Line 0 is where an
+/// `eval` given that line starts, and where a trap command of the exit
+/// sequence is.
+pub(crate) fn located(source: &SourceInfoRef, loc: &Loc) -> String {
+    let path = display_path(source);
+    match source.get_line(loc) {
+        0 => path.into_owned(),
+        line => format!("{path}:{line}"),
+    }
 }
 
 /// CRuby-style display path for backtrace strings: sources shipped in

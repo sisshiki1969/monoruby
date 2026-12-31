@@ -1749,15 +1749,14 @@ impl Globals {
         code: impl Into<Vec<u8>>,
         path: &std::path::Path,
     ) -> Result<Value> {
-        self.run_with_prelude(requires, "", code, path)
+        self.run_program(requires, "", code, path, false)
     }
 
     /// Write the report of the uncaught `err` through `$stderr` when the
     /// program replaced it, as CRuby's `rb_write_error_str` does (only
     /// the original `STDERR` is written to fd 2 directly, #2253). Answers
-    /// whether it did; the caller then reports nothing itself. An
-    /// uncaught signal exception keeps its own path. The causes in
-    /// `shown` are left out, and those the report shows join them
+    /// whether it did; the caller then reports nothing itself. The causes
+    /// in `shown` are left out, and those the report shows join them
     /// ([`MonorubyErr::show_error_message_and_unshown_causes`]).
     pub(crate) fn report_through_replaced_stderr(
         &mut self,
@@ -1770,8 +1769,7 @@ impl Globals {
             MonorubyErrKind::SystemExit(_)
                 | MonorubyErrKind::MethodReturn(..)
                 | MonorubyErrKind::BlockBreak(..)
-        ) || err.signal_exception_signo(&self.store).is_some()
-        {
+        ) {
             return false;
         }
         let Some(stderr) = self.get_gvar(IdentId::get_id("$stderr")) else {
@@ -1801,6 +1799,22 @@ impl Globals {
         crate::rvalue::io::flush_open_files();
         crate::rvalue::io::flush_std_streams();
         true
+    }
+
+    /// Report the uncaught exception `err` the program (or a forked
+    /// child's block) ends with, through `$stderr` where the program
+    /// replaced it, and answer the signal the process is to die of when
+    /// `err` is a signal exception. CRuby's `exiting_split` and
+    /// `rb_ec_error_print`: a plain `SignalException` has no report, any
+    /// subclass (`Interrupt`) has one.
+    fn report_uncaught(&mut self, executor: &mut Executor, err: &MonorubyErr) -> Option<i32> {
+        let signal = err.signal_exception_signo(&self.store);
+        if signal.is_none_or(|(_, is_interrupt)| is_interrupt)
+            && !self.report_through_replaced_stderr(executor, err, &mut vec![])
+        {
+            err.show_error_message_and_all_loc(&self.store);
+        }
+        signal.map(|(signo, _)| signo)
     }
 
     /// The main thread has run to its end with a signal still pending:
@@ -1862,29 +1876,23 @@ impl Globals {
             Some(ExitBy::Status(status)) => (None, Some(status)),
             None => (None, None),
         };
+        // The threads the block started end before its error is reported.
+        crate::scheduler::terminate_all(executor, self);
         let status = match &res {
             Ok(_) => 0,
             Err(err) => match err.kind() {
                 MonorubyErrKind::SystemExit(status) => *status as i32,
                 _ => {
-                    if let Some((signo, is_interrupt)) = err.signal_exception_signo(&self.store) {
-                        if is_interrupt {
-                            err.show_error_message_and_all_loc(&self.store);
-                        }
+                    if let Some(obj) = err.original {
+                        MonorubyErr::render_report_messages(executor, self, obj);
+                    }
+                    if let Some(signo) = self.report_uncaught(executor, err) {
                         signal = Some(signo);
-                    } else {
-                        if let Some(obj) = err.original {
-                            MonorubyErr::render_report_messages(executor, self, obj);
-                        }
-                        if !self.report_through_replaced_stderr(executor, err, &mut vec![]) {
-                            err.show_error_message_and_all_loc(&self.store);
-                        }
                     }
                     1
                 }
             },
         };
-        crate::scheduler::terminate_all(executor, self);
         executor.run_finalizers(self);
         crate::rvalue::io::flush_open_files();
         executor.temp_clear(root_len);
@@ -1904,12 +1912,33 @@ impl Globals {
     /// `Executor`, before the `-r` requires and the script itself.
     /// An empty *prelude* is skipped entirely.
     ///
+    /// This is the entry of the `monoruby` binary: an uncaught exception
+    /// is **reported here**, at the place of the exit sequence CRuby
+    /// reports it at, and what comes back is the `SystemExit` the process
+    /// then ends with. [`Globals::run`] hands the exception back instead.
+    ///
     pub fn run_with_prelude(
         &mut self,
         requires: &[String],
         prelude: &str,
         code: impl Into<Vec<u8>>,
         path: &std::path::Path,
+    ) -> Result<Value> {
+        self.run_program(requires, prelude, code, path, true)
+    }
+
+    /// Run a program and its exit sequence. With `report`, the program's
+    /// uncaught exception is reported in the sequence and the answer is a
+    /// `SystemExit`; without, the caller gets the exception itself
+    /// (reported only where the program replaced `$stderr`, which has to
+    /// be written to while Ruby can still run).
+    fn run_program(
+        &mut self,
+        requires: &[String],
+        prelude: &str,
+        code: impl Into<Vec<u8>>,
+        path: &std::path::Path,
+        report: bool,
     ) -> Result<Value> {
         let code: Vec<u8> = code.into();
         let program_name = path.to_string_lossy().to_string();
@@ -2001,6 +2030,46 @@ impl Globals {
         // runs the ensure clauses of its current fiber chain (never of
         // suspended fibers) on the way out.
         crate::scheduler::terminate_all(&mut executor, self);
+        // The report of the program's own error comes here
+        // (`rb_ec_cleanup`'s third step): after the handlers' own reports
+        // and the threads' ensure clauses, and before the finalizers and
+        // the last flush of `$stdout` (#3357).
+        //
+        // An uncaught exception is materialized into its Ruby object
+        // first: this runs the implicit `$!` cause chaining and hangs the
+        // object off the error (`original`), so the report can show a
+        // custom string backtrace and walk the `#cause` chain. Each
+        // exception's `#detailed_message` gives the report's text (the
+        // object is rooted across it). A replaced `$stderr` gets the
+        // report through its `write` (#2253). Control-flow pseudo-errors
+        // and `SystemExit` keep their dedicated handling in
+        // `main::handle_error`.
+        let mut signal = None;
+        let mut unreported = None;
+        let res = match res {
+            Err(err)
+                if !matches!(
+                    err.kind(),
+                    MonorubyErrKind::SystemExit(_)
+                        | MonorubyErrKind::MethodReturn(..)
+                        | MonorubyErrKind::BlockBreak(..)
+                ) =>
+            {
+                executor.set_error(err);
+                let obj = executor.take_ex_obj(self);
+                executor.temp_push(obj);
+                MonorubyErr::render_report_messages(&mut executor, self, obj);
+                let err =
+                    MonorubyErr::new_from_exception(obj.is_exception().unwrap()).with_original(obj);
+                if report {
+                    signal = self.report_uncaught(&mut executor, &err);
+                } else if !self.report_through_replaced_stderr(&mut executor, &err, &mut vec![]) {
+                    unreported = Some(err);
+                }
+                Err(MonorubyErr::new(MonorubyErrKind::SystemExit(1), "exit"))
+            }
+            other => other,
+        };
         // And the `ObjectSpace` finalizers run last, once no other
         // thread can still be using the objects.
         executor.run_finalizers(self);
@@ -2029,79 +2098,42 @@ impl Globals {
             });
             alloc::malloc_stats::dump();
         }
-        // Materialize an uncaught exception into its Ruby object while
-        // the executor is still alive: this runs the implicit `$!`
-        // cause chaining and hangs the object off the returned error
-        // (`original`), so the top-level report can show a custom
-        // string backtrace and walk the `#cause` chain. Control-flow
-        // pseudo-errors and `SystemExit` keep their dedicated handling
-        // in `main::handle_error`. The last Ruby that runs is each
-        // exception's `#detailed_message`, for the report's text (the
-        // object is rooted across it); nothing Ruby-level runs after
-        // that, so it can't be collected out from under the report.
-        let res = match res {
-            Err(err)
-                if !matches!(
-                    err.kind(),
-                    MonorubyErrKind::SystemExit(_)
-                        | MonorubyErrKind::MethodReturn(..)
-                        | MonorubyErrKind::BlockBreak(..)
-                ) =>
-            {
-                executor.set_error(err);
-                let obj = executor.take_ex_obj(self);
-                executor.temp_push(obj);
-                MonorubyErr::render_report_messages(&mut executor, self, obj);
-                let err =
-                    MonorubyErr::new_from_exception(obj.is_exception().unwrap()).with_original(obj);
-                Err(err)
-            }
-            other => other,
-        };
-        // A replaced `$stderr` gets the report now, while Ruby can still
-        // run; the process then just exits with 1 (#2253).
-        let res = match res {
-            Err(err) if self.report_through_replaced_stderr(&mut executor, &err, &mut vec![]) => {
-                Err(MonorubyErr::new(MonorubyErrKind::SystemExit(1), "exit"))
-            }
-            other => other,
-        };
         // Nothing Ruby-level runs past this point, so the roots taken
         // before the exit handlers can go.
         executor.temp_clear(root_len);
         // How the process ends is chosen by the last error of the exit
         // sequence, where there was one (a `SystemExit` raised there, or
         // status 1 after an uncaught exception), over the script's own
-        // end. The script's own error is still reported, as CRuby prints
-        // both, and a signal exception among the two kills the process,
+        // end, and a signal exception among the two kills the process,
         // the script's first (`rb_ec_cleanup`).
-        let Some(by_handlers) = by_handlers else {
-            return res;
-        };
-        let (mut signal, status) = match by_handlers {
-            ExitBy::Signal(signo) => (Some(signo), 1),
-            ExitBy::Status(status) => (None, status),
-        };
-        if let Err(err) = res
-            && !matches!(err.kind(), MonorubyErrKind::SystemExit(_))
-        {
-            match err.signal_exception_signo(&self.store) {
-                Some((signo, is_interrupt)) => {
-                    if is_interrupt {
-                        err.show_error_message_and_all_loc(&self.store);
-                    }
-                    signal = Some(signo);
-                }
-                None => err.show_error_message_and_all_loc(&self.store),
+        let res = match by_handlers {
+            Some(ExitBy::Signal(signo)) => {
+                signal = signal.or(Some(signo));
+                res
             }
-        }
+            Some(ExitBy::Status(status)) => {
+                // What is left unreported is a non-local exit that went
+                // astray.
+                if let Err(err) = res
+                    && !matches!(err.kind(), MonorubyErrKind::SystemExit(_))
+                {
+                    err.show_error_message_and_all_loc(&self.store);
+                }
+                Err(MonorubyErr::new(
+                    MonorubyErrKind::SystemExit(status as i64),
+                    "exit",
+                ))
+            }
+            None => res,
+        };
         if let Some(signo) = signal {
             crate::executor::terminate_with_signal(signo);
         }
-        Err(MonorubyErr::new(
-            MonorubyErrKind::SystemExit(status as i64),
-            "exit",
-        ))
+        // The exception a caller of `run` asked to get back.
+        match unreported {
+            Some(err) => Err(err),
+            None => res,
+        }
     }
 
     pub(crate) fn compile_script_eval(

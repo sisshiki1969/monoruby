@@ -1581,7 +1581,10 @@ impl Executor {
         // signal's number, a String command is evaluated.
         use crate::codegen::signal_table::SignalDisposition;
         let trap_res = match std::mem::replace(&mut globals.exit_trap, SignalDisposition::Default) {
-            SignalDisposition::Command(command) => self.eval_trap_command(globals, command, 0),
+            SignalDisposition::Command(command) => {
+                let scope = self.trap_command_scope(globals, PollSite::Runtime);
+                self.eval_trap_command(globals, command, scope)
+            }
             SignalDisposition::Handler(handler) => {
                 let signo = Value::integer(0);
                 self.invoke_method_inner(globals, call, handler, &[signo], None, None)
@@ -1804,7 +1807,7 @@ impl Executor {
             // The backtrace goes on into the code the safepoint
             // interrupted, as far as the frames below tell.
             if self.cfp.is_some() {
-                self.complete_backtrace_for_rescue(&globals.store);
+                self.complete_backtrace_for_rescue(globals);
             }
             let obj = self.take_ex_obj(globals);
             self.temp_push(obj);

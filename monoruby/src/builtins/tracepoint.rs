@@ -1174,7 +1174,7 @@ pub(crate) fn raise(vm: &mut Executor, globals: &mut Globals, pc: Option<Bytecod
         .original
         .and_then(|o| o.is_exception().map(|ex| !ex.trace.is_empty()))
         .unwrap_or(false);
-    vm.complete_backtrace_for_rescue(&globals.store);
+    vm.complete_backtrace_for_rescue(globals);
     let mut ex = vm.take_ex_obj(globals);
     let Some(inner) = ex.is_exception() else {
         // Not an exception object: nothing a hook could be handed.

@@ -82,7 +82,10 @@ impl Codegen {
             sub sp, sp, #(1024);
             mov x0, x(EXEC.0);
             mov x1, x(GLOBALS.0);
-            mov x9, (crate::executor::execute_gc as *const () as u64);
+            // `executor::PollSite`: the interpreter's poll, at this
+            // instruction (or the one before: `Init` has moved on).
+            mov x2, x(PC.0);
+            mov x9, (crate::executor::execute_gc_from_code as *const () as u64);
             blr x9;
             mov sp, x29;
             ldp x29, x30, [sp], #(16);
@@ -383,6 +386,10 @@ impl Codegen {
             ldr w11, [x10];       // zero-extends into x11
             cbz x11, skip;
             bl gc;
+            // A trap command the poll ran is an `eval` in this frame, and
+            // what it made (a Proc, a Binding) may have moved the frame
+            // to the heap.
+            ldur x(LFP.0), [x29, #(-((BP_CFP + CFP_LFP) as i32))];
             skip:
         );
     }

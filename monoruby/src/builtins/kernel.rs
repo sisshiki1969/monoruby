@@ -1853,13 +1853,17 @@ pub(crate) fn collect_frames(
                     let line_ascii = path_ascii && label.is_ascii();
                     // A name that is not UTF-8 text is shown as the
                     // bytes it is (#2235).
+                    // A frame at line 0 has no line part (`located`).
+                    let rest = match line {
+                        0 => format!(":in '{label}'"),
+                        line => format!(":{line}:in '{label}'"),
+                    };
                     let frame_line = match crate::globals::non_utf8_path(&source) {
                         Some(raw) => {
-                            let rest = format!(":{line}:in '{label}'");
                             Value::string_from_source_bytes(&[raw, rest.as_bytes()].concat(), enc)
                         }
                         None => crate::globals::backtrace_string(
-                            format!("{path}:{line}:in '{label}'"),
+                            format!("{path}{rest}"),
                             enc,
                             line_ascii,
                         ),
@@ -2091,12 +2095,15 @@ pub(crate) fn is_transparent_native_frame(globals: &Globals, func_id: FuncId) ->
     let Some(name) = info.name() else {
         return false;
     };
-    let Some(owner) = info.owner_class().first().copied() else {
-        return false;
-    };
-    let name = name.get_name();
-    (owner == PROC_CLASS && matches!(name.as_str(), "call" | "===" | "yield" | "[]" | "()"))
-        || (owner == METHOD_CLASS && matches!(name.as_str(), "call" | "===" | "[]"))
+    match info.owner_class().first().copied() {
+        Some(PROC_CLASS) => name.with_symbol_bytes(|name, _| {
+            matches!(name, b"call" | b"===" | b"yield" | b"[]" | b"()")
+        }),
+        Some(METHOD_CLASS) => {
+            name.with_symbol_bytes(|name, _| matches!(name, b"call" | b"===" | b"[]"))
+        }
+        _ => false,
+    }
 }
 
 /// The call site of the native frame `cfp`: the file/line of the pc its
@@ -2232,8 +2239,7 @@ pub(crate) fn is_raise_like(globals: &Globals, func_id: FuncId) -> bool {
     let info = &globals.store[func_id];
     info.is_iseq().is_none()
         && info.name().is_some_and(|n| {
-            let n = n.get_name();
-            n == "raise" || n == "fail" || n == "const_missing"
+            n.with_symbol_bytes(|n, _| matches!(n, b"raise" | b"fail" | b"const_missing"))
         })
 }
 
@@ -2251,6 +2257,19 @@ pub(crate) fn push_builtin_trace(
     err: &mut MonorubyErr,
     fid: FuncId,
 ) {
+    push_native_frame_trace(globals, err, vm.cfp(), fid)
+}
+
+/// [`push_builtin_trace`] for the frame `cfp` of the native `fid`,
+/// wherever it is on the control-frame chain: the frames below the one
+/// that rescues are added to a backtrace the same way
+/// (`Executor::complete_backtrace_for_rescue`).
+pub(crate) fn push_native_frame_trace(
+    globals: &Globals,
+    err: &mut MonorubyErr,
+    cfp: crate::executor::Cfp,
+    fid: FuncId,
+) {
     if err.is_signal_interrupt() || err.is_would_block_interrupt() {
         return;
     }
@@ -2263,27 +2282,25 @@ pub(crate) fn push_builtin_trace(
         return;
     }
     let originating = err.trace().is_empty();
-    let site = native_call_site(globals, vm.cfp());
+    let site = native_call_site(globals, cfp);
     // A `__`-named native helper called from builtins/*.rb is a step of
     // a method CRuby writes in C (`Kernel#Float` calling `__float`), or
     // a `Primitive` of one of its own `<internal:...>` methods: no frame
     // of its own in CRuby, so none here.
     if let Some((_, source)) = &site
-        && crate::globals::is_builtins_path(&source.path)
         && globals.store[fid]
             .name()
-            .is_some_and(|n| n.get_name().starts_with("__"))
+            .is_some_and(|n| n.name_starts_with(b"__"))
+        && crate::globals::is_builtins_path(&source.path)
     {
         return;
     }
     match site {
         // Its caller takes its place when that is unwound.
         Some((_, source)) if is_unlocated_source(&source) => {
-            err.push_internal_trace_with_self(fid, vm.cfp().lfp().self_val())
+            err.push_internal_trace_with_self(fid, cfp.lfp().self_val())
         }
-        Some((loc, source)) => {
-            err.push_trace_with_self(loc, source, fid, vm.cfp().lfp().self_val())
-        }
+        Some((loc, source)) => err.push_trace_with_self(loc, source, fid, cfp.lfp().self_val()),
         // With no resolvable call site an originating error keeps the
         // Ruby caller as its innermost frame (a bare `<internal>` header
         // would be worse); a propagating error keeps the established
@@ -2425,11 +2442,7 @@ fn walk_backtrace(
                         let loc = info.sourcemap[idx];
                         // CRuby prints the path as the file was loaded
                         // (absolute for absolute requires) — match it.
-                        Some(format!(
-                            "{}:{}",
-                            crate::globals::display_path(&info.sourceinfo),
-                            info.sourceinfo.get_line(&loc)
-                        ))
+                        Some(crate::globals::located(&info.sourceinfo, &loc))
                     })
                     .unwrap_or_else(|| info.get_location());
                 let mut enc = crate::globals::path_encoding(&info.sourceinfo);
@@ -2442,11 +2455,7 @@ fn walk_backtrace(
                 {
                     Some((l, source)) => {
                         enc = crate::globals::path_encoding(&source);
-                        format!(
-                            "{}:{}",
-                            crate::globals::display_path(&source),
-                            source.get_line(&l)
-                        )
+                        crate::globals::located(&source, &l)
                     }
                     None => loc,
                 };
@@ -2468,11 +2477,7 @@ fn walk_backtrace(
                 // outside them called in, as a builtins frame does.
                 let loc = caller_site_outside_builtins(globals, cfp).map(|(l, source)| {
                     (
-                        format!(
-                            "{}:{}",
-                            crate::globals::display_path(&source),
-                            source.get_line(&l)
-                        ),
+                        crate::globals::located(&source, &l),
                         crate::globals::path_encoding(&source),
                     )
                 });
@@ -4829,6 +4834,19 @@ pub(super) fn fork(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: Byteco
             let res = vm
                 .get_block_data(globals, bh)
                 .and_then(|data| vm.invoke_block(globals, &data, &[]));
+            // What the block raised goes no further than this frame, but
+            // its backtrace is the whole stack of the raise, as that of an
+            // error that unwinds to the top is: this method and its
+            // callers (#3358).
+            let res = res.map_err(|mut err| {
+                if !err.is_traced() {
+                    return err;
+                }
+                push_builtin_trace(vm, globals, &mut err, lfp.func_id());
+                vm.set_error(err);
+                vm.complete_backtrace_for_rescue(globals);
+                vm.take_error()
+            });
             globals.exit_forked_child(vm, res)
         }
         Ok(Value::nil())

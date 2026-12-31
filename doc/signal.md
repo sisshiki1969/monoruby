@@ -144,8 +144,9 @@ non-blocking な fd への `write(2)` 1 回(`errno` は保存して戻す)だけ
    `globals.signal_disposition(signo)` で分岐:
    - `Handler(handler)` → `arg = Value::integer(signo)`、`#call` を `invoke_method_inner` で
      呼ぶ。`Err` なら `set_error` + `return None`。
-   - `Command(src)` → Ruby のソース文字列。`Executor::eval_trap_command` で評価する
-     (下記「文字列コマンド」)。`Err` なら同様。
+   - `Command(src)` → Ruby のソース文字列。割り込んだフレームの上の `eval` として
+     `Executor::eval_trap_command` で評価する(下記「文字列コマンド」)。`Err` なら同様。
+     コンパイル済みコードの poll では評価せず、シグナルを保留に戻して `POLL_DEOPT` を返す。
    - `Exit` → `SystemExit`(status 0、メッセージ `"exit"`)を `set_error` して `return None`。
      `exit` を呼んだのと同じで、`rescue SystemExit` で捕まえられ、`ensure` と `at_exit` が走る。
    - `Ignore{..}` → no-op(防御的。SIG_IGN のシグナルは通常ビットを立てない)。
@@ -226,23 +227,39 @@ non-blocking な fd への `write(2)` 1 回(`errno` は保存して戻す)だけ
 `to_str` で String になるもの、Symbol(名前)の順。予約語との比較は完全一致で、`"exit"` や
 `" EXIT"`、`"IGNORE "` はソースである。
 
-#### 文字列コマンド(#3329)
+#### 文字列コマンド(#3329、#3356)
 
 `Command` の String は、シグナルが届くたびに**その時点の内容**を評価する(`trap` が返すのも
 渡したのと同じオブジェクト)。評価は main スレッドの poll 地点で行い、例外・`throw`・`exit`
 はそこから main スレッドに伝わる。
 
-- `self` は main オブジェクト。**独立したトップレベルの本体**として実行する
-  (`Executor::exec_script`): 中の `def` は Object の private メソッドになり、プログラムの
-  ローカル変数は見えない。ファイル名は `(trap SIGUSR1)`(EXIT 擬似シグナルは `(trap EXIT)`)、
-  行は 1 から。
-- **CRuby との違い**: CRuby は「シグナルがたまたま割り込んだ Ruby フレーム」に書かれた
-  `eval` として評価する(`self` だけは main)。そのためそのフレームのローカル変数を読み書きでき、
-  `__FILE__` / `__LINE__` / `__method__`、定数や `def` の行き先(cref)、バックトレースの
-  位置もそのフレームのものになり、トップレベルで割り込まれたときの `return` はスクリプトを
-  終わらせる。どのフレームになるかはタイミング次第で、monoruby では Ruby で書かれた
-  組み込みメソッドのフレームや、ローカル変数がレジスタに載っているコンパイル済みフレームに
-  当たることが多いので、これには合わせていない。
+CRuby と同じく、**シグナルが割り込んだ Ruby フレームに書かれた `eval`** として評価する
+(`rb_eval_cmd_kw`。`self` だけは main オブジェクト)。そのフレームのローカル変数を読み書きでき、
+`__FILE__` / `__LINE__` / `__method__`、定数や `def` の行き先(cref)、バックトレースの位置と
+ラベルもそのフレームのものになる。複数行のコマンドの 1 行目が、フレームが止まっている行に当たる。
+
+「割り込んだフレーム」は、カレントフレームから下へたどって最初に見つかる**プログラムのフレーム**
+(`Executor::trap_command_scope`)。ネイティブメソッドのフレームと、`builtins/*.rb` の
+メソッドのフレーム(CRuby では C 関数)は飛ばす。そのフレームに `eval` を与えられるかどうかは、
+poll がどこから来たか(`executor::PollSite`。VM とコンパイル済みコードの poll は
+`execute_gc_from_code` に、VM なら pc を、コンパイル済みなら `POLL_SITE_COMPILED` を渡す)と、
+フレームがどう止まっているかで決まる(`TrapScope`):
+
+| フレームの状態 | 扱い |
+| --- | --- |
+| 呼び出しの途中(呼んだメソッドが待っている間にシグナルが来た。普通はこれ) | `Frame`。コンパイル済みフレームは先にインタプリタのフレームへ変換する(`Codegen::convert_caller_for_capture`。`send(:binding)` と同じ仕組み) |
+| VM 自身の poll(メソッド入口、`LoopStart`、`retry` / `redo` の後退辺) | `Frame`。フレームはスロットにそろっている。コマンドが Proc や Binding を作るとフレームがヒープへ移るので、VM の poll は戻ったあと LFP を読み直す |
+| コンパイル済みコードの poll(そのフレーム自身のもの、または上にいる core の Ruby フレームのもの) | `Later`。ローカル変数がレジスタにあるので、ここでは評価しない。シグナルを保留に戻し(`put_back_pending_signals`)、チェーン上のコンパイル済みフレームを全部インタプリタのフレームに変換して(`chain_deopt_into(cfp, None)`)、poll は `POLL_DEOPT` を返す。BOP 再定義と同じ出口でフレームは VM に移り、VM の次の poll がコマンドを走らせる。コンパイル済みのコードは捨てないので、ループは次の `LoopStart` からまたコンパイル済みコードに戻る |
+| 命令の途中で invoker 経由でメソッドに入っている(演算子・変換から呼ばれた core / ネイティブのメソッドが待っている) | `Detached`。その命令はフレームを使い続けるので `eval` は与えられない。フレームのファイル・行・ラベルを持つ独立したトップレベルの本体として実行する(ローカル変数は見えない) |
+| プログラムのフレームがもう無い(EXIT 擬似シグナル、メインスレッドの終わりで配送されるシグナル) | `Detached`。メインスクリプトのファイルの**行 0**、ラベル `<main>`。行 0 のフレームはバックトレースで行なしに表示する(`-e:in '<main>'`。`eval(src, nil, file, 0)` も同じ。`globals::located`) |
+
+`fork { }` の子の EXIT コマンドは、`fork` のフレームがまだ生きているうちに走るので、`fork` を
+呼んだフレームの上で評価される(CRuby も同じ)。
+
+CRuby と違いが残るところ: CRuby で Ruby で書かれている組み込みメソッド(`Kernel#loop`、
+`Integer#times`、`Thread::SizedQueue#push` など、`<internal:...>` のフレーム)に割り込んだ
+場合、CRuby はそのフレームで評価する(`__method__` が `:loop` になり、プログラムのローカル
+変数は見えない)。monoruby はその下のプログラムのフレームで評価する。
 
 #### EXIT 擬似シグナル
 
@@ -259,7 +276,12 @@ EXIT トラップが上げた例外は、後続の `at_exit` ハンドラの `$!
 
 - 報告の順序: メインスレッドのスケジューラの `close` のエラーはその場で、`at_exit`
   ハンドラのエラーもその場で、**EXIT トラップのエラーはハンドラが全部走ったあと**に
-  報告する。プログラム自身の例外はそのあと(いつもどおり最後)。
+  報告する。プログラム自身の例外の報告はそのあと、残りのスレッドを終わらせてから
+  (`ensure` が走る)、**ファイナライザと `$stdout` の最後のフラッシュより前**に出す
+  (#3357。`rb_ec_cleanup` の第 3 段。`Globals::run_with_prelude` / `exit_forked_child`)。
+  報告するのはバイナリの入口 `run_with_prelude` で、返るのはプロセスの終了を表す
+  `SystemExit` になる。ライブラリとして呼ぶ `Globals::run`(テストハーネス)は報告せず、
+  例外そのものを返す。
 - 原因(`#cause`)の連鎖: トラップのエラーは連鎖ごと報告する。トラップの `$!` は
   プログラムの例外なので、それが原因として付き、プログラムの例外は 2 回出る(原因として
   1 回、最後の報告で 1 回。`SystemExit` も原因としては出る)。ハンドラのエラーも連鎖ごと
@@ -273,7 +295,7 @@ EXIT トラップが上げた例外は、後続の `at_exit` ハンドラの `$!
   ハンドラが例外を上げれば効かない。プログラム自身がシグナル例外で終わっていれば、
   そちらのシグナルで死ぬ。
 - 報告は、プログラムが `$stderr` を差し替えていればそこへ書く
-  (`report_through_replaced_stderr`)。
+  (`report_through_replaced_stderr`)。未捕捉の `Interrupt` の報告も同じ。
 
 EXIT トラップと `at_exit` ハンドラの `$!` は、プログラムを終わらせた例外である。
 未捕捉の例外だけでなく、`exit` / `abort` / メインスレッドの kill / `trap(sig, "EXIT")`
