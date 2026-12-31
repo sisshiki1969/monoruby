@@ -553,7 +553,8 @@ begin
   $e.next
 rescue => e
   show.(e)
-  p e.backtrace_locations.map { [it.path&.sub(/_\d+\.rb/, ".rb"), it.absolute_path&.sub(/_\d+\.rb/, ".rb"), it.lineno, it.label] }
+  # The absolute path by its file name: /tmp is a symbolic link on macOS.
+  p e.backtrace_locations.map { [it.path&.sub(/_\d+\.rb/, ".rb"), it.absolute_path&.then { |a| File.basename(a).sub(/_\d+\.rb/, ".rb") }, it.lineno, it.label] }
 end
 begin
   lib_fiber.resume
@@ -578,7 +579,7 @@ end
             r#"/tmp/monoruby_root_frame.rb:1:in 'block in <top (required)>'
 -e:in 'Enumerator::Generator#each'
 -e:in 'Enumerator#each'
-[["/tmp/monoruby_root_frame.rb", "/tmp/monoruby_root_frame.rb", 1, "block in <top (required)>"], [nil, nil, 0, "Enumerator::Generator#each"], [nil, nil, 0, "Enumerator#each"]]
+[["/tmp/monoruby_root_frame.rb", "monoruby_root_frame.rb", 1, "block in <top (required)>"], [nil, nil, 0, "Enumerator::Generator#each"], [nil, nil, 0, "Enumerator#each"]]
 /tmp/monoruby_root_frame.rb:2:in 'block (2 levels) in Object#lib_fiber'
 /tmp/monoruby_root_frame.rb:2:in 'Array#each'
 /tmp/monoruby_root_frame.rb:2:in 'block in Object#lib_fiber'
