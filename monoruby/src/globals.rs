@@ -1929,9 +1929,8 @@ impl Globals {
 
     /// Run a program and its exit sequence. With `report`, the program's
     /// uncaught exception is reported in the sequence and the answer is a
-    /// `SystemExit`; without, the caller gets the exception itself
-    /// (reported only where the program replaced `$stderr`, which has to
-    /// be written to while Ruby can still run).
+    /// `SystemExit`; without, the caller gets the exception itself,
+    /// unreported.
     fn run_program(
         &mut self,
         requires: &[String],
@@ -2045,7 +2044,6 @@ impl Globals {
         // and `SystemExit` keep their dedicated handling in
         // `main::handle_error`.
         let mut signal = None;
-        let mut unreported = None;
         let res = match res {
             Err(err)
                 if !matches!(
@@ -2063,10 +2061,10 @@ impl Globals {
                     MonorubyErr::new_from_exception(obj.is_exception().unwrap()).with_original(obj);
                 if report {
                     signal = self.report_uncaught(&mut executor, &err);
-                } else if !self.report_through_replaced_stderr(&mut executor, &err, &mut vec![]) {
-                    unreported = Some(err);
+                    Err(MonorubyErr::new(MonorubyErrKind::SystemExit(1), "exit"))
+                } else {
+                    Err(err)
                 }
-                Err(MonorubyErr::new(MonorubyErrKind::SystemExit(1), "exit"))
             }
             other => other,
         };
@@ -2105,35 +2103,25 @@ impl Globals {
         // sequence, where there was one (a `SystemExit` raised there, or
         // status 1 after an uncaught exception), over the script's own
         // end, and a signal exception among the two kills the process,
-        // the script's first (`rb_ec_cleanup`).
+        // the script's first (`rb_ec_cleanup`). An exception that was
+        // not reported goes back to the caller as it is (`run`'s).
+        let unreported =
+            matches!(&res, Err(err) if !matches!(err.kind(), MonorubyErrKind::SystemExit(_)));
         let res = match by_handlers {
             Some(ExitBy::Signal(signo)) => {
                 signal = signal.or(Some(signo));
                 res
             }
-            Some(ExitBy::Status(status)) => {
-                // What is left unreported is a non-local exit that went
-                // astray.
-                if let Err(err) = res
-                    && !matches!(err.kind(), MonorubyErrKind::SystemExit(_))
-                {
-                    err.show_error_message_and_all_loc(&self.store);
-                }
-                Err(MonorubyErr::new(
-                    MonorubyErrKind::SystemExit(status as i64),
-                    "exit",
-                ))
-            }
-            None => res,
+            Some(ExitBy::Status(status)) if !unreported => Err(MonorubyErr::new(
+                MonorubyErrKind::SystemExit(status as i64),
+                "exit",
+            )),
+            _ => res,
         };
         if let Some(signo) = signal {
             crate::executor::terminate_with_signal(signo);
         }
-        // The exception a caller of `run` asked to get back.
-        match unreported {
-            Some(err) => Err(err),
-            None => res,
-        }
+        res
     }
 
     pub(crate) fn compile_script_eval(

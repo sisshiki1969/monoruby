@@ -4838,15 +4838,15 @@ pub(super) fn fork(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: Byteco
             // its backtrace is the whole stack of the raise, as that of an
             // error that unwinds to the top is: this method and its
             // callers (#3358).
-            let res = res.map_err(|mut err| {
-                if !err.is_traced() {
-                    return err;
+            let res = match res {
+                Err(mut err) if err.is_traced() => {
+                    push_builtin_trace(vm, globals, &mut err, lfp.func_id());
+                    vm.set_error(err);
+                    vm.complete_backtrace_for_rescue(globals);
+                    Err(vm.take_error())
                 }
-                push_builtin_trace(vm, globals, &mut err, lfp.func_id());
-                vm.set_error(err);
-                vm.complete_backtrace_for_rescue(globals);
-                vm.take_error()
-            });
+                res => res,
+            };
             globals.exit_forked_child(vm, res)
         }
         Ok(Value::nil())

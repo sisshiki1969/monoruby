@@ -444,6 +444,21 @@ Process.wait
 "#,
             0,
         ),
+        (
+            "while an operator of the core waits",
+            r#"$stdout.sync = true
+r, w = IO.pipe
+trap("USR1", "p [__FILE__, __LINE__, self, __method__]")
+t = Thread.new { m = Thread.main; sleep 0.01 until m.status == "sleep"; Process.kill("USR1", $$); sleep 0.2; r.read(300_000) }
+w << ("x" * 300_000)
+t.join
+puts "done"
+"#,
+            r#"["-e", 5, main, nil]
+done
+"#,
+            0,
+        ),
     ];
     check(cases);
 }
@@ -775,6 +790,43 @@ f.rb:in '<main>': top (RuntimeError)
 	from -e:11:in '<main>'
 "#,
             1,
+        ),
+        (
+            "a frame at line 0 of a file whose name is not UTF-8",
+            r#"$stdout.sync = true
+2.times do |i|
+  begin
+    eval("\n" * i + "raise 'x'", nil, "\xA4\xA2.rb".dup.force_encoding("EUC-JP"), 0)
+  rescue => e
+    p [e.backtrace[0].encoding, e.backtrace[0].b]
+  end
+end
+"#,
+            r#"[#<Encoding:EUC-JP>, "\xA4\xA2.rb:in 'block in <main>'"]
+[#<Encoding:EUC-JP>, "\xA4\xA2.rb:1:in 'block in <main>'"]
+"#,
+            0,
+        ),
+        (
+            "an uncaught throw in the block",
+            r#"$stdout.sync = true
+pid = fork { throw :a }
+Process.wait(pid)
+p $?.exitstatus
+pid = fork { begin; throw :b; rescue UncaughtThrowError => e; puts e.backtrace; end }
+Process.wait(pid)
+"#,
+            r#"-e:2:in 'Kernel#throw': uncaught throw :a (UncaughtThrowError)
+	from -e:2:in 'block in <main>'
+	from -e:2:in 'Kernel#fork'
+	from -e:2:in '<main>'
+1
+-e:5:in 'Kernel#throw'
+-e:5:in 'block in <main>'
+-e:5:in 'Kernel#fork'
+-e:5:in '<main>'
+"#,
+            0,
         ),
     ];
     check(cases);

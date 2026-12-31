@@ -19,7 +19,6 @@ pub(crate) use class_context::{DefinitionContext, ScopeWord};
 pub use codegen::*;
 pub use frame::*;
 pub use op::*;
-pub(crate) use script::TrapScope;
 pub(crate) use warning::MethodChange;
 
 use crate::ast::{Loc, SourceInfoRef};
@@ -1737,7 +1736,7 @@ impl<'a, 'b> alloc::GCRoot<RValue> for Root<'a, 'b> {
 /// basic-op redefinition while it was suspended at the poll. See
 /// `ISeqJitState::bop_evictions`.
 ///
-/// A trap command hands it back too ([`TrapScope::Later`]): the command
+/// A trap command hands it back too ([`Executor::trap_command_scope`]): the command
 /// is an `eval` in the frame the signal interrupted, which a compiled
 /// frame at its own poll cannot give it.
 pub(crate) const POLL_DEOPT: i64 = 1;
@@ -1783,10 +1782,8 @@ pub(crate) extern "C" fn execute_gc_from_code(
         // SAFETY: the interpreter's pc register, in the bytecode of the
         // frame that polls; it is only used once checked against that
         // (`Store::get_caller_loc`).
-        match unsafe { BytecodePtr::from_raw(site as *mut _) } {
-            Some(pc) => PollSite::Interpreter(pc),
-            None => PollSite::Runtime,
-        }
+        let pc = unsafe { BytecodePtr::from_raw(site as *mut _) };
+        pc.map_or(PollSite::Runtime, PollSite::Interpreter)
     };
     poll(executor, globals, site)
 }
@@ -1892,8 +1889,7 @@ pub(crate) fn poll(
             // A String command: Ruby source, evaluated here as an `eval`
             // in the frame of the program the signal interrupted.
             SignalDisposition::Command(command) => {
-                let scope = executor.trap_command_scope(globals, site);
-                if let TrapScope::Later = scope {
+                let Some(scope) = executor.trap_command_scope(globals, site) else {
                     // That frame, or a frame of the core above it, is a
                     // compiled frame at its own poll. The signal stays
                     // pending; every compiled frame on the chain becomes
@@ -1902,11 +1898,10 @@ pub(crate) fn poll(
                     // basic-op redefinition. The interpreter's next poll
                     // runs the command.
                     signal_table::put_back_pending_signals(pending);
-                    if let Some(cfp) = executor.try_cfp() {
-                        CODEGEN.with(|codegen| codegen.borrow_mut().chain_deopt_into(cfp, None));
-                    }
+                    let cfp = executor.cfp();
+                    CODEGEN.with(|codegen| codegen.borrow_mut().chain_deopt_into(cfp, None));
                     return Some(Value::integer(POLL_DEOPT));
-                }
+                };
                 if let Err(err) = executor.eval_trap_command(globals, command, scope) {
                     executor.set_error(err);
                     return None;

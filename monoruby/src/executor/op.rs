@@ -1582,7 +1582,8 @@ impl Executor {
         use crate::codegen::signal_table::SignalDisposition;
         let trap_res = match std::mem::replace(&mut globals.exit_trap, SignalDisposition::Default) {
             SignalDisposition::Command(command) => {
-                let scope = self.trap_command_scope(globals, PollSite::Runtime);
+                // Only a compiled poll has to wait.
+                let scope = self.trap_command_scope(globals, PollSite::Runtime).unwrap();
                 self.eval_trap_command(globals, command, scope)
             }
             SignalDisposition::Handler(handler) => {

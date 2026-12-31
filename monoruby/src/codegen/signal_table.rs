@@ -252,7 +252,7 @@ pub(crate) fn take_pending_signals() -> u32 {
 
 /// The signals *pending*, drained by [`take_pending_signals`], are
 /// pending again: the poll that took them cannot deliver them where it
-/// is (`executor::TrapScope::Later`), and the next one will.
+/// is (`Executor::trap_command_scope`), and the next one will.
 pub(crate) fn put_back_pending_signals(pending: u32) {
     PENDING_SIGNALS.fetch_or(pending, Ordering::Relaxed);
     crate::poll_flag::set_signal_from_handler();

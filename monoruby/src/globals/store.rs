@@ -1349,7 +1349,7 @@ impl Store {
                     "{line}:in '{}'",
                     self.func_description_hinted(*func_id, *hint)
                 ),
-                None => line,
+                None => format!(":{}", source.get_line(loc)),
             };
             return Value::string_from_source_bytes(&[path, rest.as_bytes()].concat(), enc);
         }
@@ -1364,7 +1364,9 @@ impl Store {
                 located(source, loc),
                 self.func_description_hinted(*func_id, *hint)
             ),
-            (Some((loc, source)), None) => located(source, loc),
+            (Some((loc, source)), None) => {
+                format!("{}:{}", display_path(source), source.get_line(loc))
+            }
             (None, Some(func_id)) => format!(
                 "<internal>:in '{}'",
                 self.func_description_hinted(*func_id, *hint)

@@ -18,9 +18,6 @@ pub(crate) enum TrapScope {
         line: i64,
         label: String,
     },
-    /// Not at this poll: the signal stays pending until the frame is an
-    /// interpreter frame (`executor::POLL_DEOPT`).
-    Later,
 }
 
 impl Executor {
@@ -106,14 +103,19 @@ impl Executor {
     ///   interpreter frame first;
     /// - at the interpreter's own poll: it is in its slots;
     /// - at a compiled poll, its own or that of a core frame above it:
-    ///   not here ([`TrapScope::Later`]);
+    ///   not here (`None`: the signal stays pending until the frame is an
+    ///   interpreter frame, `executor::POLL_DEOPT`);
     /// - in the middle of an instruction that entered a method through
     ///   an invoker (an operator, a conversion): it goes on using the
     ///   frame where it left it, so the command runs beside it
     ///   ([`TrapScope::Detached`]), as it does with no frame of the
     ///   program left at all.
     ///
-    pub(crate) fn trap_command_scope(&self, globals: &Globals, site: PollSite) -> TrapScope {
+    pub(crate) fn trap_command_scope(
+        &self,
+        globals: &Globals,
+        site: PollSite,
+    ) -> Option<TrapScope> {
         let is_program_frame = |cfp: Cfp| {
             globals.store[cfp.lfp().func_id()]
                 .is_iseq()
@@ -137,27 +139,25 @@ impl Executor {
         let Some(target) = target else {
             // The program has run to its end (CRuby: its top frame, at no
             // line).
-            let path = match globals.store.main_script_fid() {
-                Some(fid) => {
-                    let iseq = globals.store[fid].as_iseq();
-                    globals.store[iseq].sourceinfo.path.clone()
-                }
-                None => std::path::PathBuf::from("(trap)"),
-            };
-            return TrapScope::Detached {
-                path,
+            let path = globals.store.main_script_fid().map(|fid| {
+                let iseq = globals.store[fid].as_iseq();
+                globals.store[iseq].sourceinfo.path.clone()
+            });
+            return Some(TrapScope::Detached {
+                path: path.unwrap_or_else(|| "(trap)".into()),
                 line: 0,
                 label: "<main>".to_string(),
-            };
+            });
         };
-        if let PollSite::Compiled = site {
-            return TrapScope::Later;
-        }
-        let pc = match (callee, site) {
-            (Some(callee), _) => crate::codegen::runtime::suspended_pc(globals, callee),
-            (None, PollSite::Interpreter(pc)) => Some(pc),
-            (None, _) => None,
+        // The frame's own pc, where it is the interpreter that polls.
+        let own_pc = match site {
+            PollSite::Compiled => return None,
+            PollSite::Interpreter(pc) => Some(pc),
+            PollSite::Runtime => None,
         };
+        let pc = callee.map_or(own_pc, |callee| {
+            crate::codegen::runtime::suspended_pc(globals, callee)
+        });
         let (source, line) = globals
             .store
             .get_caller_loc(target, pc)
@@ -166,9 +166,9 @@ impl Executor {
             Some(callee) => {
                 CODEGEN.with(|codegen| codegen.borrow_mut().convert_caller_for_capture(callee))
             }
-            None => matches!(site, PollSite::Interpreter(_)),
+            None => own_pc.is_some(),
         };
-        if capturable {
+        Some(if capturable {
             TrapScope::Frame { cfp: target, line }
         } else {
             TrapScope::Detached {
@@ -178,7 +178,7 @@ impl Executor {
                     .store
                     .func_description_for(target.lfp().func_id(), Some(target.lfp().self_val())),
             }
-        }
+        })
     }
 
     ///
@@ -228,7 +228,6 @@ impl Executor {
                 globals.store[iseq].set_name(name);
                 self.eval_toplevel(globals, fid)
             }
-            TrapScope::Later => unreachable!("a trap command that waits is not evaluated"),
         }
     }
 
