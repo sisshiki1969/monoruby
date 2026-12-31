@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-5a07c459.js";
+            window.path_to_searchindex_js = "../searchindex-53c77ad8.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -435,9 +435,10 @@ struct Metadata {          // rvalue.rs
 <li><code>ty_flags</code> は ObjTy 固有のメタデータバイト。JIT の型判定は両アーキテクチャとも
 1 バイト読み(x86-64 <code>cmpb</code> / aarch64 <code>ldrb</code>)なので、隣接バイトが任意の値でも
 問題ない。HASH オブジェクトはここにインライン表現のビット(hash.rs の
-<code>HashFlags</code>)を置く。dup/リテラルコピー(<code>Header::newborn</code> /
-<code>CellHeader::NewbornOf</code>)はこのバイトを保存する。世代別 GC の age は従来どおり
-<code>flag</code> の上位バイトに置く。</li>
+<code>HashFlags</code>)を置く。STRING は bit 0 が <code>STR_TMPLOCK</code>、bit 1 が
+<code>SHARED_ROOT</code>、bit 2 が <code>FSTR_BIT</code>、bit 3 が <code>CHILLED_LITERAL_BIT</code>。
+<code>Header::newborn</code> は STRING の fstring 登録を継承しない。JIT の String / Array
+リテラル複製も <code>NEWBORN_LITERAL_MASK</code> で同じビットを落とす。</li>
 </ul>
 <h3 id="flag-u16-のビット割り当てrvaluers-以降"><a class="header" href="#flag-u16-のビット割り当てrvaluers-以降"><code>flag: u16</code> のビット割り当て(<code>rvalue.rs</code> 以降)</a></h3>
 <div class="table-wrapper">
@@ -448,12 +449,12 @@ struct Metadata {          // rvalue.rs
 <tbody>
 <tr><td>0</td><td><code>0b0000_0001</code></td><td>LIVE(生存;確保時 <code>flag = 1</code>)</td></tr>
 <tr><td>1</td><td><code>0b0000_0010</code></td><td>FROZEN</td></tr>
-<tr><td>2</td><td><code>0b0000_0100</code></td><td>CHILLED(<code>Symbol#to_s</code> 由来の準 frozen 文字列)</td></tr>
+<tr><td>2</td><td><code>0b0000_0100</code></td><td>MUTATION_CHECK (chilled または一時ロック中の String。bit 1 と合わせて変更時に検査する)</td></tr>
 <tr><td>3</td><td><code>0b0000_1000</code></td><td><strong>OLD</strong>(old 世代へ昇格済み)</td></tr>
 <tr><td>4</td><td><code>0b0001_0000</code></td><td>WB_UNPROTECTED(shady 用に予約。現状<strong>未使用</strong> — §7.3)</td></tr>
-<tr><td>5</td><td><code>0b0010_0000</code></td><td>FSTR(fstring 表に登録された String。旧 REMEMBERED で、「remembered set 登録済み」は専用ビットではなく <strong><code>OLD ∧ ¬WB_ARMED</code> で導出</strong>する)</td></tr>
+<tr><td>5</td><td><code>0b0010_0000</code></td><td>未使用。remembered set 登録済みは <code>OLD ∧ ¬WB_ARMED</code> で判定</td></tr>
 <tr><td>6</td><td><code>0b0100_0000</code></td><td><strong>WB_ARMED</strong>(old かつ未 remembered = 書き込みバリアの slow path 対象)</td></tr>
-<tr><td>7</td><td><code>0b1000_0000</code></td><td>CHILLED_LITERAL(リテラル由来の chilled 文字列;警告文言の出し分け用)</td></tr>
+<tr><td>7</td><td><code>0b1000_0000</code></td><td>未使用</td></tr>
 <tr><td>8..13</td><td><code>0x3f00</code></td><td><strong>age</strong>(生存回数;<code>RGENGC_OLD_AGE</code> で昇格、<code>AGE_MAX</code> = 63 で飽和。<code>set_age</code> がまとめて書き換えるので、下位バイトのフラグはここに置かないこと)</td></tr>
 <tr><td>14</td><td><code>0x4000</code></td><td>OBJECT_ID(<code>object_id</code> を発行済みで、<code>globals::ObjectIdTable</code> の自分のアドレスのエントリが有効。§6.7。<code>NEWBORN_FLAG_MASK</code> には含めない)</td></tr>
 <tr><td>15</td><td><code>0x8000</code></td><td>FINALIZER(<code>ObjectSpace.define_finalizer</code> の表 <code>globals::FinalizerTable</code> にエントリがある。CRuby の <code>FL_FINALIZE</code> 相当。<code>dup</code> / <code>clone</code> はこのビットが立っているときだけ表を引く。<code>NEWBORN_FLAG_MASK</code> には含めず、コピーはビットなしで始まる)</td></tr>

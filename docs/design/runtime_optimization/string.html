@@ -35,7 +35,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-5a07c459.js";
+            window.path_to_searchindex_js = "../../searchindex-53c77ad8.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2dc4913e.js"></script>
@@ -300,7 +300,7 @@ ASCII のみでない内容にはエンコーディングも混ぜる。
 （<code>frozen?</code> は false、<code>freeze</code> も拒否される）し、<code>dup</code> / <code>clone</code> はロックを
 引き継がない。</p>
 <p>印は String の <code>ty_flags</code> の <code>STR_TMPLOCK</code>（<code>value/rvalue.rs</code>）。加えて、
-ロック中は<strong>ヘッダの chilled ビットも立てる</strong>。String に書き込む高速経路
+ロック中は<strong>共通の <code>flag</code> のビット 2（<code>MUTATION_CHECK</code>）も立てる</strong>。String に書き込む高速経路
 （JIT のインライン <code>&lt;&lt;</code> / <code>setbyte</code>、§5.4・§5.5）は chilled なレシーバを
 既に組み込み関数へ回しているので、ロックの検査はその先の
 <code>Value::ensure_string_mutable</code> に置くだけで済み、高速経路には 1 命令も
@@ -380,30 +380,27 @@ Broken は <code>iter_char_bytes</code> を歩く。</li>
 コピー、<code>JSON.parse</code> のキー、<code>Marshal.load(freeze: true)</code> の String は、<strong>内容
 （バイト列とエンコーディング）ごとに 1 個</strong>の String（fstring）になる。pragma 下で
 <code>"abc".equal?("abc")</code> が true になるのもこれによる。「内容 → fstring」の対応は
-<code>value/rvalue/fstring.rs</code> の <code>FstringTable</code>（<code>vm::FSTRINGS</code>）が持つ。入口は 3 つ:
-内容から作る <code>fstring::fstr</code>、frozen なレシーバをそのまま登録する
-<code>fstring::register</code>、作り方を渡す <code>fstring::intern</code>。</p>
-<p>テーブルは<strong>弱い</strong>。mark されず、エントリはセルが解放されるとき
-（<code>RValue::release_owned</code> の STRING 腕が <code>FSTR_BIT</code> を見て <code>fstring::forget</code>）に
-外す。全ての死んだセルは <code>free</code> を通るので、テーブルが解放済みのセルを指すことは
-無い。残したい側が普通のオブジェクトと同じように握る。リテラルは、それを名指す
-バイトコードが <code>Store::push_literal</code> で握る（<code>emit_fstring</code>。定数の Array / Hash
-リテラルの要素はテンプレートが握る）。実行時に作られたものは、プログラムが手放せば
-回収される。以前はリテラルと <code>-str</code>、JSON のキーを GC root のプール
-（<code>Store::frozen_str_pool</code>）でも握っていて、ID をキーにした JSON を読み続ける
-プロセスは際限なく太った（#3063）。</p>
-<p>fstring はヘッダフラグのビット 5 <code>FSTR_BIT</code>（<code>Header::is_fstr</code>）を
+<code>value/rvalue/fstring.rs</code> のプロセス共通の <code>POOL</code> が持つ。
+通常は GC のアリーナ外にある代表値を使う。先に frozen なレシーバを
+<code>fstring::register</code> で登録した VM では、その String を優先する。</p>
+<p>代表値は <code>age = 63</code> で識別する。JIT は String と判定済みの値について、
+ヘッダ先頭の 32 ビットに含まれる frozen、age、<code>FSTR_BIT</code> を
+<code>PROCESS_FSTRING_MASK</code> でまとめて調べる。Major GC では到達しなくなった
+代表値の VM ごとの参照を <code>fstring::release</code> で外す。一方、アリーナ内の
+登録済み String は、短いインライン文字列でも <code>RValue::owns_memory</code> が
+<code>FSTR_BIT</code> を検出し、解放時に <code>fstring::forget</code> で登録を外す。</p>
+<p>fstring は共通の frozen ビットと String の <code>ty_flags</code> のビット 2（<code>FSTR_BIT</code>）を
 持つ。これが CRuby の <code>RSTRING_FSTR</code> にあたり、「frozen かつ特異クラスを
 作れない」（<code>singleton_class</code> / <code>extend</code> / <code>def s.x</code> は <code>TypeError: can't define singleton</code>）を意味する。<code>Symbol#name</code> と <code>Module#name</code> もテーブルの
 fstring を答え、<code>Globals::symbol_names</code> とクラスがそれぞれ握る（#3064。例外は
 <code>set_temporary_name</code> で付けた名前で、CRuby と同じく渡した String そのものか、その frozen な
-コピーになる、#3070）。ビットは <code>NEWBORN_FLAG_MASK</code> の外にあるので、<code>dup</code> / <code>clone</code>
-したものは普通の String になる。<code>Store::is_fstring</code> はこのビットを読むだけで、テーブルは引かない。</p>
+コピーになる、#3070）。<code>Header::newborn</code> は String の複製時に <code>FSTR_BIT</code> を落とす。
+<code>Store::is_fstring</code> は型と両ビットを調べる。Hash では同じ位置が格納形式を表す。</p>
 <p>エントリは内容の 64 ビット Fx ハッシュを一緒に持ち、ハッシュは 1 回の操作で 1 度
 だけ計算する。ハッシュが同じ 2 つの内容は、内容の比較で見分ける別々のエントリに
 なる。</p>
 <p>Hash のキー（特異クラスもインスタンス変数も無い素の unfrozen String）のコピーを
-作る <code>Value::frozen_hash_key</code>（CRuby の <code>rb_hash_key_str</code>）は <code>fstring::intern</code> でテーブルを引き、
+作る <code>Value::frozen_hash_key</code>（CRuby の <code>rb_hash_key_str</code>）は <code>fstring::fstr</code> でテーブルを引き、
 当たればそのまま返し（<strong>格納ごとの複製が無くなる</strong>）、外れたときだけ複製して
 登録する。そもそもこの検索が走るのは <strong>Hash にとって新しいキーのときだけ</strong>
 である: <code>rb_hash_aset</code> に当たる <code>HashRefMut::aset</code> は CRuby の <code>hash_aset_str</code>
@@ -425,8 +422,10 @@ UTF-8。</p>
 <p>pragma の無いファイルのテンプレートは chilled と印を付ける
 （<code>chill_literal_template</code>）。ただし monoruby 自身の <code>install_root()</code> 配下の
 ランタイム Ruby は除く（<code>Warning[:deprecated]</code> がインタプリタ内部を指さない
-ように）。フラグは <code>CHILLED_LITERAL_BIT = 0b1000_0000</code>（意図的に下位バイトの
-中 — 以前は GC 年齢フィールドと衝突していた、issue #975）。<code>Symbol#to_s</code> も
+ように）。共通の <code>flag</code> ビット 2（<code>MUTATION_CHECK</code>）と String の
+<code>ty_flags</code> ビット 3（<code>CHILLED_LITERAL_BIT</code>）を立てる。リテラル評価と
+<code>clone</code> は両方を引き継ぎ、<code>dup</code> や初回の変更で両方を解除する。
+<code>Symbol#to_s</code> は <code>MUTATION_CHECK</code> だけを立てた
 chilled な String を返す。<code>--debug-frozen-string-literal</code> はリテラルの出自を
 <code>record_string_origin</code> / <code>string_origin</code> で記録し、エラー表示が参照する。</p>
 <h3 id="34-非-frozen-リテラルの評価-テンプレート--o1-cow-複製"><a class="header" href="#34-非-frozen-リテラルの評価-テンプレート--o1-cow-複製">3.4 非 frozen リテラルの評価: テンプレート + O(1) CoW 複製</a></h3>
@@ -778,9 +777,9 @@ Rust の <code>__byte_array</code> で一括して配列を作る。</li>
 <tr><td>共有の方針</td><td>積極的（<code>rb_str_new_shared</code>、<code>RSTRING_EMBED_LEN_MAX</code> 超の <code>rb_str_substr</code>）</td><td>部分文字列は <code>len &gt; 32</code> <strong>かつ</strong>親が既に共有かヒープあふれのときだけ。全体の複製は、可変な元なら 1,024 バイト以上（§1.2）</td></tr>
 <tr><td>root</td><td>共有の親自身が共有でありうる（連鎖、<code>rb_str_shared_root</code> で解決）</td><td>隠れた <strong>frozen</strong> root。sharer は連鎖しない。frozen な親は自分自身が root</td></tr>
 <tr><td>CoW</td><td><code>rb_str_modify</code> → <code>str_make_independent</code></td><td><code>owned_mut()</code> / <code>uniquify()</code> の単一入口</td></tr>
-<tr><td><code>rb_fstring</code> の重複排除</td><td>pragma のリテラル<strong>と</strong>実行時の <code>-"str"</code> / <code>String#-@</code> / Hash キーに適用</td><td>同じ範囲。1 つの弱いテーブル <code>rvalue::fstring</code>（§3.1）で、互いに同一オブジェクトになる</td></tr>
-<tr><td>一時ロック</td><td><code>STR_TMPLOCK</code>（RBasic のフラグ）。<code>str_modifiable</code> が検査</td><td><code>ty_flags</code> の <code>STR_TMPLOCK</code> + ロック中は chilled ビットも立てる（§1.4）。高速経路の検査は増えない。C API の <code>rb_str_locktmp</code> は未対応</td></tr>
-<tr><td>chilled リテラル</td><td>CRuby 3.4 の <code>STR_CHILLED</code></td><td>ヘッダフラグのビット 7 <code>CHILLED_LITERAL_BIT</code>、<code>Symbol#to_s</code> 用の別の <code>is_chilled</code> ビット、<code>--debug-frozen-string-literal</code> の出自テーブル</td></tr>
+<tr><td><code>rb_fstring</code> の重複排除</td><td>pragma のリテラル<strong>と</strong>実行時の <code>-"str"</code> / <code>String#-@</code> / Hash キーに適用</td><td>同じ範囲。プロセス共通の <code>POOL</code> と VM ごとの登録情報（§3.1）で同じ内容を再利用する</td></tr>
+<tr><td>一時ロック</td><td><code>STR_TMPLOCK</code>（RBasic のフラグ）。<code>str_modifiable</code> が検査</td><td><code>ty_flags</code> の <code>STR_TMPLOCK</code> + ロック中は <code>MUTATION_CHECK</code> も立てる（§1.4）。高速経路の検査は増えない。C API の <code>rb_str_locktmp</code> は未対応</td></tr>
+<tr><td>chilled リテラル</td><td>CRuby 3.4 の <code>STR_CHILLED</code></td><td><code>flag</code> の <code>MUTATION_CHECK</code> と <code>ty_flags</code> のビット 3 <code>CHILLED_LITERAL_BIT</code>、<code>--debug-frozen-string-literal</code> の出自テーブル</td></tr>
 <tr><td>coderange</td><td><code>ENC_CODERANGE_*</code> を RBasic のフラグにキャッシュ</td><td>JIT 既知オフセットの <code>Cell&lt;CodeRange&gt;</code>（<code>repr(u8)</code>）。<strong>遅延</strong>計算で、追記・部分文字列・repeat では再計算でなく O(1) で畳む</td></tr>
 <tr><td><code>String#hash</code></td><td>seeded SipHash。fstring 側でキャッシュ</td><td>seeded な multiply-fold ミキサー（<code>RubyHasher</code>、Hash のバケッティングと同じ関数）。<strong>String ごとのキャッシュ無し</strong>（2026-09 の yjit-bench 調査が未解決コストとして挙げる）</td></tr>
 <tr><td>Hash キーのバケッティング</td><td><code>any_hash</code> はサブクラスでも内容をハッシュ、<code>rb_any_cmp</code> は <code>String</code> ちょうどのときだけバイト比較</td><td>同じ分割: <code>string_digest</code> は無条件に内容、<code>string_key_eq</code> / <code>is_plain_rstring_inner</code> がバイト比較をクラス一致でゲート</td></tr>

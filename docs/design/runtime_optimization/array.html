@@ -35,7 +35,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-5a07c459.js";
+            window.path_to_searchindex_js = "../../searchindex-53c77ad8.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2dc4913e.js"></script>
@@ -217,12 +217,11 @@ JIT / VM のアセンブリがペイロードを直接アドレッシングで�
 スロットアクセスに同じ定数を使う。</p>
 <h3 id="12-フラグ"><a class="header" href="#12-フラグ">1.2 フラグ</a></h3>
 <p>frozen はヘッダ <code>flag</code> のビット 1（<code>0b10</code>）。ビット 0 が live、ビット 2 が
-chilled（String 専用）、ビット 3 / 4 / 6 が世代別 GC の OLD / WB_UNPROTECTED /
-WB_ARMED、ビット 8..15 が GC の年齢。Array は Hash と違って型別メタデータ
-バイト <code>ty_flags</code> を使わない。</p>
-<p><code>NEWBORN_FLAG_MASK</code> は JIT と共有していて、リテラル複製の機械語がテンプレート
-のヘッダ語をこのマスクで落とすので、<code>dup</code> / <code>clone</code> / リテラル評価はすべて
-若く・バリア未装填の状態で始まる。</p>
+<code>MUTATION_CHECK</code>（String の変更時チェック）、ビット 3 / 4 / 6 が世代別 GC の
+OLD / WB_UNPROTECTED / WB_ARMED、ビット 8..13 が GC の年齢。
+Array では <code>ty_flags</code> のビット 1 が共有バッファ用の内部ルートを示す。</p>
+<p><code>Header::newborn</code> と JIT の <code>NEWBORN_LITERAL_MASK</code> は共通の <code>NEWBORN_FLAG_MASK</code>
+を使う。複製したオブジェクトは若く、書き込みバリアが未装填の状態で始まる。</p>
 <h3 id="13-gc-との関係"><a class="header" href="#13-gc-との関係">1.3 GC との関係</a></h3>
 <ul>
 <li>mark は要素を順に mark するだけ（<code>rvalue.rs</code> の <code>ObjTy::ARRAY</code> アーム）。</li>
@@ -500,8 +499,7 @@ Float / Range と<strong>証明された</strong>スロットだけ断る）と�
 <code>RValue::inline_copyable_array</code>。immediate の deep copy は恒等なので語
 コピーで済み、要素は GC ポインタでなくテンプレートも不変なので機械語に
 焼き込める。<code>emit_deep_copy_lit</code> は <code>CellHeader::NewbornOf(template)</code> で
-ヘッダを <code>NEWBORN_FLAG_MASK</code> で落として写す（<code>Header::newborn</code> と同じ
-マスクなので乖離しない）。それ以外は <code>value_deep_copy</code> 呼び出し。</li>
+ヘッダに <code>NEWBORN_LITERAL_MASK</code> を適用して写す。それ以外は <code>value_deep_copy</code> 呼び出し。</li>
 <li><strong>レシーバとしてだけ使われるリテラルの確保省略</strong>（CRuby の
 <code>opt_newarray_send</code> / <code>opt_duparray_send</code> に相当）: エスケープ解析
 （<a href="../escape_analysis.html"><code>../escape_analysis.md</code></a>）。一時スロットに落ちる
