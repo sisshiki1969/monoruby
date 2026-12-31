@@ -409,7 +409,9 @@ impl IvarTyTable {
     }
 }
 
-pub(crate) static IVAR_TYS: vm::VmField<RefCell<IvarTyTable>> = vm::VmField::new(vm::ivar_tys);
+vm::vm_field! {
+    static IVAR_TYS(IvarTysField): RefCell<IvarTyTable> = |vm| vm::ivar_tys(vm);
+}
 
 /// The type state of *class*'s ivar slot *id*.
 pub(crate) fn ivar_ty(class: ClassId, id: IvarId) -> IvarTy {

@@ -1365,6 +1365,26 @@ perf report
 
 Benchmark scripts live in `benchmark/`. YAML files (`*.yaml`, `*.yml`) contain benchmark configuration for the benchmark runner.
 
+### Comparing instruction counts: the `measure` profile
+
+A before / after in instructions (callgrind, cachegrind) is taken on
+builds of the `measure` profile, both sides alike:
+
+```sh
+cargo build --profile measure --bin monoruby     # target/measure/monoruby
+valgrind --tool=callgrind target/measure/monoruby -e ''
+```
+
+`measure` is `release` compiled as one codegen unit (`Cargo.toml`). In a
+`release` build the crate is 16 units, and what is inlined across two of
+them depends on what ThinLTO imports, which a change anywhere in the
+crate can move: two `release` builds differ by 0.1–0.2% of a start in
+functions the change did not touch (#3312). Four builds that differed in a few lines of `vm.rs` were within
+0.19% of each other as `release` and within 0.011% as `measure`. The
+profile costs build time (the `monoruby` crate 1m45s → 2m50s on four
+cores), so `release` itself stays at 16 units; `measure` is also ~0.7%
+fewer instructions at start, so never compare one profile with the other.
+
 ---
 
 ## Vendored Dependencies

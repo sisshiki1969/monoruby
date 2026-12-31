@@ -47,3 +47,21 @@ rustflags = ["-Cforce-frame-pointers=yes"]
 # little build time and changes nothing about what they do.
 [profile.release.build-override]
 opt-level = 3
+
+# `release`, compiled as one codegen unit: the profile to compare
+# instruction counts on (`cargo build --profile measure`, the binary is
+# `target/measure/monoruby`).
+#
+# `release` splits the crate into 16 codegen units, and a function is
+# inlined across two of them only if ThinLTO imports it, which depends on
+# how the crate happens to be partitioned. A change to one file then
+# moves the inlining of functions it does not touch: between four builds
+# that differed in a few lines of `vm.rs`, `monoruby -e ''` moved by
+# 0.19% (162 k of 85.8 M instructions, 118 k of them in
+# `BytecodeGen::ir_to_bc`). As one unit the same four are within 0.011%
+# (#3312). It is also what makes the build slower (the `monoruby` crate:
+# 1m45s -> 2m50s on four cores, and it does not get faster with more),
+# which is why `release` stays as it is.
+[profile.measure]
+inherits = "release"
+codegen-units = 1
