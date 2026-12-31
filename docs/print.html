@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-af35b43a.js";
+            window.path_to_searchindex_js = "searchindex-5a07c459.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -8899,8 +8899,9 @@ SIGSYS は起動時に無視されていれば無視のまま(上の項目と同
 <ul>
 <li><code>Handler(handler)</code> → <code>arg = Value::integer(signo)</code>、<code>#call</code> を <code>invoke_method_inner</code> で
 呼ぶ。<code>Err</code> なら <code>set_error</code> + <code>return None</code>。</li>
-<li><code>Command(src)</code> → Ruby のソース文字列。<code>Executor::eval_trap_command</code> で評価する
-(下記「文字列コマンド」)。<code>Err</code> なら同様。</li>
+<li><code>Command(src)</code> → Ruby のソース文字列。割り込んだフレームの上の <code>eval</code> として
+<code>Executor::eval_trap_command</code> で評価する(下記「文字列コマンド」)。<code>Err</code> なら同様。
+コンパイル済みコードの poll では評価せず、シグナルを保留に戻して <code>POLL_DEOPT</code> を返す。</li>
 <li><code>Exit</code> → <code>SystemExit</code>(status 0、メッセージ <code>"exit"</code>)を <code>set_error</code> して <code>return None</code>。
 <code>exit</code> を呼んだのと同じで、<code>rescue SystemExit</code> で捕まえられ、<code>ensure</code> と <code>at_exit</code> が走る。</li>
 <li><code>Ignore{..}</code> → no-op(防御的。SIG_IGN のシグナルは通常ビットを立てない)。</li>
@@ -8983,23 +8984,40 @@ disposition ごとに <code>install_signal_handler</code> / <code>install_signal
 <p>コマンドは CRuby の <code>trap_handler</code> と同じく <code>rb_check_string_type</code> 相当で読む: String、
 <code>to_str</code> で String になるもの、Symbol(名前)の順。予約語との比較は完全一致で、<code>"exit"</code> や
 <code>" EXIT"</code>、<code>"IGNORE "</code> はソースである。</p>
-<h4 id="文字列コマンド3329"><a class="header" href="#文字列コマンド3329">文字列コマンド(#3329)</a></h4>
+<h4 id="文字列コマンド33293356"><a class="header" href="#文字列コマンド33293356">文字列コマンド(#3329、#3356)</a></h4>
 <p><code>Command</code> の String は、シグナルが届くたびに<strong>その時点の内容</strong>を評価する(<code>trap</code> が返すのも
 渡したのと同じオブジェクト)。評価は main スレッドの poll 地点で行い、例外・<code>throw</code>・<code>exit</code>
 はそこから main スレッドに伝わる。</p>
-<ul>
-<li><code>self</code> は main オブジェクト。<strong>独立したトップレベルの本体</strong>として実行する
-(<code>Executor::exec_script</code>): 中の <code>def</code> は Object の private メソッドになり、プログラムの
-ローカル変数は見えない。ファイル名は <code>(trap SIGUSR1)</code>(EXIT 擬似シグナルは <code>(trap EXIT)</code>)、
-行は 1 から。</li>
-<li><strong>CRuby との違い</strong>: CRuby は「シグナルがたまたま割り込んだ Ruby フレーム」に書かれた
-<code>eval</code> として評価する(<code>self</code> だけは main)。そのためそのフレームのローカル変数を読み書きでき、
-<code>__FILE__</code> / <code>__LINE__</code> / <code>__method__</code>、定数や <code>def</code> の行き先(cref)、バックトレースの
-位置もそのフレームのものになり、トップレベルで割り込まれたときの <code>return</code> はスクリプトを
-終わらせる。どのフレームになるかはタイミング次第で、monoruby では Ruby で書かれた
-組み込みメソッドのフレームや、ローカル変数がレジスタに載っているコンパイル済みフレームに
-当たることが多いので、これには合わせていない。</li>
-</ul>
+<p>CRuby と同じく、<strong>シグナルが割り込んだ Ruby フレームに書かれた <code>eval</code></strong> として評価する
+(<code>rb_eval_cmd_kw</code>。<code>self</code> だけは main オブジェクト)。そのフレームのローカル変数を読み書きでき、
+<code>__FILE__</code> / <code>__LINE__</code> / <code>__method__</code>、定数や <code>def</code> の行き先(cref)、バックトレースの位置と
+ラベルもそのフレームのものになる。複数行のコマンドの 1 行目が、フレームが止まっている行に当たる。</p>
+<p>「割り込んだフレーム」は、カレントフレームから下へたどって最初に見つかる<strong>プログラムのフレーム</strong>
+(<code>Executor::trap_command_scope</code>)。ネイティブメソッドのフレームと、<code>builtins/*.rb</code> の
+メソッドのフレーム(CRuby では C 関数)は飛ばす。そのフレームに <code>eval</code> を与えられるかどうかは、
+poll がどこから来たか(<code>executor::PollSite</code>。VM とコンパイル済みコードの poll は
+<code>execute_gc_from_code</code> に、VM なら pc を、コンパイル済みなら <code>POLL_SITE_COMPILED</code> を渡す)と、
+フレームがどう止まっているかで決まる(<code>Option&lt;TrapScope&gt;</code>):</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>フレームの状態</th><th>扱い</th></tr>
+</thead>
+<tbody>
+<tr><td>呼び出しの途中(呼んだメソッドが待っている間にシグナルが来た。普通はこれ)</td><td><code>Frame</code>。コンパイル済みフレームは先にインタプリタのフレームへ変換する(<code>Codegen::convert_caller_for_capture</code>。<code>send(:binding)</code> と同じ仕組み)</td></tr>
+<tr><td>VM 自身の poll(メソッド入口、<code>LoopStart</code>、<code>retry</code> / <code>redo</code> の後退辺)</td><td><code>Frame</code>。フレームはスロットにそろっている。コマンドが Proc や Binding を作るとフレームがヒープへ移るので、VM の poll は戻ったあと LFP を読み直す</td></tr>
+<tr><td>コンパイル済みコードの poll(そのフレーム自身のもの、または上にいる core の Ruby フレームのもの)</td><td><code>None</code>(この poll では評価しない)。ローカル変数がレジスタにあるので、ここでは評価しない。シグナルを保留に戻し(<code>put_back_pending_signals</code>)、チェーン上のコンパイル済みフレームを全部インタプリタのフレームに変換して(<code>chain_deopt_into(cfp, None)</code>)、poll は <code>POLL_DEOPT</code> を返す。BOP 再定義と同じ出口でフレームは VM に移り、VM の次の poll がコマンドを走らせる。コンパイル済みのコードは捨てないので、ループは次の <code>LoopStart</code> からまたコンパイル済みコードに戻る</td></tr>
+<tr><td>命令の途中で invoker 経由でメソッドに入っている(演算子・変換から呼ばれた core / ネイティブのメソッドが待っている)</td><td><code>Detached</code>。その命令はフレームを使い続けるので <code>eval</code> は与えられない。フレームのファイル・行・ラベルを持つ独立したトップレベルの本体として実行する(ローカル変数は見えない)</td></tr>
+<tr><td>プログラムのフレームがもう無い(EXIT 擬似シグナル、メインスレッドの終わりで配送されるシグナル)</td><td><code>Detached</code>。メインスクリプトのファイルの<strong>行 0</strong>、ラベル <code>&lt;main&gt;</code>。行 0 のフレームはバックトレースで行なしに表示する(<code>-e:in '&lt;main&gt;'</code>。<code>eval(src, nil, file, 0)</code> も同じ。<code>globals::located</code>)</td></tr>
+</tbody>
+</table>
+</div>
+<p><code>fork { }</code> の子の EXIT コマンドは、<code>fork</code> のフレームがまだ生きているうちに走るので、<code>fork</code> を
+呼んだフレームの上で評価される(CRuby も同じ)。</p>
+<p>CRuby と違いが残るところ: CRuby で Ruby で書かれている組み込みメソッド(<code>Kernel#loop</code>、
+<code>Integer#times</code>、<code>Thread::SizedQueue#push</code> など、<code>&lt;internal:...&gt;</code> のフレーム)に割り込んだ
+場合、CRuby はそのフレームで評価する(<code>__method__</code> が <code>:loop</code> になり、プログラムのローカル
+変数は見えない)。monoruby はその下のプログラムのフレームで評価する。</p>
 <h4 id="exit-擬似シグナル"><a class="header" href="#exit-擬似シグナル">EXIT 擬似シグナル</a></h4>
 <p><code>trap("EXIT", ...)</code>(signo 0)は <code>Globals::exit_trap</code> に同じ <code>SignalDisposition</code> を持つ。
 <code>Handler</code> は <code>call(0)</code>、<code>Command</code> は評価を、<code>at_exit</code> ハンドラより前に 1 回だけ行う
@@ -9013,7 +9031,12 @@ EXIT トラップが上げた例外は、後続の <code>at_exit</code> ハン�
 <ul>
 <li>報告の順序: メインスレッドのスケジューラの <code>close</code> のエラーはその場で、<code>at_exit</code>
 ハンドラのエラーもその場で、<strong>EXIT トラップのエラーはハンドラが全部走ったあと</strong>に
-報告する。プログラム自身の例外はそのあと(いつもどおり最後)。</li>
+報告する。プログラム自身の例外の報告はそのあと、残りのスレッドを終わらせてから
+(<code>ensure</code> が走る)、<strong>ファイナライザと <code>$stdout</code> の最後のフラッシュより前</strong>に出す
+(#3357。<code>rb_ec_cleanup</code> の第 3 段。<code>Globals::run_with_prelude</code> / <code>exit_forked_child</code>)。
+報告するのはバイナリの入口 <code>run_with_prelude</code> で、返るのはプロセスの終了を表す
+<code>SystemExit</code> になる。ライブラリとして呼ぶ <code>Globals::run</code>(テストハーネス)は報告せず、
+例外そのものを返す。</li>
 <li>原因(<code>#cause</code>)の連鎖: トラップのエラーは連鎖ごと報告する。トラップの <code>$!</code> は
 プログラムの例外なので、それが原因として付き、プログラムの例外は 2 回出る(原因として
 1 回、最後の報告で 1 回。<code>SystemExit</code> も原因としては出る)。ハンドラのエラーも連鎖ごと
@@ -9027,7 +9050,7 @@ EXIT トラップが上げた例外は、後続の <code>at_exit</code> ハン�
 ハンドラが例外を上げれば効かない。プログラム自身がシグナル例外で終わっていれば、
 そちらのシグナルで死ぬ。</li>
 <li>報告は、プログラムが <code>$stderr</code> を差し替えていればそこへ書く
-(<code>report_through_replaced_stderr</code>)。</li>
+(<code>report_through_replaced_stderr</code>)。未捕捉の <code>Interrupt</code> の報告も同じ。</li>
 </ul>
 <p>EXIT トラップと <code>at_exit</code> ハンドラの <code>$!</code> は、プログラムを終わらせた例外である。
 未捕捉の例外だけでなく、<code>exit</code> / <code>abort</code> / メインスレッドの kill / <code>trap(sig, "EXIT")</code>
