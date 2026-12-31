@@ -75,6 +75,12 @@ pub(super) struct WellKnown {
     /// The builtin `BasicObject#method_missing`, whose frame no backtrace
     /// shows (`builtins::is_raise_like`).
     method_missing_fid: Option<FuncId>,
+    /// The other builtins whose frame no backtrace shows: `Kernel#raise`,
+    /// `Kernel#fail` and `Module#const_missing`.
+    raise_fids: Vec<FuncId>,
+    /// The builtin `Enumerator#each`, and the function that stands for it
+    /// as the body of an Enumerator's Fiber (`enum_each_producer`).
+    enumerator_each: Option<(FuncId, FuncId)>,
     /// The builtin `Kernel#block_given?`, which the JIT answers at compile
     /// time for a call site it is following into a builtin
     /// (`JitContext::forward_target`).
@@ -238,6 +244,8 @@ impl WellKnown {
             errno_numbers: vec![],
             errno_ivar: None,
             object_send_fids: vec![],
+            raise_fids: vec![],
+            enumerator_each: None,
             public_send_fid: None,
             method_object_call_fid: None,
             bind_call_fid: None,
@@ -678,6 +686,44 @@ impl Store {
 
     pub(crate) fn method_missing_fid(&self) -> Option<FuncId> {
         self.well_known.method_missing_fid
+    }
+
+    /// Record the builtin `Enumerator#each` and its stand-in as the body
+    /// of an Enumerator's Fiber.
+    pub(crate) fn set_enumerator_each(&mut self, each: FuncId, producer: FuncId) {
+        self.well_known.enumerator_each = Some((each, producer));
+    }
+
+    /// The body of the Fiber that `next` iterates an Enumerator of class
+    /// `class_id` on (a subclass or a singleton class included):
+    /// `enum_each_producer` while `each` is the builtin `Enumerator#each`,
+    /// else the function that calls `each` (`enum_yielder`). One probe of
+    /// the method cache.
+    pub(crate) fn enumerator_producer(&self, class_id: ClassId) -> FuncId {
+        let each = self
+            .lookup_method(
+                class_id,
+                IdentId::EACH,
+                RefinementSetId::EMPTY,
+                Globals::class_version(),
+            )
+            .and_then(|e| e.func_id());
+        match self.well_known.enumerator_each {
+            Some((basic, producer)) if each == Some(basic) => producer,
+            _ => ENUM_YIELDER_FUNCID,
+        }
+    }
+
+    /// Record a builtin that raises for its caller: `Kernel#raise`,
+    /// `Kernel#fail`, `Module#const_missing`.
+    pub(crate) fn record_raise_fid(&mut self, fid: FuncId) {
+        self.well_known.raise_fids.push(fid);
+    }
+
+    /// Whether `fid` is one of the builtins that raise for their caller
+    /// (those, and `BasicObject#method_missing`).
+    pub(crate) fn raises_for_caller(&self, fid: FuncId) -> bool {
+        self.well_known.method_missing_fid == Some(fid) || self.well_known.raise_fids.contains(&fid)
     }
 
     pub(crate) fn set_walker(&mut self, walker: Walker, fid: FuncId) {

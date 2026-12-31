@@ -194,6 +194,10 @@ pub struct Store {
     pub(crate) proc_call_redefined: bool,
     /// ISeq info.
     pub(crate) iseqs: chunked::ChunkedVec<ISeqInfo, ISEQ_CHUNK>,
+    /// The program's name, `$0` as it is now: its bytes and its encoding.
+    /// A frame with no Ruby frame below it on its stack is shown at it
+    /// ([`Store::root_frame_line`]).
+    program_name: (Vec<u8>, crate::value::Encoding),
     /// The interpreter's trace mode (`doc/tracepoint.md` §5): 0 while no
     /// enabled `TracePoint` asks for an event of the ordinary execution
     /// path, 1 for the frame events (`:call`, `:return`, `:b_call`,
@@ -646,6 +650,7 @@ impl Store {
             proc_call: None,
             proc_call_redefined: false,
             iseqs: chunked::ChunkedVec::new(),
+            program_name: (vec![], crate::value::Encoding::UsAscii),
             trace_level: 0,
             coverage: crate::coverage::Coverage::default(),
             ivar_order_used: false,
@@ -1327,8 +1332,8 @@ impl Store {
     }
 
     /// One backtrace entry as CRuby prints it: `file:line:in 'label'`,
-    /// `file:line` for a frame with no function, `<internal>:in 'label'`
-    /// for a native frame with no source location.
+    /// `file:line` for a frame with no function, `$0:in 'label'` for a
+    /// native frame with no Ruby frame below it.
     /// [`Self::trace_entry_location`] as the String a backtrace holds,
     /// in the encoding CRuby gives it (see [`backtrace_line`]).
     pub(crate) fn trace_entry_value(&self, entry: &TraceEntry) -> Value {
@@ -1353,7 +1358,46 @@ impl Store {
             };
             return Value::string_from_source_bytes(&[path, rest.as_bytes()].concat(), enc);
         }
+        if let (None, Some(func_id), hint) = entry {
+            return self.root_frame_line(&self.func_description_hinted(*func_id, *hint));
+        }
         backtrace_line(self.trace_entry_location(entry), enc)
+    }
+
+    /// `$0` was set to *name*.
+    pub(crate) fn set_program_name(&mut self, name: &[u8], enc: crate::value::Encoding) {
+        self.program_name = (name.to_vec(), enc);
+    }
+
+    /// The line of a frame that has no Ruby frame below it on its stack
+    /// (a C function at the root of a Fiber's or a Thread's stack, which
+    /// is otherwise shown at the line of the Ruby code that called it):
+    /// `-e:in 'Enumerator#each'`, at the program's name as it is now and
+    /// at no line (CRuby's `location_to_str`: `GET_VM()->progname`), in
+    /// the encoding of that name.
+    pub(crate) fn root_frame_line(&self, label: &str) -> Value {
+        self.at_program_name(|name| format!("{name}:in '{label}'"))
+    }
+
+    /// [`Self::root_frame_line`] in the form *line* gives it around the
+    /// program's name.
+    pub(crate) fn at_program_name(&self, line: impl Fn(&str) -> String) -> Value {
+        let (name, enc) = &self.program_name;
+        match std::str::from_utf8(name) {
+            Ok(name) if name.is_ascii() || *enc == crate::value::Encoding::UTF8 => {
+                backtrace_line(line(name), *enc)
+            }
+            // A name that is not UTF-8 text is in the line as the bytes
+            // it is.
+            _ => {
+                let text = line("\0");
+                let (head, tail) = text.split_once('\0').unwrap_or((&text, ""));
+                Value::string_from_source_bytes(
+                    &[head.as_bytes(), name, tail.as_bytes()].concat(),
+                    *enc,
+                )
+            }
+        }
     }
 
     pub(crate) fn trace_entry_location(&self, entry: &TraceEntry) -> String {
@@ -1367,8 +1411,11 @@ impl Store {
             (Some((loc, source)), None) => {
                 format!("{}:{}", display_path(source), source.get_line(loc))
             }
+            // No Ruby frame below it: at the program's name
+            // (`Self::root_frame_line`).
             (None, Some(func_id)) => format!(
-                "<internal>:in '{}'",
+                "{}:in '{}'",
+                String::from_utf8_lossy(&self.program_name.0),
                 self.func_description_hinted(*func_id, *hint)
             ),
             (None, None) => "<internal>".to_string(),

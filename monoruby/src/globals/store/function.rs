@@ -499,8 +499,9 @@ impl alloc::GC<RValue> for Funcs {
 }
 
 ///
-/// Pre-assigned FuncId for `enum_yielder`, the proc body that drives
-/// Enumerator iteration by calling the backing method with a fresh yielder.
+/// Pre-assigned FuncId for `enum_yielder`, the proc body that drives the
+/// external iteration of an Enumerator with an `each` of its own, by
+/// calling that with a fresh yielder.
 ///
 pub(crate) const ENUM_YIELDER_FUNCID: FuncId = FuncId::new(1);
 
@@ -625,6 +626,39 @@ pub(crate) fn with_object_adapter(
     vm.invoke_block(globals, &data, &[packed, memo])
 }
 
+///
+/// The body of the Fiber an Enumerator iterates on for `next`, when `each`
+/// of the Enumerator is the builtin `Enumerator#each`
+/// (`Store::enumerator_producer`): that method, for a block that suspends
+/// the Fiber with each value. It is a function of its own, named as the
+/// method is, so that the first frame of the Fiber reads
+/// `Enumerator#each` as CRuby's does, with none of the method's argument
+/// handling.
+///
+#[monoruby_builtin]
+pub(crate) fn enum_each_producer(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    let e = Enumerator::new(lfp.self_val());
+    vm.invoke_method_inner(
+        globals,
+        e.method,
+        e.obj,
+        &e.args,
+        Some(BlockHandler::from_current(YIELDER_FUNCID)),
+        e.kw_args,
+    )
+}
+
+///
+/// The same when the Enumerator has an `each` of its own (a subclass's, a
+/// singleton method): `each` is called on it, as CRuby's `next_i` does
+/// (`rb_block_call(obj, id_each, ..)`), so that method is what `next`
+/// iterates. This function has no frame in a backtrace.
+///
 #[monoruby_builtin]
 pub(crate) fn enum_yielder(
     vm: &mut Executor,
@@ -632,18 +666,13 @@ pub(crate) fn enum_yielder(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    let e = Enumerator::new(lfp.self_val());
-    let receiver = e.obj;
-    let method = e.method;
-    let args = &e.args;
-    let kw_args = e.kw_args;
     vm.invoke_method_inner(
         globals,
-        method,
-        receiver,
-        args,
+        IdentId::EACH,
+        lfp.self_val(),
+        &[],
         Some(BlockHandler::from_current(YIELDER_FUNCID)),
-        kw_args,
+        None,
     )
 }
 

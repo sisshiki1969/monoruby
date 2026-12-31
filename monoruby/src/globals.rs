@@ -491,6 +491,10 @@ pub(crate) struct Invokers {
     /// pc as its call site (`Executor::at_site`).
     pub block_at_site: BlockInvoker,
     pub block_with_self: BlockInvoker,
+    /// [`Self::block_with_self`] for the String command of a `trap`
+    /// evaluated in the frame that polls: the eval gets the poll's pc as
+    /// its call site (`Executor::at_poll_site`).
+    pub block_with_self_at_site: BlockInvoker,
     pub fiber: FiberInvoker,
     pub fiber_with_self: FiberInvoker,
     /// `Fiber#transfer` first activation (no `parent_fiber` link).
@@ -1332,6 +1336,7 @@ impl Globals {
                 block: codegen.block_invoker,
                 block_at_site: codegen.block_invoker_at_site,
                 block_with_self: codegen.block_invoker_with_self,
+                block_with_self_at_site: codegen.block_invoker_with_self_at_site,
                 fiber: codegen.fiber_invoker,
                 fiber_with_self: codegen.fiber_invoker_with_self,
                 fiber_transfer: codegen.fiber_invoker_transfer,

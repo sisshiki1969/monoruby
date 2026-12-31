@@ -271,31 +271,34 @@ impl Enumerator {
         }
     }
 
-    /// Restart external iteration. Only reachable once `#initialize`
+    /// Start external iteration: the Fiber the producer *body* runs on
+    /// (`Store::enumerator_producer`), with the Enumerator as `self`
+    /// (`Fiber::enum_yield_values`). Only reachable once `#initialize`
     /// has run — every builtin entry point rejects an uninitialized
     /// enumerator first (`Enumerator::expect_initialized`).
-    pub fn rewind(&mut self) {
+    fn start(&mut self, body: FuncId) {
         assert!(self.initialized, "uninitialized enumerator");
         // SAFETY: `initialized` is set only together with `yielder_pc`
         // (`EnumeratorInner::new` / `initialize` / `copy_from`).
         let pc = unsafe { self.yielder_pc.assume_init() };
-        // The producer: `enum_yielder` run on a fiber, with the
-        // Enumerator as `self` (`Fiber::enum_yield_values`). Nothing
-        // else reads the Proc, so each restart makes its own.
+        // Nothing else reads the Proc, so each start makes its own.
         let outer_lfp = Lfp::dummy_heap_frame_with_self(self.obj);
-        let proc = Proc::from_outer(outer_lfp, ENUM_YIELDER_FUNCID, pc);
+        let proc = Proc::from_outer(outer_lfp, body, pc);
         self.internal = Some(Fiber::from(proc));
         self.buffer = None;
         self.stop_result = None;
         self.producer_raised = false;
     }
 
-    /// `Enumerator#rewind`: as [`Self::rewind`], but also drops a parked
-    /// `#feed` value. Kept separate because `rewind` is *also* the lazy
-    /// "start the producer" path, which must leave a value fed before
-    /// the first `#next` in place.
+    /// `Enumerator#rewind`: drop the external-iteration state, and a
+    /// parked `#feed` value with it. The next `#next` starts the producer
+    /// again ([`Self::start`], which leaves a value fed before it in
+    /// place).
     pub fn rewind_external(&mut self) {
-        self.rewind();
+        self.internal = None;
+        self.buffer = None;
+        self.stop_result = None;
+        self.producer_raised = false;
         self.feed = None;
     }
 
@@ -358,6 +361,15 @@ impl Enumerator {
         }
     }
 
+    /// [`EnumeratorInner::start`] with the body the Enumerator's class
+    /// asks for.
+    #[cold]
+    #[inline(never)]
+    fn start_producer(&mut self, globals: &Globals) {
+        let body = globals.store.enumerator_producer(self.0.class());
+        self.start(body);
+    }
+
     ///
     /// Yield next value from the enumerator.
     ///
@@ -373,7 +385,7 @@ impl Enumerator {
             ));
         }
         if self.internal.is_none() {
-            self.rewind();
+            self.start_producer(globals);
         }
         let mut internal = self.internal.unwrap();
         // A fed value is the return value of the producer's *pending*

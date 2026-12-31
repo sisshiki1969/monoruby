@@ -467,7 +467,7 @@ fn fiber_yield_inline(
     // interpreter resumes at this very call and performs the yield.
     let pc = state.pc();
     let iseq: usize = ctx.iseq_id().into();
-    state.exec_gc(ir, false, pc);
+    state.exec_gc(ir, false, pc, pc);
     let using_fpr = state.get_using_fpr(ir);
     let error = ir.new_error(state);
     ir.fpr_save(using_fpr);

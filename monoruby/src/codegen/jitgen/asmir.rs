@@ -1392,6 +1392,7 @@ impl AsmIr {
         write_back: WriteBack,
         error: AsmError,
         deopt: AsmDeopt,
+        site: BytecodePtr,
         check_stack: bool,
     ) {
         if check_stack {
@@ -1404,6 +1405,7 @@ impl AsmIr {
             write_back: Box::new(write_back),
             error,
             deopt,
+            site,
         });
     }
 
@@ -3441,6 +3443,8 @@ pub(super) enum AsmInst {
         /// was evicted while the frame waited here. See
         /// [`AsmIr::new_poll_deopt`].
         deopt: AsmDeopt,
+        /// The poll's instruction (`executor::PollSite::Compiled`).
+        site: BytecodePtr,
     },
     ///
     /// The loop-head poll of a frameless body: take *deopt* (a
@@ -5284,6 +5288,7 @@ impl AsmInst {
                 write_back,
                 error: _,
                 deopt: _,
+                site: _,
             } => format!("exec_gc {:?}", write_back),
             _ => format!("{:?}", self),
         }

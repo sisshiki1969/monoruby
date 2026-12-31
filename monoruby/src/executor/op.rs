@@ -1680,7 +1680,7 @@ impl Executor {
         // collection inside a finalizer finds dead is run below, after
         // that finalizer.
         globals.finalizers.set_running(true);
-        self.drain_pending_finalizers(globals);
+        self.drain_pending_finalizers(globals, PollSite::Runtime);
         let call = IdentId::get_id("call");
         // Object by object, in the order the objects were first given a
         // finalizer, and each object's finalizers in the order they were
@@ -1709,7 +1709,7 @@ impl Executor {
                     }
                 }
                 self.temp_clear(temp);
-                self.drain_pending_finalizers(globals);
+                self.drain_pending_finalizers(globals, PollSite::Runtime);
             }
         }
     }
@@ -1717,13 +1717,14 @@ impl Executor {
     /// Run the finalizers of the objects a collection found dead. Called
     /// at the safepoint that ran the collection (`execute_gc`), never
     /// inside it; a finalizer is any Ruby code, and what it raises stops
-    /// only itself (CRuby: `finalize_deferred`).
-    pub(crate) fn run_pending_finalizers(&mut self, globals: &mut Globals) {
+    /// only itself (CRuby: `finalize_deferred`). *site* is that safepoint:
+    /// the frame that polls is the finalizers' caller there.
+    pub(crate) fn run_pending_finalizers(&mut self, globals: &mut Globals, site: PollSite) {
         if globals.finalizers.running() || !globals.finalizers.has_pending() {
             return;
         }
         globals.finalizers.set_running(true);
-        let ran = self.drain_pending_finalizers(globals);
+        let ran = self.drain_pending_finalizers(globals, site);
         globals.finalizers.set_running(false);
         // The objects just finalized are garbage now, but the collection
         // that found them dead had to keep them. A large batch of them
@@ -1737,7 +1738,7 @@ impl Executor {
 
     /// Run the queue of dead objects' finalizers to its end, and answer
     /// how many objects that was.
-    fn drain_pending_finalizers(&mut self, globals: &mut Globals) -> usize {
+    fn drain_pending_finalizers(&mut self, globals: &mut Globals, site: PollSite) -> usize {
         if !globals.finalizers.has_pending() {
             return 0;
         }
@@ -1751,9 +1752,9 @@ impl Executor {
             ran += 1;
             let arg = Value::integer(globals.object_id(obj) as i64);
             for callable in callables {
-                if let Err(err) =
-                    self.invoke_method_inner(globals, call, callable, &[arg], None, None)
-                {
+                if let Err(err) = self.at_poll_site(site, |vm| {
+                    vm.invoke_method_inner(globals, call, callable, &[arg], None, None)
+                }) {
                     self.report_finalizer_error(globals, callable, err);
                 }
             }

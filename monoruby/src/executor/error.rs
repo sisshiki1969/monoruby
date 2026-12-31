@@ -514,6 +514,9 @@ impl Executor {
                 // only one: `#backtrace_locations` is nil then.
                 if cleared || (ex.trace.is_empty() && stored.is_none()) {
                     ex.trace = err.take_trace();
+                    // Raised on a stack none of whose frames is shown:
+                    // its backtrace is `[]`, not nil.
+                    ex.trace_sealed = err.trace_sealed;
                 }
             }
             if cleared {
@@ -658,7 +661,10 @@ impl Executor {
                 // The compiler's own: that name is the whole backtrace.
                 let backtrace = match err.payload {
                     Some((path, crate::globals::COMPILE_ERROR_PAYLOAD)) => {
+                        // Given, not captured: no Locations, even for
+                        // one that left a Fiber (`trace_sealed`).
                         err.take_trace();
+                        err.trace_sealed = false;
                         Some(path)
                     }
                     _ => None,

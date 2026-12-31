@@ -883,9 +883,10 @@ impl JitModule {
         wb: &jitgen::WriteBack,
         error: &DestLabel,
         deopt: &DestLabel,
+        site: BytecodePtr,
         base: usize,
     ) {
-        self.execute_gc_inner(error, Some(deopt), |s| s.gen_write_back(wb, base));
+        self.execute_gc_inner(error, Some((deopt, site)), |s| s.gen_write_back(wb, base));
     }
 }
 
@@ -1328,6 +1329,9 @@ pub struct Codegen {
     /// see `Executor::at_site`.
     pub(crate) block_invoker_at_site: BlockInvoker,
     pub(crate) block_invoker_with_self: BlockInvoker,
+    /// The with-self block invoker for a trap command evaluated at a
+    /// poll — see `Executor::at_poll_site`.
+    pub(crate) block_invoker_with_self_at_site: BlockInvoker,
     pub(crate) binding_invoker: BindingInvoker,
     ///
     /// Fiber invoker.
@@ -1941,7 +1945,8 @@ impl Codegen {
         let method_invoker_at_site = jit.method_invoker(true);
         let block_invoker = jit.block_invoker(false);
         let block_invoker_at_site = jit.block_invoker(true);
-        let block_invoker_with_self = jit.block_invoker_with_self();
+        let block_invoker_with_self = jit.block_invoker_with_self(false);
+        let block_invoker_with_self_at_site = jit.block_invoker_with_self(true);
         let binding_invoker = jit.binding_invoker();
         let fiber_invoker = jit.fiber_invoker();
         let fiber_invoker_with_self = jit.fiber_invoker_with_self();
@@ -2005,6 +2010,7 @@ impl Codegen {
             block_invoker,
             block_invoker_at_site,
             block_invoker_with_self,
+            block_invoker_with_self_at_site,
             binding_invoker,
             fiber_invoker,
             fiber_invoker_with_self,

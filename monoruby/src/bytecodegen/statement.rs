@@ -244,7 +244,10 @@ impl<'a> BytecodeGen<'a> {
         // sees a second back-edge into the loop body.
         self.loop_push(loop_exit, loop_start, body_start, ret);
         let loc = body.loc;
-        self.apply_loop_head(loop_start, loc);
+        // The loop's poll is at its condition, where CRuby's is (the
+        // branch back): the line a signal handler's `caller` and an
+        // Interrupt's backtrace show for a loop of several lines.
+        self.apply_loop_head(loop_start, cond.loc);
         self.gen_opt_condbr(!cond_op, cond, succ_pos)?;
         self.apply_label(body_start);
         self.gen_expr(body, UseMode2::NotUse)?;
@@ -299,7 +302,9 @@ impl<'a> BytecodeGen<'a> {
             self.apply_label(break_dest);
             return Ok(());
         }
-        self.apply_loop_head(loop_start, loc);
+        // At the condition, as in `gen_while`: the last line of
+        // `begin ... end until cond`.
+        self.apply_loop_head(loop_start, cond.loc);
         self.gen_expr(body, UseMode2::NotUse)?;
         self.apply_label(next_dest);
         self.gen_opt_condbr(cond_op, cond, loop_start)?;

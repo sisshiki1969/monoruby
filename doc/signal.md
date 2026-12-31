@@ -242,7 +242,8 @@ CRuby と同じく、**シグナルが割り込んだ Ruby フレームに書か
 (`Executor::trap_command_scope`)。ネイティブメソッドのフレームと、`builtins/*.rb` の
 メソッドのフレーム(CRuby では C 関数)は飛ばす。そのフレームに `eval` を与えられるかどうかは、
 poll がどこから来たか(`executor::PollSite`。VM とコンパイル済みコードの poll は
-`execute_gc_from_code` に、VM なら pc を、コンパイル済みなら `POLL_SITE_COMPILED` を渡す)と、
+`execute_gc_from_code` に自分の命令の pc を渡し、コンパイル済みならそれに
+`POLL_SITE_COMPILED` のビットを立てる)と、
 フレームがどう止まっているかで決まる(`Option<TrapScope>`):
 
 | フレームの状態 | 扱い |
@@ -260,6 +261,31 @@ CRuby と違いが残るところ: CRuby で Ruby で書かれている組み込
 `Integer#times`、`Thread::SizedQueue#push` など、`<internal:...>` のフレーム)に割り込んだ
 場合、CRuby はそのフレームで評価する(`__method__` が `:loop` になり、プログラムのローカル
 変数は見えない)。monoruby はその下のプログラムのフレームで評価する。
+
+#### poll から呼ぶものの呼び出し位置(#3361)
+
+ハンドラ(`call`)、文字列コマンドの `eval`、ファイナライザは、poll の中から invoker 経由で
+呼ぶ。invoker で入ったフレームは呼び出し元の pc を持たないので、そのままでは `caller` が
+割り込まれたフレームを `def` の行で表示してしまう。poll は自分の位置を知っている: VM の poll は
+pc を、コンパイル済みコードの poll はその poll をコンパイルした命令の pc に
+`POLL_SITE_COMPILED`(最下位ビット)を立てたものを `execute_gc_from_code` に渡す
+(`PollSite::Interpreter(pc)` / `PollSite::Compiled(pc)`)。`Executor::at_poll_site` は
+その pc を呼び出し位置として(`at_site_pc`)呼ぶので、呼ばれた側のフレームの cont-frame
+スロットに pc が入り(`Invokers::method_at_site`、文字列コマンドは
+`block_with_self_at_site`)、`caller` / `caller_locations` は割り込まれた行を示す。
+Rust コードからの poll(`PollSite::Runtime`。`sleep` などネイティブメソッドの待ち)は
+何も渡さない。その下のフレームはネイティブメソッドのもので、自分の呼び出し位置を持っている。
+
+ループの poll(`LoopStart`)の位置は**ループの条件式**にしてある(`gen_while` /
+`gen_while_begin_postfix`)。CRuby は後退分岐でシグナルを確認するので、
+`begin ... end until cond` では最後の行になる。本体に分岐があるループでは、CRuby は
+通った分岐ごとに確認するため、どの行で割り込まれるかはタイミング次第で、monoruby は常に
+条件式の行を示す。
+
+poll の中でスレッドを切り替える間(`scheduler::pass`)、そのスレッドの一番内側のフレームは
+呼び出しの途中ではないので、他スレッドから `Thread#backtrace` を取ると同じ理由で `def` の行に
+なる。poll は自分のフレームと pc を `Executor::polling` に置き、`Thread#backtrace` は
+それを一番内側のフレームの位置として使う(`Executor::polling_pc`)。
 
 #### EXIT 擬似シグナル
 

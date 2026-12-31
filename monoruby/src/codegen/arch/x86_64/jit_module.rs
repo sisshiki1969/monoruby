@@ -527,13 +527,13 @@ impl JitModule {
     ///
     /// `deopt` is the compiled poll's exit for `executor::POLL_DEOPT`
     /// (the frame's body was evicted while it waited at the poll, or a
-    /// trap command waits for the frame to be an interpreter frame); the
-    /// VM passes `None` and ignores that answer, its frame being an
-    /// interpreter frame already.
+    /// trap command waits for the frame to be an interpreter frame), with
+    /// the poll's instruction; the VM passes `None` and ignores that
+    /// answer, its frame being an interpreter frame already.
     pub(in crate::codegen) fn execute_gc_inner(
         &mut self,
         error: &DestLabel,
-        deopt: Option<&DestLabel>,
+        deopt: Option<(&DestLabel, BytecodePtr)>,
         write_back: impl FnOnce(&mut Self),
     ) {
         let poll_flag = self.poll_flag.clone();
@@ -551,12 +551,13 @@ impl JitModule {
         self.jit.select_page(1);
         self.jit.bind_label(gc);
         write_back(self);
-        // `executor::PollSite`, in rax for the `exec_gc` stub: the
-        // interpreter's poll hands over its instruction, a compiled one
-        // `POLL_SITE_COMPILED`.
-        if deopt.is_some() {
+        // `executor::PollSite`, in rax for the `exec_gc` stub: the poll's
+        // instruction, tagged with `POLL_SITE_COMPILED` by a compiled
+        // poll.
+        if let Some((_, site)) = deopt {
+            let site = site.as_ptr() as u64 | executor::POLL_SITE_COMPILED as u64;
             monoasm! { &mut self.jit,
-                movl rax, (executor::POLL_SITE_COMPILED as i32);
+                movq rax, (site);
             }
         } else {
             monoasm! { &mut self.jit,
@@ -568,7 +569,7 @@ impl JitModule {
             testq rax, rax;
             jeq  error;
         }
-        if let Some(deopt) = deopt {
+        if let Some((deopt, _)) = deopt {
             let poll_deopt = Value::integer(executor::POLL_DEOPT).id() as i32;
             monoasm! { &mut self.jit,
                 cmpq rax, (poll_deopt);

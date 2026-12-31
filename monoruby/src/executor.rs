@@ -397,6 +397,11 @@ pub struct Executor {
     /// the next method invocation takes [`Self::site_pc`] as its call
     /// site. See [`Self::at_site`].
     armed_site: bool,
+    /// The frame that is inside a safepoint poll of its own, with the pc
+    /// of the poll's instruction ([`poll`]): where that frame is, for a
+    /// backtrace another thread takes of this one while it waits there
+    /// ([`Self::polling_pc`]).
+    polling: Option<(Cfp, u64)>,
     /// Raw bits of the operand the deopting guard was looking at, stored
     /// by its trampoline before the write-back can clobber the register.
     ///
@@ -721,6 +726,7 @@ impl std::default::Default for Executor {
             site_pc: 0,
             jit_helper_cfp: 0,
             armed_site: false,
+            polling: None,
             #[cfg(feature = "deopt")]
             deopt_cause_bits: 0,
             #[cfg(feature = "deopt")]
@@ -868,6 +874,10 @@ impl Executor {
         );
         program_name.set_frozen();
         globals.set_gvar(IdentId::get_id("$0"), program_name);
+        globals.store.set_program_name(
+            program_name.as_rstring_inner().as_bytes(),
+            program_name.as_rstring_inner().encoding(),
+        );
         // $PROGRAM_NAME is an alias of $0 in Ruby; make them share one entry.
         globals
             .alias_global_variable(IdentId::get_id("$PROGRAM_NAME"), IdentId::get_id("$0"))
@@ -1285,7 +1295,9 @@ pub(crate) extern "C" fn fiber_on_terminate(child: &mut Executor) -> *mut Execut
         .return_to
         .or(child.parent_fiber)
         .expect("terminating fiber has no return target");
-    if let Some(err) = std::mem::take(&mut child.exception) {
+    if let Some(mut err) = std::mem::take(&mut child.exception) {
+        // Its backtrace is this fiber's stack (#3360).
+        err.seal_trace();
         // SAFETY: the return target is suspended (its context saved), so its
         // executor is valid and quiescent; its error slot is empty because a
         // suspended fiber cannot hold an in-flight exception.
@@ -1752,13 +1764,37 @@ pub(crate) enum PollSite {
     /// method's entry, `LoopStart`, a `retry` / `redo` back edge): the
     /// current frame is in its slots.
     Interpreter(BytecodePtr),
-    /// A poll of compiled code: the current frame may have locals in
-    /// registers.
-    Compiled,
+    /// A poll of compiled code, made for the instruction at this pc: the
+    /// current frame may have locals in registers.
+    Compiled(BytecodePtr),
 }
 
-/// [`PollSite::Compiled`] as [`execute_gc_from_code`] is handed it. Not a
-/// pc, which is the address of an instruction.
+impl Executor {
+    /// The pc the innermost frame is at when it waits in a safepoint poll
+    /// of its own (a loop's, a method's entry), else 0: the frame has no
+    /// callee to have left its pc with.
+    pub(crate) fn polling_pc(&self) -> u64 {
+        match self.polling {
+            Some((cfp, pc)) if Some(cfp) == self.cfp => pc,
+            _ => 0,
+        }
+    }
+}
+
+impl PollSite {
+    /// The instruction the current frame polls at, when the poll is the
+    /// frame's own.
+    fn pc(self) -> Option<BytecodePtr> {
+        match self {
+            PollSite::Runtime => None,
+            PollSite::Interpreter(pc) | PollSite::Compiled(pc) => Some(pc),
+        }
+    }
+}
+
+/// The bit that marks the pc [`execute_gc_from_code`] is handed as a
+/// compiled poll's ([`PollSite::Compiled`]). A pc is the address of an
+/// instruction, so the bit is free.
 pub(crate) const POLL_SITE_COMPILED: usize = 1;
 
 /// [`poll`] from Rust code.
@@ -1769,30 +1805,38 @@ pub(crate) extern "C" fn execute_gc(
     poll(executor, globals, PollSite::Runtime)
 }
 
-/// [`poll`] from the interpreter's poll (*site* is its pc) or from a
-/// compiled one ([`POLL_SITE_COMPILED`]).
+/// [`poll`] from the interpreter's poll or from a compiled one: *site* is
+/// the pc of the poll's instruction, with [`POLL_SITE_COMPILED`] set by a
+/// compiled poll.
 pub(crate) extern "C" fn execute_gc_from_code(
     executor: &mut Executor,
     globals: &mut Globals,
     site: usize,
 ) -> Option<Value> {
-    let site = if site == POLL_SITE_COMPILED {
-        PollSite::Compiled
-    } else {
-        // SAFETY: the interpreter's pc register, in the bytecode of the
-        // frame that polls; it is only used once checked against that
-        // (`Store::get_caller_loc`).
-        let pc = unsafe { BytecodePtr::from_raw(site as *mut _) };
-        pc.map_or(PollSite::Runtime, PollSite::Interpreter)
+    let by = match site & POLL_SITE_COMPILED {
+        0 => PollSite::Interpreter,
+        _ => PollSite::Compiled,
     };
-    poll(executor, globals, site)
+    // SAFETY: the interpreter's pc register, or the pc a poll was compiled
+    // for, in the bytecode of the frame that polls; it is only used once
+    // checked against that (`Store::get_caller_loc`, the frame walks).
+    let pc = unsafe { BytecodePtr::from_raw((site & !POLL_SITE_COMPILED) as *mut _) };
+    poll(executor, globals, pc.map_or(PollSite::Runtime, by))
 }
 
 pub(crate) fn poll(
-    mut executor: &mut Executor,
+    executor: &mut Executor,
     globals: &mut Globals,
     site: PollSite,
 ) -> Option<Value> {
+    let polling = site.pc().map(|pc| (executor.cfp(), pc.as_ptr() as u64));
+    let outer = std::mem::replace(&mut executor.polling, polling);
+    let res = poll_inner(executor, globals, site);
+    executor.polling = outer;
+    res
+}
+
+fn poll_inner(mut executor: &mut Executor, globals: &mut Globals, site: PollSite) -> Option<Value> {
     // Reaching the poll point counts as interpreter progress: reset the
     // hang watchdog's countdown (no-op unless armed). See
     // doc/signal.md B+.
@@ -1879,9 +1923,11 @@ pub(crate) fn poll(
             SignalDisposition::Handler(handler) => {
                 let arg = Value::integer(signo as i64);
                 let call = IdentId::get_id("call");
-                if let Err(err) =
-                    executor.invoke_method_inner(globals, call, handler, &[arg], None, None)
-                {
+                // The frame that polls is the handler's caller, at the
+                // poll's instruction.
+                if let Err(err) = executor.at_poll_site(site, |vm| {
+                    vm.invoke_method_inner(globals, call, handler, &[arg], None, None)
+                }) {
                     executor.set_error(err);
                     return None;
                 }
@@ -1962,7 +2008,7 @@ pub(crate) fn poll(
     if globals.finalizers.has_pending() && !deferred_signal {
         // SAFETY: as for the preemption below.
         let vm = unsafe { &mut *current_exec };
-        vm.run_pending_finalizers(globals);
+        vm.run_pending_finalizers(globals, site);
     }
     // Stress mode: re-arm the flag *before* a possible switch — `pass`
     // below transfers control to another thread, which must find the

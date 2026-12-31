@@ -970,6 +970,10 @@ fn write_special_check(
             let name = val.coerce_to_rstring(vm, globals)?;
             let inner: &crate::value::RStringInner = &name;
             set_process_title(inner.as_bytes());
+            // A frame at the root of its stack is shown at this name.
+            globals
+                .store
+                .set_program_name(inner.as_bytes(), inner.encoding());
             let mut v = Value::string_from_inner(inner.clone());
             v.set_frozen();
             Ok(v)

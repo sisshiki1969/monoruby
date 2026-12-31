@@ -514,6 +514,23 @@ impl Globals {
         func_id
     }
 
+    /// A native function that is entered by its `FuncId` only, like
+    /// [`Self::define_anonymous_builtin`]'s, whose frame reads as the
+    /// method *name* of *owner* in a backtrace: it takes no argument.
+    pub(crate) fn define_frame_builtin(
+        &mut self,
+        owner: ClassId,
+        name: &str,
+        address: BuiltinFn,
+    ) -> FuncId {
+        let func_id = self
+            .store
+            .new_builtin_func(name, address, 0, 0, false, &[], false);
+        self.gen_wrapper(func_id);
+        self.store[func_id].set_owner_class(owner);
+        func_id
+    }
+
     /// The function of the method *name* of *class_id* that
     /// `define_method` makes of *proc*: strict about its arguments (no
     /// spread of a lone Array, ArgumentError on a wrong number), unlike

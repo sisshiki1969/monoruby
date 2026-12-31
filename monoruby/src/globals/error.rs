@@ -352,6 +352,10 @@ pub struct ErrorBody {
     /// or past the `rescue` clauses that did not match is the same raise
     /// going on (`builtins/tracepoint.rs`).
     pub(crate) raise_traced: bool,
+    /// Set once the error has left the stack it was raised on (a Fiber's,
+    /// a Thread's): its backtrace is that stack's and takes no frame of
+    /// the code the error goes on through ([`MonorubyErr::seal_trace`]).
+    pub(crate) trace_sealed: bool,
     /// Whether the message of a FrozenError the interpreter built still
     /// shows its receiver in the builtin form ([`FrozenReceiver`]).
     pub(crate) frozen_receiver: FrozenReceiver,
@@ -470,6 +474,7 @@ impl MonorubyErr {
             trace: vec![],
             original: None,
             raise_traced: false,
+            trace_sealed: false,
             frozen_receiver: FrozenReceiver::Shown,
             explicit_cause: None,
             handled_at_raise: None,
@@ -727,6 +732,7 @@ impl MonorubyErr {
             trace,
             original: None,
             raise_traced: false,
+            trace_sealed: false,
             frozen_receiver: FrozenReceiver::Shown,
             explicit_cause: None,
             handled_at_raise: None,
@@ -762,6 +768,7 @@ impl MonorubyErr {
             trace: vec![(Some((loc, sourceinfo)), func_id, None)],
             original: None,
             raise_traced: false,
+            trace_sealed: false,
             frozen_receiver: FrozenReceiver::Shown,
             explicit_cause: None,
             handled_at_raise: None,
@@ -873,7 +880,7 @@ impl MonorubyErr {
     }
 
     pub fn push_trace(&mut self, loc: Loc, sourceinfo: SourceInfoRef, fid: FuncId) {
-        if self.push_unlocated_trace(&sourceinfo, fid, None) {
+        if self.trace_sealed || self.push_unlocated_trace(&sourceinfo, fid, None) {
             return;
         }
         self.locate_native_frames(loc, &sourceinfo);
@@ -889,6 +896,9 @@ impl MonorubyErr {
         fid: FuncId,
         frame_self: Value,
     ) {
+        if self.trace_sealed {
+            return;
+        }
         let hint = Store::label_hint(Some(frame_self));
         if self.push_unlocated_trace(&sourceinfo, fid, hint) {
             return;
@@ -950,13 +960,33 @@ impl MonorubyErr {
     }
 
     pub fn push_internal_trace(&mut self, fid: FuncId) {
-        self.trace.push((None, Some(fid), None));
+        if !self.trace_sealed {
+            self.trace.push((None, Some(fid), None));
+        }
     }
 
     /// [`Self::push_internal_trace`] for a frame whose `self` is known.
     pub fn push_internal_trace_with_self(&mut self, fid: FuncId, frame_self: Value) {
-        let hint = Store::label_hint(Some(frame_self));
-        self.trace.push((None, Some(fid), hint));
+        if !self.trace_sealed {
+            let hint = Store::label_hint(Some(frame_self));
+            self.trace.push((None, Some(fid), hint));
+        }
+    }
+
+    ///
+    /// The error leaves the stack it was raised on, to be raised again in
+    /// the code that resumed the Fiber or joins the Thread. Its backtrace
+    /// is complete: CRuby made it at the raise, of the frames of that
+    /// stack alone, and raises the same exception again on the other side.
+    ///
+    /// The frames that still wait for a position
+    /// ([`Self::locate_native_frames`]) keep none: they are C frames with
+    /// no Ruby frame below them, as `Enumerator#each` at the root of the
+    /// Fiber of an external iteration, and are shown at the program's
+    /// name (`Store::root_frame_line`).
+    ///
+    pub(crate) fn seal_trace(&mut self) {
+        self.trace_sealed = true;
     }
 
     ///

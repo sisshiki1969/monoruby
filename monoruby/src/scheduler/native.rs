@@ -807,7 +807,10 @@ fn run_body(globals: &mut Globals, mut thread: Thread) {
     };
     let ret = match begun.and_then(|()| handle.invoke_proc(globals, proc, &args)) {
         Ok(v) => v.id(),
-        Err(err) => {
+        Err(mut err) => {
+            // Its backtrace is this thread's stack: `join` and `value`
+            // raise it again as it is (#3360).
+            err.seal_trace();
             handle.set_error(err);
             0
         }
@@ -1206,12 +1209,13 @@ fn deadlock_dump(vm: &mut Executor, globals: &mut Globals, cur: Thread, msg: &mu
             let _ = write!(msg, "\n    depended by: tb_thread_id:{:#018x}", addr(*j));
         }
         let frames = if t == cur {
-            crate::builtins::collect_backtrace(globals, vm.cfp(), 0, None, usize::MAX / 8, true)
+            crate::builtins::collect_backtrace(globals, vm.cfp(), 0, None, usize::MAX / 8, true, 0)
         } else if let Some(exec) = t.resume_exec {
             // SAFETY: we hold the GVL, and `t` is parked: its executor is
             // quiescent until it gets the GVL back.
-            let cfp = unsafe { exec.as_ref() }.cfp();
-            crate::builtins::collect_backtrace(globals, cfp, 0, None, usize::MAX / 8, true)
+            let exec = unsafe { exec.as_ref() };
+            let (cfp, pc) = (exec.cfp(), exec.polling_pc());
+            crate::builtins::collect_backtrace(globals, cfp, 0, None, usize::MAX / 8, true, pc)
         } else {
             vec![]
         };

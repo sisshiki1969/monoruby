@@ -1574,9 +1574,10 @@ impl Codegen {
         write_back: WriteBack,
         error: &DestLabel,
         deopt: &DestLabel,
+        site: BytecodePtr,
         base: usize,
     ) {
-        self.jit_execute_gc(&write_back, error, deopt, base);
+        self.jit_execute_gc(&write_back, error, deopt, site, base);
     }
 
     /// Store the accumulator to a constant and bump the global constant
