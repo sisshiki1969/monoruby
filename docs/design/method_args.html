@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-bae67b47.js";
+            window.path_to_searchindex_js = "../searchindex-12e6e1f4.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -218,6 +218,12 @@
 </li>
 </ol>
 <p>JIT がコンパイルしたコードの呼び出しは、この節の 1・2 を通らない（コンパイル時に束縛を決める）。実行時に解決する汎用の呼び出しだけが 3 を通る。</p>
+<p>例外は、ブロックが分からないままコンパイルされた <code>yield</code>（汎用の <code>yield</code>、<code>AsmInst::Yield</code>。メソッドやループのユニットのルートフレームの <code>yield</code>）で、位置引数だけを 8 個まで渡すサイトはインタプリタと同じ順に束縛する（x86-64 は <code>gen_yield</code>、aarch64 は <code>emit_yield</code>）。</p>
+<ul>
+<li>必須仮引数だけのブロックに同じ個数の値: その場でコピーする（1 と同じ）。</li>
+<li>必須仮引数だけのブロックに違う個数の値: 仮引数の無いブロック（<code>n.times do .. end</code>）には何も書かない。それ以外は <code>vm_bind_args</code> を呼ぶ（2 の後半と同じ）。値 1 個を仮引数 2 個以上のブロックに渡す場合は <code>vm_bind_args</code> を呼ばずにランタイムへ進む。</li>
+<li>それ以外（省略可能・rest・キーワード仮引数のあるブロック、個数の合わない lambda）: ランタイム（<code>jit_handle_arguments_no_block_for_yield</code>）。</li>
+</ul>
 <h2 id="ブロックへの値-1-個の受け渡し"><a class="header" href="#ブロックへの値-1-個の受け渡し">ブロックへの値 1 個の受け渡し</a></h2>
 <p>位置仮引数が 2 個以上あるブロック（<code>FuncInfo::single_arg_expand</code>）に値を 1 個だけ渡すとき（<code>yield x</code>、<code>proc.call(x)</code>）、束縛は <code>x</code> だけで決まる。</p>
 <div class="table-wrapper">
