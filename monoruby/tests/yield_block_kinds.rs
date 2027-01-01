@@ -313,3 +313,75 @@ fn many_arguments() {
         ),
     );
 }
+
+/// A block with required parameters only that is handed another count of
+/// values is bound without the helper: the excess dropped, `nil` for the
+/// parameters left over, and nothing at all for a block without a
+/// parameter (`n.times do .. end`). A lone value for several parameters
+/// (an Array to spread, perhaps) and a lambda are still the helper's.
+#[test]
+fn another_count_of_values() {
+    run_test_with_prelude(
+        r##"
+        la = lambda { |a| a }
+        [
+          y1(3) { 7 },
+          y2(3, 4) { 7 },
+          y2(3, 4) { |a| a },
+          y2(3, 4) { |a, b, c| [a, b, c] },
+          y2(3, 4) { |a, b, c, d| [a, b, c, d] },
+          y0 { |a| a },
+          y0 { |a, b| [a, b] },
+          y1(3) { |a, b| [a, b] },
+          y1([5, 6]) { |a, b, c| [a, b, c] },
+          y1([5, 6]) { 1 },
+          y1(nil) { |a, b| [a, b] },
+          y3 { 0 },
+          y3 { |a| a },
+          y3 { |a, b| [a, b] },
+          y3 { |a, b, c, d, e| [a, c, d, e] },
+          y2(3, 4, &proc { 7 }),
+          y3(&proc { |a, b| [a, b] }),
+          y1(3, &la),
+          try { y2(3, 4, &la) },
+          try { y0(&la) },
+          try { y3(&lambda { 1 }) },
+          try { y2(3, 4, &3.method(:+)) },
+          y1(4, &3.method(:+)),
+        ]
+        "##,
+        &prelude("def y3 = yield(1, 2, 3)\n"),
+    );
+}
+
+/// The same from a loop, where every yield builds the block's frame
+/// again: the locals of a block that is bound nothing, or fewer values
+/// than it is handed, start as `nil` each time.
+#[test]
+fn another_count_of_values_in_a_loop() {
+    run_test_with_prelude(
+        r##"
+        [
+          loopy(150) { 5 }.sum,
+          loopy(150) { v ||= 0; v += 1 }.sum,
+          pairs(150) { |a| w ||= a; w }.sum,
+          pairs(150) { |a, b, c| u ||= [a, b, c]; u }.last,
+          pairs(150) { x ||= 2; x }.sum,
+          loopy(150) { |a, b| [a, b] }.last,
+        ]
+        "##,
+        &prelude(
+            r##"
+        def pairs(n)
+          i = 0
+          s = []
+          while i < n
+            s << yield(i, i + 1)
+            i += 1
+          end
+          s
+        end
+        "##,
+        ),
+    );
+}

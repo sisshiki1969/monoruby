@@ -2920,26 +2920,59 @@ impl Codegen {
         // A block taking exactly the values yielded, and nothing else: they
         // are copied into its frame here (the test
         // `jit_handle_arguments_no_block_for_yield` itself begins with).
-        // Twin of x86 `gen_yield`.
+        // A block of that kind handed another count of values is bound in
+        // machine code too: nothing at all for one without a parameter
+        // (`n.times do .. end`), otherwise by the interpreter's stub
+        // (`vm_bind_args`). A lone value for several parameters, and any
+        // other block, go to the helper. Twin of x86 `gen_yield`.
         let args_done = self.jit.label();
         if let Some((args, pos_num)) = simple
             && pos_num <= 8
         {
-            let generic = self.jit.label();
+            let helper = self.jit.label();
+            let other = self.jit.label();
+            let stub = self.jit.label();
             monoasm_arm64!(&mut self.jit,
                 ldrb w9, [x26, #((FUNCDATA_META + META_KIND) as u32)];
-                tbz w9, #(4), generic;                    // not a simple iseq -> generic
+                tbz w9, #(4), helper;                     // not a simple iseq -> helper
                 ldrh w9, [x26, #(FUNCDATA_MIN as u32)];    // callee min arity
                 cmp w9, #(pos_num as u32);
             );
-            self.jit.bcond_label(monoasm::Cond::Ne, &generic);
+            self.jit.bcond_label(monoasm::Cond::Ne, &other);
             monoasm_arm64!(&mut self.jit, sub x13, sp, #(RSP_LOCAL_FRAME as u32);); // callee LFP base
             for k in 0..pos_num {
                 self.a64_frame_load(9, lfp, conv(args + k) as u32);
                 self.a64_frame_store(9, 13, (LFP_ARG0 + 8 * k as i32) as u32);
             }
             self.jit.b_label(&args_done);
-            self.jit.bind_label(generic);
+            // w9: the callee's required parameters, another count than
+            // the values; the flags are still the comparison's.
+            self.jit.bind_label(other);
+            if pos_num == 1 {
+                // A lone value for several parameters may be an Array to
+                // spread.
+                self.jit.bcond_label(monoasm::Cond::Hi, &helper);
+            }
+            monoasm_arm64!(&mut self.jit,
+                // A block (bit 2 of the kind byte) without a parameter:
+                // nothing to bind.
+                cbnz x9, stub;
+                ldrb w9, [x26, #((FUNCDATA_META + META_KIND) as u32)];
+                tbnz w9, #(2), args_done;
+            );
+            self.jit.bind_label(stub);
+            // x9: the number of values, x10: the address of the first
+            // one, x14: the callee's `Meta`, x15: &FuncData.
+            let bind = self.vm_bind_args.clone();
+            self.a64_addr_sub(10, lfp, conv(args) as u32);
+            monoasm_arm64!(&mut self.jit,
+                mov x9, (pos_num as u64);
+                ldr x14, [x26, #(FUNCDATA_META as u32)];
+                mov x15, x26;
+                bl bind;
+                cbnz x0, args_done;
+            );
+            self.jit.bind_label(helper);
         } else if simple.is_none()
             && let Some(arg) = splat
         {
