@@ -515,6 +515,7 @@ impl<'a> JitContext<'a> {
                         extra: *extra,
                     },
                     reg: *slot,
+                    dst: GP::Rax,
                 });
                 ir.reg_move(GP::Rax, GP::Rdi);
                 let deopt = ir.new_deopt_with_pc(&state, pc + 1);

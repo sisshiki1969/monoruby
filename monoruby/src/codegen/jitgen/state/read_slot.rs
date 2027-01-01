@@ -204,6 +204,7 @@ impl GpLoad {
                         extra: alias.extra,
                     },
                     reg: alias.reg,
+                    dst: GP::Rax,
                 });
                 ir.reg2stack(GP::Rax, slot);
                 ir.reg_move(GP::Rax, dst);

@@ -1279,6 +1279,51 @@ impl<'a> JitContext<'a> {
     }
 
     ///
+    /// The parameters of the block a frameless `yield` at *callid* runs
+    /// that are handed over in a pool register: `(register, parameter)`
+    /// for each positional that is in one at the yield, as a resident or
+    /// as a valid loop pin (most often the loop's counter). The block's
+    /// entry binds the parameter to the register as a dirty resident (the
+    /// frameless `InitMethod`), and the yield stores nothing in the window
+    /// for it (`fill_yield_window`), so `n.times { |i| s += i }` hands `i`
+    /// over with no store and no load.
+    ///
+    /// The registers have to reach the block's entry as they are, through
+    /// the flush at the call (which spills and forgets, but does not
+    /// write a register), the window's fill, and the entry itself (its
+    /// ivar-table check keeps them, `emit_preparation`). So every
+    /// positional must be one whose fill makes no call: in its home or in
+    /// a register (`S`), or a constant, bound `C` in the block. A Float in
+    /// an fpr is boxed by the fill, which calls out.
+    ///
+    fn yield_entry_regs(
+        &self,
+        state: &AbstractState,
+        callid: CallSiteId,
+        callee_fid: FuncId,
+    ) -> Vec<(GP, SlotId)> {
+        let cs = &self.store[callid];
+        let filled = cs.pos_num.min(self.store[callee_fid].req_num());
+        let args = cs.args;
+        if !(0..filled).all(|i| matches!(state.mode(args + i), LinkMode::S(_) | LinkMode::C(_))) {
+            return vec![];
+        }
+        let mut held = state.peek_gp_residents();
+        held.extend(state.peek_valid_pins());
+        (0..filled)
+            .filter(|i| {
+                // Bound `S` in the block (`LinkMode::from_caller_inner`).
+                matches!(state.mode(args + *i), LinkMode::S(_)) && cs.lead_at(args + *i).is_none()
+            })
+            .filter_map(|i| {
+                held.iter()
+                    .find(|(_, slot)| *slot == args + i)
+                    .map(|(reg, _)| (*reg, SlotId(1 + i as u16)))
+            })
+            .collect()
+    }
+
+    ///
     /// The frameless half of `compile_yield_specialized`: compile the block
     /// frameless, then fill its window and run it inline. The block's
     /// specialization frame is pushed one level up from the yielding frame
@@ -1327,9 +1372,29 @@ impl<'a> JitContext<'a> {
             );
             JitArgumentInfo::new(modes, vec![], ranges)
         };
+        // The positionals the block takes in the registers they are in
+        // (an expansion decides at run time what goes where).
+        let entry_regs = match expand {
+            None => self.yield_entry_regs(state, callid, callee_fid),
+            Some(_) => vec![],
+        };
+        self.pending_entry_regs = entry_regs.clone();
         // A frameless callee never asks for a stage-2 splice landing
         // (`specialized_iseq`).
         self.current_frame_mut().landing_sink = false;
+        let compiled = self.compile_specialized_func(
+            state,
+            iseq,
+            self_class,
+            args_info,
+            Some(outer),
+            callid,
+            false,
+            true,
+        );
+        // The block's frame took them, if the compile got as far as
+        // making one.
+        self.pending_entry_regs.clear();
         let SpecializedCompileResult {
             entry: _,
             return_state,
@@ -1345,16 +1410,7 @@ impl<'a> JitContext<'a> {
             entry_rdi,
             self_ivar_base: _,
             ret_unfrozen: _,
-        } = self.compile_specialized_func(
-            state,
-            iseq,
-            self_class,
-            args_info,
-            Some(outer),
-            callid,
-            false,
-            true,
-        )?;
+        } = compiled?;
         // The block's body runs in a window of this frame: reserve it, and
         // find where it is.
         self.note_inline_window(spec_id);
@@ -1375,6 +1431,15 @@ impl<'a> JitContext<'a> {
         // most often the loop's counter.
         let mut arg_hints = state.peek_gp_residents();
         arg_hints.extend(state.peek_valid_pins());
+        // The block was compiled to find these in their registers, and
+        // its compile left this frame's register file alone.
+        for (reg, param) in &entry_regs {
+            let arg = self.store[callid].args + (param.0 as usize - 1);
+            assert!(
+                arg_hints.contains(&(*reg, arg)),
+                "{arg:?} left {reg:?} while the block it is handed to in it was compiled"
+            );
+        }
         // The save set was frozen when the block's compile began — see the
         // framed yield site and `specialized_compile`.
         let live = state.get_using_fpr(ir);
@@ -1400,6 +1465,7 @@ impl<'a> JitContext<'a> {
             reads_header,
             lazy_home,
             expand,
+            &entry_regs,
         );
         let res = state.def_rax2acc_return(ir, dst, return_state, float_return);
         state.capture_guard_after_call(ir, &self.store, dst);
@@ -1680,6 +1746,9 @@ impl AbstractState {
         // (`yield_expand_eligible`): how, and the exit for a value that
         // is not bound in line.
         expand: Option<(YieldFill, AsmDeopt)>,
+        // The parameters the block takes in a register
+        // (`JitContext::yield_entry_regs`).
+        entry_regs: &[(GP, SlotId)],
     ) {
         // The redo: deopt to this very `yield`, with this frame as it
         // stands before it. Made after `get_using_fpr`'s flush, as in
@@ -1717,6 +1786,7 @@ impl AbstractState {
             reads_header,
             lazy_home.is_some(),
             expand.map(|(fill, _)| fill),
+            entry_regs,
         );
         let dst = store[callid].dst;
         self.discard(dst);
@@ -1748,6 +1818,9 @@ impl AbstractState {
     /// (`yield_expand_eligible`) has filled the parameters before this
     /// (*expanded*), but for the arguments ahead of a splat.
     ///
+    /// Nothing here may write a pool register or call out when
+    /// *entry_regs* is not empty: those registers are read by the block.
+    ///
     fn fill_yield_window(
         &mut self,
         store: &Store,
@@ -1761,6 +1834,7 @@ impl AbstractState {
         lazy_home: bool,
         // What `AsmInst::YieldExpandWindow` has filled already.
         expanded: Option<YieldFill>,
+        entry_regs: &[(GP, SlotId)],
     ) {
         let callee = &store[callee_fid];
         let callsite = &store[callid];
@@ -1789,7 +1863,14 @@ impl AbstractState {
             if expanded.is_none()
                 && let Some(reg) = hinted(args + i)
             {
-                ir.push(AsmInst::RegToStack(reg, window(1 + i as i32)));
+                // A parameter the block takes in the register is not
+                // stored: the block's entry binds it there, and writes
+                // the slot itself if it ever has to.
+                let param = SlotId(1 + i as u16);
+                match entry_regs.iter().find(|(_, p)| *p == param) {
+                    Some((entry, _)) => debug_assert_eq!(*entry, reg),
+                    None => ir.push(AsmInst::RegToStack(reg, window(1 + i as i32))),
+                }
                 direct_filled.push(i);
             }
         }

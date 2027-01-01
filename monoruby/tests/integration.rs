@@ -45,6 +45,7 @@ mod block_arg_to_proc;
 mod block_call_generic;
 mod block_dependent_arity;
 mod block_forward_proxy;
+mod block_handoff;
 mod block_param_assign;
 mod block_param_no_proc;
 mod block_root_recv_miss_heal;

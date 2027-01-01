@@ -613,10 +613,43 @@ impl<'a> JitContext<'a> {
                     extra,
                 },
                 reg: src.reg,
+                dst: GP::Rax,
             });
         } else {
             ir.push(AsmInst::LoadDynVar { src });
         }
+    }
+
+    ///
+    /// `LoadDynVar` of a local of a frame of this unit that no closure
+    /// holds: the value goes straight into a pool register, which *dst*
+    /// is bound to as a resident, so the integer op that usually follows
+    /// (`s += i` in a block) reads it without a round trip through
+    /// *dst*'s home. The load writes that register only, so the other
+    /// residents survive it. False, with nothing emitted, for any other
+    /// local.
+    ///
+    pub(super) fn load_dynvar_resident(
+        &self,
+        state: &mut AbstractState,
+        ir: &mut AsmIr,
+        src: &DynVar,
+        dst: SlotId,
+    ) -> bool {
+        let Some((spec_ids, extra, true)) = self.outer_specialized_ids(state, src.outer) else {
+            return false;
+        };
+        let gp = state.alloc_gp_for(ir, dst, Guarded::Value);
+        ir.push(AsmInst::LoadDynVarSpecialized {
+            offset: DynVarOffset::Hint {
+                ids: spec_ids,
+                extra,
+            },
+            reg: src.reg,
+            dst: gp,
+        });
+        state.bind_gp_resident(gp, dst);
+        true
     }
 
     pub(super) fn store_dynvar(
@@ -760,8 +793,18 @@ impl<'a> JitContext<'a> {
             self.widen_outer_slot(dst.outer, dst.reg);
             state.widen_outer_slot(dst.outer, dst.reg);
         }
-        let r = GP::Rdi;
-        state.load(ir, src, r);
+        // A value in a pool register is stored from there (the
+        // `StoreDynVar` arm left the residents alone for this).
+        let r = match state.gp_holding(src) {
+            Some(r) if matches!(outer_spec, Some((_, _, true))) => {
+                state.use_as_value(src);
+                r
+            }
+            _ => {
+                state.load(ir, src, GP::Rdi);
+                GP::Rdi
+            }
+        };
         if let Some((spec_ids, extra, not_captured)) = outer_spec
             && not_captured
         {

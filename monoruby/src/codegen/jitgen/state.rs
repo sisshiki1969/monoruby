@@ -1526,6 +1526,15 @@ impl AbstractFrame {
             .collect()
     }
 
+    /// The pool register that holds the value of *slot*, a slot held as a
+    /// `Value`: a resident's, or a valid loop pin's.
+    pub(in crate::codegen::jitgen) fn gp_holding(&self, slot: SlotId) -> Option<GP> {
+        if !matches!(self.mode(slot), LinkMode::S(_)) {
+            return None;
+        }
+        self.gp_regfile.reg_of(slot)
+    }
+
     pub(crate) fn flush_gp(&mut self, ir: &mut AsmIr) {
         // What follows may clobber the caller-saved registers, the loop
         // pin's included.

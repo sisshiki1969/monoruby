@@ -658,6 +658,22 @@ impl<'a> JitContext<'a> {
                     // after the call, so rdi holds `self` on both paths.
                     state.note_rdi_holds(ir, SlotId::self_());
                     ir.mark_entry_rdi();
+                    // The positionals a `yield` handed over in registers
+                    // of the pool (`yield_entry_regs`): the register is
+                    // the parameter's only copy, so a dirty holder. The
+                    // window slot is written when the holder is spilled
+                    // (an eviction, the end of the block, an exit that
+                    // makes the window a frame), and never for a
+                    // parameter that is dead by then.
+                    for (reg, param) in self.current_frame().entry_regs() {
+                        // The yield stored nothing for it.
+                        assert!(
+                            matches!(state.mode(param), LinkMode::S(_)),
+                            "{param:?} arrives in {reg:?} as {:?}",
+                            state.mode(param)
+                        );
+                        state.bind_gp_resident(reg, param);
+                    }
                 }
             }
             TraceIr::LoopStart { .. } => {
@@ -940,7 +956,16 @@ impl<'a> JitContext<'a> {
                 state.unset_side_effect_guard();
             }
             TraceIr::LoadDynVar(dst, src) => {
-                state.flush_gp(ir);
+                // A local of a frame of this unit that no closure holds is
+                // one `mov` from the native frame: it is loaded into a
+                // pool register, and the residents stay (as for
+                // `LoadIvar`). Any other walks the LFP chain through rax
+                // and stores the value in *dst*'s home.
+                let in_unit =
+                    matches!(self.outer_specialized_ids(state, src.outer), Some((_, _, true)));
+                if !in_unit {
+                    state.flush_gp(ir);
+                }
                 assert!(!dst.is_self());
                 // The outer frame may still be *holding* this local rather
                 // than keeping it in its slot — nothing writes a `C` out
@@ -994,8 +1019,10 @@ impl<'a> JitContext<'a> {
                     }
                 }
                 let (src_outer, src_reg) = (src.outer, src.reg);
-                self.load_dynvar(state, ir, src);
-                state.def_rax2acc(ir, dst);
+                if !self.load_dynvar_resident(state, ir, &src, dst) {
+                    self.load_dynvar(state, ir, src);
+                    state.def_rax2acc(ir, dst);
+                }
                 // Stage-A use propagation: remember where the value came
                 // from — a later raw-f64 consumption of *dst* is float-use
                 // evidence about the owner's slot, which
@@ -1005,7 +1032,15 @@ impl<'a> JitContext<'a> {
                 self.restore_unfrozen(Some(dst));
             }
             TraceIr::StoreDynVar(dst, src) => {
-                state.flush_gp(ir);
+                // The store of a value held in its home or in a pool
+                // register to a local of a frame of this unit is one
+                // `mov`, whatever the residents are. Anything else may
+                // call out (boxing a Float) or walks the LFP chain.
+                let in_place = matches!(state.mode(src), LinkMode::S(_))
+                    && matches!(self.outer_specialized_ids(state, dst.outer), Some((_, _, true)));
+                if !in_place {
+                    state.flush_gp(ir);
+                }
                 self.store_dynvar(state, ir, dst, src);
                 // Stage-B home-aliased reads: the store may have rewritten
                 // any owner slot an alias points at. (`store_dynvar`'s own
