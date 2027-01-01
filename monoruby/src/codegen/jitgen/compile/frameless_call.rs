@@ -1370,7 +1370,11 @@ impl<'a> JitContext<'a> {
             }
             _ => None,
         };
-        let arg_hints = state.peek_gp_residents();
+        // The loop pins too: a pinned loop's `yield` is one that comes
+        // here (`loop_pin_candidate`), and what it hands the block is
+        // most often the loop's counter.
+        let mut arg_hints = state.peek_gp_residents();
+        arg_hints.extend(state.peek_valid_pins());
         // The save set was frozen when the block's compile began — see the
         // framed yield site and `specialized_compile`.
         let live = state.get_using_fpr(ir);
@@ -1770,10 +1774,13 @@ impl AbstractState {
         debug_assert_eq!(delta % 8, 0);
         let window = |s: i32| SlotId((s + delta / 8) as u16);
 
+        // Every register of the snapshot, r11 included: nothing between
+        // the snapshot and these stores writes one (a framed call has
+        // used r11 by now, `ContFramePc`'s scratch).
         let hinted = |slot: SlotId| {
             arg_hints
                 .iter()
-                .find(|(reg, s)| *s == slot && *reg != GP::R11)
+                .find(|(_, s)| *s == slot)
                 .map(|(reg, _)| *reg)
         };
         let mut direct_filled = vec![];

@@ -1514,6 +1514,18 @@ impl AbstractFrame {
         self.gp_regfile.residents()
     }
 
+    /// The same for the loop pins that are valid: a pin register is a
+    /// copy of its slot's home too, and the flush only forgets that it is.
+    pub(in crate::codegen::jitgen) fn peek_valid_pins(&self) -> Vec<(GP, SlotId)> {
+        self.gp_regfile
+            .pins()
+            .into_iter()
+            .flatten()
+            .filter(|p| p.valid)
+            .map(|p| (p.reg, p.slot))
+            .collect()
+    }
+
     pub(crate) fn flush_gp(&mut self, ir: &mut AsmIr) {
         // What follows may clobber the caller-saved registers, the loop
         // pin's included.
