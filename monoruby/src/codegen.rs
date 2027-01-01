@@ -653,6 +653,8 @@ pub struct JitModule {
     /// (`SendSimple` and its like) meets a callee the first in-line
     /// binding (required parameters only, as many values) leaves out.
     /// The callee frame is under construction below the stack pointer.
+    /// A `yield` the JIT compiles without knowing the block (`gen_yield`
+    /// / `emit_yield`) binds through it in the same way.
     ///
     /// It binds:
     /// - a method or a native function with optional parameters, keyword

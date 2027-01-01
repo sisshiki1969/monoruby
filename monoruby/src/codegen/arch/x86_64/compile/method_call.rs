@@ -296,20 +296,29 @@ impl Codegen {
         match simple {
             // A block taking exactly the values yielded, and nothing else
             // (no optional, rest, keyword or block parameter): they are
-            // copied into its frame here. Any other block goes through
-            // the helper, which binds them the way a block does (nil
-            // fill, dropped extras, auto-splat of a single Array). This
-            // is the test the helper itself begins with.
+            // copied into its frame here. A block of that kind handed
+            // another count of values is bound in machine code too:
+            // nothing at all for one without a parameter (`n.times do ..
+            // end`, which is yielded a value it has no name for), and
+            // otherwise by the stub the interpreter's `yield` binds it
+            // with (`vm_bind_args`: the excess dropped, `nil` for the
+            // parameters left over). What is left for the helper is what
+            // a block does beyond that: the auto-splat of a single Array
+            // (a lone value for several parameters), optional, rest and
+            // keyword parameters, and the arity error of a lambda.
             Some((args, pos_num)) if pos_num <= 8 => {
-                let generic = self.jit.label();
+                let helper = self.jit.label();
+                let other = self.jit.label();
+                let stub = self.jit.label();
                 let cont = self.jit.label();
+                let bind = self.vm_bind_args.clone();
                 monoasm! { &mut self.jit,
                     movzxb rax, [r15 + ((FUNCDATA_META + META_KIND) as i32)];
                     testq rax, 0b1_0000;
-                    jz   generic;
+                    jz   helper;
                     movzxw rax, [r15 + (FUNCDATA_MIN)];
                     cmpw rax, (pos_num);
-                    jne  generic;
+                    jne  other;
                 }
                 for i in 0..pos_num {
                     monoasm! { &mut self.jit,
@@ -319,8 +328,32 @@ impl Codegen {
                 }
                 self.jit.bind_label(cont.clone());
                 self.jit.select_page(1);
-                self.jit.bind_label(generic);
+                // rax: the callee's required parameters, another count
+                // than the values; the flags are still the comparison's.
+                self.jit.bind_label(other);
+                if pos_num == 1 {
+                    // A lone value for several parameters may be an
+                    // Array to spread.
+                    monoasm! { &mut self.jit,
+                        ja   helper;
+                    }
+                }
                 monoasm! { &mut self.jit,
+                    // A block (bit 2 of the kind byte) without a
+                    // parameter: nothing to bind.
+                    testq rax, rax;
+                    jnz  stub;
+                    testb [r15 + ((FUNCDATA_META + META_KIND) as i32)], 0b100;
+                    jnz  cont;
+                stub:
+                    // rax: the callee's kind byte, r9: the number of
+                    // values, rdx: the address of the first one.
+                    movzxb rax, [r15 + ((FUNCDATA_META + META_KIND) as i32)];
+                    movq r9, (pos_num);
+                    lea  rdx, [r14 - (conv(args))];
+                    call bind;
+                    jeq  cont;
+                helper:
                     movl r8, (callid.get()); // CallSiteId
                 }
                 self.generic_handle_arguments(runtime::jit_handle_arguments_no_block_for_yield);
