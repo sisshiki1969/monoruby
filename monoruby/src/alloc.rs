@@ -605,21 +605,26 @@ pub(crate) fn is_unswept_garbage<T: GCBox>(cell: &T) -> bool {
 
 /// The `MALLOC_AMOUNT` at which the next collection is requested, when
 /// `live` bytes of it are known (or, while a sweep is pending, assumed)
-/// to be live: half as much again as what a collection can free, and at
-/// least `MALLOC_THRESHOLD` more.
+/// to be live and the last collection left `cells` cells alive: half as
+/// much again as what a collection can free, at least
+/// [`MALLOC_HEADROOM_PER_CELL`] for each live cell, and at least
+/// `MALLOC_THRESHOLD` more.
 ///
 /// What a collection can free leaves out the interpreter's own records
 /// of the code it loaded ([`metadata_amount`]), which are most of `live`
 /// on an application: 64% on railsbench, where counting them gave 90 MB
 /// of headroom to an object heap of 60 MB (#3293).
-fn malloc_trigger(live: usize) -> usize {
-    malloc_trigger_with(live, metadata_amount())
+fn malloc_trigger(live: usize, cells: usize) -> usize {
+    malloc_trigger_with(live, metadata_amount(), cells)
 }
 
 /// [`malloc_trigger`] for `metadata` bytes of `live` that no collection
 /// frees.
-fn malloc_trigger_with(live: usize, metadata: usize) -> usize {
-    live + (live.saturating_sub(metadata) / 2).max(MALLOC_THRESHOLD)
+fn malloc_trigger_with(live: usize, metadata: usize, cells: usize) -> usize {
+    let headroom = (live.saturating_sub(metadata) / 2)
+        .max(cells.saturating_mul(MALLOC_HEADROOM_PER_CELL))
+        .max(MALLOC_THRESHOLD);
+    live.saturating_add(headroom)
 }
 
 /// Bytes of `MALLOC_AMOUNT` that describe loaded code rather than
@@ -811,6 +816,25 @@ const PAGES_PER_GC_TRIGGER: u32 = 32;
 const GC_HEAP_FRACTION: u32 = 16;
 pub(crate) const ALLOC_SIZE: usize = PAGE_LEN * GCBOX_SIZE; // 2^18 = 256kb
 const MALLOC_THRESHOLD: usize = 256 * 1024;
+
+/// The least the malloc trigger leaves between two collections, in
+/// bytes for each cell the last one left alive.
+///
+/// Half of the live buffers is room in proportion to the *bytes* that
+/// are live. A heap of many small objects has few of those for what a
+/// collection costs, which is the marking of its cells: splay keeps
+/// 1.03 million objects alive that own 41 MB (its leaves are Arrays of
+/// ten elements and Strings of 35 bytes), allocates 16 MB of buffers in
+/// an iteration, and was collected after every 20 MB, with half of its
+/// object heap free each time (#3369). With this floor the room is 41 MB
+/// there; together with `major_is_cheap` its 80 iterations take 39
+/// collections for 64, and 4.4 s for 6.3 s, at the same RSS (260 MiB).
+///
+/// The floor binds where a live object owns less than twice this in
+/// buffers. Of the 18 benchmarks it was measured on that is splay alone
+/// (erubi's objects own 1.2 KB each): the others ran the same number of
+/// collections. 64 bytes took splay to 30 collections and 338 MiB.
+const MALLOC_HEADROOM_PER_CELL: usize = 40;
 /// Pages the object arena reserves: 64 GiB of address space, about
 /// 1.07 billion objects. Only the pages handed out are ever touched, so a
 /// large reservation costs address space and nothing else
@@ -935,6 +959,49 @@ const LIVE_GROWTH_MIN_CELLS: usize = PAGES_PER_GC_TRIGGER as usize * DATA_LEN;
 fn live_growth_calls_for_major(live: usize, after_major: usize) -> bool {
     let room = (after_major / LIVE_GROWTH_DIVISOR).max(LIVE_GROWTH_MIN_CELLS);
     live >= after_major.saturating_add(room)
+}
+
+/// A collection is a major rather than a minor while a major costs
+/// little more and frees what a minor cannot: while the old generation
+/// is at most one `CHEAP_MAJOR_DIVISOR`th of the young survivors
+/// ([`major_is_cheap`]), and the last major found at least one
+/// `PAYING_MAJOR_DIVISOR`th of the old generation dead
+/// ([`major_paid`]).
+///
+/// A minor takes the old generation for alive, and with it whatever its
+/// dead objects refer to. Where objects die at any age, as the nodes of
+/// splay's tree do, most of what is promoted is dead soon after (the
+/// majors there find 41–45% of the old generation dead, one after the
+/// other), and the minors in between keep it and its buffers: with
+/// every collection a major splay's heap was 404 pages for 534 (#3370).
+/// The first condition bounds what that costs: a major marks the old
+/// generation on top of what the minor would have marked, a quarter
+/// more at most.
+///
+/// The second is what keeps it to the programs it helps. Without it
+/// string_malloc_pressure ran 147 majors for 3 and ruby-lsp 24 for none
+/// (10–20% more collector time), and both freed nothing by them: their
+/// old generation is what was loaded at start, and does not die. It is
+/// measured by every major, whatever asked for it, and is off until one
+/// has found the garbage. On the 18 benchmarks the two conditions
+/// changed splay (46 minors and 18 majors to 7 and 32; RSS 303 MiB to
+/// 260 MiB next to `MALLOC_HEADROOM_PER_CELL` alone) and added four
+/// majors to hexapdf's 22 and one to string_malloc_pressure's 3.
+const CHEAP_MAJOR_DIVISOR: usize = 4;
+const PAYING_MAJOR_DIVISOR: usize = 4;
+
+/// Whether marking `old` old cells on top of the young ones is little
+/// more work, `live` being the cells the last collection left alive
+/// (the old ones among them). See [`CHEAP_MAJOR_DIVISOR`].
+fn major_is_cheap(old: usize, live: usize) -> bool {
+    live != 0 && old <= live.saturating_sub(old) / CHEAP_MAJOR_DIVISOR
+}
+
+/// Whether a major that met `old_before` old cells and found `dead` of
+/// them dead freed enough for the next collection to be a major too.
+/// One that met none has shown nothing. See [`CHEAP_MAJOR_DIVISOR`].
+fn major_paid(old_before: usize, dead: usize) -> bool {
+    old_before != 0 && dead >= old_before.div_ceil(PAYING_MAJOR_DIVISOR)
 }
 
 /// How many salvaged (all-dead) pages stay resident for reuse before the
@@ -1293,6 +1360,10 @@ pub struct Allocator<T: GCBox> {
     /// the last major did (`live_growth_calls_for_major`) and asked for a
     /// major: the next collection is that major, at the next safepoint.
     follow_up_major: bool,
+    /// The last major collection found enough of the old generation
+    /// dead ([`major_paid`]): while a major is cheap as well, the next
+    /// collection is one.
+    major_pays: bool,
     /// Whether the current mark phase should promote surviving
     /// promotable objects to the old generation. Set only during the
     /// real mark of a GC cycle; cleared so the `gc-verify` re-mark has
@@ -1828,6 +1899,7 @@ impl<T: GCBox> Allocator<T> {
             live_after_gc: 0,
             live_after_major: 0,
             follow_up_major: false,
+            major_pays: false,
             promoting: false,
             major_mark: false,
             marks_clear: false,
@@ -2402,12 +2474,20 @@ impl<T: GCBox> Allocator<T> {
     /// half since the last major (`live_growth_calls_for_major`). That
     /// minor asks for a major to follow it (`follow_up_major`).
     ///
+    /// A fourth makes a major of a collection that would do as a minor:
+    /// while the old generation is small next to the young survivors
+    /// (`major_is_cheap`) and the last major found a good part of it
+    /// dead (`major_paid`), a major costs little more and frees what the
+    /// minor would have kept. See `CHEAP_MAJOR_DIVISOR`. Not for a
+    /// collection the program asked for (`explicit`):
+    /// `GC.start(full_mark: false)` asks for a minor.
+    ///
     /// A malloc-pressure-triggered collection (see `request_gc_if_malloc_over`)
     /// is intentionally not forced major here: transient buffers die young and
     /// are reclaimed by a minor GC, and old-generation buffer garbage is still
     /// caught by the triggers above.
     ///
-    fn decide_gc_kind(&self) -> GcKind {
+    fn decide_gc_kind(&self, explicit: bool) -> GcKind {
         // `GC.config[:rgengc_allow_full_mark] = false` takes the major
         // collection off the table entirely; only an explicit `GC.start`
         // can still force one.
@@ -2416,6 +2496,7 @@ impl<T: GCBox> Allocator<T> {
         }
         if self.old_count >= self.old_major_threshold
             || self.minors_since_major >= MAX_MINORS_PER_MAJOR
+            || (!explicit && self.major_pays && major_is_cheap(self.old_count, self.live_after_gc))
         {
             GcKind::Major
         } else {
@@ -2436,6 +2517,8 @@ impl<T: GCBox> Allocator<T> {
         // A collection the program asked for is the one it asked for.
         let follow_up = follow_up && !explicit && self.allow_full_mark;
         let pressure = self.pages_since_gc >= self.gc_trigger_pages();
+        // The old generation as this collection meets it.
+        let old_before = self.old_count;
         let had_garbage = self.garbage_pending();
         // The mark below resets the mark bits the pending sweep reads.
         self.finish_sweep();
@@ -2471,7 +2554,7 @@ impl<T: GCBox> Allocator<T> {
         } else if follow_up {
             GcKind::Major
         } else {
-            self.decide_gc_kind()
+            self.decide_gc_kind(explicit)
         };
         // Timing is off unless somebody is reading it: `GC.total_time`
         // (via `measure_total_time`) or `GC::Profiler`.
@@ -2601,6 +2684,9 @@ impl<T: GCBox> Allocator<T> {
                 (first / GCBOX_SIZE, &page_ref.mark_bits[..])
             });
         }
+        // The old cells, the dead ones and the ones this mark promoted
+        // included.
+        let old_marked = self.old_count;
         self.prepare_sweep();
         // Re-arm the adaptive trigger relative to the *live* old
         // generation: major again once it has grown by
@@ -2612,6 +2698,7 @@ impl<T: GCBox> Allocator<T> {
             self.old_major_threshold =
                 old_major_threshold_after(self.old_count, self.old_major_threshold);
             self.live_after_major = self.live_after_gc;
+            self.major_pays = major_paid(old_before, old_marked.saturating_sub(self.old_count));
         }
         #[cfg(feature = "gc-debug")]
         debug_assert_eq!(self.old_count, self.old_count_popcount());
@@ -2678,7 +2765,8 @@ impl<T: GCBox> Allocator<T> {
             crate::poll_flag::set_gc();
         }
         // Allow malloc to grow by half the live amount, metadata left
-        // out (at least MALLOC_THRESHOLD), before the next GC.
+        // out (at least MALLOC_HEADROOM_PER_CELL for each live cell, and
+        // at least MALLOC_THRESHOLD), before the next GC.
         // Additive-only growth would
         // GC every 256 KB even on a multi-GB heap; the multiplicative term
         // keeps the trigger proportional so large but stable heaps don't
@@ -2689,7 +2777,10 @@ impl<T: GCBox> Allocator<T> {
         // trigger starts from all of it and comes down as the sweep frees
         // them (`note_swept`).
         self.malloc_live = malloc_amount();
-        MALLOC_GC_THRESHOLD.store(malloc_trigger(self.malloc_live), Ordering::Relaxed);
+        MALLOC_GC_THRESHOLD.store(
+            malloc_trigger(self.malloc_live, self.live_after_gc),
+            Ordering::Relaxed,
+        );
         #[cfg(feature = "prof")]
         crate::prof::on_gc(
             kind == GcKind::Major,
@@ -3466,7 +3557,10 @@ impl<T: GCBox> Allocator<T> {
         let freed = held - thread_malloc_net();
         if freed > 0 {
             self.malloc_live = self.malloc_live.saturating_sub(freed as usize);
-            MALLOC_GC_THRESHOLD.fetch_min(malloc_trigger(self.malloc_live), Ordering::Relaxed);
+            MALLOC_GC_THRESHOLD.fetch_min(
+                malloc_trigger(self.malloc_live, self.live_after_gc),
+                Ordering::Relaxed,
+            );
         }
     }
 
@@ -4000,19 +4094,50 @@ mod malloc_trigger_tests {
     #[test]
     fn the_malloc_headroom_leaves_metadata_out() {
         // No metadata: half as much again.
-        assert_eq!(malloc_trigger_with(1 << 30, 0), 3 << 29);
+        assert_eq!(malloc_trigger_with(1 << 30, 0, 0), 3 << 29);
         // Half of the live bytes are metadata: half of the other half.
-        assert_eq!(malloc_trigger_with(1 << 30, 1 << 29), (1 << 30) + (1 << 28));
+        assert_eq!(
+            malloc_trigger_with(1 << 30, 1 << 29, 0),
+            (1 << 30) + (1 << 28)
+        );
         // Never less than the floor, and a count that ran ahead of the
         // live bytes does not wrap.
         assert_eq!(
-            malloc_trigger_with(1 << 30, (1 << 30) - 1024),
+            malloc_trigger_with(1 << 30, (1 << 30) - 1024, 0),
             (1 << 30) + MALLOC_THRESHOLD
         );
         assert_eq!(
-            malloc_trigger_with(1 << 20, 1 << 30),
+            malloc_trigger_with(1 << 20, 1 << 30, 0),
             (1 << 20) + MALLOC_THRESHOLD
         );
+    }
+
+    /// A heap of many small objects gets room for its cells: half of
+    /// the little they own is soon allocated again (#3369).
+    #[test]
+    fn the_malloc_headroom_is_at_least_a_share_of_the_live_cells() {
+        const MB: usize = 1 << 20;
+        // splay: 1.03 million objects that own 41 MB. Half of that was
+        // 20.5 MB of room; the cells ask for 41 MB.
+        let cells = 1_030_000;
+        assert_eq!(
+            malloc_trigger_with(41 * MB, 0, cells),
+            41 * MB + cells * MALLOC_HEADROOM_PER_CELL
+        );
+        assert!(cells * MALLOC_HEADROOM_PER_CELL > 39 * MB);
+        // erubi: 26,000 objects that own 31 MB. Half of the bytes.
+        assert_eq!(
+            malloc_trigger_with(31 * MB, 0, 26_000),
+            31 * MB + 31 * MB / 2
+        );
+        // A small heap: the fixed floor.
+        assert_eq!(malloc_trigger_with(0, 0, 1_000), MALLOC_THRESHOLD);
+        // The cells count whatever part of the bytes is metadata.
+        assert_eq!(
+            malloc_trigger_with(100 * MB, 100 * MB, cells),
+            100 * MB + cells * MALLOC_HEADROOM_PER_CELL
+        );
+        assert_eq!(malloc_trigger_with(usize::MAX, 0, usize::MAX), usize::MAX);
     }
 
     /// Scopes nest, and the bytes are counted once, by the outermost.
@@ -4172,8 +4297,8 @@ mod malloc_trigger_tests {
         );
         let res = globals.run(code, std::path::Path::new("."));
         assert!(res.is_ok(), "{:?}", res.err());
-        assert_eq!(malloc_trigger_with(0, 0), MALLOC_THRESHOLD);
-        assert_eq!(malloc_trigger_with(1 << 30, 0), 3 << 29);
+        assert_eq!(malloc_trigger_with(0, 0, 0), MALLOC_THRESHOLD);
+        assert_eq!(malloc_trigger_with(1 << 30, 0, 0), 3 << 29);
         // Under per-safepoint stress the program's own tail collects
         // again, and what is left pending is not the point there.
         if cfg!(feature = "gc-stress") {
@@ -4294,6 +4419,105 @@ mod old_generation_tests {
         assert!(!live_growth_calls_for_major(1_471_093, 1_023_200));
         assert!(live_growth_calls_for_major(1_606_729, 1_023_200));
         assert!(!live_growth_calls_for_major(usize::MAX - 1, usize::MAX));
+    }
+
+    /// A major is little more work than a minor while the old
+    /// generation is at most a quarter of the young survivors (#3370).
+    #[test]
+    fn a_major_is_cheap_next_to_a_small_old_generation() {
+        // Nothing has been collected yet.
+        assert!(!major_is_cheap(0, 0));
+        // splay: 87,000 old cells among 950,000 alive.
+        assert!(major_is_cheap(87_000, 950_000));
+        // A fifth of what is alive is a quarter of the rest.
+        assert!(major_is_cheap(200, 1_000));
+        assert!(!major_is_cheap(201, 1_000));
+        // rubykon: 16,000 old cells among 23,000.
+        assert!(!major_is_cheap(16_000, 23_000));
+        // A count that ran ahead of the cells the last collection saw.
+        assert!(!major_is_cheap(1_000, 500));
+        assert!(major_is_cheap(0, 1));
+    }
+
+    /// A major pays when a quarter of the old generation it met was
+    /// dead, and one that met no old generation has shown nothing.
+    #[test]
+    fn a_major_pays_by_the_old_garbage_it_finds() {
+        assert!(!major_paid(0, 0));
+        // splay: 41–45% of the old generation, major after major.
+        assert!(major_paid(87_000, 37_000));
+        // ruby-lsp, string_malloc_pressure: what is old stays.
+        assert!(!major_paid(21_000, 0));
+        assert!(!major_paid(21_000, 2_500));
+        assert!(!major_paid(100, 24));
+        assert!(major_paid(100, 25));
+        // Rounded up: one of three is enough, none of three is not.
+        assert!(major_paid(3, 1));
+        assert!(!major_paid(3, 0));
+        assert!(major_paid(1, 1));
+    }
+
+    /// Minor and major collections that ran, with no `GC.start`, while
+    /// `rounds` times 50,000 of the 400,000 Arrays of a pool were
+    /// replaced (ten elements each, so that the malloc trigger is what
+    /// collects, every half pool or so): the ones `pick` chooses (`i` counts the replacements,
+    /// `n` is the pool's size, `x` is 1 at first and the program's to
+    /// keep).
+    fn kinds_while_replacing(pick: &str, rounds: usize) -> (i64, i64) {
+        let res = crate::tests::run_test_no_result_check(&format!(
+            r#"
+            n = 400_000
+            pool = Array.new(n) {{ |i| Array.new(10, i) }}
+            i = 0
+            x = 1
+            # Warm-up: the collector learns what its majors find.
+            ({rounds} * 50_000).times {{ pool[{pick}] = Array.new(10, i); i += 1 }}
+            minors = GC.stat(:minor_gc_count)
+            majors = GC.stat(:major_gc_count)
+            ({rounds} * 50_000).times {{ pool[{pick}] = Array.new(10, i); i += 1 }}
+            minors = GC.stat(:minor_gc_count) - minors
+            majors = GC.stat(:major_gc_count) - majors
+            (pool.size == n ? 1 : -1) * (minors * 1000 + majors + 1_000_000)
+            "#
+        ));
+        let n = res.try_fixnum().unwrap();
+        assert!(n > 0, "{n}");
+        ((n - 1_000_000) / 1000, (n - 1_000_000) % 1000)
+    }
+
+    /// Objects that die at any age: what is promoted is dead soon
+    /// after, the majors find it, and the collections are majors for as
+    /// long as the old generation stays small (#3370).
+    #[test]
+    fn collections_are_majors_while_the_old_generation_keeps_dying() {
+        // Under gc-stress every safepoint collects, and ages everything.
+        if cfg!(feature = "gc-stress") {
+            return;
+        }
+        // The object to go is any of the pool, whichever its age: a few
+        // of those that live through five collections are promoted, and
+        // are replaced like the others.
+        let pick = "((x = (x * 1_103_515_245 + 12_345) % 2_147_483_648) >> 8) % n";
+        let (minors, majors) = kinds_while_replacing(pick, 64);
+        // (How many collections there are is not this test's to say:
+        // the malloc trigger is the process's, and the tests next to
+        // this one move it.)
+        assert!(majors > minors, "{minors} minors, {majors} majors");
+    }
+
+    /// Objects that die in the order they were made are never old, and
+    /// the old generation is what the program started with: a major
+    /// finds nothing dead there, and the collections stay minors.
+    #[test]
+    fn collections_stay_minors_while_the_old_generation_lives() {
+        if cfg!(feature = "gc-stress") {
+            return;
+        }
+        let (minors, majors) = kinds_while_replacing("i % n", 64);
+        assert!(
+            minors >= 1 && majors * 4 <= minors,
+            "{minors} minors, {majors} majors"
+        );
     }
 
     /// The number of major collections that ran while a promoted
