@@ -278,6 +278,49 @@ pub(crate) struct ISeqRare {
     /// the method shares with the body. Forgotten when the body runs again.
     ///
     standing_toggle: Option<ScopeWord>,
+    ///
+    /// The locals of this iseq that a block written in it assigns, at any
+    /// depth of nesting: the targets of the `StoreDynVar`s that address
+    /// this frame, noted as each is encoded
+    /// (`BytecodeGen::note_block_assigned`).
+    ///
+    /// A block compiled as a unit of its own stores through the frame
+    /// chain where the JIT compiling this iseq cannot see it, so these
+    /// are the locals whose class it gives up when such a block leaves
+    /// the unit (`AbstractState::unbox_to_S_for_outgoing_block`, #3380).
+    /// The blocks of a body are compiled to bytecode with it, so the set
+    /// is complete by the time the body can run. Code `eval`ed against a
+    /// binding of the frame adds to it later, and does not matter: a
+    /// frame a binding was taken of does not run compiled code.
+    ///
+    /// One body in a few has such a local, so it is here and not in
+    /// `ISeqInfo`, which is at its 512 bytes.
+    ///
+    block_assigned: BlockAssigned,
+}
+
+///
+/// A set of the slots of one frame ([`ISeqInfo::block_assigned`]), in
+/// one word: a bit for each of the slots below 63, and one for all the
+/// others, which are in the set together or not at all.
+///
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct BlockAssigned(u64);
+
+impl BlockAssigned {
+    const REST: u16 = 63;
+
+    fn insert(&mut self, slot: SlotId) {
+        self.0 |= 1 << slot.0.min(Self::REST);
+    }
+
+    pub(crate) fn contains(self, slot: SlotId) -> bool {
+        self.0 & (1 << slot.0.min(Self::REST)) != 0
+    }
+
+    pub(crate) fn is_empty(self) -> bool {
+        self.0 == 0
+    }
 }
 
 ///
@@ -1002,6 +1045,23 @@ impl ISeqInfo {
     pub(crate) fn stack_offset(&self) -> usize {
         let reg_num = self.total_reg_num() - 1;
         (reg_num * 8 + (RSP_LOCAL_FRAME + LFP_ARG0) as usize + 31) / 16 * 16 + 16
+    }
+
+    ///
+    /// A block written in this iseq assigns the local *slot*. See
+    /// [`Self::block_assigned`].
+    ///
+    pub(crate) fn note_block_assigned(&mut self, slot: SlotId) {
+        if !self.rare.block_assigned.contains(slot) {
+            self.rare.block_assigned.insert(slot);
+        }
+    }
+
+    ///
+    /// The locals of this iseq that a block written in it assigns.
+    ///
+    pub(crate) fn block_assigned(&self) -> BlockAssigned {
+        self.rare.block_assigned
     }
 
     ///

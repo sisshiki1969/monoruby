@@ -456,19 +456,9 @@ impl AbstractState {
             return;
         };
         let depth = self.frames.len();
-        // The home chain: `home_level` and its lexical ancestors — the
-        // same walk as `unset_lexical_no_capture_guard`.
-        let mut levels = vec![];
-        let mut level = home_level;
-        loop {
-            levels.push(level);
-            match self.frames[level].lexical_outer() {
-                Some(o) if level >= o && o > 0 => level -= o,
-                _ => break,
-            }
-        }
+        let levels = self.home_chain(home_level);
         let mut widened = vec![];
-        for level in levels {
+        for &level in &levels {
             let outer = depth - 1 - level;
             for i in self.frames[level].locals() {
                 match FrameRef::make_mut(&mut self.frames[level]).unbox_to_S_at(ir, i, outer) {
@@ -502,6 +492,65 @@ impl AbstractState {
         // (join unification, step B2), so the report is positional.
         for (pos, slot) in widened {
             jitctx.widen_outer_at_pos(pos, slot);
+        }
+        self.forget_block_assigned_classes(jitctx, home_level);
+    }
+
+    ///
+    /// The frames a block whose home is chain position *home_level* can
+    /// store to: the home and its lexical ancestors, innermost first —
+    /// the same walk as `unset_lexical_no_capture_guard`.
+    ///
+    fn home_chain(&self, home_level: usize) -> Vec<usize> {
+        let mut levels = vec![];
+        let mut level = home_level;
+        loop {
+            levels.push(level);
+            match self.frames[level].lexical_outer() {
+                Some(o) if level >= o && o > 0 => level -= o,
+                _ => break,
+            }
+        }
+        levels
+    }
+
+    ///
+    /// A block whose home is chain position *home_level* runs, or may
+    /// run, where the compiler does not see its stores: keep no class
+    /// for a local it can assign, in its home and in the home's lexical
+    /// ancestors.
+    ///
+    /// Which locals those are is a property of the bytecode
+    /// (`ISeqInfo::block_assigned`: the targets of the `StoreDynVar`s
+    /// that address the frame), so a local the block only reads keeps
+    /// what is known of it. Another way to write the slot from outside
+    /// the unit is through a Binding or a Proc, and that moves the frame
+    /// to the heap, which the capture guard after the call answers with
+    /// a deopt.
+    ///
+    /// Before this the class survived the call (`Keep::Type`), and `k =
+    /// n + 1; catch(:x) { k = nil }; k > 0` compared `nil` as an Integer
+    /// (#3380).
+    ///
+    pub(super) fn forget_block_assigned_classes(
+        &mut self,
+        jitctx: &mut JitContext,
+        home_level: usize,
+    ) {
+        let depth = self.frames.len();
+        for level in self.home_chain(home_level) {
+            let assigned = jitctx.block_assigned_at_pos(level);
+            if assigned.is_empty() {
+                continue;
+            }
+            for slot in self.frames[level].locals() {
+                if assigned.contains(slot)
+                    && FrameRef::make_mut(&mut self.frames[level]).forget_class(slot)
+                    && level + 1 < depth
+                {
+                    jitctx.widen_outer_at_pos(level, slot);
+                }
+            }
         }
     }
 

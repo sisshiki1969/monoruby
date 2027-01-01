@@ -167,6 +167,21 @@ impl<'a> BytecodeGen<'a> {
     }
 
     ///
+    /// This iseq stores into the local *slot* of the frame *outer* levels
+    /// out: tell that frame's iseq (`ISeqInfo::block_assigned`).
+    ///
+    fn note_block_assigned(&mut self, outer: usize, slot: SlotId) {
+        let mut home = self.iseq_id;
+        for _ in 0..outer {
+            match self.store[home].outer {
+                Some(iseq) => home = iseq,
+                None => return,
+            }
+        }
+        self.store[home].note_block_assigned(slot);
+    }
+
+    ///
     /// Whether nothing in this instruction stream can observe the
     /// frame's own parameter slots beyond ordinary forwarding
     /// consumes. Disqualifiers:
@@ -812,6 +827,7 @@ impl<'a> BytecodeGen<'a> {
             }
             BytecodeInst::StoreDynVar { dst, outer, src } => {
                 let op1 = self.slot_id(&dst);
+                self.note_block_assigned(outer, op1);
                 let op2 = outer as u16;
                 let op3 = self.slot_id(&src);
                 Bytecode::from(enc_www(Opcode::StoreDynVar.u16(), op1.0, op2, op3.0))

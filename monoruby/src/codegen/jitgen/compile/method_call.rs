@@ -3977,6 +3977,10 @@ impl<'a> JitContext<'a> {
             // caller's `acc`.
             if had_deopt || generic_yield {
                 state.forget_constants(ir);
+                // The same for the class of a local the block assigns:
+                // run out of the unit, it stores what it likes (#3380).
+                let home = state.innermost_level();
+                state.forget_block_assigned_classes(self, home);
                 // A deferred float home is the same bet in the other
                 // representation: the block reaching us from the VM reads
                 // the *slot*, which the deferral left stale. Box it here,
