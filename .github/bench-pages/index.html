@@ -419,6 +419,23 @@ function parseCsv(text) {
       : (p.ratio != null ? p.ratio : p.yjit_ms / p.monoruby_ms);
     const zjRatio = p => p.zjit_ms == null || p.yjit_ms == null ? null : p.yjit_ms / p.zjit_ms;
 
+    // In ratio mode the y-scale is set by the LAST 50 recorded commits,
+    // not the whole history: early measurements can sit an order of
+    // magnitude away from today's and would squash the recent signal
+    // into a flat line along the bottom. Older points above the cap
+    // simply leave through the top of the chart. 1× (the parity line)
+    // stays in view even when everything recent is below it.
+    let ratioMax;
+    if (showRatio) {
+      let m = 0;
+      for (const p of points.slice(-50)) {
+        const a = mrRatio(p), b = zjRatio(p);
+        if (a != null && a > m) m = a;
+        if (b != null && b > m) m = b;
+      }
+      ratioMax = m > 0 ? Math.max(m, 1) * 1.1 : undefined;
+    }
+
     // Latest measured values, shown next to the title (the newest row
     // may itself be a failure, so walk back to the last measured one;
     // `names` only lists benchmarks that have at least one).
@@ -532,6 +549,7 @@ function parseCsv(text) {
           },
           y: {
             min: 0,
+            max: showRatio ? ratioMax : undefined,
             ticks: { font: { size: 10 } },
             title: {
               display: true,
