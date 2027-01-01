@@ -231,3 +231,166 @@ fn array_element_lands_in_a_register() {
         "#,
     );
 }
+
+#[test]
+fn pinned_counter_across_an_inlined_yield() {
+    // A loop whose `yield` runs its block in line is pinned too: the
+    // counter is compared from the pin register at the head, handed to
+    // the block from it, and loaded again after the block (which may have
+    // used the register) for the `+= 1`.
+    run_test(
+        r#"
+        def t1(n); s = 0; n.times { |i| s += i }; s; end
+        def t2(n); s = 0; 1.step(n, 2) { |i| s += i }; s; end
+        def t3(a, n); s = 0; 0.upto(n) { |i| s += a[i] }; s; end
+        def t4(a, n); s = 0; (0...n).each { |i| s += a[i] * i }; s; end
+        def t5(n); r = []; n.downto(1) { |i| r << i * 2 }; r; end
+        def t6(n); s = 0.0; n.times { |i| s += i * 0.5 }; s; end
+        a = Array.new(50) { |i| i * 3 }
+        res = nil
+        30.times do
+          res = [t1(50), t2(99), t3(a, 49), t4(a, 50), t5(5), t6(20)]
+        end
+        res
+        "#,
+    );
+}
+
+#[test]
+fn pinned_locals_of_an_iterator_written_in_the_program() {
+    // Two pins, both handed to the block, one of them twice; the block
+    // writes its own parameters, which are not the loop's locals.
+    run_test(
+        r#"
+        def each_pair(n)
+          i = 0
+          j = 1
+          while i < n
+            yield i, j, i
+            i += 1
+            j += i
+            j += 1
+          end
+          [i, j]
+        end
+        def f(n)
+          s = 0
+          r = each_pair(n) { |a, b, c| a += 100; c -= b; s += a + b + c }
+          [s, r]
+        end
+        res = []
+        30.times { |k| res << f(10 + k % 5) }
+        res
+        "#,
+    );
+}
+
+#[test]
+fn pinned_counter_with_several_yields_and_a_fresh_value() {
+    // The second `yield` of a trip finds the pin dropped by the first and
+    // takes its argument from the slot; a `yield` right after the counter
+    // is written takes it from the pin register.
+    run_test(
+        r#"
+        def twice(n)
+          i = 0
+          while i < n
+            yield i
+            yield i
+            i += 1
+            yield i
+          end
+          i
+        end
+        def f(n)
+          r = []
+          twice(n) { |x| r << x }
+          r
+        end
+        res = nil
+        30.times { |k| res = f(4 + k % 3) }
+        res
+        "#,
+    );
+}
+
+#[test]
+fn pinned_counter_leaves_the_compiled_loop() {
+    // The counter overflows into a Bignum in the loop of `upto`, with the
+    // block in line; and the block leaves (its sum overflows, it raises)
+    // while the loop's pin is dropped.
+    run_test(
+        r#"
+        def count(from, to)
+          c = 0
+          from.upto(to) { |i| c += 1 }
+          c
+        end
+        def sum(from, n)
+          s = from
+          n.times { |i| s += i }
+          s
+        end
+        def upto_raise(n, bad)
+          s = 0
+          n.times { |i| raise ArgumentError, "at #{i}" if i == bad; s += i }
+          s
+        rescue => e
+          [s, e.message]
+        end
+        res = []
+        30.times do |k|
+          res << count(k, k + 20) << sum(k, 20) << upto_raise(20, -1)
+        end
+        res << count(2**62 - 5, 2**62 + 5)
+        res << sum(2**62 - 40, 20)
+        res << upto_raise(20, 7)
+        30.times do |k|
+          res << count(k, k + 20) << sum(k, 20) << upto_raise(20, -1)
+        end
+        res
+        "#,
+    );
+}
+
+#[test]
+fn pinned_counter_and_blocks_that_are_not_run_in_line() {
+    // No pin where the block has a loop of its own or iterates in turn;
+    // a block that takes its one argument apart is expanded at the
+    // `yield`, which has the registers to itself; a `break` out of the
+    // block ends the loop.
+    run_test(
+        r#"
+        def inner_loop(n)
+          s = 0
+          n.times { |i| j = 0; while j < i; s += j; j += 1; end }
+          s
+        end
+        def nested(n)
+          s = 0
+          n.times { |i| n.times { |j| s += i * j } }
+          s
+        end
+        def pairs(n)
+          i = 0
+          while i < n
+            yield [i, i * 2]
+            i += 1
+          end
+        end
+        def apart(n)
+          s = 0
+          pairs(n) { |a, b| s += a + b }
+          s
+        end
+        def broken(n, at)
+          n.times { |i| break i * 10 if i == at }
+        end
+        res = nil
+        30.times do |k|
+          res = [inner_loop(12), nested(9), apart(15), broken(20, 7), broken(20, 50)]
+        end
+        res
+        "#,
+    );
+}

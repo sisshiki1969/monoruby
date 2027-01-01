@@ -1455,6 +1455,14 @@ pub(crate) struct JitContext<'a> {
     /// (`incoming_context`).
     ///
     pub(super) unset_checks: Vec<(usize, IvarId)>,
+    ///
+    /// The `yield`s an analysis walk ran frameless, each with the depth of
+    /// the frame that yields ([`Self::note_frameless_yield`]). The code
+    /// generation pass holds here what the last walk of the loop it is
+    /// entering found (`analyse_backedge_fixpoint`), for the loop's pins
+    /// (`loop_pin_candidate`).
+    ///
+    pub(super) frameless_yields: Vec<(usize, CallSiteId)>,
     /// Set by `call` for the specialized compile it is about to start:
     /// the call site passes `&:sym`, the Symbol a compile-time constant.
     /// Taken by the frame's creation as its `given_symbol`.
@@ -1584,6 +1592,7 @@ impl<'a> JitContext<'a> {
             pending_entry_ivar_base: false,
             pending_entry_guards: [false; 3],
             unset_checks: vec![],
+            frameless_yields: vec![],
             pending_given_symbol: None,
             pending_class_new_redo: None,
             outer_claim_barrier: false,
@@ -1665,6 +1674,7 @@ impl<'a> JitContext<'a> {
             pending_entry_ivar_base: false,
             pending_entry_guards: [false; 3],
             unset_checks: vec![],
+            frameless_yields: vec![],
             pending_given_symbol: None,
             pending_class_new_redo: None,
             loop_hoist_disabled: self.loop_hoist_disabled.clone(),
@@ -1680,6 +1690,18 @@ impl<'a> JitContext<'a> {
 
     pub(super) fn codegen_mode(&self) -> bool {
         self.codegen_mode
+    }
+
+    ///
+    /// The `yield` at *callid* of the frame being compiled ran its block
+    /// frameless. Only an analysis walk keeps the note: it is the loop
+    /// being analysed that asks (`Self::frameless_yields`).
+    ///
+    pub(super) fn note_frameless_yield(&mut self, callid: CallSiteId) {
+        if !self.codegen_mode {
+            let depth = self.stack_frame.len();
+            self.frameless_yields.push((depth, callid));
+        }
     }
 
     ///

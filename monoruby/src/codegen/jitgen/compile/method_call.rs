@@ -2921,6 +2921,7 @@ impl<'a> JitContext<'a> {
         if (simple || expand.is_some())
             && let Some(res) = self.try_frameless_yield(state, ir, callid, block, iseq, expand)
         {
+            self.note_frameless_yield(callid);
             return Ok(res);
         }
         let dst = self.store[callid].dst;

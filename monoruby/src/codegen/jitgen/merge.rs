@@ -94,12 +94,18 @@ impl<'a> JitContext<'a> {
             // Collect the unset checks the analysis of this loop emits
             // (`JitContext::unset_checks`); an enclosing loop sees them too.
             let outer_checks = std::mem::take(&mut self.unset_checks);
+            // And the `yield`s it ran frameless
+            // (`JitContext::frameless_yields`), which are this loop's
+            // alone: none when the loop is not analysed here, inside the
+            // walk of an enclosing one.
+            let outer_yields = std::mem::take(&mut self.frameless_yields);
             let analysed = if !no_calc_backedge {
                 self.analyse_loop_head(&incoming, &entries, bbid, loop_start, loop_end)
             } else {
                 Ok(())
             };
             let loop_checks = std::mem::replace(&mut self.unset_checks, outer_checks);
+            let loop_yields = std::mem::replace(&mut self.frameless_yields, outer_yields);
             analysed?;
             for &c in &loop_checks {
                 if !self.unset_checks.contains(&c) {
@@ -376,7 +382,7 @@ impl<'a> JitContext<'a> {
             // Loop pinning: an innermost loop keeps its most-read integer
             // local in the pin register across its blocks.
             let pin = if self.iseq().bb_info.loops_within(loop_start, loop_end).len() == 1 {
-                self.loop_pin_candidate(loop_start, loop_end)
+                self.loop_pin_candidate(loop_start, loop_end, &loop_yields)
             } else {
                 [None; crate::codegen::jitgen::gp_alloc::MAX_PINS]
             };
@@ -845,10 +851,17 @@ impl<'a> JitContext<'a> {
     /// operand — of an integer `BinOp` / `BinCmp`, or as the index of an
     /// `Array` element access — each read at least twice, most-read first.
     ///
+    /// None in a loop that calls a method. A `yield` is let through when
+    /// the loop is the innermost with the block's body in its place: the
+    /// loop's analysis ran the block frameless (*frameless_yields*,
+    /// `JitContext::frameless_yields`), and the block does not iterate
+    /// itself ([`Self::given_block_iterates`]).
+    ///
     fn loop_pin_candidate(
         &self,
         loop_start: BasicBlockId,
         loop_end: BasicBlockId,
+        frameless_yields: &[(usize, CallSiteId)],
     ) -> crate::codegen::jitgen::gp_alloc::PinSlots {
         use crate::codegen::jitgen::gp_alloc::MAX_PINS;
         let none = [None; MAX_PINS];
@@ -871,6 +884,8 @@ impl<'a> JitContext<'a> {
         let begin = iseq.bb_info[loop_start].begin;
         let end = iseq.bb_info[loop_end].end;
         let mut pos = begin;
+        let depth = self.stack_frame_len();
+        let mut yields = false;
         while pos <= end {
             let pc = iseq.get_pc(pos);
             if !pc.is_handler_only() {
@@ -905,19 +920,60 @@ impl<'a> JitContext<'a> {
                     // A call flushes the register file, the pin with it:
                     // in a loop that calls, the pin would be reloaded on
                     // every edge and only takes a register away.
-                    TraceIr::MethodCall { .. } | TraceIr::Yield { .. } => return none,
+                    TraceIr::MethodCall { .. } => return none,
+                    // So does a `yield`, but one whose block runs in line
+                    // is not a call: the loop is as hot as its block, and
+                    // the pin saves it the load at the head, and the
+                    // `yield` the load of its argument
+                    // (`compile_yield_frameless`).
+                    TraceIr::Yield { callid } => {
+                        if !frameless_yields.contains(&(depth, callid)) {
+                            return none;
+                        }
+                        yields = true;
+                    }
                     _ => {}
                 }
             }
             pos = pos + 1;
         }
         counts.retain(|(_, n)| *n >= 2);
+        if counts.is_empty() || (yields && self.given_block_iterates()) {
+            return none;
+        }
         counts.sort_by_key(|(s, n)| (std::cmp::Reverse(*n), s.0));
         let mut pins = none;
         for (k, (s, _)) in counts.into_iter().take(MAX_PINS).enumerate() {
             pins[k] = Some(s);
         }
         pins
+    }
+
+    ///
+    /// The block given to the current method has a loop of its own, or
+    /// passes a block on (and is taken to iterate with it): a loop that
+    /// yields to it is not the innermost one, even with the block's body
+    /// in line. So is a block that is not known.
+    ///
+    fn given_block_iterates(&self) -> bool {
+        let Some(block) = self.current_method_given_block() else {
+            return true;
+        };
+        let Some(iseq) = self.store[block.block_fid].is_iseq() else {
+            return true;
+        };
+        let iseq = &self.store[iseq];
+        if iseq.bb_info.has_loop() {
+            return true;
+        }
+        (0..iseq.bytecode().len()).any(|i| {
+            let pc = iseq.get_pc(BcIndex::from(i));
+            !pc.is_handler_only()
+                && matches!(
+                    TraceIr::from_pc(pc, self.store),
+                    TraceIr::MethodCall { callid, .. } if self.store[callid].block_fid.is_some()
+                )
+        })
     }
 
     ///

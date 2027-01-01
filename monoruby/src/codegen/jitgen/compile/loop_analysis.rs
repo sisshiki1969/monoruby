@@ -17,6 +17,21 @@ struct LoopWalk {
     vetoes: (bool, Vec<(usize, SlotId)>),
     /// The unset checks the walk emitted (`JitContext::unset_checks`).
     unset_checks: WalkUnsetChecks,
+    /// The `yield`s the walk ran frameless (`JitContext::frameless_yields`).
+    frameless_yields: WalkFramelessYields,
+}
+
+///
+/// [`LoopWalk::frameless_yields`]. Not part of what makes two walks the
+/// same either: it is not a state the next walk starts from.
+///
+#[derive(Clone, Default)]
+struct WalkFramelessYields(Vec<(usize, CallSiteId)>);
+
+impl PartialEq for WalkFramelessYields {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 ///
@@ -206,6 +221,9 @@ impl<'a> JitContext<'a> {
                     self.unset_checks.push(c);
                 }
             }
+            // The last walk's, not the union: a block an earlier walk ran
+            // frameless may have been given up on since.
+            self.frameless_yields = walk.frameless_yields.0;
             // The walk ran on a throwaway clone, so every widen it
             // reported reached the *clone's* parked outer frames: a
             // block handed out of the unit inside the loop body
@@ -435,6 +453,7 @@ impl<'a> JitContext<'a> {
             backedge,
             vetoes,
             unset_checks: WalkUnsetChecks(std::mem::take(&mut ctx.unset_checks)),
+            frameless_yields: WalkFramelessYields(std::mem::take(&mut ctx.frameless_yields)),
         })
     }
 
