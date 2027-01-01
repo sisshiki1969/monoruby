@@ -2865,6 +2865,23 @@ impl<'a> JitContext<'a> {
     }
 
     ///
+    /// The `InlineCacheEntry::visibility` of a call site named *name* that
+    /// was compiled as a call of a method with *visibility*: none for a
+    /// `super` site (`None`). A `super` reaches its method whatever the
+    /// visibility (`jit_check_call` answers `Public` for every one), and
+    /// the salvage, which asks `Store::check_super` again, is told none to
+    /// compare with: a visibility recorded here failed every salvage of
+    /// the unit, so each `def` of the method's name compiled it again
+    /// (#3374).
+    ///
+    pub(super) fn site_visibility(
+        name: Option<IdentId>,
+        visibility: Visibility,
+    ) -> Option<Visibility> {
+        name.map(|_| visibility)
+    }
+
+    ///
     /// The answer of `defined?(super)` in the body being compiled, when it
     /// is the same for every frame that runs this code: the "super" String
     /// or nil. Guards the class version and records what was assumed, as a

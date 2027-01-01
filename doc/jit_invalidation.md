@@ -224,6 +224,12 @@ Two details that are easy to get wrong:
   (`Class#new` inlining one) recompiled on *every* class-version move:
   shipit, whose Loofah `extend`s each node it scrubs, filled the 1 GiB code
   page that way.
+  A `super` entry records no visibility (`JitContext::site_visibility`):
+  a `super` reaches its method whatever the visibility, and `check_super`
+  has none to answer with. A compiled `super` call used to record
+  `Public`, which no re-asked answer equals, so its unit still failed
+  every salvage it reached and was compiled again by each `def` of the
+  method's own name anywhere, `initialize` above all (#3374).
 
 **Specialized children salvage their owner.** A child's guard reads the
 owner's word, and the owner's cache map covers the child's call sites, so
