@@ -241,6 +241,12 @@ impl Codegen {
         if position.is_none() && globals.store[iseq_id].jit_invalidated() {
             return None;
         }
+        if matches!(
+            _is_recompile,
+            Some(RecompileReason::ClassVersionGuardFailed)
+        ) {
+            self.class_version_recompiles += 1;
+        }
         #[cfg(feature = "profile")]
         {
             if let Some(reason) = &_is_recompile {
@@ -1764,6 +1770,88 @@ mod tests {
         assert!(
             misses <= 8,
             "the loop unit's constant-version guard missed {misses} times"
+        );
+    }
+
+    /// The compilations of this thread's interpreter that a failed
+    /// class-version guard asked for.
+    fn class_version_recompiles() -> usize {
+        CODEGEN.with(|codegen| codegen.borrow().class_version_recompiles)
+    }
+
+    ///
+    /// A unit that compiled a `super` call survives a definition of the
+    /// method's name elsewhere (#3374).
+    ///
+    /// `def initialize` in an unrelated class poisons every unit that
+    /// resolved `initialize`, here `SalvageSuperL#initialize`, `Class#new`
+    /// for that class and the block that inlines them. Nothing they assumed
+    /// has changed, so the salvage re-stamps them. The record of the
+    /// `super` site used to carry a visibility that the salvage had nothing
+    /// to compare with, so each of the 40 definitions compiled all of them
+    /// again. The answer is the same either way.
+    ///
+    #[test]
+    fn unit_with_super_call_survives_a_def_of_the_same_name() {
+        let before = class_version_recompiles();
+        run_test_once(
+            r#"
+            class SalvageSuperL0; end
+            class SalvageSuperL < SalvageSuperL0
+              def initialize(x); super(); @x = x; end
+              attr_reader :x
+            end
+            s = 0
+            40.times do |i|
+              40.times { s += SalvageSuperL.new(i).x }
+              Class.new { def initialize; end }
+            end
+            s
+            "#,
+        );
+        let recompiles = class_version_recompiles() - before;
+        assert!(
+            recompiles <= 4,
+            "{recompiles} compilations for a class-version guard that nothing had invalidated"
+        );
+    }
+
+    ///
+    /// The same for a class-level hook that calls `super`, and for a
+    /// `super` with a receiver of several classes (the class-set guard
+    /// records one entry per class).
+    ///
+    #[test]
+    fn unit_with_super_in_a_hook_survives_a_def_of_the_same_name() {
+        let before = class_version_recompiles();
+        run_test_once(
+            r#"
+            class SalvageSuperBase
+              @subs = []
+              def self.inherited(k); super; SalvageSuperBase.subs << k.name; end
+              def self.subs = @subs
+              def tag = 1
+            end
+            class SalvageSuperA < SalvageSuperBase
+              def tag = super + 10
+            end
+            class SalvageSuperB < SalvageSuperBase
+              def tag = super + 20
+            end
+            objs = [SalvageSuperA.new, SalvageSuperB.new, SalvageSuperA.new]
+            s = 0
+            40.times do |i|
+              40.times { |j| s += objs[j % 3].tag }
+              Class.new(SalvageSuperBase) { def self.inherited(k); end }
+              Class.new { def tag = 0 }
+            end
+            [s, SalvageSuperBase.subs.size]
+            "#,
+        );
+        let recompiles = class_version_recompiles() - before;
+        assert!(
+            recompiles <= 6,
+            "{recompiles} compilations for a class-version guard that nothing had invalidated"
         );
     }
 

@@ -1374,6 +1374,12 @@ pub struct Codegen {
     /// version move, one that does not misses on every execution (#2656),
     /// and the answers are the same either way, so tests read this.
     pub(crate) const_guard_misses: usize,
+    /// The compilations a failed class-version guard asked for
+    /// (`RecompileReason::ClassVersionGuardFailed`), which is what is left
+    /// when the salvage says no. A unit whose record the salvage can never
+    /// confirm is compiled again at every move of a name it resolved, with
+    /// the same answers (#3374), so tests read this.
+    pub(crate) class_version_recompiles: usize,
     /// Calls lowered in the unit being compiled that wait for their iseq
     /// callee's body for a proven receiver class: `(callee, class, x86: the
     /// address of the `call` through the wrapper / aarch64: the guard-free
@@ -2025,6 +2031,7 @@ impl Codegen {
             asmir_dump: Vec::new(),
             contained_panics: 0,
             const_guard_misses: 0,
+            class_version_recompiles: 0,
             late_direct_calls: Vec::new(),
             #[cfg(target_arch = "aarch64")]
             far_branch_mode: false,

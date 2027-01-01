@@ -1610,7 +1610,7 @@ impl<'a> JitContext<'a> {
             refinements: self.refinements(),
             func_id: Some(func_id),
             super_of: self.super_of(site_name),
-            visibility: Some(visibility),
+            visibility: Self::site_visibility(site_name, visibility),
             caller: Some(self.self_class()),
         });
 
@@ -1944,9 +1944,9 @@ impl<'a> JitContext<'a> {
                     if class != recv_class {
                         // The member's own: a subclass may re-scope the
                         // method it inherits.
-                        let visibility = self
-                            .jit_check_call(class, callsite.name)
-                            .map(|(_, visibility)| visibility);
+                        let visibility = self.jit_check_call(class, callsite.name).and_then(
+                            |(_, visibility)| Self::site_visibility(callsite.name, visibility),
+                        );
                         self.deps.inline_method_cache.push(InlineCacheEntry {
                             recv_class: class,
                             name: callsite.name,
