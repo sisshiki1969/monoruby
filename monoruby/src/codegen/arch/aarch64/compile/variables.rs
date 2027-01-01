@@ -23,10 +23,10 @@ impl Codegen {
     /// effective displacement can be negative, so it is materialized in a
     /// scratch and added to x29 (x9..x15 are reserved lowering temps, never a
     /// GP-mapped register).
-    pub(in crate::codegen::jitgen::asmir) fn load_dyn_var_specialized(&mut self, offset: usize, reg: SlotId) {
+    pub(in crate::codegen::jitgen::asmir) fn load_dyn_var_specialized(&mut self, offset: usize, reg: SlotId, dst: GP) {
         let e: i64 =
             offset as i64 - (BP_CFP + CFP_LFP) as i64 - 8 - conv(reg) as i64 - fdisp() as i64;
-        let rax = GP::Rax.a64().0;
+        let rax = dst.a64().0;
         monoasm_arm64!(&mut self.jit,
             mov x10, (e as u64);
             add x10, x29, x10;

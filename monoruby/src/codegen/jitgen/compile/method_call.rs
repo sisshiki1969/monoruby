@@ -4449,6 +4449,7 @@ impl<'a> JitContext<'a> {
         let fresh = std::mem::take(&mut self.pending_fresh_self);
         frame.asm_info.self_fresh = frameless && fresh && !self.store[iseq_id].bb_info.has_loop();
         frame.set_given_symbol(self.pending_given_symbol.take());
+        frame.set_entry_regs(std::mem::take(&mut self.pending_entry_regs));
         // A method body only: a block's `self` is its defining frame's,
         // whatever the yielding site's receiver slot says.
         let same_self = outer.is_none()

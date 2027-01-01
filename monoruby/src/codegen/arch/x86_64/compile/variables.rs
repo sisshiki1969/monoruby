@@ -482,10 +482,10 @@ impl Codegen {
         );
     }
 
-    pub(in crate::codegen::jitgen) fn load_dyn_var_specialized(&mut self, offset: usize, reg: SlotId) {
+    pub(in crate::codegen::jitgen) fn load_dyn_var_specialized(&mut self, offset: usize, reg: SlotId, dst: GP) {
         let disp = outer_slot_disp(offset, reg);
         monoasm!( &mut self.jit,
-            movq rax, [rbp + (disp)];
+            movq R(dst as _), [rbp + (disp)];
         );
     }
 

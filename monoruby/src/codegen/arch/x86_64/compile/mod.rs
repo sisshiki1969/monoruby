@@ -3231,7 +3231,16 @@ impl Codegen {
     /// enough (extending it via a runtime call if not). `heap_len` is `None`
     /// for a frozen / inline-only self (no-op); the value is pre-resolved by the
     /// dispatcher.
-    pub(in crate::codegen::jitgen) fn emit_preparation(&mut self, heap_len: Option<usize>) {
+    ///
+    /// *keep_pool*: the GP pool registers are live across the check (a
+    /// frameless block entered with parameters in them), so the call
+    /// that extends the table saves them.
+    ///
+    pub(in crate::codegen::jitgen) fn emit_preparation(
+        &mut self,
+        heap_len: Option<usize>,
+        keep_pool: bool,
+    ) {
         if let Some(heap_len) = heap_len {
             let fail = self.jit.label();
             let exit = self.jit.label();
@@ -3254,8 +3263,29 @@ impl Codegen {
             self.jit.select_page(1);
             monoasm!( &mut self.jit,
             fail:
+            );
+            if keep_pool {
+                // Four words: the stack stays aligned as it was.
+                monoasm!( &mut self.jit,
+                    pushq r8;
+                    pushq r9;
+                    pushq r10;
+                    pushq r11;
+                );
+            }
+            monoasm!( &mut self.jit,
                 movq rax, (extend_ivar);
                 call rax;
+            );
+            if keep_pool {
+                monoasm!( &mut self.jit,
+                    popq r11;
+                    popq r10;
+                    popq r9;
+                    popq r8;
+                );
+            }
+            monoasm!( &mut self.jit,
                 // The call clobbered rdi; the fall-through path leaves
                 // `self` in it, and a frameless callee's entry relies on
                 // that (`note_rdi_holds` in the frameless `InitMethod`).

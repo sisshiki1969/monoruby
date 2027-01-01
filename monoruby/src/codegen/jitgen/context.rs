@@ -734,6 +734,14 @@ pub(super) struct JitStackFrame {
     given_symbol: Option<IdentId>,
 
     ///
+    /// The parameters of this (frameless block) frame that the `yield`
+    /// running it hands over in a pool register, with nothing stored in
+    /// the window (`JitContext::yield_entry_regs`): bound at the frame's
+    /// `InitMethod`.
+    ///
+    entry_regs: Vec<(GP, SlotId)>,
+
+    ///
     /// Whether this (method) frame's `self` is its caller's: a specialized
     /// method body called on `self` from a frame of the same class. Its
     /// entry then starts from the caller's proven-set ivar slots, and its
@@ -1025,6 +1033,14 @@ impl JitStackFrame {
         self.given_symbol = symbol;
     }
 
+    pub(super) fn set_entry_regs(&mut self, regs: Vec<(GP, SlotId)>) {
+        self.entry_regs = regs;
+    }
+
+    pub(super) fn entry_regs(&self) -> Vec<(GP, SlotId)> {
+        self.entry_regs.clone()
+    }
+
     pub(super) fn set_same_self(&mut self) {
         self.same_self = true;
     }
@@ -1105,6 +1121,7 @@ impl JitStackFrame {
             abstract_state,
             refinements,
             given_symbol: None,
+            entry_regs: vec![],
             same_self: false,
             block_self: false,
             is_not_block,
@@ -1141,6 +1158,7 @@ impl JitStackFrame {
             abstract_state: self.abstract_state.clone(),
             refinements: self.refinements,
             given_symbol: self.given_symbol,
+            entry_regs: self.entry_regs.clone(),
             same_self: self.same_self,
             block_self: self.block_self,
             is_not_block: self.is_not_block,
@@ -1463,6 +1481,11 @@ pub(crate) struct JitContext<'a> {
     /// (`loop_pin_candidate`).
     ///
     pub(super) frameless_yields: Vec<(usize, CallSiteId)>,
+    /// Set by `compile_yield_frameless` for the block it is about to
+    /// compile: the parameters that arrive in a pool register
+    /// (`yield_entry_regs`). Taken by the frame's creation
+    /// (`JitStackFrame::entry_regs`).
+    pub(super) pending_entry_regs: Vec<(GP, SlotId)>,
     /// Set by `call` for the specialized compile it is about to start:
     /// the call site passes `&:sym`, the Symbol a compile-time constant.
     /// Taken by the frame's creation as its `given_symbol`.
@@ -1593,6 +1616,7 @@ impl<'a> JitContext<'a> {
             pending_entry_guards: [false; 3],
             unset_checks: vec![],
             frameless_yields: vec![],
+            pending_entry_regs: vec![],
             pending_given_symbol: None,
             pending_class_new_redo: None,
             outer_claim_barrier: false,
@@ -1675,6 +1699,7 @@ impl<'a> JitContext<'a> {
             pending_entry_guards: [false; 3],
             unset_checks: vec![],
             frameless_yields: vec![],
+            pending_entry_regs: vec![],
             pending_given_symbol: None,
             pending_class_new_redo: None,
             loop_hoist_disabled: self.loop_hoist_disabled.clone(),
@@ -3567,6 +3592,10 @@ impl<'a> JitContext<'a> {
             specialized_id: _,
             callid: _,
             given_symbol: _,
+            // Read at the frame's entry only (its `InitMethod`), which is
+            // behind every call site in it; what it bound there is in the
+            // frame's register file.
+            entry_regs: _,
             // Set from the call site that entered the frame (its receiver
             // slot and classes), which the chain names.
             same_self: _,
@@ -5094,6 +5123,24 @@ impl<'a> JitContext<'a> {
             .is_some_and(|pos| self.return_discarded_of(self.current_frame(), pos))
     }
 
+    ///
+    /// Does the `yield` that runs *callee*, a block compiled frameless,
+    /// drop its value? Then no return path of the block loads it: nothing
+    /// reads the return register after a frameless body, as after a
+    /// frameless call whose result is discarded. (`return_discarded_of`
+    /// is about more than the register — an elided object is dropped
+    /// there — and stays a method's.) *pos* is the yielding frame.
+    ///
+    fn yield_value_unused(&self, callee: &JitStackFrame, pos: usize) -> bool {
+        callee.outer.is_some()
+            && callee.asm_info.frameless
+            && !self.store[callee.iseq_id].has_exception_handler()
+            && self.stack_frame[pos].callid.is_some_and(|callid| {
+                let cs = &self.store[callid];
+                cs.block_fid.is_none() && cs.block_arg.is_none() && cs.dst.is_none()
+            })
+    }
+
     fn build_return_segments(
         &mut self,
         frame: &mut JitStackFrame,
@@ -5108,6 +5155,7 @@ impl<'a> JitContext<'a> {
         }
         frame.float_return = self.float_return_ok(frame, &edges);
         let discarded = self.return_discarded_of(frame, self.current_frame_pos());
+        let unused = self.yield_value_unused(frame, self.current_frame_pos());
         let mut target: Vec<FrameRef> = edges[0].chain.clone();
         for ReturnEdge { chain, .. } in edges.iter().skip(1) {
             join_chain(&mut target, chain);
@@ -5220,9 +5268,10 @@ impl<'a> JitContext<'a> {
                 let src = float_ret_src(inner.mode(ret_slot))
                     .expect("float_return edge carries no raw f64");
                 ir.float_ret_store(src);
-            } else if discarded && callee_frameless {
+            } else if (discarded || unused) && callee_frameless {
                 // Nothing reads the result of a frameless call that
-                // discards it, nor tests rax for an error return (a
+                // discards it (or of a block whose `yield` does,
+                // `yield_value_unused`), nor tests rax for an error return (a
                 // frameless body has none: its exits leave by redo or
                 // materialization), so the register is left as it is —
                 // an elided object kept in the slot is never built.

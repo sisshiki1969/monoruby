@@ -4880,6 +4880,9 @@ pub(super) enum AsmInst {
         /// once every frame's final size is known.
         offset: DynVarOffset,
         reg: SlotId,
+        /// The register loaded into: `rax`, or the pool register the
+        /// value is bound to as a resident (the `LoadDynVar` arm).
+        dst: GP,
     },
     /// DynVar(dst) = src
     StoreDynVar {

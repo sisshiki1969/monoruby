@@ -943,7 +943,10 @@ impl Codegen {
                 // This frame's own entry, pushed by `gen_machine_code`
                 // (the only caller of `gen_asm`).
                 *self.self_ivars_prepared.last_mut().unwrap() = covered || heap_len.is_some();
-                self.emit_preparation(heap_len);
+                // A frameless block takes its parameters in pool
+                // registers (`JitContext::yield_entry_regs`), bound after
+                // this check: its call must keep them.
+                self.emit_preparation(heap_len, frame.frameless);
                 // Such a callee is entered with its caller's ivar buffer in
                 // the base register (`send_frameless`), and the check may
                 // have grown the table: load it afresh.
@@ -1679,14 +1682,14 @@ impl Codegen {
                 let src = GP::Rdi;
                 self.emit_guard_float_to_outer_home_f(src, disp, &deopt);
             }
-            AsmInst::LoadDynVarSpecialized { offset, reg } => {
+            AsmInst::LoadDynVarSpecialized { offset, reg, dst } => {
                 let off = offset.unwrap_concrete();
                 self.lower_via_inline(
                     store,
                     labels,
                     frame.base_stack_offset,
                     move |cg, _, _, _| {
-                        cg.load_dyn_var_specialized(off, reg);
+                        cg.load_dyn_var_specialized(off, reg, dst);
                     },
                 );
             }

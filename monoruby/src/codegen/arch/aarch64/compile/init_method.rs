@@ -66,7 +66,15 @@ impl Codegen {
     /// paths can write straight to a slot); grow it via `extend_ivar` otherwise.
     /// A no-op when no heap ivar is accessed or self is always-frozen. Mirrors
     /// x86 `emit_preparation` (inline cold path instead of a page-1 split).
-    pub(in crate::codegen::jitgen) fn emit_preparation(&mut self, heap_len: Option<usize>) {
+    ///
+    /// *keep_pool*: the GP pool registers (x5–x8) are live across the
+    /// check (a frameless block entered with parameters in them), so the
+    /// call that extends the table saves them.
+    pub(in crate::codegen::jitgen) fn emit_preparation(
+        &mut self,
+        heap_len: Option<usize>,
+        keep_pool: bool,
+    ) {
         let Some(heap_len) = heap_len else {
             return;
         };
@@ -99,8 +107,31 @@ impl Codegen {
         monoasm_arm64!(&mut self.jit,
             extend:
             str x30, [sp, #-16]!;
+        );
+        if keep_pool {
+            debug_assert_eq!(
+                crate::codegen::jitgen::gp_alloc::GP_ALLOC_SET
+                    .iter()
+                    .map(|r| r.a64().0)
+                    .collect::<Vec<_>>(),
+                [5, 6, 7, 8]
+            );
+            monoasm_arm64!(&mut self.jit,
+                stp x5, x6, [sp, #(-16)]!;
+                stp x7, x8, [sp, #(-16)]!;
+            );
+        }
+        monoasm_arm64!(&mut self.jit,
             mov x9, (f);
             blr x9;
+        );
+        if keep_pool {
+            monoasm_arm64!(&mut self.jit,
+                ldp x7, x8, [sp], #(16);
+                ldp x5, x6, [sp], #(16);
+            );
+        }
+        monoasm_arm64!(&mut self.jit,
             ldr x30, [sp], #16;
         );
         // The call clobbered rdi (x4, caller-saved); put `self` back.
