@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-12e6e1f4.js";
+            window.path_to_searchindex_js = "../searchindex-4ddb645a.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -401,7 +401,13 @@ several positions, so <code>Store::resolution_holds</code> counts them then. Bef
 so every unit with a specialized <code>initialize</code> that calls <code>super</code>
 (<code>Class#new</code> inlining one) recompiled on <em>every</em> class-version move:
 shipit, whose Loofah <code>extend</code>s each node it scrubs, filled the 1 GiB code
-page that way.</li>
+page that way.
+A <code>super</code> entry records no visibility (<code>JitContext::site_visibility</code>):
+a <code>super</code> reaches its method whatever the visibility, and <code>check_super</code>
+has none to answer with. A compiled <code>super</code> call used to record
+<code>Public</code>, which no re-asked answer equals, so its unit still failed
+every salvage it reached and was compiled again by each <code>def</code> of the
+method’s own name anywhere, <code>initialize</code> above all (#3374).</li>
 </ul>
 <p><strong>Specialized children salvage their owner.</strong> A child’s guard reads the
 owner’s word, and the owner’s cache map covers the child’s call sites, so
