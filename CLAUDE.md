@@ -462,7 +462,7 @@ instance (`vm::Vm`, see "Interpreter instance" below).
 
 1. A type guard fails (type changed at runtime)
 2. Class version mismatch (a method was defined/removed/re-scoped anywhere)
-3. Const version mismatch (a constant whose name the code folded was assigned/removed/re-scoped, or an `include` / `prepend` anywhere)
+3. Const version mismatch (a constant whose name the code folded was assigned/removed/re-scoped, or a module holding a constant of that name was mixed in somewhere)
 4. BOP (basic-op) redefinition
 
 **Recompilation** reasons (`RecompileReason`, `executor.rs`): `NotCached`,
@@ -474,8 +474,9 @@ watched rare side has turned cold; `doc/cold_branches.md`).
 **Salvage** — a version-guard failure usually does *not* recompile. The
 class version is global, so any `def` anywhere moves it. Constants are
 invalidated by name (`ClassInfoTable::const_name_changed`: an `X = 1`
-fails only the VM caches and compiled units that involve `X`), with a
-global move only for `include` / `prepend`. Each compilation unit records what it actually assumed (its
+fails only the VM caches and compiled units that involve `X`; an
+`include` / `prepend` does the same for each constant the module holds,
+`ClassInfoTable::constants_mixed_in`). Each compilation unit records what it actually assumed (its
 resolved call sites, its folded constants) and re-validates on a miss. If
 every assumption still holds, the unit's patchable version word is stamped
 with the current version and the code stands. Only a genuine change

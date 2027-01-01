@@ -3236,7 +3236,7 @@ fn extend_object(
     if new_singleton {
         class.include_module_into_new_singleton(include_module)?;
     } else {
-        class.include_module(include_module)?;
+        globals.store.include_module(class, include_module)?;
     }
     Ok(obj)
 }
