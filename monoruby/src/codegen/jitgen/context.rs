@@ -14,6 +14,7 @@ use cond_fusion::CondFusion;
 pub(in crate::codegen) use deps::UnitDeps;
 use frame_cfg::FrameCfg;
 pub(in crate::codegen) use frameless::FramelessPolicy;
+pub(in crate::codegen::jitgen) use frameless::UnitFailure;
 
 ///
 /// Unique identifier for a specialized method / block frame within a
