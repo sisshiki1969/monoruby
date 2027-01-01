@@ -318,6 +318,7 @@ remembered set の実体(列挙)は `Allocator::remembered`(Vec)であり、ヘ�
 
 ```
 old_count >= old_major_threshold  ||  minors_since_major >= MAX_MINORS_PER_MAJOR
+  ||  (頼まれた収集でなく && major_pays && major_is_cheap(old_count, live_after_gc))
     → Major     それ以外 → Minor
 ```
 
@@ -368,6 +369,33 @@ old_count >= old_major_threshold  ||  minors_since_major >= MAX_MINORS_PER_MAJOR
     hexapdf で 10% 増える。2 倍は hexapdf に効かない(最大 303 MiB)。
   - 定常状態の splay は変わらない(生きた 102 万セルの大半が若いまま入れ替わるので、
     マイナーでもほぼ全部をマークする。CRuby も同じベンチで GC が約 50%)。
+- **安くて効くときのメジャー**(#3370; `major_is_cheap`, `major_paid`,
+  `major_pays`): 次の二つを両方満たすあいだ、マイナーで済む収集をメジャーにする。
+  - 費用: old 世代が若い生存者の 1/4 以下(`CHEAP_MAJOR_DIVISOR = 4`。
+    `old_count <= (live_after_gc - old_count) / 4`)。メジャーはマイナーがマークする
+    ものに加えて old 世代をマークするので、マークの量は多くて 25% 増える。
+  - 効果: 直前のメジャーが、出会った old 世代の 1/4 以上を死んでいると見つけた
+    (`PAYING_MAJOR_DIVISOR = 4`)。メジャーのたびに測る(マークの前の `old_count` と、
+    `prepare_sweep` が死んだ old を落とす前後の差)。頼まれたメジャーや
+    「マイナーに続くメジャー」でも測る。最初は偽で、どれかのメジャーがごみを
+    見つけるまでこの規則は働かない。old 世代が空だったメジャーは何も示していない
+    ので偽にする。
+  - マイナーは old 世代を生きているものとして扱い、死んだ old が指すものも残す。
+    splay の木のようにオブジェクトが年齢に関係なく死ぬと、昇格したものの大半が
+    まもなく死に(メジャーは毎回 old 世代の 41〜45% を死んでいると見つける)、
+    あいだのマイナーはそれとそのバッファを抱え続ける。全部の収集をメジャーにすると
+    splay のヒープは 534 ページが 404 ページになった。
+  - 効果の条件がないと、効かないプログラムで損をする。string_malloc_pressure は
+    メジャーが 3 回から 147 回、ruby-lsp は 0 回から 24 回になり(GC の時間が
+    10〜20% 増)、どちらも何も回収しない(old 世代は起動時に読み込んだもので、
+    死なない)。erubi と chunky-png では起動直後(生存 2,000 セル)のメジャー 1 回で
+    その後のヒープの並びが変わり、収集が 4%、14% 増えた。
+  - 18 本のベンチマークで、この規則で変わったのは splay(80 反復でマイナー 46 回と
+    メジャー 18 回が 7 回と 32 回。§11 の下限だけのときの RSS 303 MiB が 260 MiB)、
+    hexapdf(メジャー 22 回が 26 回)、string_malloc_pressure(3 回が 4 回)だけ。
+  - `GC.start(full_mark: false)` はマイナーを頼んでいるので、この規則の対象外。
+  - rubykon と binarytrees もメジャーが old 世代の 91%、65% をごみと見つけるが、
+    old 世代が若い側の 1/4 を超えるので費用の条件を満たさない。
 - `GC.start` は `GC_FORCE_MAJOR` を立てるので、次の収集は無条件にメジャー。
 
 ### 6.2 マークビットマップの準備
@@ -986,9 +1014,21 @@ RSS に残る(lee: 生存 22 ページに対して常駐 ~140 ページ、30 MB)
 - `request_gc_if_malloc_over`(`alloc.rs`)が `MALLOC_AMOUNT >= MALLOC_GC_THRESHOLD`
   で poll ワードの GC レーンを立てる(GC 要求;割り当てフリーで安全)。
 - 閾値 `MALLOC_GC_THRESHOLD` は各 GC 後に
-  `live + max((live - metadata)/2, MALLOC_THRESHOLD)` へ再設定(`malloc_trigger`, `alloc.rs`)。
+  `live + max((live - metadata)/2, cells * MALLOC_HEADROOM_PER_CELL, MALLOC_THRESHOLD)`
+  へ再設定(`malloc_trigger`, `alloc.rs`)。
   加算のみだと巨大ヒープでも 256KB ごとに GC してしまうので、乗算項で比例させる。
   `live` は収集が見た量から、そのスイープが解放した分を引いたもの(§9 の遅延スイープ)。
+- `cells` は直前の収集が残したセルの数(`live_after_gc`)、
+  `MALLOC_HEADROOM_PER_CELL = 40` バイト(#3369)。生存バッファの半分という余裕は
+  生きている**バイト**に比例するが、収集の費用はセルのマークで決まる。小さな
+  オブジェクトが多いヒープはバイトが少ない: splay は生きた 103 万オブジェクトが
+  41 MB しか持たず(葉は 10 要素の Array と 35 バイトの String)、1 反復で 16 MB を
+  確保するので、20 MB ごと、オブジェクトヒープの半分が空いたまま収集されていた。
+  下限はオブジェクト 1 個あたりのバッファが 80 バイト未満のヒープでだけ効く。
+  18 本のベンチマークでは splay だけで(erubi は 1 個あたり 1.2 KB)、ほかは収集の
+  回数が変わらない。splay は §6.1 の「安くて効くときのメジャー」と合わせて、
+  80 反復の収集が 64 回から 39 回、GC の時間が 3.0 秒から 2.0 秒、RSS は 262 MiB が
+  260 MiB。下限だけだと 41 回、303 MiB。64 バイトにすると 30 回、338 MiB。
 - `metadata`(`METADATA_AMOUNT`)は `live` のうち、読み込んだコードを表すバイト数:
   ソース文字列、`ISeqInfo`、バイトコード、呼び出しサイトなど、どの収集でも解放
   されないもの。アプリケーションでは `live` の大半を占め(railsbench で 64%)、
