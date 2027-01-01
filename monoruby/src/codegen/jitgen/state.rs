@@ -304,6 +304,53 @@ impl AbstractState {
         }
     }
 
+    ///
+    /// The class of the local *slot* of the frame *outer* levels out,
+    /// where the frame's state has one that a value cannot leave:
+    /// Integer for a Fixnum, Float.
+    ///
+    /// The state of a suspended frame is kept current for what this
+    /// compilation stores into it (`widen_outer_slot`,
+    /// `type_outer_slot`) and for the blocks that leave the unit
+    /// (`unbox_to_S_for_outgoing_block`, which gives up the class of
+    /// every local a block assigns). It is not for an object that is
+    /// given a singleton class while the frame is suspended
+    /// (`settle_class_proofs` sees to that when the frame resumes), so
+    /// the class of a heap object is not answered here.
+    ///
+    pub(super) fn outer_stable_class(&self, outer: usize, slot: SlotId) -> Option<Guarded> {
+        match self.outer_mode(outer, slot)? {
+            LinkMode::S(guarded @ (Guarded::Fixnum | Guarded::Float)) => Some(guarded),
+            _ => None,
+        }
+    }
+
+    ///
+    /// The value of the innermost frame's *src* was just stored into the
+    /// local *slot* of the frame *outer* levels out, in its slot: the
+    /// frame's state in this chain says so, where the class is one
+    /// [`Self::outer_stable_class`] answers.
+    ///
+    /// Called right after [`Self::widen_outer_slot`], which left the slot
+    /// `S(Value)`.
+    ///
+    pub(super) fn type_outer_slot(&mut self, outer: usize, slot: SlotId, src: SlotId) {
+        let guarded = match self.mode(src) {
+            LinkMode::S(_) | LinkMode::Sf(_, _) | LinkMode::F(_) | LinkMode::C(_) => {
+                self.guarded(src)
+            }
+            _ => return,
+        };
+        if !matches!(guarded, Guarded::Fixnum | Guarded::Float) {
+            return;
+        }
+        if let Some(level) = self.outer_level(outer) {
+            let frame = FrameRef::make_mut(&mut self.frames[level]);
+            debug_assert!(matches!(frame.mode(slot), LinkMode::S(Guarded::Value)));
+            frame.set_mode(slot, LinkMode::S(guarded));
+        }
+    }
+
 
 
     ///
