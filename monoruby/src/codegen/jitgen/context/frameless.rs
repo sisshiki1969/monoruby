@@ -59,6 +59,63 @@ pub(in crate::codegen) struct FramelessPolicy {
     /// What the calls looked at so far would cost a frameless chain, for
     /// the whole compilation (`compile/frameless_call.rs`).
     pub(in crate::codegen::jitgen) costs: FramelessCosts,
+    /// The frameless compiles this compilation has abandoned on their own
+    /// account so far, in any of its walks or in its code generation pass
+    /// (`UnitFailed`): the next one to reach such a site takes over what
+    /// the attempt left behind instead of compiling the body again.
+    pub(in crate::codegen) unit_failed: UnitFailed,
+    /// Every entry `rejected` was given, in order, so that an abandoned
+    /// compile can tell which are its own (`UnitFailure::rejected`).
+    pub(in crate::codegen::jitgen) rejected_log: Vec<(ISeqId, bool)>,
+}
+
+///
+/// The frameless compiles one compilation has abandoned on their own
+/// account, shared by its analysis walks and its code generation pass.
+///
+/// A loop's body is walked once or twice by the analysis and then once
+/// more to generate code, an inner loop's once for each of those, and
+/// every one of them starts with nothing rejected
+/// (`FramelessPolicy::walk_clone`), so that it makes the same frameless
+/// calls as the others. A callee that is not frameless was therefore
+/// compiled and rolled back once per walk. An abandoned compile that met
+/// neither the chain budget nor a refusal (`frameless_reject`) depends on
+/// the site, the classes and the pruning mode alone, which is the key
+/// here, so the next one would be abandoned too.
+///
+/// What is replayed (`JitContext::frameless_replay`) is the compile's
+/// entries in `rejected` and `new_failures`, which keeps the walks'
+/// decisions what they were. A rolled-back compile can leave more than
+/// that in the context — widenings and kept views logged for the outer
+/// frames, the claim barrier, flags of the calling frame — and a walk
+/// that skipped it would then differ from the walk that made it, which
+/// the analysis does not allow of two walks from one entry
+/// (`analyse_backedge_fixpoint`). Such a compile is not recorded
+/// (`JitContext::frameless_residue`) and is made again by every walk.
+///
+pub(in crate::codegen) type UnitFailed = std::rc::Rc<UnitFailedTable>;
+
+/// See `UnitFailed`.
+#[derive(Default)]
+pub(in crate::codegen) struct UnitFailedTable {
+    /// By the site and the pruning mode the compile started in
+    /// (`FramelessPolicy::prune_cold_branches`).
+    pub(in crate::codegen::jitgen) table:
+        std::cell::RefCell<HashMap<(FramelessSite, bool), std::rc::Rc<UnitFailure>>>,
+    /// How many compiles were answered from the table
+    /// (`Codegen::frameless_replays`).
+    pub(in crate::codegen) replays: std::cell::Cell<usize>,
+}
+
+/// What an abandoned frameless compile left behind (`UnitFailed`).
+pub(in crate::codegen::jitgen) struct UnitFailure {
+    /// `FramelessPolicy::watch` after it.
+    pub(in crate::codegen::jitgen) watch: bool,
+    /// What it added to `FramelessPolicy::rejected`: the callee, and the
+    /// callees beneath it that were abandoned on the way.
+    pub(in crate::codegen::jitgen) rejected: Vec<(ISeqId, bool)>,
+    /// What it added to `FramelessPolicy::new_failures`, likewise.
+    pub(in crate::codegen::jitgen) failures: Vec<(FramelessSite, bool)>,
 }
 
 impl FramelessPolicy {
@@ -67,7 +124,9 @@ impl FramelessPolicy {
     /// walk, like the code they shape, so a walk makes the same frameless
     /// calls the code generation pass will; what carries over is the
     /// chain the walk may start inside, the pruning mode, the earlier
-    /// compilations' failures, and the cost estimates.
+    /// compilations' failures, the cost estimates, and what this
+    /// compilation's abandoned compiles left behind (`UnitFailed`), which
+    /// the walk replays where it would have abandoned them again.
     ///
     pub(super) fn walk_clone(&self) -> Self {
         Self {
@@ -75,6 +134,7 @@ impl FramelessPolicy {
             prune_cold_branches: self.prune_cold_branches,
             failed: self.failed.clone(),
             costs: self.costs.clone(),
+            unit_failed: self.unit_failed.clone(),
             ..Default::default()
         }
     }

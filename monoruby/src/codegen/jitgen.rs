@@ -861,6 +861,7 @@ impl Codegen {
             // The snapshot goes first: while it shares the set, adding to the
             // set copies all of it.
             let frameless = std::mem::take(&mut ctx.frameless);
+            self.frameless_replays += frameless.unit_failed.replays.get();
             let failures = frameless.new_failures;
             drop(frameless.failed);
             self.note_frameless_failures(failures);

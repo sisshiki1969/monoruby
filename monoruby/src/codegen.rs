@@ -1380,6 +1380,11 @@ pub struct Codegen {
     /// confirm is compiled again at every move of a name it resolved, with
     /// the same answers (#3374), so tests read this.
     pub(crate) class_version_recompiles: usize,
+    /// The frameless compiles that were abandoned without compiling the
+    /// body, because the same compilation had abandoned the same one in
+    /// another of its walks (`jitgen::context::UnitFailed`). The code is
+    /// the same either way, so tests read this.
+    pub(crate) frameless_replays: usize,
     /// Calls lowered in the unit being compiled that wait for their iseq
     /// callee's body for a proven receiver class: `(callee, class, x86: the
     /// address of the `call` through the wrapper / aarch64: the guard-free
@@ -2032,6 +2037,7 @@ impl Codegen {
             contained_panics: 0,
             const_guard_misses: 0,
             class_version_recompiles: 0,
+            frameless_replays: 0,
             late_direct_calls: Vec::new(),
             #[cfg(target_arch = "aarch64")]
             far_branch_mode: false,

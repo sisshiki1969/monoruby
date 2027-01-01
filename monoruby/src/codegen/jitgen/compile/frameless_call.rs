@@ -217,7 +217,7 @@
 
 use super::*;
 use super::method_call::SpecializedCompileResult;
-use crate::codegen::jitgen::context::JitBlockInfo;
+use crate::codegen::jitgen::context::{JitBlockInfo, UnitFailure};
 
 ///
 /// Where the home of a block run by a frameless `yield` is at run time
@@ -843,6 +843,22 @@ struct FramelessEntry {
     chain_bc: usize,
     budget_hits: usize,
     unit_refusals: usize,
+    /// The lengths of `FramelessPolicy::rejected_log` and `new_failures`:
+    /// what is past them when the compile is abandoned is its own.
+    rejected: usize,
+    failures: usize,
+    /// `FramelessPolicy::prune_cold_branches`: the compile starts pruned.
+    prune: bool,
+    residue: FramelessResidue,
+}
+
+/// See `JitContext::frameless_residue`.
+#[derive(Clone, Copy, PartialEq)]
+struct FramelessResidue {
+    widened: usize,
+    kept: usize,
+    claim_barrier: bool,
+    frame: [bool; 4],
 }
 
 impl<'a> JitContext<'a> {
@@ -1039,10 +1055,81 @@ impl<'a> JitContext<'a> {
             self.frameless.budget_rejected.insert(iseq, entry.chain_bc);
         } else {
             self.frameless.rejected.insert(iseq, watch);
+            self.frameless.rejected_log.push((iseq, watch));
             if self.frameless.unit_refusals == entry.unit_refusals {
                 self.frameless.new_failures.push((site, watch));
+                // The other walks of this compilation, and its code
+                // generation pass, take it from here (`UnitFailed`),
+                // unless the compile left more behind than they would
+                // put back: what it logged for the outer frames stays
+                // when it is rolled back (`specialized_compile`), and a
+                // walk that skipped it would not be the walk that made it.
+                if self.frameless_residue() != entry.residue {
+                    return;
+                }
+                let frameless = &self.frameless;
+                let failure = UnitFailure {
+                    watch,
+                    rejected: frameless.rejected_log[entry.rejected..].to_vec(),
+                    failures: frameless.new_failures[entry.failures..].to_vec(),
+                };
+                frameless
+                    .unit_failed
+                    .table
+                    .borrow_mut()
+                    .insert((site, entry.prune), std::rc::Rc::new(failure));
             }
         }
+    }
+
+    ///
+    /// What a frameless compile that is rolled back leaves in the context
+    /// besides its rejections: the widenings and the kept views it logged
+    /// for the outer frames, the claim barrier, and the flags of the frame
+    /// it was called from. Equal before and after means it left none.
+    ///
+    fn frameless_residue(&self) -> FramelessResidue {
+        let frame = self.current_frame();
+        let marks = self.spec_memo_marks();
+        FramelessResidue {
+            widened: marks.widened,
+            kept: marks.kept,
+            claim_barrier: marks.claim_barrier,
+            frame: [
+                frame.had_deopt,
+                frame.generic_yield,
+                frame.has_boxed_return,
+                frame.ivar_heap_accessed,
+            ],
+        }
+    }
+
+    ///
+    /// Has a frameless compile at *site* already been abandoned on its own
+    /// account in this compilation, by another walk or earlier in this one
+    /// (`UnitFailed`)? Then this one is abandoned as that one was, without
+    /// compiling the body: what it left in `rejected` and `new_failures`
+    /// is put there again, and its `watch` is the answer.
+    ///
+    /// Asked where the compile would begin, past the refusals and the
+    /// chain budget, which are answered for this walk and this chain.
+    ///
+    fn frameless_replay(&mut self, site: FramelessSite, entry: FramelessEntry) -> Option<bool> {
+        let unit_failed = &self.frameless.unit_failed;
+        let failure = unit_failed
+            .table
+            .borrow()
+            .get(&(site, entry.prune))
+            .cloned()?;
+        unit_failed.replays.set(unit_failed.replays.get() + 1);
+        for &(iseq, watch) in &failure.rejected {
+            self.frameless.rejected.insert(iseq, watch);
+            self.frameless.rejected_log.push((iseq, watch));
+        }
+        self.frameless
+            .new_failures
+            .extend(failure.failures.iter().copied());
+        Some(failure.watch)
     }
 
     ///
@@ -1054,6 +1141,10 @@ impl<'a> JitContext<'a> {
             chain_bc: self.frameless_chain_entry_bc(),
             budget_hits: self.frameless.budget_hits,
             unit_refusals: self.frameless.unit_refusals,
+            rejected: self.frameless.rejected_log.len(),
+            failures: self.frameless.new_failures.len(),
+            prune: self.frameless.prune_cold_branches,
+            residue: self.frameless_residue(),
         }
     }
 
@@ -1124,6 +1215,11 @@ impl<'a> JitContext<'a> {
         }
         let entry = self.frameless_entry();
         let chain_save = self.frameless_chain_enter(iseq)?;
+        if let Some(watch) = self.frameless_replay(site, entry) {
+            self.frameless.chain_bc = chain_save;
+            self.frameless.watch = watch;
+            return None;
+        }
         let chain_entered = self.frameless.chain_bc;
         // The same rollback as `method_call_with_residual`'s.
         let ir_save = ir.save();
@@ -1239,6 +1335,10 @@ impl<'a> JitContext<'a> {
         }
         let entry = self.frameless_entry();
         let chain_save = self.frameless_chain_enter(iseq)?;
+        if self.frameless_replay(site, entry).is_some() {
+            self.frameless.chain_bc = chain_save;
+            return None;
+        }
         let chain_entered = self.frameless.chain_bc;
         let ir_save = ir.save();
         let state_save = state.clone();

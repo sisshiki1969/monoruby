@@ -1887,6 +1887,54 @@ mod tests {
             "the loop unit's constant-version guard missed {misses} times"
         );
     }
+
+    ///
+    /// A callee that turns out to need a frame is compiled frameless and
+    /// rolled back once per compilation, not once per walk of it.
+    ///
+    /// `wait` is small and loop-free, so the loop of `run` tries it
+    /// frameless; its `Fiber.yield` needs the frame, on a branch side that
+    /// is not cold. The analysis walk of the loop finds that out, and the
+    /// code generation pass, which starts with nothing rejected so as to
+    /// make the same frameless calls as the walk, takes the answer from
+    /// the compilation's table (`jitgen::context::UnitFailed`) instead of
+    /// compiling the body again. The code is the same either way.
+    ///
+    #[test]
+    fn abandoned_frameless_compile_is_not_repeated_by_the_next_walk() {
+        let replays = || CODEGEN.with(|codegen| codegen.borrow().frameless_replays);
+        let before = replays();
+        run_test_once(
+            r#"
+            class FramelessReplayW
+              def initialize; @clk = 0; @t = 0; end
+              def wait
+                @clk += 1
+                Fiber.yield(@clk) if @clk % 4 == 0
+                @clk
+              end
+              def run(n)
+                i = 0
+                while i < n
+                  @t += wait
+                  @t += wait
+                  i += 1
+                end
+                @t
+              end
+            end
+            w = FramelessReplayW.new
+            f = Fiber.new { w.run(400) }
+            res = []
+            res << f.resume while f.alive?
+            [res.size, res.last, res[0], res[99]]
+            "#,
+        );
+        assert!(
+            replays() > before,
+            "no abandoned frameless compile was taken from the compilation's table"
+        );
+    }
 }
 
 /// The loop a compilation unit starts at, for the profiler: its bytecode
