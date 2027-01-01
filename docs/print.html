@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-ef232fd8.js";
+            window.path_to_searchindex_js = "searchindex-bae67b47.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -6652,6 +6652,7 @@ remembered set の実体(列挙)は <code>Allocator::remembered</code>(Vec)で�
 <h2 id="6-世代別-gc-本体allocatorgc-allocrs"><a class="header" href="#6-世代別-gc-本体allocatorgc-allocrs">6. 世代別 GC 本体(<code>Allocator::gc</code>, <code>alloc.rs</code>)</a></h2>
 <h3 id="61-マイナー--メジャーの選択decide_gc_kind-allocrs"><a class="header" href="#61-マイナー--メジャーの選択decide_gc_kind-allocrs">6.1 マイナー / メジャーの選択(<code>decide_gc_kind</code>, <code>alloc.rs</code>)</a></h3>
 <pre><code>old_count &gt;= old_major_threshold  ||  minors_since_major &gt;= MAX_MINORS_PER_MAJOR
+  ||  (頼まれた収集でなく &amp;&amp; major_pays &amp;&amp; major_is_cheap(old_count, live_after_gc))
     → Major     それ以外 → Minor
 </code></pre>
 <ul>
@@ -6703,6 +6704,36 @@ old が 118,817 個に戻ったあとも実行の終わりまでメジャーが�
 hexapdf で 10% 増える。2 倍は hexapdf に効かない(最大 303 MiB)。</li>
 <li>定常状態の splay は変わらない(生きた 102 万セルの大半が若いまま入れ替わるので、
 マイナーでもほぼ全部をマークする。CRuby も同じベンチで GC が約 50%)。</li>
+</ul>
+</li>
+<li><strong>安くて効くときのメジャー</strong>(#3370; <code>major_is_cheap</code>, <code>major_paid</code>,
+<code>major_pays</code>): 次の二つを両方満たすあいだ、マイナーで済む収集をメジャーにする。
+<ul>
+<li>費用: old 世代が若い生存者の 1/4 以下(<code>CHEAP_MAJOR_DIVISOR = 4</code>。
+<code>old_count &lt;= (live_after_gc - old_count) / 4</code>)。メジャーはマイナーがマークする
+ものに加えて old 世代をマークするので、マークの量は多くて 25% 増える。</li>
+<li>効果: 直前のメジャーが、出会った old 世代の 1/4 以上を死んでいると見つけた
+(<code>PAYING_MAJOR_DIVISOR = 4</code>)。メジャーのたびに測る(マークの前の <code>old_count</code> と、
+<code>prepare_sweep</code> が死んだ old を落とす前後の差)。頼まれたメジャーや
+「マイナーに続くメジャー」でも測る。最初は偽で、どれかのメジャーがごみを
+見つけるまでこの規則は働かない。old 世代が空だったメジャーは何も示していない
+ので偽にする。</li>
+<li>マイナーは old 世代を生きているものとして扱い、死んだ old が指すものも残す。
+splay の木のようにオブジェクトが年齢に関係なく死ぬと、昇格したものの大半が
+まもなく死に(メジャーは毎回 old 世代の 41〜45% を死んでいると見つける)、
+あいだのマイナーはそれとそのバッファを抱え続ける。全部の収集をメジャーにすると
+splay のヒープは 534 ページが 404 ページになった。</li>
+<li>効果の条件がないと、効かないプログラムで損をする。string_malloc_pressure は
+メジャーが 3 回から 147 回、ruby-lsp は 0 回から 24 回になり(GC の時間が
+10〜20% 増)、どちらも何も回収しない(old 世代は起動時に読み込んだもので、
+死なない)。erubi と chunky-png では起動直後(生存 2,000 セル)のメジャー 1 回で
+その後のヒープの並びが変わり、収集が 4%、14% 増えた。</li>
+<li>18 本のベンチマークで、この規則で変わったのは splay(80 反復でマイナー 46 回と
+メジャー 18 回が 7 回と 32 回。§11 の下限だけのときの RSS 303 MiB が 260 MiB)、
+hexapdf(メジャー 22 回が 26 回)、string_malloc_pressure(3 回が 4 回)だけ。</li>
+<li><code>GC.start(full_mark: false)</code> はマイナーを頼んでいるので、この規則の対象外。</li>
+<li>rubykon と binarytrees もメジャーが old 世代の 91%、65% をごみと見つけるが、
+old 世代が若い側の 1/4 を超えるので費用の条件を満たさない。</li>
 </ul>
 </li>
 <li><code>GC.start</code> は <code>GC_FORCE_MAJOR</code> を立てるので、次の収集は無条件にメジャー。</li>
@@ -7265,9 +7296,21 @@ mimalloc は <code>no_thp</code> 付きでビルドする(既定フィーチャ 
 <li><code>request_gc_if_malloc_over</code>(<code>alloc.rs</code>)が <code>MALLOC_AMOUNT &gt;= MALLOC_GC_THRESHOLD</code>
 で poll ワードの GC レーンを立てる(GC 要求;割り当てフリーで安全)。</li>
 <li>閾値 <code>MALLOC_GC_THRESHOLD</code> は各 GC 後に
-<code>live + max((live - metadata)/2, MALLOC_THRESHOLD)</code> へ再設定(<code>malloc_trigger</code>, <code>alloc.rs</code>)。
+<code>live + max((live - metadata)/2, cells * MALLOC_HEADROOM_PER_CELL, MALLOC_THRESHOLD)</code>
+へ再設定(<code>malloc_trigger</code>, <code>alloc.rs</code>)。
 加算のみだと巨大ヒープでも 256KB ごとに GC してしまうので、乗算項で比例させる。
 <code>live</code> は収集が見た量から、そのスイープが解放した分を引いたもの(§9 の遅延スイープ)。</li>
+<li><code>cells</code> は直前の収集が残したセルの数(<code>live_after_gc</code>)、
+<code>MALLOC_HEADROOM_PER_CELL = 40</code> バイト(#3369)。生存バッファの半分という余裕は
+生きている<strong>バイト</strong>に比例するが、収集の費用はセルのマークで決まる。小さな
+オブジェクトが多いヒープはバイトが少ない: splay は生きた 103 万オブジェクトが
+41 MB しか持たず(葉は 10 要素の Array と 35 バイトの String)、1 反復で 16 MB を
+確保するので、20 MB ごと、オブジェクトヒープの半分が空いたまま収集されていた。
+下限はオブジェクト 1 個あたりのバッファが 80 バイト未満のヒープでだけ効く。
+18 本のベンチマークでは splay だけで(erubi は 1 個あたり 1.2 KB)、ほかは収集の
+回数が変わらない。splay は §6.1 の「安くて効くときのメジャー」と合わせて、
+80 反復の収集が 64 回から 39 回、GC の時間が 3.0 秒から 2.0 秒、RSS は 262 MiB が
+260 MiB。下限だけだと 41 回、303 MiB。64 バイトにすると 30 回、338 MiB。</li>
 <li><code>metadata</code>(<code>METADATA_AMOUNT</code>)は <code>live</code> のうち、読み込んだコードを表すバイト数:
 ソース文字列、<code>ISeqInfo</code>、バイトコード、呼び出しサイトなど、どの収集でも解放
 されないもの。アプリケーションでは <code>live</code> の大半を占め(railsbench で 64%)、
