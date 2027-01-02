@@ -1203,6 +1203,13 @@ impl SlotState {
             // *speculative* loop-entry promotion into a `VirtFPReg` is not
             // worth it and is exercised wrongly under register pressure (the
             // `stress-spill-pool` path); leave the slot boxed in that case.
+            // Liveness may already have unboxed the entry slot. When
+            // the back edge also keeps its boxed Float, retain both views.
+            // Dropping the slot here loses heap identity and forces a
+            // fresh box on every live copy in the loop.
+            if adopt_sf(i) && matches!(self.mode(i), LinkMode::Sf(_, SfGuarded::Float)) {
+                continue;
+            }
             if adopt_sf(i) && matches!(self.mode(i), LinkMode::S(_)) {
                 self.try_set_new_Sf(i, SfGuarded::Float);
             } else if adopt(i) && matches!(self.mode(i), LinkMode::S(_) | LinkMode::Sf(_, _)) {
@@ -1240,28 +1247,26 @@ impl SlotState {
     }
 
     ///
-    /// Whether some local of this frame is a float literal (`C(v)`, *v* a
-    /// Float).
+    /// Whether any local can be promoted by [`Self::float_literal_to_F`].
     ///
-    pub(in crate::codegen::jitgen) fn has_float_literal_local(&self) -> bool {
+    pub(in crate::codegen::jitgen) fn has_flonum_literal_local(&self) -> bool {
         self.locals()
-            .any(|slot| matches!(self.mode(slot), LinkMode::C(v) if v.try_float().is_some()))
+            .any(|slot| matches!(self.mode(slot), LinkMode::C(v) if v.is_flonum()))
     }
 
     ///
-    /// A float literal local (`C(v)`, *v* a Float) becomes a float in a
-    /// register or spill slot (`F`); anything else is left alone.
+    /// Only an immediate flonum can be reconstructed from its bits. A
+    /// block may never write this local (e.g. an empty iterator), in
+    /// which case a heap Float must still be the very same object.
     ///
     #[allow(non_snake_case)]
     pub(in crate::codegen::jitgen) fn float_literal_to_F(&mut self, ir: &mut AsmIr, slot: SlotId) {
         if !self.locals().contains(&slot) {
             return;
         }
-        if let LinkMode::C(v) = self.mode(slot)
-            && let Some(f) = v.try_float()
-        {
+        if let Some(f) = self.is_flonum_literal(slot) {
             let x = self.set_new_F(slot);
-            ir.f64_to_fpr(f, x);
+            ir.f64_to_fpr(f.get(), x);
         }
     }
 
@@ -1581,7 +1586,7 @@ impl SlotState {
 
     /// Stage-A use propagation: where *slot*'s value came from, if it was
     /// loaded through the frame chain (`outer` levels out, slot `src`).
-    pub(super) fn dynvar_src(&self, slot: SlotId) -> Option<(u16, SlotId)> {
+    pub(in crate::codegen::jitgen) fn dynvar_src(&self, slot: SlotId) -> Option<(u16, SlotId)> {
         self.slots[slot.0 as usize].dynvar_src
     }
 
@@ -2145,6 +2150,19 @@ impl SlotState {
             v.is_immediate()?.try_fixnum().map(|_| v)
         } else {
             None
+        }
+    }
+
+    /// A raw transfer can reconstruct a Float only if the value has no
+    /// previous box to preserve. An outer home is borrowed, even when
+    /// this frame sees just an F. The caller must also check that it is
+    /// giving up the source, rather than duplicating a live value.
+    pub(in crate::codegen::jitgen) fn float_transfer(&self, slot: SlotId) -> Option<OuterFprSrc> {
+        match self.mode(slot) {
+            LinkMode::F(x) if self.dynvar_src(slot).is_none() => Some(OuterFprSrc::Fpr(x)),
+            _ => self
+                .is_flonum_literal(slot)
+                .map(|f| OuterFprSrc::Imm(f.get().to_bits())),
         }
     }
 

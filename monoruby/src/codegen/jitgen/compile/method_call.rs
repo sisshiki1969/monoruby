@@ -1857,7 +1857,7 @@ impl<'a> JitContext<'a> {
                 // float in the same slot is carried in a spill home
                 // instead (`Keep::Claims` below). Give the literal the
                 // same start (doc/fixpoint_engine_plan.md §5.4).
-                if state.has_float_literal_local()
+                if state.has_flonum_literal_local()
                     && let Some(block) = callsite.block_fid.and_then(|fid| self.store[fid].is_iseq())
                 {
                     for slot in self.block_float_accumulators(block) {
@@ -3870,10 +3870,7 @@ impl<'a> JitContext<'a> {
         } else {
             JitArgumentInfo::default()
         };
-        // A frameless iterator's block reaches this frame's locals, as a
-        // framed callee's does.
-        let leaves_locals = frameless && self.store[callid].block_fid.is_none();
-        let float_args = self.plan_float_args(state, &mut args_info, fid, callid, leaves_locals);
+        let float_args = self.plan_float_args(state, &mut args_info, fid, callid, frameless);
         // What this frame is holding as a constant on the way in. The
         // callee's compile may take some of those claims away — its block
         // stores into our frame, and `store_dynvar` says so — and a claim
@@ -4341,18 +4338,15 @@ impl<'a> JitContext<'a> {
     /// the caller's slots out from under it — but only its *locals*
     /// (`AbstractState::barrier_outer_claims` walks `locals()`, and the
     /// kept outer views it drains are of locals too), so a temp still
-    /// holds at `set_arguments` what it held here. A frameless callee
-    /// cannot widen anything (no block, no frame-pushing call survives its
-    /// compile), so its call site may pass a local as well — and, having
-    /// no safepoint, leaves the register-passed parameter's slot unwritten
-    /// (`AbstractState::fill_window`).
+    /// holds at `set_arguments` what it held here. A frameless call
+    /// leaves the register-passed parameter's slot unwritten
+    /// (`AbstractState::fill_window`), so passing a borrowed Float that
+    /// way would lose the caller's original Value.
     ///
     /// Everything from the call's `fpr_save_cont` to the callee's entry
     /// poll preserves the pool: the frame setup and the call write no fpr,
     /// the prologue's nil-fill is integer stores, and the poll's slow path
-    /// saves and restores the pool around `execute_gc`. The poll's own
-    /// write-back is what first gives the parameter a boxed slot, which is
-    /// exactly the `LinkMode::F` contract.
+    /// saves and restores the pool around `execute_gc`.
     ///
     fn plan_float_args(
         &self,
@@ -4360,9 +4354,6 @@ impl<'a> JitContext<'a> {
         args_info: &mut JitArgumentInfo,
         callee_fid: FuncId,
         callid: CallSiteId,
-        // The callee is compiled frameless (`compile/frameless_call.rs`):
-        // a body with no block and no frame-pushing call, which leaves
-        // the caller's locals alone, so they can travel in a register too.
         frameless: bool,
     ) -> Vec<(SlotId, FPReg)> {
         use crate::codegen::jitgen::state::SfGuarded;
@@ -4389,7 +4380,9 @@ impl<'a> JitContext<'a> {
         // one would box on the way in.
         let fpr_resident =
             |slot: SlotId| matches!(state.mode(slot), LinkMode::F(_) | LinkMode::Sf(_, _));
-        if fpr_resident(cs.recv) || (!frameless && cs.args < state.temp_start()) {
+        // A frameless iterator's block can still reach the caller's locals.
+        let leaves_locals = frameless && cs.block_fid.is_none();
+        if fpr_resident(cs.recv) || (!leaves_locals && cs.args < state.temp_start()) {
             return vec![];
         }
         // Only a Float travels in a register. The register of an `Sf`
@@ -4400,12 +4393,21 @@ impl<'a> JitContext<'a> {
         let sources: Vec<(SlotId, FPReg)> = (0..cs.pos_num)
             .filter_map(|i| {
                 let slot = cs.args + i;
-                match state.arg_mode(cs, slot) {
-                    LinkMode::F(x) | LinkMode::Sf(x, SfGuarded::Float) => {
-                        Some((SlotId(1 + i as u16), x))
+                let x = match state.arg_mode(cs, slot) {
+                    // A real frame also gets the boxed argument. A
+                    // frameless window omits it, so only hand over
+                    // unshared computed temporaries in a register.
+                    LinkMode::F(x) | LinkMode::Sf(x, SfGuarded::Float) if !frameless => x,
+                    LinkMode::F(x)
+                        if slot >= state.temp_start()
+                            && state.dynvar_src(slot).is_none()
+                            && !state.fpr_shared(x, slot) =>
+                    {
+                        x
                     }
-                    _ => None,
-                }
+                    _ => return None,
+                };
+                Some((SlotId(1 + i as u16), x))
             })
             .collect();
         if sources.is_empty() {
