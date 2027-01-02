@@ -87,7 +87,10 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(ARRAY_CLASS, "to_h", to_h, 0);
     let array_hash = globals.define_builtin_func(ARRAY_CLASS, "hash", hash, 0);
     globals.store.set_array_hash_fid(array_hash);
-    globals.define_builtin(ARRAY_CLASS, builtin_sig("+", ADD_SIG));
+    globals.define_builtin(
+        ARRAY_CLASS,
+        builtin_sig("+", ADD_SIG).inline(inline_gen2!(array_add_gen)),
+    );
     globals.define_builtin(ARRAY_CLASS, builtin_sig("-", SUB_SIG));
     globals.define_builtin(ARRAY_CLASS, builtin_sig("*", MUL_SIG));
     globals.define_builtin(ARRAY_CLASS, builtin_sig("&", AND_SIG));
@@ -977,11 +980,61 @@ fn add(
     _: BytecodePtr,
     arg0: Value,
 ) -> Result<Value> {
-    let lhs = lfp.self_val().as_array();
+    // to_ary can mutate the receiver or run GC. Borrow both slices afterwards.
     let rhs = arg0.coerce_to_array(vm, globals)?;
+    Ok(add_arrays(lfp.self_val().as_array_inner(), &rhs))
+}
+
+fn add_arrays(lhs: &[Value], rhs: &[Value]) -> Value {
     let mut v = lhs.to_vec();
-    v.extend_from_slice(&rhs);
-    Ok(Value::array_from_vec(v))
+    v.extend_from_slice(rhs);
+    Value::array_from_vec(v)
+}
+
+extern "C" fn array_add(_: &mut Executor, _: &Globals, lhs: Value, rhs: Value) -> Value {
+    add_arrays(lhs.as_array_inner(), rhs.as_array_inner())
+}
+
+/// The ordinary send guards the receiver and method definition. Require
+/// an Array argument before bypassing the builtin's to_ary conversion.
+fn array_add_gen(
+    state: &mut AbstractState,
+    ir: &mut AsmIr,
+    ctx: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    recv_class: Option<CachedClass>,
+    arg_class: Option<CachedClass>,
+) -> bool {
+    let array = CachedClass::from_class(ARRAY_CLASS);
+    let site = &store[callid];
+    if recv_class != Some(array)
+        || !site.is_simple()
+        || site.pos_num != 1
+        || arg_class != Some(array)
+    {
+        return false;
+    }
+    // Do not keep specializing a site that also needs implicit conversion.
+    if site.pmc.overflow() != 0
+        || site
+            .pmc
+            .entries()
+            .iter()
+            .any(|e| e.recv == array && e.arg != Some(array))
+    {
+        return false;
+    }
+    state.load(ir, site.args, GP::Rcx);
+    state.load(ir, site.recv, GP::Rdx);
+    let miss = ctx.arg_miss_deopt(state, ir);
+    state.guard_class(ir, site.args, GP::Rcx, array, miss);
+    let using_fpr = state.get_using_fpr(ir);
+    ir.fpr_save(using_fpr);
+    ir.inline_keeping_ivar_base(|cg, _, _, _| cg.emit_call_2args(array_add as *const () as u64));
+    ir.fpr_restore(using_fpr);
+    state.def_reg2acc_class(ir, GP::Rax, site.dst, ARRAY_CLASS);
+    true
 }
 
 ///
