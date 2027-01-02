@@ -1,6 +1,62 @@
 use crate::tests::*;
 
 #[test]
+fn array_add_hot_dispatch() {
+    run_test_once(
+        r#"
+        def combine(a, b) = a + b
+        a = [1, 2]
+        500.times { combine(a, [3]) }
+        class Conversion
+          def initialize(a) = @a = a
+          def to_ary
+            @a << 4
+            GC.start
+            [5]
+          end
+        end
+        converted = combine(a, Conversion.new(a))
+        invalid = begin
+          combine(a, Object.new)
+        rescue TypeError
+          :type_error
+        end
+        class Child < Array; end
+        child = combine(Child.new(a), [6])
+        class Array
+          alias old_add +
+          def +(other) = :changed
+        end
+        [converted, invalid, child.class.name, child, combine(a, [7]), a.old_add([7])]
+        "#,
+    );
+}
+
+#[test]
+fn array_add_hot_views_and_aliasing() {
+    run_test_once(
+        r#"
+        def combine(a, b) = a + b
+        root = (0...64).to_a.freeze
+        view = root[8, 24]
+        other = root[16, 24]
+        500.times { combine(view, other) }
+        result = combine(view, other)
+        result[0] = :modified
+        view[1] = :left
+        other[2] = :right
+        obj = Object.new
+        a = [obj].freeze
+        doubled = combine(a, a)
+        copy = combine(a, [])
+        GC.start
+        [result.size, result[1], result[26], view[0], root[8], doubled.size,
+         doubled[1].equal?(obj), copy.equal?(a), copy.frozen?, copy[0].equal?(obj)]
+        "#,
+    );
+}
+
+#[test]
 fn array_first_last_ruby() {
     // `first` / `last` are Ruby over `__aref` and the native
     // `__first` / `__last`: no argument, an Integer count, a coerced
