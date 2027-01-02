@@ -57,18 +57,17 @@ use crate::jitgen::SlotId;
 /// The extra registers are callee-saved by the native ABI, but a Ruby call
 /// may overwrite them during setup (e.g. r15 holds FuncData on x86-64).
 /// Like the caller-saved registers, they participate in every GP flush.
+#[cfg(target_arch = "x86_64")]
+pub(in crate::codegen::jitgen) const GP_ALLOC_SET: &[GP] =
+    &[GP::R8, GP::R9, GP::R15, GP::R10, GP::R11];
+
+#[cfg(target_arch = "aarch64")]
 pub(in crate::codegen::jitgen) const GP_ALLOC_SET: &[GP] = &[
     GP::R8,
     GP::R9,
-    #[cfg(target_arch = "x86_64")]
-    GP::R15,
-    #[cfg(target_arch = "aarch64")]
     GP::X27,
-    #[cfg(target_arch = "aarch64")]
     GP::X28,
-    #[cfg(all(target_arch = "aarch64", feature = "aarch64-gp8"))]
     GP::X25,
-    #[cfg(all(target_arch = "aarch64", feature = "aarch64-gp8"))]
     GP::X26,
     GP::R10,
     GP::R11,

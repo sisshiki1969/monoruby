@@ -154,8 +154,7 @@ two operands and a distinct result.
 | Target | Allocation order | Loop pins, in priority order |
 | --- | --- | --- |
 | x86-64 | `r8, r9, r15, r10, r11` | `r11, r10` |
-| AArch64 | `x5, x6, x27, x28, x7, x8` | `x8, x7` |
-| AArch64 with `aarch64-gp8` | `x5, x6, x27, x28, x25, x26, x7, x8` | `x8, x7` |
+| AArch64 | `x5, x6, x27, x28, x25, x26, x7, x8` | `x8, x7` |
 
 The native ABI preserves the extra registers. Internal Ruby calls can
 reuse them for call setup, so the allocator still flushes the whole pool

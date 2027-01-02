@@ -2819,8 +2819,8 @@ impl Codegen {
         evict: AsmEvict,
     ) {
         // As in the VM's `a64_op_yield`, x25/x26 hold the outer LFP and
-        // FuncData across C calls. Even with `aarch64-gp8`, the caller
-        // has flushed the GP pool before argument setup. The surrounding
+        // FuncData across C calls. The caller has already flushed the GP
+        // pool before using these registers for argument setup. The surrounding
         // fpr_save_cont already reserved the continuation frame.
         let lfp = GP::R14.a64().0; // x22
         let f_yield = runtime::get_yield_data as *const () as u64;
