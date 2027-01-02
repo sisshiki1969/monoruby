@@ -982,17 +982,29 @@ fn add(
 ) -> Result<Value> {
     // to_ary can mutate the receiver or run GC. Borrow both slices afterwards.
     let rhs = arg0.coerce_to_array(vm, globals)?;
-    Ok(add_arrays(lfp.self_val().as_array_inner(), &rhs))
+    add_arrays(lfp.self_val().as_array_inner(), &rhs)
 }
 
-fn add_arrays(lhs: &[Value], rhs: &[Value]) -> Value {
-    let mut v = lhs.to_vec();
-    v.extend_from_slice(rhs);
-    Value::array_from_vec(v)
+fn add_arrays(lhs: &[Value], rhs: &[Value]) -> Result<Value> {
+    // With one empty operand a single slice copy is enough. Keep the
+    // fallible allocation path for unusually large arrays.
+    if lhs.is_empty() || rhs.is_empty() {
+        let src = if rhs.is_empty() { lhs } else { rhs };
+        if src.len() <= ARY_CAPA_PROBE {
+            return Ok(Value::array_from_slice(src));
+        }
+    }
+    ArrayInner::concat_slices(lhs, rhs).map(Value::array)
 }
 
-extern "C" fn array_add(_: &mut Executor, _: &Globals, lhs: Value, rhs: Value) -> Value {
-    add_arrays(lhs.as_array_inner(), rhs.as_array_inner())
+extern "C" fn array_add(vm: &mut Executor, _: &Globals, lhs: Value, rhs: Value) -> Option<Value> {
+    match add_arrays(lhs.as_array_inner(), rhs.as_array_inner()) {
+        Ok(array) => Some(array),
+        Err(err) => {
+            vm.set_error(err);
+            None
+        }
+    }
 }
 
 /// The ordinary send guards the receiver and method definition. Require
@@ -1033,6 +1045,8 @@ fn array_add_gen(
     ir.fpr_save(using_fpr);
     ir.inline_keeping_ivar_base(|cg, _, _, _| cg.emit_call_2args(array_add as *const () as u64));
     ir.fpr_restore(using_fpr);
+    let error = ir.new_error(state);
+    ir.handle_error(error);
     state.def_reg2acc_class(ir, GP::Rax, site.dst, ARRAY_CLASS);
     true
 }

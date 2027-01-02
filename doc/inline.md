@@ -107,6 +107,27 @@ pub(super) fn kernel_nil(
 - If only the following conditional branch reads the answer (`if x.nil?`), leave it in the condition flags.
 - Otherwise compare at run time and define `dst` from `rax`.
 
+## Array concatenation
+
+[`array_add_gen`](../monoruby/src/builtins/array.rs) inlines a simple
+`Array#+` send when both operands are exact Arrays. The normal send guards
+the receiver and method definition. An argument guard miss returns to the
+VM. Once the call site has also seen an argument requiring conversion,
+the generator declines. The builtin performs `to_ary` before borrowing
+the input slices because conversion can mutate the receiver or run GC.
+
+Both paths use [`ArrayInner::concat_slices`](../monoruby/src/value/rvalue/array.rs).
+The result owns its storage even for overlapping views or an empty suffix.
+It copies the Value slots and preserves the identity of each element.
+Up to `ARRAY_INLINE_CAPA` elements (currently five) fit inline. Larger
+results reserve the combined length once and adopt the resulting vector.
+Allocation errors reach the ordinary JIT error exit.
+
+Run [jit_array_add.rb](../benchmark/jit_array_add.rb) in separate processes
+for each profile. Use `inline` and `spill` for the five/six element boundary,
+`view` for overlapping slices, `prefix` and `suffix` for one empty operand, and
+`coerce` for implicit conversion.
+
 ## A conditional helper for `String#+@`
 
 [`string_unary_gen`](../monoruby/src/builtins/string.rs) accepts a simple

@@ -452,6 +452,41 @@ impl ArrayInner {
         ArrayInner::from(SmallVec::from_vec(v))
     }
 
+    /// Copy the elements of two possibly overlapping views into a fresh
+    /// owned Array. The elements themselves keep their Ruby identities.
+    #[inline]
+    pub(crate) fn concat_slices(lhs: &[Value], rhs: &[Value]) -> Result<Self> {
+        // Each slice fits in isize::MAX bytes, so the sum fits usize.
+        let len = lhs.len() + rhs.len();
+        if len <= ARRAY_INLINE_CAPA {
+            let mut buf = ArrayBuf::new();
+            // SAFETY: both copies fit in the fresh inline buffer. Neither
+            // source aliases the destination, even when lhs and rhs overlap.
+            // Value is Copy and all len elements are initialized before use.
+            unsafe {
+                let ptr = buf.as_mut_ptr();
+                std::ptr::copy_nonoverlapping(lhs.as_ptr(), ptr, lhs.len());
+                std::ptr::copy_nonoverlapping(rhs.as_ptr(), ptr.add(lhs.len()), rhs.len());
+                buf.set_len(len);
+            }
+            return Ok(Self::from(buf));
+        }
+        if len > ARY_MAX_SIZE {
+            return Err(MonorubyErr::argumenterr("array size too big"));
+        }
+        if len > ARY_CAPA_PROBE && !crate::alloc::may_allocate(len * std::mem::size_of::<Value>()) {
+            return Err(MonorubyErr::nomemoryerr());
+        }
+        // Keep the allocation we reserve. A separate capacity probe would
+        // allocate and discard a second buffer of the same size.
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len)
+            .map_err(|_| MonorubyErr::nomemoryerr())?;
+        buf.extend_from_slice(lhs);
+        buf.extend_from_slice(rhs);
+        Ok(Self::from_vec(buf))
+    }
+
     pub fn from_slice(slice: &[Value]) -> Self {
         ArrayInner::from(SmallVec::from_slice(slice))
     }
@@ -715,6 +750,27 @@ mod shared_view_tests {
         assert_eq!(ptr, inner.as_ptr());
         assert_eq!(len, inner.len());
         assert!(!inner.is_shared());
+    }
+
+    #[test]
+    fn concat_slices_owns_the_final_buffer() {
+        let elems: Vec<_> = (0..64).map(Value::integer).collect();
+        for len in [0, 1, ARRAY_INLINE_CAPA, ARRAY_INLINE_CAPA + 1, elems.len()] {
+            for split in 0..=len {
+                let result =
+                    ArrayInner::concat_slices(&elems[..split], &elems[split..len]).unwrap();
+                assert_eq!(&result[..], &elems[..len]);
+                assert!(!result.is_shared());
+                let spilled = len > ARRAY_INLINE_CAPA;
+                assert_eq!(result.owned_spilled(), spilled);
+                let bytes = if spilled {
+                    len * std::mem::size_of::<Value>()
+                } else {
+                    0
+                };
+                assert_eq!(result.memsize(), bytes);
+            }
+        }
     }
 
     /// A view reads the root's elements, and a write copies it out first:

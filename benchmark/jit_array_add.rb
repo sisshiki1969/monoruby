@@ -23,6 +23,7 @@ left, right = {
   "heap" => [(0...64).to_a, (64...128).to_a],
   "view" => [source[10, 32], source[20, 32]],
   "self" => [source, source],
+  "prefix" => [[], source],
   "suffix" => [source, []],
   "coerce" => [[1, 2], ArrayLike.new]
 }.fetch(name)
