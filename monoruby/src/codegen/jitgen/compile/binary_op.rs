@@ -1845,6 +1845,31 @@ impl<'a> JitContext<'a> {
         // benchmark set, against 1.8M for the plain `BinCmp` the dispatch
         // does take.
         //
+        // Use receiver dispatch for mixed sites. Keep pure numeric sites
+        // on the unboxed paths below, including overflow and heap Integers.
+        // Internal builtins see bootstrap operators, not live send targets.
+        let pic_site = (polymorphic
+            && !fused
+            && !self.in_internal_builtin()
+            && !ir.deopts_redirected()
+            && state.class(lhs).is_none())
+            .then(|| self.store.get_callsite_id(self.iseq_id(), bc_pos))
+            .flatten()
+            .filter(|&id| {
+                let entries = self.store[id].pmc.entries();
+                entries.iter().any(|e| e.recv != entries[0].recv)
+                    && entries.iter().any(|e| {
+                        !matches!(e.recv, CachedClass::INTEGER | CachedClass::FLOAT)
+                            && !e.recv.is(BIGNUM_CLASS)
+                    })
+            });
+        if let Some(callid) = pic_site
+            && matches!(binop, BinaryOp::Arith(_))
+            && self.compile_pic_call(state, ir, callid)?
+        {
+            return Ok(BinaryLowering::Emitted);
+        }
+
         // First of all, `+ - * /` over a mix of fixnums and Floats, which
         // needs no arm per pair: both kinds of operand unbox into an fpr.
         // A stamped site (2a, or `RecompileReason::NumericMix`) counts as
@@ -1873,6 +1898,13 @@ impl<'a> JitContext<'a> {
             && self.binary_dispatch(
                 state, ir, binop, dst, lhs, rhs, rhs_class, false, false, bc_pos,
             )?
+        {
+            return Ok(BinaryLowering::Emitted);
+        }
+        // Comparisons keep their numeric and nil-specialized arms first.
+        if let Some(callid) = pic_site
+            && matches!(binop, BinaryOp::Cmp(_))
+            && self.compile_pic_call(state, ir, callid)?
         {
             return Ok(BinaryLowering::Emitted);
         }
@@ -2463,8 +2495,26 @@ impl<'a> JitContext<'a> {
         func_id: FuncId,
         recv_class: CachedClass,
     ) -> bool {
+        self.guarded_numeric_dispatch(state, ir, f, callid, func_id, recv_class, None)
+    }
+
+    /// Share the guarded split with numeric arms of a receiver PIC. A
+    /// profiled RHS may change without a receiver miss. Route failed
+    /// checks (including overflow) to the resolved builtin in that arm.
+    /// Only the unprofiled <=> case has extra comparison-specific paths.
+    pub(super) fn guarded_numeric_dispatch(
+        &mut self,
+        state: &mut AbstractState,
+        ir: &mut AsmIr,
+        f: &crate::globals::InlineGenBinary,
+        callid: CallSiteId,
+        func_id: FuncId,
+        recv_class: CachedClass,
+        hint: Option<CachedClass>,
+    ) -> bool {
+        let cmp3 = hint.is_none();
         let callsite = &self.store[callid];
-        if callsite.name != Some(IdentId::_CMP)
+        if (cmp3 && callsite.name != Some(IdentId::_CMP))
             || !callsite.is_simple()
             || callsite.pos_num != 1
             || callsite.block_fid.is_some()
@@ -2509,16 +2559,24 @@ impl<'a> JitContext<'a> {
         // A constant operand that is neither a fixnum nor a Float has no
         // register form to compare (`numeric_cmp3_gen`).
         let numeric_ok = !entry.is_C_non_f64(recv) && !entry.is_C_non_f64(args);
-        let float_arm = (recv_class == CachedClass::INTEGER
+        let float_arm = (cmp3
+            && recv_class == CachedClass::INTEGER
             && numeric_ok
             && entry.float_cmp_literals_exact(float_info(FOpClass::Integer, FOpClass::Float)))
         .then(|| self.label());
         ir.redirect_deopts(float_arm.unwrap_or(slow));
-        let outcome = if recv_class == CachedClass::FLOAT && numeric_ok {
+        let outcome = if cmp3 && recv_class == CachedClass::FLOAT && numeric_ok {
             fast.gen_cmp3_float(ir, dst, float_info(FOpClass::Float, FOpClass::Numeric));
             BinaryInlineOutcome::Done
         } else {
-            self.inline_asm_binary(&mut fast, ir, f, callid, recv_class, Some(recv_class))
+            self.inline_asm_binary(
+                &mut fast,
+                ir,
+                f,
+                callid,
+                recv_class,
+                Some(hint.unwrap_or(recv_class)),
+            )
         };
         ir.end_deopt_redirect();
         if !matches!(outcome, BinaryInlineOutcome::Done) {
@@ -2540,7 +2598,7 @@ impl<'a> JitContext<'a> {
         // ---- residual arm: every other argument.
         ir.push(AsmInst::Label(slow));
         let mut rest = entry.clone();
-        if self.wants_pure_helper(&rest) {
+        if cmp3 && self.wants_pure_helper(&rest) {
             ir.generic_binop(
                 &rest,
                 recv,

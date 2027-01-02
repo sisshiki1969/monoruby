@@ -224,6 +224,91 @@ fn cmp_dispatch_declines_effectively_monomorphic() {
     );
 }
 
+#[test]
+fn binary_pic_mixed_operators() {
+    run_test_once(
+        r#"
+        def plus(a,b) = a + b
+        def join(a,b) = a << b
+        left = [3, 1.5, "a", [1]]
+        right = [4, 2.0, "b", [2]]
+        results = []
+        800.times do |i|
+          j = i & 3
+          results[j] = plus(left[j], right[j])
+        end
+        # One receiver can have multiple RHS classes.
+        args = [2, 3.5, "b", [3]]
+        600.times do |i|
+          j = i & 3
+          results[4+j] = plus(j == 1 ? 3 : left[j], args[j])
+        end
+        500.times do |i|
+          j = i & 1
+          results[8+j] = join(j == 0 ? [] : String.new, 65)
+        end
+        [results, plus(1 << 70, 1), plus((1 << 62) - 1, 1)]
+        "#,
+    );
+}
+
+#[test]
+fn binary_pic_late_receiver_and_redefinition() {
+    run_test_once(
+        r#"
+        class First
+          def +(x) = [:first, x]
+          def <(x) = :small
+        end
+        class Second
+          def +(x) = [:second, x]
+          def <(x) = :large
+        end
+        def combine(a,b) = a + b
+        def compare(a,b) = a < b
+        a, b = First.new, Second.new
+        400.times { combine(a, 1) }
+        list = [a,b]
+        values = []
+        800.times do |i|
+          j = i & 1
+          values[j] = [combine(list[j], i), compare(list[j], i)]
+        end
+        class Second
+          def +(x) = :changed
+          def <(x) = :changed
+        end
+        [values, combine(b,2), compare(b,2), combine(a,3)]
+        "#,
+    );
+}
+
+#[test]
+fn binary_pic_overflow_and_refinement() {
+    run_test_once(
+        r#"
+        class Left
+          def +(x) = :unrefined
+        end
+        module Ref
+          refine Left do
+            def +(x) = :refined
+          end
+        end
+        using Ref
+        def add(a,b) = a + b
+        values = [Left.new, "x", [0], 1, 2.0, 1 << 70]
+        args = [0, "y", [1], 1, 2.0, 3]
+        out = []
+        900.times do |i|
+          j = i % 6
+          out[j] = add(values[j], args[j])
+        end
+        out
+        "#,
+    );
+}
+
 /// An arithmetic site the VM marks polymorphic. `TraceIr::BinOp` now
 /// carries that bit, and a site whose arm is not float-valued now
 /// dispatches on it. Every operand pair here — Integer/Integer,
