@@ -251,7 +251,36 @@ generic 残余）では効く。格子には `LinkMode::Sf(fpr, SfGuarded::Fixnu
 
 ## 6. 二項演算子と `[]` の dispatch
 
-二項演算子の多相サイトは、ホットなクラスをインラインのアームに、それ以外を
+### 通常の PIC との統合
+
+`compile_binary` は、左辺に異なるクラスが現れ、その中に数値以外の
+クラスがあるとき、通常のメソッド呼び出しと同じ `compile_pic_call` を使う。
+例えば次の 4 組を観測した `a + b` は、左辺で 3 つに分岐する。
+
+| PMC の観測（左辺, 右辺） | PIC のレシーバ | 右辺の扱い |
+|---|---|---|
+| (String, String) | String | String を予測 |
+| (Array, Array) | Array | Array を予測 |
+| (Integer, Integer), (Integer, Float) | Integer | 予測なし |
+
+`pic_groups` は左辺ごとに観測回数を足し、頻度の高い順に解決先を調べる。
+複数のレシーバを同じアームにまとめたときや PMC が overflow したときも、
+右辺の型を推測しない。解決先の検証、メソッド再定義の検出、未観測の
+レシーバへの対応、結果の合流は通常の PIC と共通になる。
+
+右辺の予測は型の証明には使えない。例えば (Integer, Integer) だけを見て
+生成した数値アームに後から (Integer, Float) が来ても、左辺のガードは通る。
+そこで `guarded_numeric_dispatch` は、数値インライナの型チェックや
+オーバーフロー判定が失敗したら、同じアーム内で解決済みの組み込み
+メソッドを呼び、結果を合流させる。
+
+数値だけのサイトは従来の数値 dispatch を使う。比較は数値や nil などの
+専用 dispatch を先に試し、分岐と融合した比較は通常の PIC の対象から外す。
+各ケースの性能は `benchmark/jit_binary_pic.rb` で測定できる。
+
+### 専用の dispatch
+
+`binary_dispatch` は、ホットなクラスをインラインのアームに、それ以外を
 generic な C 呼び出しの残余に振り分ける（`binary_dispatch`、
 `dispatch_inline_class`）。片方だけでは足りない。単一クラスガードで
 インライン化すると他のクラスで毎回 side exit し（rubykon の `==` 1 箇所で

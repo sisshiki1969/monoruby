@@ -73,6 +73,8 @@ struct PicGroup {
     func_id: FuncId,
     visibility: Visibility,
     classes: Vec<CachedClass>,
+    /// A profile hint, never a proof. Binary sites record operand pairs.
+    arg_class: Option<CachedClass>,
     /// False when even a later class with this same target needs a separate arm.
     foldable: bool,
 }
@@ -150,15 +152,26 @@ impl<'a> JitContext<'a> {
         let pmc = &callsite.pmc;
         let observations = pmc.observations();
         let can_learn = pmc.entries().len() < PMC_WAYS && pmc.overflow() == 0;
-        let mut classes: Vec<(CachedClass, u32)> =
-            pmc.entries().iter().map(|e| (e.recv, e.count)).collect();
+        // A send has one entry per receiver, but binary sites can have
+        // several RHS classes for the same receiver. Count that receiver
+        // once and retain an argument hint only for a stable pair.
+        let mut classes: Vec<(CachedClass, u32, Option<CachedClass>)> =
+            Vec::with_capacity(pmc.entries().len());
+        for e in pmc.entries() {
+            if let Some((_, count, arg)) = classes.iter_mut().find(|c| c.0 == e.recv) {
+                *count = count.saturating_add(e.count);
+                *arg = None;
+            } else {
+                classes.push((e.recv, e.count, e.arg));
+            }
+        }
         #[cfg(feature = "deopt")]
         eprintln!(
             "### pic pmc {:?} entries={:?} overflow={} observations={}",
             name,
             classes
                 .iter()
-                .map(|(c, n)| {
+                .map(|(c, n, _)| {
                     // Pseudo-class IC tags (`BIGNUM_CLASS`) have no module.
                     let name = if self.store[c.id()].try_get_module().is_some() {
                         self.store.get_class_name(c.id())
@@ -174,7 +187,7 @@ impl<'a> JitContext<'a> {
         if classes.len() < 2 {
             refuse!("pmc-mono")
         }
-        classes.sort_unstable_by_key(|(_, count)| std::cmp::Reverse(*count));
+        classes.sort_unstable_by_key(|(_, count, _)| std::cmp::Reverse(*count));
         let mut groups: Vec<PicGroup> = Vec::with_capacity(classes.len());
         let mut dropped: Vec<CachedClass> = Vec::new();
         let mut admitted = 0usize;
@@ -190,7 +203,7 @@ impl<'a> JitContext<'a> {
         // served. (The class-set guard keeps its threshold: its members
         // resolve to one target, so a straggler there costs a compare and
         // saves nothing.)
-        for (class, _count) in classes {
+        for (class, _count, arg_class) in classes {
             if admitted == PIC_WAYS {
                 break;
             }
@@ -268,11 +281,13 @@ impl<'a> JitContext<'a> {
                     .find(|g| g.func_id == func_id && g.foldable)
             {
                 g.classes.push(class);
+                g.arg_class = None;
             } else {
                 groups.push(PicGroup {
                     func_id,
                     visibility,
                     classes: vec![class],
+                    arg_class,
                     foldable,
                 });
             }
@@ -486,12 +501,19 @@ impl<'a> JitContext<'a> {
             // guard and treats the receiver's representation as unproven.
             let set_guarded =
                 group.single_class().is_none_or(|class| class.is(BIGNUM_CLASS));
+            // Only binary operator profiles carry an argument. A known
+            // operand wins. Never speculate from an overflowing profile.
+            let arg_class = group.arg_class.and_then(|hint| {
+                arm.class(args)
+                    .map(CachedClass::from_class)
+                    .or_else(|| (self.store[callid].pmc.overflow() == 0).then_some(hint))
+            });
             let outcome = self.with_arm(set_guarded, |this| {
                 this.compile_method_call(
                     &mut arm,
                     ir,
                     recv_class,
-                    None,
+                    arg_class,
                     group.func_id,
                     group.visibility,
                     callid,

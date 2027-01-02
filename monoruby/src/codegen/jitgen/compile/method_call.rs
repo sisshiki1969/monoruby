@@ -2089,6 +2089,14 @@ impl<'a> JitContext<'a> {
                     // Declined: fall through to the ordinary builtin call.
                 }
                 InlineFuncInfo::InlineGenBinary(f) => {
+                    if self.in_dispatch_arm()
+                        && matches!(arg_class, Some(CachedClass::INTEGER | CachedClass::FLOAT))
+                        && self.guarded_numeric_dispatch(
+                            state, ir, f, callid, func_id, recv_class, arg_class,
+                        )
+                    {
+                        return Ok(CompileResult::Continue);
+                    }
                     if let BinaryInlineOutcome::Done =
                         self.inline_asm_binary(state, ir, f, callid, recv_class, arg_class)
                     {
