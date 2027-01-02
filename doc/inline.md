@@ -143,3 +143,23 @@ The [benchmark](../benchmark/jit_string_uminus.rb) keeps a canonical
 string alive so that `frozen` measures repeated lookups of a distinct
 copy. Use `fstring` and `dedup` for direct returns, `mutable` for content
 lookups, `alternating` for both paths, and `mixed` for an Integer/String PIC.
+
+## String concatenation
+
+[`string_add_gen`](../monoruby/src/builtins/string.rs) uses the ordinary
+send's receiver and method-version guards. It accepts a simple one-argument
+call on an exact String and guards the right operand before calling
+`string_add` via the two-value helper ABI. A guard miss returns to the VM.
+If the call profile also contains arguments requiring conversion, the
+generator declines so the builtin can run `to_str` before reading the
+left operand. Encoding errors take the JIT's normal error exit.
+
+Both paths use [`RStringInner::concat`](../monoruby/src/value/rvalue/string.rs).
+A nonempty suffix uses the same encoding and code range rules as `<<`.
+The result buffer holds up to 32 bytes inline and otherwise allocates
+space for both inputs at once. An empty suffix keeps the clone path so
+a shared view can retain its root. The result is always a fresh String.
+
+Run [jit_string_add.rb](../benchmark/jit_string_add.rb) once per profile.
+The `spill` case crosses the inline limit by one byte, `heap` concatenates
+two long strings, and `coerce` exercises the ordinary method call.
