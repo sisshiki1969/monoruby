@@ -5673,15 +5673,51 @@ impl RStringInner {
         }
     }
 
-    /// Append `other`'s bytes to `self`, raising
-    /// `Encoding::CompatibilityError` (rather than `RuntimeError`)
-    /// on incompatible encodings. Used by call sites that have
-    /// access to `Store` — preferred for new code; the older
-    /// `extend()` is kept for the call sites that don't.
+    /// Build the independent result of String#+ in its final storage.
+    /// With no suffix a clone can retain a shared view until the first write.
+    #[inline(always)]
+    pub(crate) fn concat(&self, other: &Self, store: &Store) -> Result<Self> {
+        if other.is_empty() {
+            return Ok(self.clone());
+        }
+        let (enc, cr) = self.append_encoding(other, store)?;
+        let left = self.as_bytes();
+        let right = other.as_bytes();
+        let len = left.len() + right.len();
+        if len > STRING_INLINE_CAP {
+            // A spilled Vec is adopted as-is, bypassing SmallVec::try_grow.
+            let mut bytes = Vec::with_capacity(len);
+            bytes.extend_from_slice(left);
+            bytes.extend_from_slice(right);
+            return Ok(Self::from_vec_cr(bytes, enc, cr));
+        }
+        let mut bytes = StringBuf::new();
+        // SAFETY: the sum of two slice lengths fits usize. Both copies
+        // fit in the fresh inline buffer and initialize exactly len bytes.
+        unsafe {
+            let dst = bytes.as_mut_ptr();
+            std::ptr::copy_nonoverlapping(left.as_ptr(), dst, left.len());
+            std::ptr::copy_nonoverlapping(right.as_ptr(), dst.add(left.len()), right.len());
+            bytes.set_len(len);
+        }
+        Ok(Self::from_buf_cr(bytes, enc, cr))
+    }
+
+    /// Append in place, checking compatibility before mutating the buffer.
     pub fn extend(&mut self, other: &Self, store: &Store) -> Result<()> {
         if other.is_empty() {
             return Ok(());
         }
+        let (result_enc, new_cr) = self.append_encoding(other, store)?;
+        buf_append(self.owned_mut_for_append(other.len()), other.as_bytes());
+        self.ty = result_enc;
+        self.cr.set(new_cr);
+        Ok(())
+    }
+
+    /// Compute the encoding and code range for a nonempty suffix.
+    #[inline(always)]
+    fn append_encoding(&self, other: &Self, store: &Store) -> Result<(Encoding, CodeRange)> {
         let result_enc = self
             .compatible_encoding(other)
             .ok_or_else(|| MonorubyErr::incompatible_encoding(store, self.ty, other.ty))?;
@@ -5719,10 +5755,7 @@ impl RStringInner {
             // piece is Broken -- fall back to lazy re-classify.
             _ => CodeRange::Unknown,
         };
-        buf_append(self.owned_mut_for_append(other.len()), other.as_bytes());
-        self.ty = result_enc;
-        self.cr.set(new_cr);
-        Ok(())
+        Ok((result_enc, new_cr))
     }
 
     pub fn extend_from_slice_checked(&mut self, slice: &[u8]) -> Result<()> {
@@ -10935,6 +10968,32 @@ mod shared_string_tests {
         let mut tiny = Value::string("t".repeat(STRING_INLINE_CAP));
         tiny.set_frozen();
         assert!(!string_copy_inner(tiny).is_shared());
+    }
+
+    #[test]
+    fn concat_uses_final_storage() {
+        let globals = Globals::new_test();
+        let store = &globals.store;
+        let suffix = RStringInner::from_str("!");
+        for len in [STRING_INLINE_CAP - 1, STRING_INLINE_CAP, 1000] {
+            let src = "a".repeat(len);
+            let left = RStringInner::from_str(&src);
+            let result = left.concat(&suffix, store).unwrap();
+            assert_eq!(result.as_bytes(), format!("{src}!").as_bytes());
+            assert_eq!(result.owned_capacity(), len + 1);
+            assert_eq!(result.owned_spilled(), len >= STRING_INLINE_CAP);
+        }
+
+        let parent = Value::string("v".repeat(1000));
+        let view = string_substring(parent, 10, 910);
+        let left = view.as_rstring_inner();
+        assert!(left.is_shared());
+        let result = left.concat(left, store).unwrap();
+        assert_eq!(result.as_bytes(), "v".repeat(1800).as_bytes());
+        assert_eq!(result.owned_capacity(), 1800);
+        assert!(left.is_shared());
+        let empty = RStringInner::from_str("");
+        assert!(left.concat(&empty, store).unwrap().is_shared());
     }
 
     /// A view that is appended to is detached into a buffer with the room

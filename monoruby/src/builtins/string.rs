@@ -449,9 +449,8 @@ fn add(
 }
 
 fn add_strings(lhs: Value, other: &RStringInner, store: &Store) -> Result<Value> {
-    let mut self_ = Value::string_from_inner(lhs.as_rstring_inner().clone());
-    self_.as_rstring_inner_mut().extend(other, store)?;
-    Ok(self_)
+    let result = lhs.as_rstring_inner().concat(other, store)?;
+    Ok(Value::string_from_inner(result))
 }
 
 extern "C" fn string_add(
