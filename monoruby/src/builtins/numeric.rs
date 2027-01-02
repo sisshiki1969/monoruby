@@ -1,5 +1,7 @@
 use super::*;
-use crate::bytecodegen::UnOpK;
+use crate::bytecodegen::{BinOpK, UnOpK};
+use jitgen::trace_ir::{FBinOpInfo, FOpClass};
+use jitgen::{AbstractState, BinaryInlineOutcome};
 use paste::paste;
 
 pub(crate) mod complex;
@@ -9,6 +11,79 @@ pub(super) use float::float_cmp_inline;
 pub(super) use float::float_domain_error;
 pub(super) use integer::integer_cmp_inline;
 pub(super) mod rational;
+
+/// Arithmetic supported by the Float inliner, including mixed operands.
+/// Check eligibility before the dispatcher emits guards or splits arms.
+#[derive(Clone, Copy)]
+pub(crate) struct FloatArithmetic(BinOpK);
+
+impl FloatArithmetic {
+    pub(crate) fn new(kind: BinOpK) -> Option<Self> {
+        match kind {
+            BinOpK::Add | BinOpK::Sub | BinOpK::Mul | BinOpK::Div => Some(Self(kind)),
+            _ => None,
+        }
+    }
+
+    /// The caller excludes the two-fixnum case. Keep polymorphic operands
+    /// as Numeric so the backend can convert them without boxing the result.
+    pub(crate) fn emit(
+        self,
+        state: &mut AbstractState,
+        ir: &mut AsmIr,
+        dst: Option<SlotId>,
+        info: FBinOpInfo,
+    ) {
+        debug_assert_ne!(
+            (info.lhs_class, info.rhs_class),
+            (FOpClass::Integer, FOpClass::Integer)
+        );
+        state.binop_float(ir, self.0, dst, info);
+    }
+}
+
+/// Shared by Integer and Float methods. Bind the receiver class at registration.
+fn numeric_binop_gen(kind: BinOpK, lhs_class: FOpClass) -> Box<InlineGenBinary> {
+    Box::new(move |state, ir, _, store, callid, _recv_class, rhs_class| {
+        let callsite = &store[callid];
+        if !callsite.is_simple() {
+            return BinaryInlineOutcome::Declined;
+        }
+        let rhs_class = match rhs_class {
+            Some(CachedClass::INTEGER) => FOpClass::Integer,
+            Some(CachedClass::FLOAT) => FOpClass::Float,
+            _ => return BinaryInlineOutcome::Declined,
+        };
+        let CallSiteInfo {
+            dst,
+            recv: lhs,
+            args: rhs,
+            ..
+        } = *callsite;
+        if lhs_class == FOpClass::Integer && rhs_class == FOpClass::Integer {
+            // A fixnum guard on a bignum literal would fail on every execution.
+            if state.is_bigint_literal_sign(lhs).is_some()
+                || state.is_bigint_literal_sign(rhs).is_some()
+            {
+                return BinaryInlineOutcome::Declined;
+            }
+            state.binop_integer(ir, kind, dst, lhs, rhs);
+        } else {
+            // Bitwise operators with a Float must take the Ruby call (TypeError).
+            let Some(op) = FloatArithmetic::new(kind) else {
+                return BinaryInlineOutcome::Declined;
+            };
+            let info = FBinOpInfo {
+                lhs,
+                rhs,
+                lhs_class,
+                rhs_class,
+            };
+            op.emit(state, ir, dst, info);
+        }
+        BinaryInlineOutcome::Done
+    })
+}
 
 //
 // Numeric class

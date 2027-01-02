@@ -190,38 +190,8 @@ fn float_neg_gen() -> Box<InlineGenUnary> {
     })
 }
 
-/// Factory for the [`InlineGenBinary`] of a Float arithmetic operator: both
-/// `Float op Float` and the mixed `Float op Integer` compute in xmm via
-/// `binop_float` (constant fold to a flonum immediate, else the fpr path).
 fn float_binop_gen(kind: BinOpK) -> Box<InlineGenBinary> {
-    Box::new(
-        move |state, ir, _, store, callid, _recv_class, rhs_class| {
-            let callsite = &store[callid];
-            if !callsite.is_simple() {
-                return BinaryInlineOutcome::Declined;
-            }
-            let rhs_fop = match rhs_class {
-                Some(CachedClass::INTEGER) => FOpClass::Integer,
-                Some(CachedClass::FLOAT) => FOpClass::Float,
-                _ => return BinaryInlineOutcome::Declined,
-            };
-            let CallSiteInfo {
-                dst, recv, args, ..
-            } = *callsite;
-            state.binop_float(
-                ir,
-                kind,
-                dst,
-                FBinOpInfo {
-                    lhs: recv,
-                    rhs: args,
-                    lhs_class: FOpClass::Float,
-                    rhs_class: rhs_fop,
-                },
-            );
-            BinaryInlineOutcome::Done
-        },
-    )
+    numeric_binop_gen(kind, FOpClass::Float)
 }
 
 /// Factory for the [`InlineGenBinary`] of a Float comparison operator: the
