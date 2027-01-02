@@ -1220,59 +1220,8 @@ fn integer_bitnot_gen() -> Box<InlineGenUnary> {
     })
 }
 
-/// Factory for the [`InlineGenBinary`] of an Integer arithmetic / bitwise
-/// operator. The generator is a thin dispatch over the state emission
-/// primitives: `Integer op Integer` takes the register-allocated fixnum path
-/// (`binop_integer`: constant fold, immediate form, GP path with overflow
-/// deopt), and the mixed pair (`1 + 2.0` — `Integer#+` with a Float
-/// argument) computes in xmm via `binop_float`, arithmetic kinds only: a
-/// bitwise op with a Float rhs declines and takes the ordinary method call
-/// (which raises `TypeError`, where the old `binop_type` collapse hit a
-/// per-arch `unreachable!`).
 fn integer_binop_gen(kind: BinOpK) -> Box<InlineGenBinary> {
-    Box::new(
-        move |state, ir, _, store, callid, _recv_class, rhs_class| {
-            let callsite = &store[callid];
-            if !callsite.is_simple() {
-                return BinaryInlineOutcome::Declined;
-            }
-            let CallSiteInfo {
-                dst, recv, args, ..
-            } = *callsite;
-            match rhs_class {
-                Some(CachedClass::INTEGER) => {
-                    // A bignum-constant operand (`x & 0xffff_ffff_ffff_ffff`,
-                    // the dewasm mask idiom) has no fixnum lowering: the
-                    // fixnum guard would land on the constant and fail on
-                    // every execution. Decline to the direct-call residual.
-                    if state.is_bigint_literal_sign(recv).is_some()
-                        || state.is_bigint_literal_sign(args).is_some()
-                    {
-                        return BinaryInlineOutcome::Declined;
-                    }
-                    state.binop_integer(ir, kind, dst, recv, args);
-                    BinaryInlineOutcome::Done
-                }
-                Some(CachedClass::FLOAT)
-                    if matches!(kind, BinOpK::Add | BinOpK::Sub | BinOpK::Mul | BinOpK::Div) =>
-                {
-                    state.binop_float(
-                        ir,
-                        kind,
-                        dst,
-                        FBinOpInfo {
-                            lhs: recv,
-                            rhs: args,
-                            lhs_class: FOpClass::Integer,
-                            rhs_class: FOpClass::Float,
-                        },
-                    );
-                    BinaryInlineOutcome::Done
-                }
-                _ => BinaryInlineOutcome::Declined,
-            }
-        },
-    )
+    numeric_binop_gen(kind, FOpClass::Integer)
 }
 
 /// Factory for the [`InlineGenBinary`] of an Integer comparison operator.

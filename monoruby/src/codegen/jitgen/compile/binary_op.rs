@@ -1,3 +1,4 @@
+use crate::builtins::FloatArithmetic;
 use crate::bytecodegen::BinOpK;
 use crate::codegen::jitgen::lir::ImmediateIsA;
 use crate::executor::BinaryOpFn;
@@ -1171,9 +1172,9 @@ impl<'a> JitContext<'a> {
         overflowed: bool,
         bc_pos: BcIndex,
     ) -> JitResult<bool> {
-        if !matches!(kind, BinOpK::Add | BinOpK::Sub | BinOpK::Mul | BinOpK::Div) {
+        let Some(float_op) = FloatArithmetic::new(kind) else {
             return Ok(false);
-        }
+        };
         // The site is stamped by an exit of a body compiled for fewer
         // pairs than it meets (`RecompileReason::NumericMix`).
         let mixed = self.iseq().get_pc(bc_pos).numeric_mixed();
@@ -1229,7 +1230,7 @@ impl<'a> JitContext<'a> {
                 ir.push(AsmInst::GuardClass(GP::Rsi, CachedClass::FLOAT, deopt));
                 ir.push(AsmInst::Label(ok));
             }
-            state.binop_float(ir, kind, dst, info);
+            float_op.emit(state, ir, dst, info);
             ir.end_deopt_recompile();
             self.record_bop_dep(CachedClass::INTEGER, op);
             self.record_bop_dep(CachedClass::FLOAT, op);
@@ -1310,7 +1311,7 @@ impl<'a> JitContext<'a> {
             ir.push(AsmInst::Label(ok));
         }
         arm_exits(ir);
-        farm.binop_float(ir, kind, dst, info);
+        float_op.emit(&mut farm, ir, dst, info);
         end_arm_exits(ir);
         self.record_bop_dep(CachedClass::INTEGER, op);
         self.record_bop_dep(CachedClass::FLOAT, op);
@@ -2152,7 +2153,7 @@ impl<'a> JitContext<'a> {
                 && !mixed
                 && (matches!(
                     binop,
-                    BinaryOp::Arith(BinOpK::Add | BinOpK::Sub | BinOpK::Mul | BinOpK::Div)
+                    BinaryOp::Arith(kind) if FloatArithmetic::new(kind).is_some()
                 ) || is_cmp)
                 && !overflow_recompile
                 && (lhs_class == CachedClass::INTEGER || lhs_class == CachedClass::FLOAT)
