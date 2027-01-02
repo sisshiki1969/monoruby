@@ -1735,7 +1735,8 @@ mod tests {
     /// The block is entered four times, far below the method threshold, so
     /// neither it nor `scan` is ever compiled as a whole: the only compiled
     /// code is the `while` loop's unit, which folds `Numeric` and guards the
-    /// constant version. `include` moves that version for every name. The
+    /// constant version. Including a module that holds a `Numeric` of its
+    /// own fails the guard of every unit that folded that name. The
     /// guard's miss used to take the block's salvage-only entry, which
     /// re-stamps the *whole* unit of the block and so left the loop unit
     /// missing on each of the 3,000 iterations that follow; it must miss a
@@ -1747,7 +1748,7 @@ mod tests {
         let before = const_guard_misses();
         run_test_once(
             r#"
-            module LoopHealM; end
+            module LoopHealM; Numeric = ::Numeric; end
             def scan(items)
               r = 0
               items.each do |item|
@@ -1768,7 +1769,7 @@ mod tests {
         );
         let misses = const_guard_misses() - before;
         assert!(
-            misses <= 8,
+            (1..=8).contains(&misses),
             "the loop unit's constant-version guard missed {misses} times"
         );
     }
@@ -1856,6 +1857,58 @@ mod tests {
     }
 
     ///
+    /// A mix-in of a module that holds no constant fails no constant guard
+    /// (#3375).
+    ///
+    /// `include`, `prepend` and `extend` used to move the constant version
+    /// for every name. `f` folds `X2` on a side that one call in sixteen
+    /// takes, so the calls the salvage deferred to the interpreter did not
+    /// fill that site's cache again, the block that inlines `f` was
+    /// compiled again, with `X2` left as a recompile exit, and compiled a
+    /// third time when that side ran: two compilations for each of the
+    /// twenty rounds. A lookup through a chain can only change when what
+    /// is inserted holds the name, and these modules hold none. The answer
+    /// is the same either way.
+    ///
+    #[test]
+    fn mixin_without_constants_misses_no_const_guard() {
+        let before = const_guard_misses();
+        run_test_once(
+            r#"
+            module MixinNoConstM; end
+            module MixinNoConstP; end
+            class MixinNoConstK
+              X1 = 1
+              X2 = 2
+              def f(n)
+                if n.is_a?(Integer)
+                  n + X1
+                else
+                  n.size + X2
+                end
+              end
+            end
+            k = MixinNoConstK.new
+            o = Object.new
+            o.singleton_class
+            s = 0
+            20.times do
+              400.times { |i| s += k.f(i % 16 == 15 ? "ab" : i) }
+              Class.new { include MixinNoConstM }
+              Class.new { prepend MixinNoConstP }
+              o.extend(Module.new)
+            end
+            s
+            "#,
+        );
+        let misses = const_guard_misses() - before;
+        assert_eq!(
+            misses, 0,
+            "{misses} constant-version guard misses after mix-ins that bring no constant"
+        );
+    }
+
+    ///
     /// The same loop directly in a method body, which has always taken the
     /// loop's recompile entry: the two shapes must behave alike.
     ///
@@ -1864,7 +1917,7 @@ mod tests {
         let before = const_guard_misses();
         run_test_once(
             r#"
-            module LoopHealN; end
+            module LoopHealN; Numeric = ::Numeric; end
             def scan(item)
               r = 0
               i = 0
@@ -1883,7 +1936,7 @@ mod tests {
         );
         let misses = const_guard_misses() - before;
         assert!(
-            misses <= 8,
+            (1..=8).contains(&misses),
             "the loop unit's constant-version guard missed {misses} times"
         );
     }

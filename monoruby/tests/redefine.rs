@@ -843,6 +843,70 @@ fn const_version_loop_in_nested_block_recompiles() {
     );
 }
 
+///
+/// A constant that a mix-in brings into an ancestor chain takes effect in
+/// code that had folded the one found further up (#3375: a mix-in
+/// invalidates the names the inserted modules hold, not every constant).
+///
+/// In turn: `include` of a module with the name, `include` into a module
+/// that is already mixed in (which reaches the class through its iclass),
+/// `prepend` for a qualified reference, a module that got the name after it
+/// was defined, a module with more names than are invalidated one by one,
+/// and an `extend` that changes what a singleton class body resolves.
+///
+#[test]
+fn const_mixed_in_after_fold() {
+    run_test_once(
+        r##"
+        MIX_X = 1
+        MIX_Y = 10
+        MIX_W = 1000
+        MIX_V = 10000
+        MIX_S = 100000
+        class MixBase; MIX_Z = 100; end
+        module MixM; MIX_X = 2; end
+        module MixM0; end
+        module MixMY; MIX_Y = 20; end
+        module MixMZ; MIX_Z = 200; end
+        module MixMW; end
+        module MixMany; end
+        module MixS; end
+        class MixC < MixBase
+          include MixM0
+          def f; MIX_X; end
+          def g; MIX_Y; end
+          def q; MixC::MIX_Z; end
+          def w; MIX_W; end
+          def v; MIX_V; end
+          class << self
+            def s; MIX_S; end
+          end
+        end
+        c = MixC.new
+        r = []
+        round = -> { 300.times { r << [c.f, c.g, c.q, c.w, c.v, MixC.s] }; r.uniq! }
+        round.()
+        class MixC; include MixM; end
+        round.()
+        MixM0.include(MixMY)
+        round.()
+        class MixC; prepend MixMZ; end
+        round.()
+        MixMW.const_set(:MIX_W, 2000)
+        class MixC; include MixMW; end
+        round.()
+        1100.times { |i| MixMany.const_set("MIX_N#{i}", i) }
+        MixMany.const_set(:MIX_V, 20000)
+        class MixC; include MixMany; end
+        round.()
+        MixS.const_set(:MIX_S, 200000)
+        MixC.extend(MixS)
+        round.()
+        r
+        "##,
+    );
+}
+
 #[test]
 fn version_guard_restamp_survives_repeated_defs() {
     // Every 7th iteration defines a fresh (unrelated) method, bumping the

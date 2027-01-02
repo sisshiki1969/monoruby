@@ -1403,6 +1403,10 @@ impl ClassInfo {
     }
 }
 
+/// How many constant names a mix-in may bring and still have them
+/// invalidated one by one (`ClassInfoTable::constants_mixed_in`).
+const MIXED_IN_CONSTANTS_BY_NAME: usize = 1024;
+
 impl ClassInfoTable {
     /// The class variable `name` of `class_id`'s own table.
     #[inline]
@@ -2428,7 +2432,50 @@ impl ClassInfoTable {
         if changed {
             Self::mixins_propagated();
         }
+        self.constants_mixed_in(module);
         Ok(())
+    }
+
+    ///
+    /// *module* was mixed in somewhere (`include`, `prepend`, `extend` on
+    /// an object that had a singleton class): what was resolved through an
+    /// ancestor chain that now has it may resolve differently.
+    ///
+    /// For a constant that can only be so when one of the inserted modules
+    /// holds the name: the lexical part of a lookup reads the scopes' own
+    /// tables, and the ancestor part takes the first table on the chain
+    /// that has the name, so an inserted table without it changes nothing.
+    /// What is inserted is *module* and the modules mixed into it (its
+    /// iclasses; an autoload is an entry of the table like any other). So
+    /// the constants they hold are invalidated by name
+    /// (`const_name_changed`), and every other cache and compiled unit is
+    /// left alone. Most mix-ins bring no constant at all: 403 of the 553 of
+    /// a ruby-lsp run, 899 of rubocop's 1,445 (#3375).
+    ///
+    /// Moving the version for every name instead, as this did, failed the
+    /// const guard of every compiled unit and made every VM cache stale at
+    /// each of them. A unit whose fold sits on a side that seldom runs was
+    /// then compiled twice: the salvage waits for the VM to fill the cache
+    /// again (`Store::salvage_const_unit`), gives up, and the new code is
+    /// compiled while that cache is still stale.
+    ///
+    /// A mix-in that brings more than `MIXED_IN_CONSTANTS_BY_NAME` names
+    /// still moves the version for all of them at once.
+    ///
+    fn constants_mixed_in(&mut self, module: Module) {
+        let mut names = vec![];
+        let mut inserted = Some(module);
+        while let Some(m) = inserted {
+            names.extend(self[m.id()].constants.keys().copied());
+            if names.len() > MIXED_IN_CONSTANTS_BY_NAME {
+                Globals::const_version_inc();
+                return;
+            }
+            inserted = m.superclass().filter(|superclass| superclass.is_iclass());
+        }
+        for name in names {
+            self.const_name_changed(name);
+        }
     }
 
     /// `rb_prepend_module`: prepend *module* to the class or module *base*,
@@ -2447,6 +2494,7 @@ impl ClassInfoTable {
         if changed {
             Self::mixins_propagated();
         }
+        self.constants_mixed_in(module);
         Ok(())
     }
 
@@ -2472,10 +2520,10 @@ impl ClassInfoTable {
     }
 
     /// Chains of other classes than the one that was named have changed.
+    /// (Their constants: `constants_mixed_in`, by the caller.)
     fn mixins_propagated() {
         crate::globals::cvar_state_inc();
         Globals::class_version_inc();
-        Globals::const_version_inc();
     }
 
     pub(crate) fn get_private_method_names(&self, class_id: ClassId) -> Vec<Value> {

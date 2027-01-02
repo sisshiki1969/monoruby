@@ -50,11 +50,12 @@ fn include(
     }
     // CRuby (`top_include`): inside a wrapped `load` the module goes into
     // the wrap module, not Object.
-    let mut class = vm
+    let class = vm
         .top_wrapper()
         .unwrap_or_else(|| globals.store.object_class());
     for v in args.iter().cloned().rev() {
-        class.include_module(v.expect_module(globals)?)?;
+        let module = v.expect_module(globals)?;
+        globals.store.include_module(class, module)?;
     }
     Ok(class.as_val())
 }

@@ -15,7 +15,8 @@ replaced that:
 - **Invalidation by name** (§1). Defining a method or a constant fails the
   guards of the units that resolved *that name*, and of no others. Only a
   change no name bounds (`include` / `prepend`, `refine` / `using`) still
-  moves the word every unit compares against.
+  moves the word every unit compares against — the class-version word;
+  for constants a mix-in is bounded by the names the module holds.
 - **Salvage** (§3, §4). On a guard failure, re-validate what the body
   assumed. If every assumption still holds, stamp the current version into
   the body and keep the code. Only a genuine change recompiles. On a
@@ -80,7 +81,7 @@ poisons just the units that relied on there being none
 | `ClassInfoTable::set_constant` (`globals/store/class/constants.rs`) | any constant assignment, *including the first*, and the constant a `class` / `module` body creates | that name |
 | `Globals::remove_constant` | `remove_const` | that name |
 | `private_constant` / `public_constant` / `deprecate_constant` / `autoload` (`builtins/module.rs`) | a cached read must now raise, warn or load | that name |
-| bare `const_version_inc()` (`value/rvalue/module.rs`, `Store::propagate_include`) | `include` / `prepend` — resolution may change without any assignment | everything (wildcard) |
+| `ClassInfoTable::constants_mixed_in` (`globals/store/class.rs`), from `include_module` / `prepend_module` | `include`, `prepend`, `extend` on an object that had a singleton class — resolution may change without any assignment | each name the inserted modules hold; everything (wildcard, a bare `const_version_inc()`) when they hold more than 1,024 |
 
 A name change goes through `ClassInfoTable::const_name_changed`, which
 touches only what involves that name:
@@ -102,9 +103,23 @@ folds only a VM cache that is current, so as long as every definition
 moved the VM's version, a site that the VM had not re-run since was
 compiled to a recompile-and-deopt.
 
-The wildcard row has no single name to attribute the change to: it moves
-both words and the *wildcard* epoch, which makes every unit's fast path
-(§4) conservative until it re-validates.
+A mix-in changes what a lookup through an ancestor chain finds only when
+one of the inserted modules holds the name: the lexical part of a lookup
+reads the scopes' own tables, and the ancestor part takes the first table
+on the chain that has the name. What is inserted is the module and the
+modules mixed into it, so their constants (autoloads included, which are
+entries of the table) go through `const_name_changed` one by one, and a
+mix-in that brings none — 403 of the 553 of a ruby-lsp run, 899 of
+rubocop's 1,445 — invalidates nothing. Until #3375 every mix-in was a
+wildcard event. That made every unit's guard fail and every VM cache
+stale, and a unit with a fold on a side that seldom runs was compiled
+twice for it: the salvage's deferrals (§4) did not get that site's cache
+filled again, and the recompiled code met the same stale cache and left
+the site as a recompile exit (`NotCached`).
+
+The wildcard itself is left for a mix-in with more names than are worth
+walking: it moves both words and the *wildcard* epoch, which makes every
+unit's fast path (§4) conservative until it re-validates.
 
 **`extend` on an object that had no singleton class moves neither.**
 `Module#extend_object` (`builtins/module.rs`) makes the singleton class
@@ -264,7 +279,8 @@ re-enter the current code on their next call.
 A const-version guard fails when a name the unit folded changed (its
 word was zeroed, §1) or on a wildcard event. In the first case the
 change may still have left the fold exact (the same value assigned
-again, a definition in a scope the fold does not look at), and in the
+again, a definition in a scope the fold does not look at, a module with
+a constant of that name mixed into an unrelated class), and in the
 second it usually has. `ConstSalvageMap` (`globals/store/iseq/jit_state.rs`) records what the
 unit actually folded — for each site, the `ConstCache` tuple the emitted
 code relies on and the names whose redefinition could change its
@@ -276,7 +292,7 @@ those names' epochs at compile time.
 1. **Per-name epochs.** Every event in §1 bumps the epoch of the name it
    touched. If no folded name's epoch moved (and the wildcard didn't), no
    fold can have changed — patch the word, done, without a single lookup.
-   This is the common case after a wildcard event.
+   (After a wildcard event every site is suspect.)
 2. **Value re-check.** For a site whose name *was* touched, compare the
    fold against that site's VM inline cache. A cache already refreshed at
    the current version whose `(value, base_class, self_class)` equals the
@@ -420,7 +436,9 @@ removes.
   `Globals::class_version_inc()` when none does; moving only the VM's word
   leaves compiled code stale. One that can change constant resolution must bump the constant
   version **and** the right epoch (a name, or the wildcard when there is
-  no single name).
+  no single name). Prefer the names: a wildcard costs every unit a
+  salvage and every VM const site a lookup, and a unit with a fold on a
+  rarely-run side two compilations (#3375).
 - A new compile path must register a salvage record, or its guard
   failures will recompile forever. The whole-method and loop paths do this
   in `compile_patch` / `compile_partial_by_id`.
