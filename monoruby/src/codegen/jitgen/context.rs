@@ -2951,6 +2951,17 @@ impl<'a> JitContext<'a> {
         self.widened_outer_log[mark..].to_vec()
     }
 
+    ///
+    /// The locals of the frame at stack position *pos* that a block
+    /// written in its iseq assigns (`ISeqInfo::block_assigned`).
+    ///
+    pub(super) fn block_assigned_at_pos(&self, pos: usize) -> BlockAssigned {
+        self.stack_frame
+            .get(pos)
+            .map(|frame| self.store[frame.iseq_id()].block_assigned())
+            .unwrap_or_default()
+    }
+
     pub(super) fn widen_outer_at_pos(&mut self, pos: usize, slot: SlotId) {
         if pos + 1 >= self.stack_frame.len() {
             return;

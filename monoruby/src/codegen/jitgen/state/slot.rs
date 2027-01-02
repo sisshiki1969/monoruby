@@ -1858,6 +1858,26 @@ impl SlotState {
     }
 
     ///
+    /// Give up what is known of the class of the value in *slot*: a local
+    /// that a block running outside this unit can assign
+    /// (`ISeqInfo::block_assigned`). `Keep::Type` left the slot's
+    /// `Guarded` standing as "a fact about the value that is in the slot
+    /// now", and for such a local it is one only until the block runs.
+    ///
+    /// `true` when there was something to give up. No code: the value is
+    /// in its slot already.
+    ///
+    pub(in crate::codegen::jitgen) fn forget_class(&mut self, slot: SlotId) -> bool {
+        match self.mode(slot) {
+            LinkMode::S(guarded) if guarded != Guarded::Value => {
+                self.invalidate_slot(slot);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    ///
     /// *slot* was redefined: it is no longer a copy of anything, and no
     /// temporary is a copy of it any more.
     ///
