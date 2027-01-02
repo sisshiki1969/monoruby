@@ -141,7 +141,7 @@ impl Codegen {
             | AsmInst::Preparation
             | AsmInst::FixnumNeg { .. }
             | AsmInst::FixnumBitNot { .. }
-            | AsmInst::GuardArrayTy(..)
+            | AsmInst::GuardObjTy(..)
             | AsmInst::KindOfConst { .. }
             | AsmInst::ClassInToBool(..)
             | AsmInst::GuardFrozen { .. }
@@ -797,7 +797,7 @@ impl Codegen {
                 }
                 self.jit.bind_label(ok);
             }
-            LInst::GuardArrayTy { reg, deopt } => self.guard_array_ty(reg, &deopt),
+            LInst::GuardObjTy { reg, ty, deopt } => self.guard_obj_ty(reg, ty, &deopt),
             LInst::KindOfConst {
                 reg,
                 class,

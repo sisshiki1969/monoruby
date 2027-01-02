@@ -159,7 +159,7 @@ x86-64 は同じ値を各ガードの imm32 に置いて、salvage がワード�
 | `GuardClass` | 別クラスのレシーバ | deopt（呼び出しサイトでは §3.8 の再コンパイル付き） |
 | float アンボックス（`GuardFloat` 系） | Float でない値 | deopt |
 | Fixnum 演算のオーバーフロー（`jo`） | i63 を超える | deopt（インタプリタが Bignum へ昇格） |
-| `GuardArrayTy` | Array でない | deopt |
+| `GuardObjTy` | 指定された ObjTy と異なる | deopt |
 | `guard_frozen` | 凍結オブジェクトへの ivar 代入 | deopt（インタプリタが `FrozenError` を上げる） |
 | 引数形状ガード（転送の長さガード等） | 個数不一致 | **deopt ではなく**汎用ランタイムへフォールバック |
 

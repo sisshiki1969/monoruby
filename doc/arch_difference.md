@@ -67,7 +67,7 @@ shared `compile_asmir` match:
 - Control flow: `CondBr`, `NilBr`, `Br`, `BrFlags`, `CheckLocal`,
   `OptCase`, `Deopt`, `HandleError`, `Ret`, `MethodRet`, `BlockBreak`.
 - Guards: `GuardClass`, `GuardClassIn`, `GuardClassVersion`,
-  `GuardConstBaseClass`, `GuardConstVersion`, `GuardArrayTy`, `GuardFrozen`,
+  `GuardConstBaseClass`, `GuardConstVersion`, `GuardObjTy`, `GuardFrozen`,
   `GuardCapture`, `CheckBOP`, `CheckStack`, `ExecGc`.
 - Arithmetic: `IntegerBinOpReg`, `IntegerBinOpImm`, `IntegerCmpReg`,
   `IntegerCmpImm`, `IntegerDouble`, `IntegerSucc`, `FloatBinOp`,

@@ -6959,6 +6959,52 @@ fn slice_bang_walks_bytes_when_the_receiver_is_broken() {
 }
 
 #[test]
+fn string_add_hot_backtrace() {
+    run_test_once(
+        r#"
+        def combine(a, b) = a + b
+        def loop_cat(a, b)
+          i = 0
+          while i < 600
+            combine(a, i < 599 ? b : "\xff".b)
+            i += 1
+          end
+        rescue Encoding::CompatibilityError => e
+          e.backtrace.take(2).map { |line| line.split("in ").last }
+        end
+        loop_cat("あ", "い")
+        "#,
+    );
+}
+
+#[test]
+fn string_add_hot_argument_types() {
+    run_test_once(
+        r#"
+        class Piece < String
+          def to_str = raise("unexpected conversion")
+          def marker = :piece
+        end
+        class Convert
+          def to_str = "c"
+        end
+        def combine(a, b) = a + b
+        def explicit(a) = a.+("b")
+        piece = Piece.new("b")
+        pieces = ["b", piece]
+        500.times { |i| combine("a", pieces[i & 1]); explicit("a") }
+        args = ["b", piece, Convert.new]
+        ok = true
+        600.times do |i|
+          value = combine("a", args[i % 3])
+          ok &&= value == (i % 3 == 2 ? "ac" : "ab") && value.class == String
+        end
+        [ok, piece.marker, explicit("a")]
+        "#,
+    );
+}
+
+#[test]
 fn string_add_hot_dispatch() {
     run_test_once(
         r#"

@@ -147,18 +147,25 @@ lookups, `alternating` for both paths, and `mixed` for an Integer/String PIC.
 ## String concatenation
 
 [`string_add_gen`](../monoruby/src/builtins/string.rs) uses the ordinary
-send's receiver and method-version guards. It accepts a simple one-argument
-call on an exact String and guards the right operand before calling
-`string_add` via the two-value helper ABI. A guard miss returns to the VM.
-If the call profile also contains arguments requiring conversion, the
-generator declines so the builtin can run `to_str` before reading the
-left operand. Encoding errors take the JIT's normal error exit.
+send's receiver and method-version guards. It requires an exact String
+receiver. The argument may be a String subclass because `to_str` is
+unnecessary for any value with String storage. The object type guard
+preserves the argument's Ruby class. Ordinary sends such as `a.+(b)`
+can use a statically known argument even when the polymorphic cache
+has no argument information. Observed non-String arguments disable
+specialization so the builtin can run `to_str` before reading the receiver.
+
+The guarded helper cannot re-enter Ruby, so its error exit permits
+frameless calls. An encoding error restores the omitted `String#+`
+backtrace entry using the builtin's original function ID.
 
 Both paths use [`RStringInner::concat`](../monoruby/src/value/rvalue/string.rs).
 A nonempty suffix uses the same encoding and code range rules as `<<`.
 The result buffer holds up to 32 bytes inline and otherwise allocates
 space for both inputs at once. An empty suffix keeps the clone path so
 a shared view can retain its root. The result is always a fresh String.
+An exact-fit heap buffer can require another allocation for a subsequent
+`<<`, for example when appending one byte to a 130-byte result.
 
 Run [jit_string_add.rb](../benchmark/jit_string_add.rb) once per profile.
 The `spill` case crosses the inline limit by one byte, `heap` concatenates

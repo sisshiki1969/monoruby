@@ -291,7 +291,7 @@ C 呼び出しに残ってしまうからである。両腕とも `dst` に素�
 抽象状態側（`jitgen/state/index.rs`）: 添字がコンパイル時の `u16` リテラル
 なら `ArrayIndexKind::U16`、そうでなければ `load_fixnum`（Fixnum ガードを
 出す）して `NonNegFixnum` か `Fixnum`。`load_array_ty` は抽象状態がまだ配列型を証明していない
-ときだけ `GuardArrayTy` を出す（`ClassInfo::is_array_ty_instance` なので
+ときだけ `GuardObjTy(ARRAY)` を出す（`ClassInfo::is_array_ty_instance` なので
 サブクラスも通る — これが §3.2 でクラスガードを残す理由）。
 
 aarch64 は `cmov` を `csel` で置き換えた同型で、cold ブロックは同じページに
@@ -645,6 +645,6 @@ nil で埋めない）。
 | `codegen/jitgen/compile/index.rs` のテスト | `index_redefinition_evicts` / `index_polymorphic_array_and_method` / `index_array_subclass_override` / `index_private_receiver` / `index_hash_assign_redefinition` |
 | `builtins/array/tests.rs` の `array_literal_minmax_fusion` | `[a, b].min` 融合 |
 | [`../bop_redefinition.md`](../bop_redefinition.md) | 演算子の再定義の検知と無効化、Ruby で書いたビルトインと再定義 |
-| [`../lir.md`](../lir.md) | `GuardArrayTy` / `GuardFrozen` / `ArrayLenFixnum` の LIR |
+| [`../lir.md`](../lir.md) | `GuardObjTy` / `GuardFrozen` / `ArrayLenFixnum` の LIR |
 | [`../arg_forwarding_jit.md`](../arg_forwarding_jit.md) | rest Array の遅延実体化（D1） |
 | [`../gc.md`](../gc.md) | バリア、temp スタックの root、`flat_map` の事例 |
