@@ -34,7 +34,12 @@ pub(super) fn init(globals: &mut Globals) {
         builtin_sig("try_convert", STRING_TRY_CONVERT_SIG).class_method(),
     );
     globals.define_builtin(STRING_CLASS, builtin_sig("+", ADD_SIG));
-    globals.define_builtin_func(STRING_CLASS, "+@", uplus, 0);
+    globals.define_builtin(
+        STRING_CLASS,
+        builtin("+@", uplus, 0).inline(string_unary_gen(|cg| {
+            cg.emit_string_uplus(string_uplus as *const () as u64)
+        })),
+    );
     globals.define_builtin(STRING_CLASS, builtin_sig("*", MUL_SIG));
     globals.define_builtin(
         STRING_CLASS,
@@ -193,7 +198,12 @@ pub(super) fn init(globals: &mut Globals) {
             .aliases(&["intern"])
             .inline(inline_gen2!(string_to_sym_gen)),
     );
-    globals.define_builtin_func(STRING_CLASS, "-@", string_uminus, 0);
+    globals.define_builtin(
+        STRING_CLASS,
+        builtin("-@", string_uminus, 0).inline(string_unary_gen(|cg| {
+            cg.emit_string_uminus(string_uminus_value as *const () as u64)
+        })),
+    );
     globals.define_builtin_alias(STRING_CLASS, "dedup", "-@");
     globals.define_builtin(STRING_CLASS, builtin_sig("upcase", UPCASE_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("upcase!", UPCASE__SIG));
@@ -383,13 +393,37 @@ fn string_try_convert(
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/=2b=40.html]
 #[monoruby_builtin]
 fn uplus(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let s = lfp.self_val();
+    Ok(string_uplus(lfp.self_val()))
+}
+
+// MUTATION_CHECK also covers a temporary String lock. Only is_chilled()
+// distinguishes that case, so the JIT shares this check on the slow path.
+extern "C" fn string_uplus(s: Value) -> Value {
     if s.is_frozen() || s.is_chilled() {
         // `dup` clears both the frozen and chilled flags.
-        Ok(s.dup())
+        s.dup()
     } else {
-        Ok(s)
+        s
     }
+}
+
+/// Both unary operators return a String and may allocate on the slow path.
+/// The regular send guard proves the representation before either header test.
+fn string_unary_gen(emit: fn(&mut crate::codegen::Codegen)) -> Box<InlineGen> {
+    Box::new(move |state, ir, _, store, callid, recv_class, _| {
+        let callsite = &store[callid];
+        if recv_class != Some(CachedClass::STRING) || !callsite.is_simple() || callsite.pos_num != 0
+        {
+            return false;
+        }
+        state.load(ir, callsite.recv, GP::Rdi);
+        let using_fpr = state.get_using_fpr(ir);
+        ir.fpr_save(using_fpr);
+        ir.inline_keeping_ivar_base(move |cg, _, _, _| emit(cg));
+        ir.fpr_restore(using_fpr);
+        state.def_reg2acc_class(ir, GP::Rax, callsite.dst, STRING_CLASS);
+        true
+    })
 }
 
 ///
@@ -10327,21 +10361,22 @@ fn string_uminus(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    let self_ = lfp.self_val();
+    Ok(string_uminus_value(lfp.self_val(), globals))
+}
+
+extern "C" fn string_uminus_value(self_: Value, globals: &Globals) -> Value {
     if self_.is_frozen() {
-        return Ok(
-            if self_.class() == STRING_CLASS && !string_has_ivar(globals, self_) {
-                fstring::register(self_)
-            } else {
-                self_
-            },
-        );
+        return if self_.class() == STRING_CLASS && !string_has_ivar(globals, self_) {
+            fstring::register(self_)
+        } else {
+            self_
+        };
     }
     if self_.class() == STRING_CLASS || self_.real_class(&globals.store).id() == STRING_CLASS {
         let inner = self_.as_rstring_inner();
-        return Ok(fstring::fstr(inner.as_bytes(), inner.encoding()));
+        return fstring::fstr(inner.as_bytes(), inner.encoding());
     }
-    Ok(new_frozen(&globals.store, self_))
+    new_frozen(&globals.store, self_)
 }
 
 /// `rb_str_new_frozen`: `s` itself when it is frozen, and otherwise a

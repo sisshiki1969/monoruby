@@ -1,5 +1,5 @@
 //! Polymorphic inline cache: an N-way class dispatch for a send the VM saw
-//! reaching several *different* targets.
+//! reaching several targets or requiring receiver-specific inline code.
 //!
 //! The class-set guard (`GuardClassIn`, emitted by `pmc_same_target_classes`)
 //! already covers polymorphic sites whose classes all resolve to **one**
@@ -48,6 +48,7 @@
 //! guard.
 
 use super::{method_call::RecvMissMode, *};
+use crate::executor::inline::InlineFuncInfo;
 
 ///
 /// Maximum number of dispatch arms.
@@ -62,7 +63,7 @@ const PIC_WAYS: usize = PMC_WAYS;
 /// One dispatch arm: the target, and every observed receiver class that
 /// resolves to it.
 ///
-/// Arms are keyed by `FuncId`, not by class. Classes that share a target
+/// Arms normally group by `FuncId`. Classes that share a target can
 /// share an arm, so a site like `Kernel#nil?` seen on four classes emits one
 /// call sequence behind a four-class membership test rather than four copies
 /// of the same sequence. It also means the arm cannot refine the receiver to
@@ -72,6 +73,8 @@ struct PicGroup {
     func_id: FuncId,
     visibility: Visibility,
     classes: Vec<CachedClass>,
+    /// False when even a later class with this same target needs a separate arm.
+    foldable: bool,
 }
 
 impl PicGroup {
@@ -243,15 +246,26 @@ impl<'a> JitContext<'a> {
             // The Bignum tag never shares an arm either, so the fixnum arm
             // of the same target keeps its proof (and its inline
             // generators) and the Bignum arm calls the builtin.
-            let folds = !matches!(
+            // A numeric unary generator also needs a proven receiver.
+            // Integer and Float inherit the same Numeric#+@ but emit
+            // different code. Other receivers inheriting +@
+            // can still share the builtin call. Check both sides of a
+            // potential fold so observation order cannot change the plan.
+            let unary_inline = matches!(class, CachedClass::INTEGER | CachedClass::FLOAT)
+                && matches!(
+                    self.store.inline_info.get_inline(func_id),
+                    Some(InlineFuncInfo::InlineGenUnary(_))
+                );
+            let foldable = !matches!(
                 self.store[func_id].kind,
                 FuncKind::AttrReader { .. } | FuncKind::AttrWriter { .. }
             ) && self.store.class_new_fid() != Some(func_id)
-                && !class.is(BIGNUM_CLASS);
-            if folds
+                && !class.is(BIGNUM_CLASS)
+                && !unary_inline;
+            if foldable
                 && let Some(g) = groups
                     .iter_mut()
-                    .find(|g| g.func_id == func_id && !g.classes.iter().any(|c| c.is(BIGNUM_CLASS)))
+                    .find(|g| g.func_id == func_id && g.foldable)
             {
                 g.classes.push(class);
             } else {
@@ -259,6 +273,7 @@ impl<'a> JitContext<'a> {
                     func_id,
                     visibility,
                     classes: vec![class],
+                    foldable,
                 });
             }
         }

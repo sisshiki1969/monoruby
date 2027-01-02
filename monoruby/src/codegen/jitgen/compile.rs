@@ -1256,9 +1256,9 @@ impl<'a> JitContext<'a> {
                 _dst: dst,
                 src,
                 ic,
-                _polymorphic: _,
+                polymorphic,
             } => {
-                return self.unary_op(state, ir, kind, dst, src, ic, bc_pos);
+                return self.unary_op(state, ir, kind, dst, src, ic, polymorphic, bc_pos);
             }
 
             TraceIr::BinOp {
@@ -2200,10 +2200,9 @@ impl<'a> JitContext<'a> {
         recv: SlotId,
         recv_class: CachedClass,
         name: impl Into<IdentId>,
-        bc_pos: BcIndex,
+        callid: CallSiteId,
     ) -> JitResult<CompileResult> {
         if let Some((func_id, visibility)) = self.jit_check_method(recv_class, name.into()) {
-            let callid = self.store.get_callsite_id(self.iseq_id(), bc_pos).unwrap();
             assert_eq!(self.store[callid].recv, recv);
             assert_eq!(self.store[callid].pos_num, 0);
             self.compile_method_call(
@@ -2214,7 +2213,7 @@ impl<'a> JitContext<'a> {
                 func_id,
                 visibility,
                 callid,
-                RecvMissMode::Plain,
+                RecvMissMode::Learn,
             )
         } else {
             Ok(CompileResult::Recompile(RecompileReason::MethodNotFound))

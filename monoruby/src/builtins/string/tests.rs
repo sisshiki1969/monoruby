@@ -4090,6 +4090,70 @@ fn string_to_i_prefix() {
 }
 
 #[test]
+fn string_uplus_mutability_at_one_site() {
+    run_test_once(
+        r#"
+        def positive(x) = +x
+        mutable = String.new("abc")
+        frozen = ("x" * 128).freeze
+        sources = [mutable, frozen, "literal", :symbol.to_s]
+        result = []
+        600.times do |i|
+          s = sources[i & 3]
+          t = positive(s)
+          result << [t.equal?(s), t.frozen?, t == s]
+          t << "!" unless t.equal?(s)
+        end
+        before = positive(mutable).equal?(mutable)
+        mutable.freeze
+        [result.uniq, sources.map(&:bytesize), before, positive(mutable).equal?(mutable)]
+        "#,
+    );
+}
+
+#[test]
+fn string_uplus_temporary_lock() {
+    // The lock shares MUTATION_CHECK with chilled strings but must
+    // preserve identity, even when it appears after JIT compilation.
+    run_test_once(
+        r#"
+        def positive(x) = +x
+        s = String.new("mutable")
+        400.times { positive(s) }
+        locked = IO::Buffer.for(s) { |buf| positive(s).equal?(s) }
+        s.freeze
+        [locked, positive(s).equal?(s), positive(s).frozen?]
+        "#,
+    );
+}
+
+#[test]
+fn string_uplus_pic_and_alias() {
+    run_test_once(
+        r#"
+        class String
+          alias unary_copy +@
+        end
+        class Sub < String; end
+        def positive(x) = +x
+        def via_alias(x) = x.unary_copy
+        sources = [String.new("a"), 3, "b".freeze, Sub.new("sub").freeze]
+        result = []
+        400.times do |i|
+          s = sources[i & 3]
+          t = positive(s)
+          result << [t.class.name, t.equal?(s), t.frozen?]
+          result << via_alias(s).equal?(s) if String === s
+        end
+        class String
+          def +@ = :changed
+        end
+        [result.uniq, positive(sources[0]), positive(3), via_alias(sources[0]).equal?(sources[0])]
+        "#,
+    );
+}
+
+#[test]
 fn string_uminus_uplus_dedup() {
     run_tests(&[
         // Frozen string passed through `-@` returns the same instance
@@ -6892,6 +6956,54 @@ fn slice_bang_walks_bytes_when_the_receiver_is_broken() {
         r#"s = "a\xffb".dup.force_encoding("UTF-8"); [s.slice!(1..2).bytes, s.bytes]"#,
         r#"s = "a\xffb".b; [s.slice!(1).bytes, s.bytes]"#,
     ]);
+}
+
+#[test]
+fn string_uminus_hot_identity() {
+    run_test_once(
+        r#"
+        def neg(s) = -s
+        def intern(s) = s.dedup
+        canonical = -String.new("hot-identity")
+        plain = String.new(canonical).freeze
+        mutable = canonical.dup
+        strings = [canonical, plain, mutable, canonical.clone]
+        ok = !plain.equal?(canonical)
+        sum = 0.0
+        600.times do |i|
+          s = strings[i % 4]
+          ok &&= neg(s).equal?(canonical) && intern(s).equal?(canonical)
+          sum += 0.5
+        end
+        mutable << "!"
+        special = String.new(canonical)
+        special.instance_variable_set(:@x, 1)
+        special.freeze
+        [ok, sum, neg(mutable), mutable.frozen?, neg(special).equal?(special)]
+        "#,
+    );
+}
+
+#[test]
+fn string_uminus_hot_dispatch() {
+    run_test_once(
+        r#"
+        def neg(x) = -x
+        s = -String.new("hot-dispatch")
+        xs = [s, 7]
+        ok = true
+        600.times do |i|
+          ok &&= neg(xs[i % 2]).equal?(i.even? ? s : -7)
+        end
+        class ChildString < String; end
+        child = ChildString.new(s)
+        copy = neg(child)
+        class String
+          def -@ = :changed
+        end
+        [ok, copy.class.name, copy.frozen?, copy.equal?(child), neg(s), s.dedup.equal?(s)]
+        "#,
+    );
 }
 
 #[test]

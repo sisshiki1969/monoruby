@@ -125,6 +125,35 @@ impl Codegen {
         self.jit.bind_label(exit);
     }
 
+    /// String#+@ returns the receiver unless FROZEN or MUTATION_CHECK
+    /// requires the builtin check. Rdi holds a guarded String, Rax the result.
+    pub(crate) fn emit_string_uplus(&mut self, f: u64) {
+        let done = self.jit.label();
+        monoasm! { &mut self.jit,
+            movq rax, rdi;
+            testb [rdi + (RVALUE_OFFSET_FLAG)], (0b110);
+            jeq done;
+            movq rax, (f);
+            call rax;
+        }
+        self.jit.bind_label(done);
+    }
+
+    /// String#-@ and #dedup on a guarded String. FSTR_BIT implies frozen
+    /// and is cleared on copies. A frozen string alone can still need interning.
+    pub(crate) fn emit_string_uminus(&mut self, f: u64) {
+        let ty_flags = RVALUE_OFFSET_TY + 1;
+        let mask = crate::value::rvalue::FSTR_BIT;
+        let done = self.jit.label();
+        monoasm! { &mut self.jit,
+            movq rax, rdi;
+            testb [rdi + (ty_flags)], (mask);
+            jne done;
+        }
+        self.emit_call_recv_globals(f);
+        self.jit.bind_label(done);
+    }
+
     /// `String#getbyte`: receiver String in rdi, fixnum index in rsi →
     /// rax = byte tagged as a fixnum, or nil when the (negative-adjusted)
     /// index is out of range.
@@ -1303,9 +1332,9 @@ impl Codegen {
         }
     }
 
-    /// `Array#dup` / `#clone`: `array_dup_extern(recv, globals)` (or
-    /// `array_clone_extern`). recv in rdi → rax.
-    pub(crate) fn emit_array_dup(&mut self, f: u64) {
+    /// Call f(recv, globals) with the receiver in Rdi and the result in Rax.
+    /// The caller saves live floating-point registers.
+    pub(crate) fn emit_call_recv_globals(&mut self, f: u64) {
         monoasm! { &mut self.jit,
             movq rsi, r12; // globals
             movq rax, (f);

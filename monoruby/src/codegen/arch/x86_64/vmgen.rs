@@ -955,11 +955,22 @@ impl Codegen {
         };
     }
 
-    fn vm_lhs_integer(&mut self) {
-        let int_class: u32 = INTEGER_CLASS.into();
+    /// CLASS2 is unused by unary lookup. Remember the first fixnum there
+    /// so alternation with a Float need not call the generic helper on
+    /// every fixnum. If it came first, vm_save_lhs_class records it on
+    /// displacement. Otherwise the generic path records both classes now.
+    /// After that, leave CLASS1 to track the other receivers.
+    fn vm_save_unary_integer(&mut self, generic: &DestLabel) {
+        let int_class = INTEGER_CLASS.u32();
+        let done = self.jit.label();
         monoasm! { &mut self.jit,
-            movl  [r13 + (CLASS1)], (int_class);
+            cmpl  [r13 + (CLASS2)], (int_class);
+            jeq   done;
             movl  [r13 + (CLASS2)], (int_class);
+            cmpl  [r13 + (CLASS1)], 0;
+            jne   generic;
+            movl  [r13 + (CLASS1)], (int_class);
+        done:
         };
     }
 
@@ -1793,6 +1804,7 @@ impl Codegen {
         self.vm_get_slot_value(GP::Rdi); // rdi <- lhs
         self.guard_rdi_fixnum(&generic);
         self.vm_bop_guard(VmBop::Neg, &generic);
+        self.vm_save_unary_integer(&generic);
         monoasm! { &mut self.jit,
             movq rax, rdi;  // save original tagged value for overflow case
             sarq rdi, 1;
@@ -1803,7 +1815,6 @@ impl Codegen {
             jo   overflow;  // value doesn't fit in i63
             orq  rdi, 1;    // set fixnum tag bit
         };
-        self.vm_lhs_integer();
         self.vm_store_r15(GP::Rdi);
         self.fetch_and_dispatch();
         // Overflow path: restore original tagged value and fall through to generic
@@ -1825,6 +1836,7 @@ impl Codegen {
             jz generic;
         }
         self.vm_bop_guard(VmBop::Pos, &generic);
+        self.vm_save_unary_integer(&generic);
         self.vm_store_r15(GP::Rdi);
         self.fetch_and_dispatch();
         self.vm_generic_unop(&generic, pos_value);

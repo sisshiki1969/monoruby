@@ -635,8 +635,7 @@ fn array_clone(
     let using_fpr = state.get_using_fpr(ir);
     ir.fpr_save(using_fpr);
     ir.inline_keeping_ivar_base(move |r#gen, _, _, _| {
-        // `emit_array_dup` is the `f(recv, globals)` call sequence.
-        r#gen.emit_array_dup(array_clone_extern as *const () as u64)
+        r#gen.emit_call_recv_globals(array_clone_extern as *const () as u64)
     });
     ir.fpr_restore(using_fpr);
     state.def_reg2acc_class(ir, GP::Rax, dst, class_id.id());
@@ -724,7 +723,7 @@ fn array_dup_inline(
     let using_fpr = state.get_using_fpr(ir);
     ir.fpr_save(using_fpr);
     ir.inline_keeping_ivar_base(move |r#gen, _, _, _| {
-        r#gen.emit_array_dup(array_dup_extern as *const () as u64)
+        r#gen.emit_call_recv_globals(array_dup_extern as *const () as u64)
     });
     ir.fpr_restore(using_fpr);
     state.def_reg2acc_class(ir, GP::Rax, dst, real);

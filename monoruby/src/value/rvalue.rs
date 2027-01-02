@@ -141,7 +141,7 @@ const STR_TMPLOCK: u8 = 0b01;
 /// object like any other.
 const SHARED_ROOT: u8 = 0b10;
 /// String-only ty_flags. Other types (notably Hash) reuse these bits.
-const FSTR_BIT: u8 = 1 << 2;
+pub(crate) const FSTR_BIT: u8 = 1 << 2;
 const CHILLED_LITERAL_BIT: u8 = 1 << 3;
 const TY_FLAGS_SHIFT: usize = 8 * std::mem::offset_of!(Metadata, ty_flags);
 const HEADER_FSTR_BIT: u32 = (FSTR_BIT as u32) << TY_FLAGS_SHIFT;

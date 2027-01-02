@@ -28,7 +28,7 @@ impl<'a> JitContext<'a> {
         op: IdentId,
         recv: SlotId,
         recv_class: CachedClass,
-        bc_pos: BcIndex,
+        callid: CallSiteId,
     ) -> bool {
         let Some((fid, _visibility)) = self.resolve_basic_op(recv_class, op) else {
             return false;
@@ -39,7 +39,6 @@ impl<'a> JitContext<'a> {
         if !self.basic_op_assumable(recv_class, op) {
             return false;
         }
-        let callid = self.store.get_callsite_id(self.iseq_id(), bc_pos).unwrap();
         debug_assert_eq!(self.store[callid].recv, recv);
         debug_assert_eq!(self.store[callid].pos_num, 0);
         debug_assert!(self.store[callid].block_fid.is_none());
@@ -67,9 +66,21 @@ impl<'a> JitContext<'a> {
         dst: SlotId,
         src: SlotId,
         ic: Option<CachedClass>,
+        polymorphic: bool,
         bc_pos: BcIndex,
     ) -> JitResult<CompileResult> {
-        let Some(recv_class) = state.class(src).map(CachedClass::from_class).or(ic) else {
+        let callid = self.store.get_callsite_id(self.iseq_id(), bc_pos).unwrap();
+        let known = state.class(src);
+        // A proven class wins over observations from other executions.
+        // Otherwise try the same receiver dispatch as an explicit send
+        // before specializing to the last class in the bytecode cache.
+        // Internal builtins resolve basic operators against the bootstrap
+        // definitions, whereas PIC arms resolve the live method table.
+        let try_pic = known.is_none() && !self.in_internal_builtin();
+        if try_pic && polymorphic && self.compile_pic_call(state, ir, callid)? {
+            return Ok(CompileResult::Continue);
+        }
+        let Some(recv_class) = known.map(CachedClass::from_class).or(ic) else {
             return Ok(CompileResult::Recompile(RecompileReason::NotCached));
         };
         // The unary paths are not (yet) representation-aware: normalize the
@@ -81,7 +92,18 @@ impl<'a> JitContext<'a> {
         } else {
             recv_class
         };
-        if self.fire_unary_inline(state, ir, kind.into(), src, recv_class, bc_pos) {
+        // Let a site compiled before its second class appeared learn a PIC.
+        // The POLY gate keeps arithmetic overflow alone from triggering a
+        // rebuild. Once a PIC was tried and declined, keep plain exits.
+        if try_pic
+            && !polymorphic
+            && let Some(target) = self.recv_miss_recompile_target()
+        {
+            ir.recompile_deopts(RecompileReason::BecamePolymorphic, target);
+        }
+        let inlined = self.fire_unary_inline(state, ir, kind.into(), src, recv_class, callid);
+        ir.end_deopt_recompile();
+        if inlined {
             // ④-b: the Integer/Float inline unaries are pure arithmetic
             // (guards exit the trace) — the unfrozen-slot proofs survive.
             if recv_class == CachedClass::INTEGER || recv_class == CachedClass::FLOAT {
@@ -89,13 +111,127 @@ impl<'a> JitContext<'a> {
             }
             return Ok(CompileResult::Continue);
         }
-        self.call_unary_method(state, ir, src, recv_class, kind, bc_pos)
+        self.call_unary_method(state, ir, src, recv_class, kind, callid)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::tests::*;
+
+    #[test]
+    fn unary_plus_shared_target() {
+        run_test_once(
+            r#"
+            def first_int(x) = +x
+            def first_float(x) = +x
+            def mixed(x) = +x
+            values = [1, -0.0, 1 << 70, Rational(2, 3), Complex(1, 2)]
+            ok = true
+            500.times do |i|
+              x = values[i % values.size]
+              a, b = i.even? ? [1, -0.0] : [-0.0, 1]
+              ok &&= first_int(a).equal?(a) && first_float(b).equal?(b) && mixed(x).equal?(x)
+            end
+            [ok, first_int(-0.0).to_s, 1.method(:+@).owner.name, 1.5.method(:+@).owner.name]
+            "#,
+        );
+    }
+
+    #[test]
+    fn unary_plus_inherited_redefinition() {
+        run_test_once(
+            r#"
+            def pos(x) = +x
+            values = [1, 1.5]
+            res = []
+            500.times { |i| res << pos(values[i & 1]) }
+            class Numeric
+              def +@ = :changed
+            end
+            [res.uniq, pos(2), pos(2.5)]
+            "#,
+        );
+    }
+
+    #[test]
+    fn unary_pic_mixed_receivers() {
+        run_test_once(
+            r#"
+            class Token
+              def -@ = :minus
+              def +@ = :plus
+              def ~ = :invert
+              def ! = :not
+            end
+            def signs(x) = [-x, +x, !x]
+            def invert(x) = ~x
+            token = Token.new
+            values = [1, 1.5, "abc", token, -(1 << 62), 1 << 70]
+            bits = [1, token, 1 << 70]
+            result = []
+            600.times do |i|
+              result << [signs(values[i % 6]), invert(bits[i % 3])]
+            end
+            result.uniq
+            "#,
+        );
+    }
+
+    #[test]
+    fn unary_pic_after_monomorphic_warmup() {
+        run_test_once(
+            r#"
+            def neg_i(x) = -x
+            def neg_f(x) = -x
+            def neg_big(x) = -x
+            300.times { neg_i(1); neg_f(1.5); neg_big(1) }
+            result = []
+            400.times do |i|
+              a, b = i.even? ? [1, 1.5] : [1.5, 1]
+              result << [neg_i(a), neg_f(b), neg_big(i.even? ? 1 : 1 << 70)]
+            end
+            [result.uniq, neg_i(-(1 << 62)), neg_f(-0.0).to_s]
+            "#,
+        );
+    }
+
+    #[test]
+    fn unary_pic_refinement() {
+        run_test_once(
+            r#"
+            module Signs
+              refine Integer do
+                def -@ = :refined
+              end
+            end
+            def normal(x) = -x
+            using Signs
+            def local(x) = -x
+            result = []
+            400.times do |i|
+              x = i.even? ? 2 : 2.5
+              result << [normal(x), local(x)]
+            end
+            result.uniq
+            "#,
+        );
+    }
+
+    #[test]
+    fn unary_pic_redefinition() {
+        run_test_once(
+            r#"
+            def negate(x) = -x
+            result = []
+            300.times { |i| result << negate(i.even? ? 2 : 2.5) }
+            class Float
+              def -@ = :changed
+            end
+            [result.uniq, negate(2.5), negate(2)]
+            "#,
+        );
+    }
 
     #[test]
     fn unop_constant_folds() {
