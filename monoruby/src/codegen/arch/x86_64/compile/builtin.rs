@@ -125,6 +125,20 @@ impl Codegen {
         self.jit.bind_label(exit);
     }
 
+    /// String#+@ returns the receiver unless FROZEN or MUTATION_CHECK
+    /// requires the builtin check. Rdi holds a guarded String, Rax the result.
+    pub(crate) fn emit_string_uplus(&mut self, f: u64) {
+        let done = self.jit.label();
+        monoasm! { &mut self.jit,
+            movq rax, rdi;
+            testb [rdi + (RVALUE_OFFSET_FLAG)], (0b110);
+            jeq done;
+            movq rax, (f);
+            call rax;
+        }
+        self.jit.bind_label(done);
+    }
+
     /// `String#getbyte`: receiver String in rdi, fixnum index in rsi →
     /// rax = byte tagged as a fixnum, or nil when the (negative-adjusted)
     /// index is out of range.

@@ -106,3 +106,22 @@ pub(super) fn kernel_nil(
 - If the state already knows whether the receiver is `nil`, the answer is a constant and no code is emitted.
 - If only the following conditional branch reads the answer (`if x.nil?`), leave it in the condition flags.
 - Otherwise compare at run time and define `dst` from `rax`.
+
+## A conditional helper for `String#+@`
+
+[`string_uplus_gen`](../monoruby/src/builtins/string.rs) accepts a simple
+zero-argument call when the receiver class is exactly `String`. The normal
+method guard also covers calls in a PIC arm. A subclass or an arm that
+only proves a set of classes uses the ordinary method call.
+
+The generated code tests the header on every execution because the same
+receiver can become frozen after compilation. When both `FROZEN` and
+`MUTATION_CHECK` are clear, it returns the receiver directly. Otherwise
+it calls the shared `string_uplus` helper. That helper duplicates frozen
+and chilled strings and returns a temporarily locked mutable string
+unchanged. A temporary lock shares the `MUTATION_CHECK` bit with chilled
+strings, so testing that bit alone cannot decide whether to copy.
+
+The [benchmark](../benchmark/jit_string_uplus.rb) takes one profile per
+process. Use `alternating` for mutable and frozen strings at one call site
+and `mixed` for a site that also sees integers.

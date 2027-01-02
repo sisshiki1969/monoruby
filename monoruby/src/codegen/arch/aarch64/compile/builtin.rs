@@ -1768,6 +1768,25 @@ impl Codegen {
     /// raw bits. Deopts on i63 overflow (interpreter returns a Bignum). aarch64
     /// twin of x86 `addq;jo`.
 
+    /// String#+@ returns the receiver unless FROZEN or MUTATION_CHECK
+    /// requires the builtin check. Rdi holds a guarded String, Rax the result.
+    pub(crate) fn emit_string_uplus(&mut self, f: u64) {
+        let rdi = GP::Rdi.a64().0;
+        let done = self.jit.label();
+        monoasm_arm64!(&mut self.jit,
+            mov x0, x(rdi);
+            ldrb w9, [x(rdi), #(RVALUE_OFFSET_FLAG as u32)];
+            mov x10, (0b110);
+            and x9, x9, x10;
+            cbz x9, done;
+            mov x9, (f);
+            str x30, [sp, #-16]!;
+            blr x9;
+            ldr x30, [sp], #16;
+        );
+        self.jit.bind_label(done);
+    }
+
     /// `String#getbyte`: receiver String in Rdi (x4), fixnum index in Rsi (x3) →
     /// Rax (x0) = byte tagged as a fixnum, or nil when the (negative-adjusted)
     /// index is out of range. aarch64 twin of x86 `emit_string_getbyte`

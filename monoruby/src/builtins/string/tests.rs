@@ -4090,6 +4090,70 @@ fn string_to_i_prefix() {
 }
 
 #[test]
+fn string_uplus_mutability_at_one_site() {
+    run_test_once(
+        r#"
+        def positive(x) = +x
+        mutable = String.new("abc")
+        frozen = ("x" * 128).freeze
+        sources = [mutable, frozen, "literal", :symbol.to_s]
+        result = []
+        600.times do |i|
+          s = sources[i & 3]
+          t = positive(s)
+          result << [t.equal?(s), t.frozen?, t == s]
+          t << "!" unless t.equal?(s)
+        end
+        before = positive(mutable).equal?(mutable)
+        mutable.freeze
+        [result.uniq, sources.map(&:bytesize), before, positive(mutable).equal?(mutable)]
+        "#,
+    );
+}
+
+#[test]
+fn string_uplus_temporary_lock() {
+    // The lock shares MUTATION_CHECK with chilled strings but must
+    // preserve identity, even when it appears after JIT compilation.
+    run_test_once(
+        r#"
+        def positive(x) = +x
+        s = String.new("mutable")
+        400.times { positive(s) }
+        locked = IO::Buffer.for(s) { |buf| positive(s).equal?(s) }
+        s.freeze
+        [locked, positive(s).equal?(s), positive(s).frozen?]
+        "#,
+    );
+}
+
+#[test]
+fn string_uplus_pic_and_alias() {
+    run_test_once(
+        r#"
+        class String
+          alias unary_copy +@
+        end
+        class Sub < String; end
+        def positive(x) = +x
+        def via_alias(x) = x.unary_copy
+        sources = [String.new("a"), 3, "b".freeze, Sub.new("sub").freeze]
+        result = []
+        400.times do |i|
+          s = sources[i & 3]
+          t = positive(s)
+          result << [t.class.name, t.equal?(s), t.frozen?]
+          result << via_alias(s).equal?(s) if String === s
+        end
+        class String
+          def +@ = :changed
+        end
+        [result.uniq, positive(sources[0]), positive(3), via_alias(sources[0]).equal?(sources[0])]
+        "#,
+    );
+}
+
+#[test]
 fn string_uminus_uplus_dedup() {
     run_tests(&[
         // Frozen string passed through `-@` returns the same instance
