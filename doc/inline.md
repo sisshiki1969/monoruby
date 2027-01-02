@@ -170,15 +170,24 @@ lookups, `alternating` for both paths, and `mixed` for an Integer/String PIC.
 [`string_add_gen`](../monoruby/src/builtins/string.rs) uses the ordinary
 send's receiver and method-version guards. It requires an exact String
 receiver. The argument may be a String subclass because `to_str` is
-unnecessary for any value with String storage. The object type guard
-preserves the argument's Ruby class. Ordinary sends such as `a.+(b)`
+unnecessary for any value with String storage. Which guard the argument
+gets depends on what the site has seen. While every class known or
+observed is String itself, it is the class guard: that one tells the
+abstract state what it proved, so an argument that does not change in a
+loop is guarded once. Once a subclass has been observed it is the object
+type guard, which preserves the argument's Ruby class and is repeated on
+every iteration. A subclass that first arrives at a String-only site
+misses the class guard once and the site is recompiled. Ordinary sends such as `a.+(b)`
 can use a statically known argument even when the polymorphic cache
 has no argument information. Observed non-String arguments disable
 specialization so the builtin can run `to_str` before reading the receiver.
 
 The guarded helper cannot re-enter Ruby, so its error exit permits
 frameless calls. An encoding error restores the omitted `String#+`
-backtrace entry using the builtin's original function ID.
+backtrace entry using the builtin's original function ID. That is done
+in a cold function of its own, and `string_add` has the concatenation in
+line, so a successful call is one frame that saves nothing for the
+error's sake.
 
 Both paths use [`RStringInner::concat`](../monoruby/src/value/rvalue/string.rs).
 A nonempty suffix uses the same encoding and code range rules as `<<`.
