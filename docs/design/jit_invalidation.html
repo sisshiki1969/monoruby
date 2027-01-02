@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-4ddb645a.js";
+            window.path_to_searchindex_js = "../searchindex-c4463d0f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -192,7 +192,8 @@ replaced that:</p>
 <li><strong>Invalidation by name</strong> (§1). Defining a method or a constant fails the
 guards of the units that resolved <em>that name</em>, and of no others. Only a
 change no name bounds (<code>include</code> / <code>prepend</code>, <code>refine</code> / <code>using</code>) still
-moves the word every unit compares against.</li>
+moves the word every unit compares against — the class-version word;
+for constants a mix-in is bounded by the names the module holds.</li>
 <li><strong>Salvage</strong> (§3, §4). On a guard failure, re-validate what the body
 assumed. If every assumption still holds, stamp the current version into
 the body and keep the code. Only a genuine change recompiles. On a
@@ -259,7 +260,7 @@ against their snapshot word.</li>
 <tr><td><code>ClassInfoTable::set_constant</code> (<code>globals/store/class/constants.rs</code>)</td><td>any constant assignment, <em>including the first</em>, and the constant a <code>class</code> / <code>module</code> body creates</td><td>that name</td></tr>
 <tr><td><code>Globals::remove_constant</code></td><td><code>remove_const</code></td><td>that name</td></tr>
 <tr><td><code>private_constant</code> / <code>public_constant</code> / <code>deprecate_constant</code> / <code>autoload</code> (<code>builtins/module.rs</code>)</td><td>a cached read must now raise, warn or load</td><td>that name</td></tr>
-<tr><td>bare <code>const_version_inc()</code> (<code>value/rvalue/module.rs</code>, <code>Store::propagate_include</code>)</td><td><code>include</code> / <code>prepend</code> — resolution may change without any assignment</td><td>everything (wildcard)</td></tr>
+<tr><td><code>ClassInfoTable::constants_mixed_in</code> (<code>globals/store/class.rs</code>), from <code>include_module</code> / <code>prepend_module</code></td><td><code>include</code>, <code>prepend</code>, <code>extend</code> on an object that had a singleton class — resolution may change without any assignment</td><td>each name the inserted modules hold; everything (wildcard, a bare <code>const_version_inc()</code>) when they hold more than 1,024</td></tr>
 </tbody>
 </table>
 </div>
@@ -282,9 +283,22 @@ cache or unit anything. The JIT could not do this alone: <code>load_constant</co
 folds only a VM cache that is current, so as long as every definition
 moved the VM’s version, a site that the VM had not re-run since was
 compiled to a recompile-and-deopt.</p>
-<p>The wildcard row has no single name to attribute the change to: it moves
-both words and the <em>wildcard</em> epoch, which makes every unit’s fast path
-(§4) conservative until it re-validates.</p>
+<p>A mix-in changes what a lookup through an ancestor chain finds only when
+one of the inserted modules holds the name: the lexical part of a lookup
+reads the scopes’ own tables, and the ancestor part takes the first table
+on the chain that has the name. What is inserted is the module and the
+modules mixed into it, so their constants (autoloads included, which are
+entries of the table) go through <code>const_name_changed</code> one by one, and a
+mix-in that brings none — 403 of the 553 of a ruby-lsp run, 899 of
+rubocop’s 1,445 — invalidates nothing. Until #3375 every mix-in was a
+wildcard event. That made every unit’s guard fail and every VM cache
+stale, and a unit with a fold on a side that seldom runs was compiled
+twice for it: the salvage’s deferrals (§4) did not get that site’s cache
+filled again, and the recompiled code met the same stale cache and left
+the site as a recompile exit (<code>NotCached</code>).</p>
+<p>The wildcard itself is left for a mix-in with more names than are worth
+walking: it moves both words and the <em>wildcard</em> epoch, which makes every
+unit’s fast path (§4) conservative until it re-validates.</p>
 <p><strong><code>extend</code> on an object that had no singleton class moves neither.</strong>
 <code>Module#extend_object</code> (<code>builtins/module.rs</code>) makes the singleton class
 and includes the module into it in one call, and nothing can have resolved
@@ -439,7 +453,8 @@ re-enter the current code on their next call.</p>
 <p>A const-version guard fails when a name the unit folded changed (its
 word was zeroed, §1) or on a wildcard event. In the first case the
 change may still have left the fold exact (the same value assigned
-again, a definition in a scope the fold does not look at), and in the
+again, a definition in a scope the fold does not look at, a module with
+a constant of that name mixed into an unrelated class), and in the
 second it usually has. <code>ConstSalvageMap</code> (<code>globals/store/iseq/jit_state.rs</code>) records what the
 unit actually folded — for each site, the <code>ConstCache</code> tuple the emitted
 code relies on and the names whose redefinition could change its
@@ -450,7 +465,7 @@ those names’ epochs at compile time.</p>
 <li><strong>Per-name epochs.</strong> Every event in §1 bumps the epoch of the name it
 touched. If no folded name’s epoch moved (and the wildcard didn’t), no
 fold can have changed — patch the word, done, without a single lookup.
-This is the common case after a wildcard event.</li>
+(After a wildcard event every site is suspect.)</li>
 <li><strong>Value re-check.</strong> For a site whose name <em>was</em> touched, compare the
 fold against that site’s VM inline cache. A cache already refreshed at
 the current version whose <code>(value, base_class, self_class)</code> equals the
@@ -597,7 +612,9 @@ removes.</p>
 <code>Globals::class_version_inc()</code> when none does; moving only the VM’s word
 leaves compiled code stale. One that can change constant resolution must bump the constant
 version <strong>and</strong> the right epoch (a name, or the wildcard when there is
-no single name).</li>
+no single name). Prefer the names: a wildcard costs every unit a
+salvage and every VM const site a lookup, and a unit with a fold on a
+rarely-run side two compilations (#3375).</li>
 <li>A new compile path must register a salvage record, or its guard
 failures will recompile forever. The whole-method and loop paths do this
 in <code>compile_patch</code> / <code>compile_partial_by_id</code>.</li>

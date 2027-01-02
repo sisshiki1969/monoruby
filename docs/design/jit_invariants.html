@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-4ddb645a.js";
+            window.path_to_searchindex_js = "../searchindex-c4463d0f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -281,7 +281,8 @@ x86-64 は同じ値を各ガードの imm32 に置いて、salvage がワード�
 <h3 id="32-i2-定数の畳み込み定数バージョン"><a class="header" href="#32-i2-定数の畳み込み定数バージョン">3.2 I2: 定数の畳み込み（定数バージョン）</a></h3>
 <p>定数を畳み込んだ単位は、クラスバージョンとは別に定数バージョンワードを持つ。
 定数の代入・削除は、その名前を畳み込んだ単位のワードだけを 0 にして失敗させ、
-全単位を失敗させるのは <code>include</code> / <code>prepend</code> だけである。
+<code>include</code> / <code>prepend</code> は、挿入されるモジュールが持つ定数名だけを同じように失敗させる
+（1,024 個を超える名前を持ち込むときに限り、全単位を失敗させる）。
 ミス時の salvage は 2 段:</p>
 <ol>
 <li><strong>名前エポック</strong> — 各イベントは触った名前のエポックを進める。畳み込んだ
