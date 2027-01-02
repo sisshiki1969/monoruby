@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-bcefbc6e.js";
+            window.path_to_searchindex_js = "../searchindex-2b57a4b0.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -337,14 +337,23 @@ lookups, <code>alternating</code> for both paths, and <code>mixed</code> for an 
 <p><a href="../monoruby/src/builtins/string.rs"><code>string_add_gen</code></a> uses the ordinary
 send’s receiver and method-version guards. It requires an exact String
 receiver. The argument may be a String subclass because <code>to_str</code> is
-unnecessary for any value with String storage. The object type guard
-preserves the argument’s Ruby class. Ordinary sends such as <code>a.+(b)</code>
+unnecessary for any value with String storage. Which guard the argument
+gets depends on what the site has seen. While every class known or
+observed is String itself, it is the class guard: that one tells the
+abstract state what it proved, so an argument that does not change in a
+loop is guarded once. Once a subclass has been observed it is the object
+type guard, which preserves the argument’s Ruby class and is repeated on
+every iteration. A subclass that first arrives at a String-only site
+misses the class guard once and the site is recompiled. Ordinary sends such as <code>a.+(b)</code>
 can use a statically known argument even when the polymorphic cache
 has no argument information. Observed non-String arguments disable
 specialization so the builtin can run <code>to_str</code> before reading the receiver.</p>
 <p>The guarded helper cannot re-enter Ruby, so its error exit permits
 frameless calls. An encoding error restores the omitted <code>String#+</code>
-backtrace entry using the builtin’s original function ID.</p>
+backtrace entry using the builtin’s original function ID. That is done
+in a cold function of its own, and <code>string_add</code> has the concatenation in
+line, so a successful call is one frame that saves nothing for the
+error’s sake.</p>
 <p>Both paths use <a href="../monoruby/src/value/rvalue/string.rs"><code>RStringInner::concat</code></a>.
 A nonempty suffix uses the same encoding and code range rules as <code>&lt;&lt;</code>.
 The result buffer holds up to 32 bytes inline and otherwise allocates
