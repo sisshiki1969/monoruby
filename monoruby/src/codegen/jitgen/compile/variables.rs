@@ -639,7 +639,13 @@ impl<'a> JitContext<'a> {
         let Some((spec_ids, extra, true)) = self.outer_specialized_ids(state, src.outer) else {
             return false;
         };
-        let gp = state.alloc_gp_for(ir, dst, Guarded::Value);
+        // What the owner's state says of the class of the local comes
+        // with the value (`AbstractState::outer_stable_class`): `s += i`
+        // in a block then adds without a guard on `s` in every trip.
+        let guarded = state
+            .outer_stable_class(src.outer, src.reg)
+            .unwrap_or(Guarded::Value);
+        let gp = state.alloc_gp_for(ir, dst, guarded);
         ir.push(AsmInst::LoadDynVarSpecialized {
             offset: DynVarOffset::Hint {
                 ids: spec_ids,
@@ -822,6 +828,14 @@ impl<'a> JitContext<'a> {
             // when we are done.
             self.widen_outer_slot(dst.outer, dst.reg);
             state.widen_outer_slot(dst.outer, dst.reg);
+            // The owner's slot now holds what was stored, and while this
+            // call is compiled that is all that is known of it: the live
+            // chain takes the class of the stored value, for the loads
+            // that follow (`load_dynvar_resident`). The context's copy,
+            // which the owner resumes from, stays widened.
+            if matches!(outer_spec, Some((_, _, true))) {
+                state.type_outer_slot(dst.outer, dst.reg, src);
+            }
         }
         // A value in a pool register is stored from there (the
         // `StoreDynVar` arm left the residents alone for this).

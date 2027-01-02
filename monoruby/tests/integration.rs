@@ -316,6 +316,7 @@ mod object_id_unique;
 mod objspace;
 mod opt_case_huge_unit;
 mod outer_float_write_through;
+mod outer_local_class;
 mod outgoing_block_reach;
 mod own_block_handed_on;
 mod pack_bytes;
