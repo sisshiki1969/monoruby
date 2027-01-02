@@ -1545,11 +1545,9 @@ impl Codegen {
         );
     }
 
-    /// Inlined `Array#dup` / `#clone`: `array_dup_extern(recv, globals)` (or
-    /// `array_clone_extern`). recv (Rdi/x4) -> arg0, globals (GLOBALS/x20) ->
-    /// arg1. Result Value in Rax (x0). FP pool saved by the surrounding
-    /// fpr_save.
-    pub(crate) fn emit_array_dup(&mut self, f: u64) {
+    /// Call f(recv, globals) with the receiver in Rdi and the result in Rax.
+    /// The caller saves live floating-point registers.
+    pub(crate) fn emit_call_recv_globals(&mut self, f: u64) {
         let rdi = GP::Rdi.a64().0; // x4
         monoasm_arm64!(&mut self.jit,
             mov x0, x(rdi);       // recv -> arg0
@@ -1784,6 +1782,22 @@ impl Codegen {
             blr x9;
             ldr x30, [sp], #16;
         );
+        self.jit.bind_label(done);
+    }
+
+    /// String#-@ and #dedup on a guarded String. FSTR_BIT implies frozen
+    /// and is cleared on copies. A frozen string alone can still need interning.
+    pub(crate) fn emit_string_uminus(&mut self, f: u64) {
+        let rdi = GP::Rdi.a64().0;
+        let ty_flags = (RVALUE_OFFSET_TY + 1) as u32;
+        let bit = crate::value::rvalue::FSTR_BIT.trailing_zeros();
+        let done = self.jit.label();
+        monoasm_arm64!(&mut self.jit,
+            mov x0, x(rdi);
+            ldrb w9, [x(rdi), #(ty_flags)];
+            tbnz x9, #(bit), done;
+        );
+        self.emit_call_recv_globals(f);
         self.jit.bind_label(done);
     }
 

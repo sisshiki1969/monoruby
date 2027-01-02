@@ -6959,6 +6959,54 @@ fn slice_bang_walks_bytes_when_the_receiver_is_broken() {
 }
 
 #[test]
+fn string_uminus_hot_identity() {
+    run_test_once(
+        r#"
+        def neg(s) = -s
+        def intern(s) = s.dedup
+        canonical = -String.new("hot-identity")
+        plain = String.new(canonical).freeze
+        mutable = canonical.dup
+        strings = [canonical, plain, mutable, canonical.clone]
+        ok = !plain.equal?(canonical)
+        sum = 0.0
+        600.times do |i|
+          s = strings[i % 4]
+          ok &&= neg(s).equal?(canonical) && intern(s).equal?(canonical)
+          sum += 0.5
+        end
+        mutable << "!"
+        special = String.new(canonical)
+        special.instance_variable_set(:@x, 1)
+        special.freeze
+        [ok, sum, neg(mutable), mutable.frozen?, neg(special).equal?(special)]
+        "#,
+    );
+}
+
+#[test]
+fn string_uminus_hot_dispatch() {
+    run_test_once(
+        r#"
+        def neg(x) = -x
+        s = -String.new("hot-dispatch")
+        xs = [s, 7]
+        ok = true
+        600.times do |i|
+          ok &&= neg(xs[i % 2]).equal?(i.even? ? s : -7)
+        end
+        class ChildString < String; end
+        child = ChildString.new(s)
+        copy = neg(child)
+        class String
+          def -@ = :changed
+        end
+        [ok, copy.class.name, copy.frozen?, copy.equal?(child), neg(s), s.dedup.equal?(s)]
+        "#,
+    );
+}
+
+#[test]
 fn uminus_deduplicates_through_the_fstring_table() {
     // `-str` interns a String by its content alone: the instance
     // variables and the singleton class of an unfrozen receiver are left
