@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-a2454ef3.js";
+            window.path_to_searchindex_js = "../searchindex-bcefbc6e.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -408,7 +408,8 @@ non-coverage: different <strong>code-installation</strong> mechanisms (branch pa
 vs indirect slots) and <strong>cold-code placement</strong> (page 1 vs in-stream
 islands, which buys aarch64 the <code>as_pure_deopt</code> collapse), and aarch64’s <strong>branch-range</strong>
 ceiling on very large loop bodies (§6). Guards, the recovery jump-back,
-BOP eviction, block/method inlining and the GP pool are all symmetric.</p>
+BOP eviction and block/method inlining are symmetric. Both targets
+use the same FIFO allocator with <a href="lir.html#4-general-purpose-registers">different GP pools</a>.</p>
 </blockquote>
 
                     </main>

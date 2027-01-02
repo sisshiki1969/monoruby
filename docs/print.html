@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-a2454ef3.js";
+            window.path_to_searchindex_js = "searchindex-bcefbc6e.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -2145,11 +2145,26 @@ declining a compile (<code>doc/arch_difference.md</code>).</p>
 and the C-ABI / inline-builtin convention registers are pinned by the
 operations that use them. Fixnum values are kept in registers by the
 per-basic-block allocator in <code>jitgen/gp_alloc.rs</code>, which runs during the
-AsmIR walk over <code>GP_ALLOC_SET</code> (<code>r8</code>–<code>r11</code>): integer binops and compares,
-literal defs, call-result parking and slot copies read and write residents,
-every other operation flushes the dirty residents to their frame homes
-first, and the file is empty at every basic-block boundary. A pool
-register is never a GC root, so only Fixnums live there.</p>
+AsmIR walk over <code>GP_ALLOC_SET</code>. It fills free registers in order and
+evicts the oldest eligible resident (FIFO). A loop can pin up to two
+locals in the last two registers, leaving at least three registers for
+two operands and a distinct result.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Target</th><th>Allocation order</th><th>Loop pins, in priority order</th></tr>
+</thead>
+<tbody>
+<tr><td>x86-64</td><td><code>r8, r9, r15, r10, r11</code></td><td><code>r11, r10</code></td></tr>
+<tr><td>AArch64</td><td><code>x5, x6, x27, x28, x25, x26, x7, x8</code></td><td><code>x8, x7</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>The native ABI preserves the extra registers. Internal Ruby calls can
+reuse them for call setup, so the allocator still flushes the whole pool
+before calls. On x86-64 inline attribute and Struct readers use <code>rax</code>
+for their result and unset check, leaving live values in <code>r15</code> intact.
+On AArch64 the readers continue to use <code>x23</code> outside the pool.</p>
 <hr>
 <h2 id="5-verification"><a class="header" href="#5-verification">5. Verification</a></h2>
 <p>A change to an encoder or to a <code>compile_asmir</code> arm is checked by the full
@@ -3323,7 +3338,8 @@ non-coverage: different <strong>code-installation</strong> mechanisms (branch pa
 vs indirect slots) and <strong>cold-code placement</strong> (page 1 vs in-stream
 islands, which buys aarch64 the <code>as_pure_deopt</code> collapse), and aarch64’s <strong>branch-range</strong>
 ceiling on very large loop bodies (§6). Guards, the recovery jump-back,
-BOP eviction, block/method inlining and the GP pool are all symmetric.</p>
+BOP eviction and block/method inlining are symmetric. Both targets
+use the same FIFO allocator with <a href="#4-general-purpose-registers">different GP pools</a>.</p>
 </blockquote>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="jit-の不変条件--何を前提に投機し破れたらどう戻るか"><a class="header" href="#jit-の不変条件--何を前提に投機し破れたらどう戻るか">JIT の不変条件 — 何を前提に投機し、破れたらどう戻るか</a></h1>
