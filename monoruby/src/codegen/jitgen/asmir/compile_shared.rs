@@ -957,7 +957,10 @@ impl Codegen {
             // Fixnum unary ops on the tagged value. Negate deopts on i63
             // overflow (e.g. -i63::MIN); bitwise-not cannot overflow.
             AsmInst::FixnumNeg { reg, deopt } => {
-                let deopt = self.deopt_label(labels, deopt, DeoptCause::Value(reg));
+                // The overflow branch has already overwritten reg. Its bits
+                // need not be a tagged Value (notably on x86-64).
+                let deopt =
+                    self.deopt_label(labels, deopt, DeoptCause::Static("fixnum negation overflow"));
                 self.encode_linst(LInst::FixnumNeg { reg, deopt });
             }
             AsmInst::FixnumBitNot { reg } => self.encode_linst(LInst::FixnumBitNot { reg }),
