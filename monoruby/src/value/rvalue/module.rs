@@ -37,7 +37,9 @@ impl Module {
     ///
     /// We must ensure `module` does not include `self` cyclically.
     ///
-    /// class_version is incremented.
+    /// class_version is incremented. The constants the module brings are
+    /// the caller's to invalidate: everything but the start-up goes
+    /// through `ClassInfoTable::include_module`, which does.
     ///
     pub(crate) fn include_module(&mut self, module: Module) -> Result<()> {
         self.include_or_prepend_module(module, false, true)
@@ -81,11 +83,12 @@ impl Module {
             // singleton, `invalidate == false`, is no class-variable scope:
             // the lookup starts at the lexical class, never a singleton.)
             crate::globals::cvar_state_inc();
-            // The newly-inserted iclass exposes `module`'s constants to
-            // anything that previously resolved unqualified constants
-            // against `self`'s ancestor chain. Invalidate the constant
-            // cache so cached lookups re-walk the new chain.
-            Globals::const_version_inc();
+            // The newly-inserted iclasses expose the constants of
+            // `module` and of what it has mixed in to anything that
+            // resolved a constant through `self`'s ancestor chain. That
+            // is invalidated by name, by the caller, which has the
+            // constant tables: `ClassInfoTable::include_module` /
+            // `prepend_module` (`constants_mixed_in`).
         }
         // If the module being included/prepended has its own origin
         // (i.e. one or more modules were prepended into it), the head

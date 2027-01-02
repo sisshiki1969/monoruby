@@ -2284,15 +2284,12 @@ pub(crate) extern "C" fn pos_value_raw(
     lhs: Value,
     is_func_call: bool,
 ) -> Option<Value> {
-    let v = match lhs.unpack() {
-        RV::Fixnum(lhs) => Value::integer(lhs),
-        RV::BigInt(lhs) => Value::bigint(lhs.clone()),
-        RV::Float(lhs) => Value::float(lhs),
-        _ => {
-            return vm.invoke_method_at_site(globals, IdentId::_UPLUS, is_func_call, lhs, &[]);
-        }
-    };
-    Some(v)
+    // Numeric#+@ returns self. Reconstructing a Bignum or a heap Float
+    // from its numeric value would give it a different object_id.
+    match lhs.class() {
+        INTEGER_CLASS | FLOAT_CLASS => Some(lhs),
+        _ => vm.invoke_method_at_site(globals, IdentId::_UPLUS, is_func_call, lhs, &[]),
+    }
 }
 
 /// Guarded entry for callers that skipped the method lookup. See

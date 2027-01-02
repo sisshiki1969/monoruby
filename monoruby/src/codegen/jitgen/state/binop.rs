@@ -1327,11 +1327,8 @@ impl AbstractState {
     }
 
     ///
-    /// `Float#-@` / `Float#+@`: fold a state-known flonum when the result is
-    /// itself a flonum immediate, else write the operand's (`+@`) or its
-    /// sign-flipped (`-@`) value into the destination fpr (the source is
-    /// pinned across the allocation, as everywhere else) in one
-    /// non-destructive instruction.
+    /// Fold a flonum immediate when the result is itself a flonum.
+    /// Unary minus computes a new Float, while unary plus returns self.
     ///
     pub(crate) fn unop_float(
         &mut self,
@@ -1351,19 +1348,29 @@ impl AbstractState {
                 return;
             }
         }
+        if kind == UnOpK::Pos {
+            // Keep the original Value. For an F source, load boxes it once
+            // and leaves the same Value in the source slot. An S(Float)
+            // result also crosses a specialized return boxed, so the
+            // caller never has to reconstruct it from the f64.
+            self.load(ir, src, GP::Rdi);
+            if self.class(src) != Some(FLOAT_CLASS) {
+                let deopt = ir.new_deopt(self);
+                self.guard_class(ir, src, GP::Rdi, CachedClass::FLOAT, deopt);
+            }
+            self.def_reg2acc_class(ir, GP::Rdi, dst, FLOAT_CLASS);
+            return;
+        }
         let fsrc = self.load_fpr(ir, src);
         if let Some(dst) = dst {
             self.pin_fpr(fsrc);
             let dst = self.def_F(dst);
             self.unpin_fpr(fsrc);
-            match kind {
-                UnOpK::Pos => ir.fpr_move(fsrc, dst),
-                _ => ir.push(AsmInst::FloatUnOp {
-                    kind,
-                    src: fsrc,
-                    dst,
-                }),
-            }
+            ir.push(AsmInst::FloatUnOp {
+                kind,
+                src: fsrc,
+                dst,
+            });
         }
     }
 
