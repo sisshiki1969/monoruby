@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-c4463d0f.js";
+            window.path_to_searchindex_js = "searchindex-687ccb62.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -2481,6 +2481,35 @@ if f(state, ir, self, &amp;self.store, callid, recv_class, arg_class) {
 <li>If only the following conditional branch reads the answer (<code>if x.nil?</code>), leave it in the condition flags.</li>
 <li>Otherwise compare at run time and define <code>dst</code> from <code>rax</code>.</li>
 </ul>
+<h2 id="a-conditional-helper-for-string"><a class="header" href="#a-conditional-helper-for-string">A conditional helper for <code>String#+@</code></a></h2>
+<p><a href="monoruby/src/builtins/string.rs"><code>string_unary_gen</code></a> accepts a simple
+zero-argument call when the receiver class is exactly <code>String</code>. The normal
+method guard also covers calls in a PIC arm. A subclass or an arm that
+only proves a set of classes uses the ordinary method call.</p>
+<p>The generated code tests the header on every execution because the same
+receiver can become frozen after compilation. When both <code>FROZEN</code> and
+<code>MUTATION_CHECK</code> are clear, it returns the receiver directly. Otherwise
+it calls the shared <code>string_uplus</code> helper. That helper duplicates frozen
+and chilled strings and returns a temporarily locked mutable string
+unchanged. A temporary lock shares the <code>MUTATION_CHECK</code> bit with chilled
+strings, so testing that bit alone cannot decide whether to copy.</p>
+<p>The <a href="benchmark/jit_string_uplus.rb">benchmark</a> takes one profile per
+process. Use <code>alternating</code> for mutable and frozen strings at one call site
+and <code>mixed</code> for a site that also sees integers.</p>
+<h2 id="interned-strings-in-string--and-stringdedup"><a class="header" href="#interned-strings-in-string--and-stringdedup">Interned strings in <code>String#-@</code> and <code>String#dedup</code></a></h2>
+<p>Both names use the same inliner and the same receiver guard as <code>String#+@</code>.
+The generated code tests <code>FSTR_BIT</code> in <code>ty_flags</code> and returns the receiver
+directly if it is already interned. A frozen copy can have the same bytes
+as an existing fstring while still being a different object. The frozen
+bit alone therefore cannot justify returning the receiver.</p>
+<p>For other strings, the JIT calls the builtin’s <code>string_uminus_value</code>
+helper. It looks up mutable strings by content and registers eligible
+frozen strings, preserving the identity of frozen strings with instance
+variables. Subclass calls follow normal method dispatch.</p>
+<p>The <a href="benchmark/jit_string_uminus.rb">benchmark</a> keeps a canonical
+string alive so that <code>frozen</code> measures repeated lookups of a distinct
+copy. Use <code>fstring</code> and <code>dedup</code> for direct returns, <code>mutable</code> for content
+lookups, <code>alternating</code> for both paths, and <code>mixed</code> for an Integer/String PIC.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="argument-forwarding-def-fa--g-end-の最適化"><a class="header" href="#argument-forwarding-def-fa--g-end-の最適化">Argument Forwarding (<code>def f(a, ...) g(...) end</code>) の最適化</a></h1>
 <p>本書は argument forwarding（<code>...</code>）の最適化について、設計方針と実装済みの
@@ -4959,6 +4988,7 @@ TraceIR はそれを <code>polymorphic</code> として読む。</p>
 <tr><td>メソッド呼び出し slow path（<code>vmgen/method_call.rs</code>）</td><td>✓</td><td>✓</td></tr>
 <tr><td>binop / cmp generic（<code>vm_generic_binop</code> → <code>vm_save_binary_class</code>）</td><td>✓</td><td>✓</td></tr>
 <tr><td>binop / cmp fixnum fast path（<code>vm_save_binary_integer</code>）</td><td>上書きのみ</td><td>✗（多相サイトは必ず generic を通るので無害）</td></tr>
+<tr><td>x86-64 の単項 <code>+</code> / <code>-</code> の fixnum fast path（<code>vm_save_unary_integer</code>）</td><td>初回のみ</td><td>別の型を初めて置き換えるときは generic へ</td></tr>
 <tr><td>unop generic（<code>vm_save_lhs_class</code> / <code>a64_save_lhs_class</code>）</td><td>✓</td><td>✓</td></tr>
 <tr><td>Index / StoreIndex（VM 命令内で <code>vm_save_binary_class</code> を流用）</td><td>✓</td><td>✓</td></tr>
 </tbody>
@@ -4968,6 +4998,31 @@ TraceIR はそれを <code>polymorphic</code> として読む。</p>
 にもあり（<code>bytecodegen/encode.rs</code> の <code>new_callsite</code> +
 <code>new_callsite_map_entry</code>）、<code>ISeqInfo::callsite_map</code> で <code>CallSiteInfo</code> に
 届く。例外は <code>RescueTEq</code> だけである（rescue 節のマッチ専用で IC を持たない）。</p>
+<h3 id="単項演算の-pic"><a class="header" href="#単項演算の-pic">単項演算の PIC</a></h3>
+<p>x86-64 の単項 <code>+</code> / <code>-</code> は、初めて fixnum を観測したことを、単項演算の
+メソッド解決では使わない <code>CLASS2</code> に記録する。先に fixnum が来た場合は
+<code>CLASS1</code> にも記録し、別の型が来た時点で <code>vm_save_lhs_class</code> が両方の型を
+PMC に入れる。別の型が先に来た場合は、初回の fixnum を generic 経路で処理して
+両方を記録する。以後の fixnum は <code>CLASS1</code> を更新しない。このため型が交互に
+現れても、毎回 PMC を更新する必要がない。</p>
+<p><code>unary_op</code> は静的に確定した型を優先する。型が未確定で <code>polymorphic</code> が
+立っていれば、通常の呼び出しと同じ <code>compile_pic_call</code> を試す。Ruby で
+実装された組み込み処理は起動時の演算子定義を使うため、この処理から除外する。
+単相でコンパイルした後に型が変わると、ガード失敗が一定回数に達した時点で
+<code>BecamePolymorphic</code> により再コンパイルする。整数の符号反転でオーバーフロー
+しただけでは多相フラグが立たないため、これによる再コンパイルは起きない。</p>
+<p><code>Integer#-@</code> と <code>Float#-@</code> は別の分岐でそれぞれのインライナを使う。
+単項プラスは両クラスとも <code>Numeric#+@</code> を継承するので、メソッド解決後の
+<code>FuncId</code> は同じになる。ただし、<code>numeric_pos_gen</code> はレシーバの型を使って
+Integer と Float の処理を選ぶ。分岐を統合すると型を一つに確定できず、
+このインライナを使えない。</p>
+<p>そこで <code>pic_groups</code> は <code>InlineGenUnary</code> が登録された Integer と Float の
+分岐をそれぞれ独立させる。<code>PicGroup::foldable</code> を確認することで、先に
+作った分岐にも後から別の型が加わらない。ほかの型で同じ builtin を呼ぶ
+分岐は引き続き共有できる。Ruby 側の定義は <code>Numeric</code> に残るため、
+<code>Numeric#+@</code> の再定義は Integer と Float の両方に反映される。</p>
+<p><code>benchmark/jit_unary.rb</code> では <code>plus_mixed</code> で交互に型が変わる場合、
+<code>plus_late_float</code> と <code>plus_late_integer</code> で単相から多相に変わる場合を測れる。</p>
 <h2 id="3-集合ガード--観測クラスが同じメソッドに解決するサイト"><a class="header" href="#3-集合ガード--観測クラスが同じメソッドに解決するサイト">3. 集合ガード — 観測クラスが同じメソッドに解決するサイト</a></h2>
 <p>観測したクラスがすべて同じメソッドに解決するサイト（<code>nil?</code>、<code>is_a?</code>、
 <code>frozen?</code> …）は、クラス集合のメンバーシップガード <code>GuardClassIn</code>

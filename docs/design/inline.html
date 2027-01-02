@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-c4463d0f.js";
+            window.path_to_searchindex_js = "../searchindex-687ccb62.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -287,6 +287,35 @@ if f(state, ir, self, &amp;self.store, callid, recv_class, arg_class) {
 <li>If only the following conditional branch reads the answer (<code>if x.nil?</code>), leave it in the condition flags.</li>
 <li>Otherwise compare at run time and define <code>dst</code> from <code>rax</code>.</li>
 </ul>
+<h2 id="a-conditional-helper-for-string"><a class="header" href="#a-conditional-helper-for-string">A conditional helper for <code>String#+@</code></a></h2>
+<p><a href="../monoruby/src/builtins/string.rs"><code>string_unary_gen</code></a> accepts a simple
+zero-argument call when the receiver class is exactly <code>String</code>. The normal
+method guard also covers calls in a PIC arm. A subclass or an arm that
+only proves a set of classes uses the ordinary method call.</p>
+<p>The generated code tests the header on every execution because the same
+receiver can become frozen after compilation. When both <code>FROZEN</code> and
+<code>MUTATION_CHECK</code> are clear, it returns the receiver directly. Otherwise
+it calls the shared <code>string_uplus</code> helper. That helper duplicates frozen
+and chilled strings and returns a temporarily locked mutable string
+unchanged. A temporary lock shares the <code>MUTATION_CHECK</code> bit with chilled
+strings, so testing that bit alone cannot decide whether to copy.</p>
+<p>The <a href="../benchmark/jit_string_uplus.rb">benchmark</a> takes one profile per
+process. Use <code>alternating</code> for mutable and frozen strings at one call site
+and <code>mixed</code> for a site that also sees integers.</p>
+<h2 id="interned-strings-in-string--and-stringdedup"><a class="header" href="#interned-strings-in-string--and-stringdedup">Interned strings in <code>String#-@</code> and <code>String#dedup</code></a></h2>
+<p>Both names use the same inliner and the same receiver guard as <code>String#+@</code>.
+The generated code tests <code>FSTR_BIT</code> in <code>ty_flags</code> and returns the receiver
+directly if it is already interned. A frozen copy can have the same bytes
+as an existing fstring while still being a different object. The frozen
+bit alone therefore cannot justify returning the receiver.</p>
+<p>For other strings, the JIT calls the builtin’s <code>string_uminus_value</code>
+helper. It looks up mutable strings by content and registers eligible
+frozen strings, preserving the identity of frozen strings with instance
+variables. Subclass calls follow normal method dispatch.</p>
+<p>The <a href="../benchmark/jit_string_uminus.rb">benchmark</a> keeps a canonical
+string alive so that <code>frozen</code> measures repeated lookups of a distinct
+copy. Use <code>fstring</code> and <code>dedup</code> for direct returns, <code>mutable</code> for content
+lookups, <code>alternating</code> for both paths, and <code>mixed</code> for an Integer/String PIC.</p>
 
                     </main>
 
