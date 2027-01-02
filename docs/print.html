@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-0b3c850e.js";
+            window.path_to_searchindex_js = "searchindex-057df5b8.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -2076,7 +2076,7 @@ move-only generator closure. An <code>LInst</code> is built, encoded once and dr
 <tr><td>ALU / compare / branch</td><td><code>Alu</code>, <code>Cmp</code>, <code>TestBit</code>, <code>Label</code>, <code>Br</code>, <code>CondBr</code>, <code>BranchTruthy</code>, <code>BranchIfNil</code>, <code>BranchIfNonzero</code></td></tr>
 <tr><td>Small inline readers</td><td><code>BoolFieldToReg</code>, <code>ArrayLenFixnum</code>, <code>StringLenFixnum</code>, <code>IsNilToBool</code>, <code>NotToBool</code>, <code>BoolBinOp</code>, <code>BlockGiven</code></td></tr>
 <tr><td>GC / ivars</td><td><code>WriteBarrier</code>, <code>IvarTyCheck</code>, <code>IvarUnset</code>, <code>NilIfZero</code></td></tr>
-<tr><td>Guards (carry a side-exit label)</td><td><code>GuardClass</code>, <code>GuardClassIn</code>, <code>BrClassNe</code>, <code>BrClassNotIn</code>, <code>KindOfConst</code>, <code>ClassInToBool</code>, <code>GuardArrayTy</code>, <code>GuardFrozen</code>, <code>GuardConstBaseClass</code>, <code>GuardConstVersion</code>, <code>GuardCapture</code>, <code>BrIfNotCaptured</code>, <code>CheckBOP</code></td></tr>
+<tr><td>Guards (carry a side-exit label)</td><td><code>GuardClass</code>, <code>GuardClassIn</code>, <code>BrClassNe</code>, <code>BrClassNotIn</code>, <code>KindOfConst</code>, <code>ClassInToBool</code>, <code>GuardObjTy</code>, <code>GuardFrozen</code>, <code>GuardConstBaseClass</code>, <code>GuardConstVersion</code>, <code>GuardCapture</code>, <code>BrIfNotCaptured</code>, <code>CheckBOP</code></td></tr>
 <tr><td>Integer arithmetic</td><td><code>IntegerBinOp</code>, <code>IntegerBinOpImm</code>, <code>IntegerDouble</code>, <code>IntegerSucc</code>, <code>FixnumNeg</code>, <code>FixnumBitNot</code></td></tr>
 <tr><td>Floating point</td><td><code>FprMove</code>, <code>F64ToFpr</code>, <code>FixnumToFpr</code>, <code>FprToStack</code>, <code>FprSwap</code>, <code>FloatToFpr</code>, <code>I64ToBoth</code>, <code>FloatBinOp</code>, <code>FloatBinOpImm</code>, <code>FloatUnOp</code>, <code>MathSqrt</code>, <code>FloatCmp</code>, <code>FloatCmp3</code>, <code>FloatCmpImm</code>, <code>FloatCmpFlags</code>, <code>FloatCmpFlagsImm</code>, <code>FloatCondBr</code>, <code>FprSave</code>, <code>FprRestore</code>, <code>CFunc_F_F</code>, <code>CFunc_FF_F</code>, <code>FloatRetStore</code>, <code>FloatRetLoad</code>, <code>FloatArgMove</code></td></tr>
 <tr><td>Control</td><td><code>HandleError</code>, <code>InlineRet</code>, <code>MethodRet</code>, <code>ChainExit</code>, <code>SideExit { kind }</code>, <code>DeoptTrampoline</code> (x86-64 <code>deopt</code> builds)</td></tr>
@@ -2512,17 +2512,23 @@ copy. Use <code>fstring</code> and <code>dedup</code> for direct returns, <code>
 lookups, <code>alternating</code> for both paths, and <code>mixed</code> for an Integer/String PIC.</p>
 <h2 id="string-concatenation"><a class="header" href="#string-concatenation">String concatenation</a></h2>
 <p><a href="monoruby/src/builtins/string.rs"><code>string_add_gen</code></a> uses the ordinary
-send’s receiver and method-version guards. It accepts a simple one-argument
-call on an exact String and guards the right operand before calling
-<code>string_add</code> via the two-value helper ABI. A guard miss returns to the VM.
-If the call profile also contains arguments requiring conversion, the
-generator declines so the builtin can run <code>to_str</code> before reading the
-left operand. Encoding errors take the JIT’s normal error exit.</p>
+send’s receiver and method-version guards. It requires an exact String
+receiver. The argument may be a String subclass because <code>to_str</code> is
+unnecessary for any value with String storage. The object type guard
+preserves the argument’s Ruby class. Ordinary sends such as <code>a.+(b)</code>
+can use a statically known argument even when the polymorphic cache
+has no argument information. Observed non-String arguments disable
+specialization so the builtin can run <code>to_str</code> before reading the receiver.</p>
+<p>The guarded helper cannot re-enter Ruby, so its error exit permits
+frameless calls. An encoding error restores the omitted <code>String#+</code>
+backtrace entry using the builtin’s original function ID.</p>
 <p>Both paths use <a href="monoruby/src/value/rvalue/string.rs"><code>RStringInner::concat</code></a>.
 A nonempty suffix uses the same encoding and code range rules as <code>&lt;&lt;</code>.
 The result buffer holds up to 32 bytes inline and otherwise allocates
 space for both inputs at once. An empty suffix keeps the clone path so
-a shared view can retain its root. The result is always a fresh String.</p>
+a shared view can retain its root. The result is always a fresh String.
+An exact-fit heap buffer can require another allocation for a subsequent
+<code>&lt;&lt;</code>, for example when appending one byte to a 130-byte result.</p>
 <p>Run <a href="benchmark/jit_string_add.rb">jit_string_add.rb</a> once per profile.
 The <code>spill</code> case crosses the inline limit by one byte, <code>heap</code> concatenates
 two long strings, and <code>coerce</code> exercises the ordinary method call.</p>
@@ -3127,7 +3133,7 @@ shared <code>compile_asmir</code> match:</p>
 <li>Control flow: <code>CondBr</code>, <code>NilBr</code>, <code>Br</code>, <code>BrFlags</code>, <code>CheckLocal</code>,
 <code>OptCase</code>, <code>Deopt</code>, <code>HandleError</code>, <code>Ret</code>, <code>MethodRet</code>, <code>BlockBreak</code>.</li>
 <li>Guards: <code>GuardClass</code>, <code>GuardClassIn</code>, <code>GuardClassVersion</code>,
-<code>GuardConstBaseClass</code>, <code>GuardConstVersion</code>, <code>GuardArrayTy</code>, <code>GuardFrozen</code>,
+<code>GuardConstBaseClass</code>, <code>GuardConstVersion</code>, <code>GuardObjTy</code>, <code>GuardFrozen</code>,
 <code>GuardCapture</code>, <code>CheckBOP</code>, <code>CheckStack</code>, <code>ExecGc</code>.</li>
 <li>Arithmetic: <code>IntegerBinOpReg</code>, <code>IntegerBinOpImm</code>, <code>IntegerCmpReg</code>,
 <code>IntegerCmpImm</code>, <code>IntegerDouble</code>, <code>IntegerSucc</code>, <code>FloatBinOp</code>,
@@ -3457,7 +3463,7 @@ x86-64 は同じ値を各ガードの imm32 に置いて、salvage がワード�
 <tr><td><code>GuardClass</code></td><td>別クラスのレシーバ</td><td>deopt（呼び出しサイトでは §3.8 の再コンパイル付き）</td></tr>
 <tr><td>float アンボックス（<code>GuardFloat</code> 系）</td><td>Float でない値</td><td>deopt</td></tr>
 <tr><td>Fixnum 演算のオーバーフロー（<code>jo</code>）</td><td>i63 を超える</td><td>deopt（インタプリタが Bignum へ昇格）</td></tr>
-<tr><td><code>GuardArrayTy</code></td><td>Array でない</td><td>deopt</td></tr>
+<tr><td><code>GuardObjTy</code></td><td>指定された ObjTy と異なる</td><td>deopt</td></tr>
 <tr><td><code>guard_frozen</code></td><td>凍結オブジェクトへの ivar 代入</td><td>deopt（インタプリタが <code>FrozenError</code> を上げる）</td></tr>
 <tr><td>引数形状ガード（転送の長さガード等）</td><td>個数不一致</td><td><strong>deopt ではなく</strong>汎用ランタイムへフォールバック</td></tr>
 </tbody>
@@ -13407,7 +13413,7 @@ C 呼び出しに残ってしまうからである。両腕とも <code>dst</cod
 <p>抽象状態側（<code>jitgen/state/index.rs</code>）: 添字がコンパイル時の <code>u16</code> リテラル
 なら <code>ArrayIndexKind::U16</code>、そうでなければ <code>load_fixnum</code>（Fixnum ガードを
 出す）して <code>NonNegFixnum</code> か <code>Fixnum</code>。<code>load_array_ty</code> は抽象状態がまだ配列型を証明していない
-ときだけ <code>GuardArrayTy</code> を出す（<code>ClassInfo::is_array_ty_instance</code> なので
+ときだけ <code>GuardObjTy(ARRAY)</code> を出す（<code>ClassInfo::is_array_ty_instance</code> なので
 サブクラスも通る — これが §3.2 でクラスガードを残す理由）。</p>
 <p>aarch64 は <code>cmov</code> を <code>csel</code> で置き換えた同型で、cold ブロックは同じページに
 インライン配置する（<code>b</code> / <code>b.cond</code> が monoasm の第 2 ページに届かないため）。
@@ -13741,7 +13747,7 @@ ruby/spec どおりに踏む。</li>
 <tr><td><code>codegen/jitgen/compile/index.rs</code> のテスト</td><td><code>index_redefinition_evicts</code> / <code>index_polymorphic_array_and_method</code> / <code>index_array_subclass_override</code> / <code>index_private_receiver</code> / <code>index_hash_assign_redefinition</code></td></tr>
 <tr><td><code>builtins/array/tests.rs</code> の <code>array_literal_minmax_fusion</code></td><td><code>[a, b].min</code> 融合</td></tr>
 <tr><td><a href="#基本演算の再定義bop-redefinition"><code>../bop_redefinition.md</code></a></td><td>演算子の再定義の検知と無効化、Ruby で書いたビルトインと再定義</td></tr>
-<tr><td><a href="#unified-low-level-ir-lir"><code>../lir.md</code></a></td><td><code>GuardArrayTy</code> / <code>GuardFrozen</code> / <code>ArrayLenFixnum</code> の LIR</td></tr>
+<tr><td><a href="#unified-low-level-ir-lir"><code>../lir.md</code></a></td><td><code>GuardObjTy</code> / <code>GuardFrozen</code> / <code>ArrayLenFixnum</code> の LIR</td></tr>
 <tr><td><a href="#argument-forwarding-def-fa--g-end-の最適化"><code>../arg_forwarding_jit.md</code></a></td><td>rest Array の遅延実体化（D1）</td></tr>
 <tr><td><a href="#monoruby-の-gc--機構と実装"><code>../gc.md</code></a></td><td>バリア、temp スタックの root、<code>flat_map</code> の事例</td></tr>
 </tbody>
