@@ -42,6 +42,7 @@ TraceIR はそれを `polymorphic` として読む。
 | メソッド呼び出し slow path（`vmgen/method_call.rs`） | ✓ | ✓ |
 | binop / cmp generic（`vm_generic_binop` → `vm_save_binary_class`） | ✓ | ✓ |
 | binop / cmp fixnum fast path（`vm_save_binary_integer`） | 上書きのみ | ✗（多相サイトは必ず generic を通るので無害） |
+| x86-64 の単項 `+` / `-` の fixnum fast path（`vm_save_unary_integer`） | 初回のみ | 別の型を初めて置き換えるときは generic へ |
 | unop generic（`vm_save_lhs_class` / `a64_save_lhs_class`） | ✓ | ✓ |
 | Index / StoreIndex（VM 命令内で `vm_save_binary_class` を流用） | ✓ | ✓ |
 
@@ -49,6 +50,26 @@ callsite はメソッド呼び出しのほか UnOp / BinOp / Cmp / Index / Store
 にもあり（`bytecodegen/encode.rs` の `new_callsite` +
 `new_callsite_map_entry`）、`ISeqInfo::callsite_map` で `CallSiteInfo` に
 届く。例外は `RescueTEq` だけである（rescue 節のマッチ専用で IC を持たない）。
+
+### 単項演算の PIC
+
+x86-64 の単項 `+` / `-` は、初めて fixnum を観測したことを、単項演算の
+メソッド解決では使わない `CLASS2` に記録する。先に fixnum が来た場合は
+`CLASS1` にも記録し、別の型が来た時点で `vm_save_lhs_class` が両方の型を
+PMC に入れる。別の型が先に来た場合は、初回の fixnum を generic 経路で処理して
+両方を記録する。以後の fixnum は `CLASS1` を更新しない。このため型が交互に
+現れても、毎回 PMC を更新する必要がない。
+
+`unary_op` は静的に確定した型を優先する。型が未確定で `polymorphic` が
+立っていれば、通常の呼び出しと同じ `compile_pic_call` を試す。Ruby で
+実装された組み込み処理は起動時の演算子定義を使うため、この処理から除外する。
+単相でコンパイルした後に型が変わると、ガード失敗が一定回数に達した時点で
+`BecamePolymorphic` により再コンパイルする。整数の符号反転でオーバーフロー
+しただけでは多相フラグが立たないため、これによる再コンパイルは起きない。
+
+`Integer#-@` と `Float#-@` は別の分岐でそれぞれのインライナを使う。
+一方、両クラスが継承する `Numeric#+@` だけに解決される場合は、PIC が
+単一の呼び出し先と判断して分岐の生成を見送る。
 
 ## 3. 集合ガード — 観測クラスが同じメソッドに解決するサイト
 

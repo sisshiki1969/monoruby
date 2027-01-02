@@ -186,9 +186,8 @@ pub(crate) enum TraceIr {
         src: SlotId,
         ic: Option<CachedClass>,
         /// The VM observed operand-class variance at this site
-        /// (`opcode_sub`). Not yet consumed by the JIT — reserved for the
-        /// polymorphic-cache lowering (see `doc/polymorphic_call.md`).
-        _polymorphic: bool,
+        /// (`opcode_sub`). The receiver classes themselves live in the PMC.
+        polymorphic: bool,
     },
 
     BinOp {
@@ -235,7 +234,7 @@ pub(crate) enum TraceIr {
         idx: SlotId,
         class: Option<(CachedClass, CachedClass)>, // (base_class, idx_class)
         /// The VM observed operand-class variance at this site
-        /// (`opcode_sub`) — see `UnOp::_polymorphic`. Consumed by
+        /// (`opcode_sub`) — see `UnOp::polymorphic`. Consumed by
         /// `JitContext::index`, which answers a polymorphic site with a
         /// two-arm dispatch instead of a class guard that would deopt on
         /// every off-class receiver.
@@ -246,7 +245,7 @@ pub(crate) enum TraceIr {
         idx: SlotId,
         src: SlotId,
         class: Option<(CachedClass, CachedClass)>, // (base_class, idx_class)
-        /// See `UnOp::_polymorphic`.
+        /// See `UnOp::polymorphic`.
         _polymorphic: bool,
     },
     MethodCall {
@@ -667,7 +666,7 @@ impl TraceIr {
                         _dst: dst,
                         src,
                         ic: pc.classid1(),
-                        _polymorphic: pc.polymorphic(),
+                        polymorphic: pc.polymorphic(),
                     }
                 }
                 Opcode::InlineCache => TraceIr::InlineCache,
@@ -1419,7 +1418,7 @@ impl TraceIr {
                 _dst: dst,
                 src,
                 ic: src_class,
-                _polymorphic: _,
+                polymorphic: _,
             } => {
                 let op1 = format!("{:?} = {}{:?}", dst, kind, src);
                 format!(
