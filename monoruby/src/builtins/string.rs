@@ -33,7 +33,10 @@ pub(super) fn init(globals: &mut Globals) {
         STRING_CLASS,
         builtin_sig("try_convert", STRING_TRY_CONVERT_SIG).class_method(),
     );
-    globals.define_builtin(STRING_CLASS, builtin_sig("+", ADD_SIG));
+    globals.define_builtin(
+        STRING_CLASS,
+        builtin_sig("+", ADD_SIG).inline(inline_gen2!(string_add_gen)),
+    );
     globals.define_builtin(
         STRING_CLASS,
         builtin("+@", uplus, 0).inline(string_unary_gen(|cg| {
@@ -442,11 +445,71 @@ fn add(
     // `#to_str` re-enters Ruby, and the fresh copy would live only in a
     // Rust local across it.
     let other = arg0.coerce_to_rstring(vm, globals)?;
-    let mut self_ = Value::string_from_inner(lfp.self_val().as_rstring_inner().clone());
-    self_
-        .as_rstring_inner_mut()
-        .extend(&other, &globals.store)?;
+    add_strings(lfp.self_val(), &other, &globals.store)
+}
+
+fn add_strings(lhs: Value, other: &RStringInner, store: &Store) -> Result<Value> {
+    let mut self_ = Value::string_from_inner(lhs.as_rstring_inner().clone());
+    self_.as_rstring_inner_mut().extend(other, store)?;
     Ok(self_)
+}
+
+extern "C" fn string_add(
+    vm: &mut Executor,
+    globals: &Globals,
+    lhs: Value,
+    rhs: Value,
+) -> Option<Value> {
+    match add_strings(lhs, rhs.as_rstring_inner(), &globals.store) {
+        Ok(value) => Some(value),
+        Err(err) => {
+            vm.set_error(err);
+            None
+        }
+    }
+}
+
+/// Use the ordinary send's receiver and method-version guards. Only a
+/// guarded String argument can skip to_str without re-entering Ruby.
+fn string_add_gen(
+    state: &mut AbstractState,
+    ir: &mut AsmIr,
+    ctx: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    recv_class: Option<CachedClass>,
+    arg_class: Option<CachedClass>,
+) -> bool {
+    let site = &store[callid];
+    if recv_class != Some(CachedClass::STRING)
+        || !site.is_simple()
+        || site.pos_num != 1
+        || arg_class != Some(CachedClass::STRING)
+    {
+        return false;
+    }
+    // Do not keep specializing a site that also needs implicit conversion.
+    if site.pmc.overflow() != 0
+        || site
+            .pmc
+            .entries()
+            .iter()
+            .any(|e| e.recv == CachedClass::STRING && e.arg != Some(CachedClass::STRING))
+    {
+        return false;
+    }
+    state.load(ir, site.args, GP::Rcx);
+    state.load(ir, site.recv, GP::Rdx);
+    let miss = ctx.arg_miss_deopt(state, ir);
+    state.guard_class(ir, site.args, GP::Rcx, CachedClass::STRING, miss);
+    let using_fpr = state.get_using_fpr(ir);
+    ir.fpr_save(using_fpr);
+    ir.inline_keeping_ivar_base(|cg, _, _, _| cg.emit_call_2args(string_add as *const () as u64));
+    ir.fpr_restore(using_fpr);
+    let error = ir.new_error(state);
+    ir.handle_error(error);
+    state.def_reg2acc_class(ir, GP::Rax, site.dst, STRING_CLASS);
+    true
 }
 
 ///

@@ -6959,6 +6959,56 @@ fn slice_bang_walks_bytes_when_the_receiver_is_broken() {
 }
 
 #[test]
+fn string_add_hot_dispatch() {
+    run_test_once(
+        r#"
+        def combine(a, b) = a + b
+        a = String.new("abc")
+        500.times { combine(a, "def") }
+        class Conversion
+          def initialize(s) = @s = s
+          def to_str
+            @s << "!"
+            GC.start
+            "xyz"
+          end
+        end
+        converted = combine(a, Conversion.new(a))
+        invalid = begin
+          combine(a, 1)
+        rescue TypeError
+          :type_error
+        end
+        class Child < String; end
+        child = combine(Child.new(a), "b")
+        class String
+          alias old_add +
+          def +(other) = :changed
+        end
+        [converted, invalid, child.class.name, child, combine(a, "b"), a.old_add("b")]
+        "#,
+    );
+}
+
+#[test]
+fn string_add_hot_encoding_error() {
+    run_test_once(
+        r#"
+        def combine(a, b) = a + b
+        a = "あ".freeze
+        500.times { combine(a, "い") }
+        bad = begin
+          combine(a, "\xff".b)
+          :missed
+        rescue Encoding::CompatibilityError
+          :incompatible
+        end
+        [bad, combine(a, "う"), a]
+        "#,
+    );
+}
+
+#[test]
 fn string_uminus_hot_identity() {
     run_test_once(
         r#"
