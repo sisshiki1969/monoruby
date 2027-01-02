@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-913a10f4.js";
+            window.path_to_searchindex_js = "searchindex-a2454ef3.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -5214,7 +5214,36 @@ generic 残余）では効く。格子には <code>LinkMode::Sf(fpr, SfGuarded::
 クラスガードは第三のクラスに対する安全網として残す。</li>
 </ul>
 <h2 id="6-二項演算子と--の-dispatch"><a class="header" href="#6-二項演算子と--の-dispatch">6. 二項演算子と <code>[]</code> の dispatch</a></h2>
-<p>二項演算子の多相サイトは、ホットなクラスをインラインのアームに、それ以外を
+<h3 id="通常の-pic-との統合"><a class="header" href="#通常の-pic-との統合">通常の PIC との統合</a></h3>
+<p><code>compile_binary</code> は、左辺に異なるクラスが現れ、その中に数値以外の
+クラスがあるとき、通常のメソッド呼び出しと同じ <code>compile_pic_call</code> を使う。
+例えば次の 4 組を観測した <code>a + b</code> は、左辺で 3 つに分岐する。</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>PMC の観測（左辺, 右辺）</th><th>PIC のレシーバ</th><th>右辺の扱い</th></tr>
+</thead>
+<tbody>
+<tr><td>(String, String)</td><td>String</td><td>String を予測</td></tr>
+<tr><td>(Array, Array)</td><td>Array</td><td>Array を予測</td></tr>
+<tr><td>(Integer, Integer), (Integer, Float)</td><td>Integer</td><td>予測なし</td></tr>
+</tbody>
+</table>
+</div>
+<p><code>pic_groups</code> は左辺ごとに観測回数を足し、頻度の高い順に解決先を調べる。
+複数のレシーバを同じアームにまとめたときや PMC が overflow したときも、
+右辺の型を推測しない。解決先の検証、メソッド再定義の検出、未観測の
+レシーバへの対応、結果の合流は通常の PIC と共通になる。</p>
+<p>右辺の予測は型の証明には使えない。例えば (Integer, Integer) だけを見て
+生成した数値アームに後から (Integer, Float) が来ても、左辺のガードは通る。
+そこで <code>guarded_numeric_dispatch</code> は、数値インライナの型チェックや
+オーバーフロー判定が失敗したら、同じアーム内で解決済みの組み込み
+メソッドを呼び、結果を合流させる。</p>
+<p>数値だけのサイトは従来の数値 dispatch を使う。比較は数値や nil などの
+専用 dispatch を先に試し、分岐と融合した比較は通常の PIC の対象から外す。
+各ケースの性能は <code>benchmark/jit_binary_pic.rb</code> で測定できる。</p>
+<h3 id="専用の-dispatch"><a class="header" href="#専用の-dispatch">専用の dispatch</a></h3>
+<p><code>binary_dispatch</code> は、ホットなクラスをインラインのアームに、それ以外を
 generic な C 呼び出しの残余に振り分ける（<code>binary_dispatch</code>、
 <code>dispatch_inline_class</code>）。片方だけでは足りない。単一クラスガードで
 インライン化すると他のクラスで毎回 side exit し（rubykon の <code>==</code> 1 箇所で
