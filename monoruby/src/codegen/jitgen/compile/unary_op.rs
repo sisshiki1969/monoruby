@@ -120,6 +120,41 @@ mod tests {
     use crate::tests::*;
 
     #[test]
+    fn unary_plus_shared_target() {
+        run_test_once(
+            r#"
+            def first_int(x) = +x
+            def first_float(x) = +x
+            def mixed(x) = +x
+            values = [1, -0.0, 1 << 70, Rational(2, 3), Complex(1, 2)]
+            ok = true
+            500.times do |i|
+              x = values[i % values.size]
+              a, b = i.even? ? [1, -0.0] : [-0.0, 1]
+              ok &&= first_int(a).equal?(a) && first_float(b).equal?(b) && mixed(x).equal?(x)
+            end
+            [ok, first_int(-0.0).to_s, 1.method(:+@).owner.name, 1.5.method(:+@).owner.name]
+            "#,
+        );
+    }
+
+    #[test]
+    fn unary_plus_inherited_redefinition() {
+        run_test_once(
+            r#"
+            def pos(x) = +x
+            values = [1, 1.5]
+            res = []
+            500.times { |i| res << pos(values[i & 1]) }
+            class Numeric
+              def +@ = :changed
+            end
+            [res.uniq, pos(2), pos(2.5)]
+            "#,
+        );
+    }
+
+    #[test]
     fn unary_pic_mixed_receivers() {
         run_test_once(
             r#"

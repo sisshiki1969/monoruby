@@ -68,8 +68,19 @@ PMC に入れる。別の型が先に来た場合は、初回の fixnum を gene
 しただけでは多相フラグが立たないため、これによる再コンパイルは起きない。
 
 `Integer#-@` と `Float#-@` は別の分岐でそれぞれのインライナを使う。
-一方、両クラスが継承する `Numeric#+@` だけに解決される場合は、PIC が
-単一の呼び出し先と判断して分岐の生成を見送る。
+単項プラスは両クラスとも `Numeric#+@` を継承するので、メソッド解決後の
+`FuncId` は同じになる。ただし、`numeric_pos_gen` はレシーバの型を使って
+Integer と Float の処理を選ぶ。分岐を統合すると型を一つに確定できず、
+このインライナを使えない。
+
+そこで `pic_groups` は `InlineGenUnary` が登録された Integer と Float の
+分岐をそれぞれ独立させる。`PicGroup::foldable` を確認することで、先に
+作った分岐にも後から別の型が加わらない。ほかの型で同じ builtin を呼ぶ
+分岐は引き続き共有できる。Ruby 側の定義は `Numeric` に残るため、
+`Numeric#+@` の再定義は Integer と Float の両方に反映される。
+
+`benchmark/jit_unary.rb` では `plus_mixed` で交互に型が変わる場合、
+`plus_late_float` と `plus_late_integer` で単相から多相に変わる場合を測れる。
 
 ## 3. 集合ガード — 観測クラスが同じメソッドに解決するサイト
 
