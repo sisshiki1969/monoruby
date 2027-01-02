@@ -247,4 +247,5 @@ prologue and only the latter has already reserved the unit's spill region.
 > vs indirect slots) and **cold-code placement** (page 1 vs in-stream
 > islands, which buys aarch64 the `as_pure_deopt` collapse), and aarch64's **branch-range**
 > ceiling on very large loop bodies (§6). Guards, the recovery jump-back,
-> BOP eviction, block/method inlining and the GP pool are all symmetric.
+> BOP eviction and block/method inlining are symmetric. Both targets
+> use the same FIFO allocator with [different GP pools](lir.md#4-general-purpose-registers).

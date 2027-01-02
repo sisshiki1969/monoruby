@@ -289,11 +289,8 @@ pub(crate) struct WriteBack {
     fpr: Vec<(FPReg, Vec<SlotId>)>,
     literal: Vec<(Value, SlotId)>,
     void: Vec<SlotId>,
-    /// §9 9d-B: slots resident in the allocatable GP pool (x86-64 `r8`–`r11`),
-    /// each paired with the physical register holding it. Written back to the
-    /// slot's frame home at every flush / deopt / GC safepoint. Empty until
-    /// the GP allocator places a pool slot, so shipping
-    /// builds carry an always-empty vec and emit byte-identical code.
+    /// Dirty GP residents to write back to their frame homes on a side exit
+    /// or at a GC safepoint. Several slots can share one physical register.
     gp: Vec<(GP, SlotId)>,
     /// Deferred forwarding-kwrest materialization (K1). Each entry
     /// `(dst, [(name, caller slot)])`: the `**kwrest` slot `dst` of a

@@ -40,18 +40,11 @@ impl JitModule {
     }
 
     pub(in crate::codegen) fn a64_invoker_prologue(&mut self) {
+        self.a64_push_callee_save();
         monoasm_arm64!(&mut self.jit,
-            stp x29, x30, [sp, #(-16)]!;
-            stp x(EXEC.0), x(GLOBALS.0), [sp, #(-16)]!;
-            stp x(PC.0), x(LFP.0), [sp, #(-16)]!;
-            stp x(ACC.0), x24, [sp, #(-16)]!;
-            stp x25, x26, [sp, #(-16)]!;
             mov x(EXEC.0), x0;
             mov x(GLOBALS.0), x1;
         );
-        // Preserve the Rust caller's callee-saved FP regs (the JIT body
-        // clobbers D8-D15 as FP-pool scratch). Mirrored by the epilogue.
-        self.a64_save_fp_callee_save();
     }
 
     /// fdata(X9) = funcinfo_base + (X2 = funcid)*64 + FUNCINFO_DATA.
@@ -133,7 +126,7 @@ impl JitModule {
         }
         // generic: handle_invoker_arguments[2](exec, globals, callee_lfp,
         // arg_num, args, kw). Reserve scratch below the callee frame and
-        // preserve SP (X25) + funcdata (X26, caller-saved) across the call.
+        // keep SP and FuncData in the callee-saved x25 and x26 across the call.
         monoasm_arm64!(&mut self.jit,
             generic:
             mov x25, sp;
@@ -189,22 +182,13 @@ impl JitModule {
     /// Standard invoker epilogue: restore the callee-saved registers saved by
     /// a64_invoker_prologue and return (result in x0).
     pub(in crate::codegen) fn a64_invoker_epilogue(&mut self) {
-        self.a64_restore_fp_callee_save();
-        monoasm_arm64!(&mut self.jit,
-            ldp x25, x26, [sp], #(16);
-            ldp x(ACC.0), x24, [sp], #(16);
-            ldp x(PC.0), x(LFP.0), [sp], #(16);
-            ldp x(EXEC.0), x(GLOBALS.0), [sp], #(16);
-            ldp x29, x30, [sp], #(16);
-            ret;
-        );
+        self.a64_pop_callee_save();
+        monoasm_arm64!(&mut self.jit, ret;);
     }
 
-    /// Save all callee-saved GPRs (x19-x28) + fp/lr + the callee-saved FP regs
-    /// (D8-D15) for a fiber context switch. D8-D15 are part of the JIT FP pool
-    /// (`FPRegLoc::Xmm`), so a fiber yielding mid-computation — and the parent
-    /// whose D8-D15 the fiber body clobbers — both need them preserved across
-    /// the switch.
+    /// Save x19-x28, fp/lr and D8-D15 on entry from Rust and on fiber
+    /// switches. JIT code uses x25-x28 and D8-D15 as pool registers, so
+    /// both the Rust caller and a suspended fiber need them preserved.
     pub(in crate::codegen) fn a64_push_callee_save(&mut self) {
         monoasm_arm64!(&mut self.jit,
             stp x29, x30, [sp, #(-16)]!;
@@ -635,4 +619,39 @@ impl JitModule {
         );
         label
     }
+}
+
+#[test]
+fn invoker_preserves_extended_gp_pool() {
+    let mut module = JitModule::new();
+    let entry = module.jit.get_current_address();
+    module.a64_invoker_prologue();
+    monoasm_arm64!(&mut module.jit,
+        mov x25, #3;
+        mov x26, #4;
+        mov x27, #1;
+        mov x28, #2;
+    );
+    module.a64_invoker_epilogue();
+    module.jit.finalize();
+
+    // Seed both pairs even if rustc has no locals live in those registers.
+    let (x25, x26, x27, x28): (u64, u64, u64, u64);
+    // SAFETY: the finalized stub has a balanced stack, never dereferences
+    // its arguments, and returns normally. Declare the outputs explicitly
+    // so a missing restore fails the assertion without corrupting the caller.
+    unsafe {
+        std::arch::asm!(
+            "blr {stub}",
+            stub = in(reg) entry.as_ptr(),
+            in("x0") 0_u64,
+            in("x1") 0_u64,
+            inout("x25") 25_u64 => x25,
+            inout("x26") 26_u64 => x26,
+            inout("x27") 27_u64 => x27,
+            inout("x28") 28_u64 => x28,
+            clobber_abi("C"),
+        );
+    }
+    assert_eq!((x25, x26, x27, x28), (25, 26, 27, 28));
 }

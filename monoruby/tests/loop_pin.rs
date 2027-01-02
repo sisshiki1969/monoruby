@@ -192,6 +192,30 @@ fn two_pinned_locals_under_register_pressure() {
 }
 
 #[test]
+fn two_pins_and_a_product_of_temporaries() {
+    // With i and sum pinned, a five-register pool can hold both
+    // operands and a distinct destination for the multiply.
+    run_test_no_result_check(
+        r#"
+        def products(n)
+          i = sum = 0
+          while i < n
+            x = i + 7
+            y = i ^ 11
+            z = x * y
+            sum += z
+            sum += 1
+            i += 1
+          end
+          sum
+        end
+        got = products(1000)
+        raise got.inspect unless got == 336_360_916
+        "#,
+    );
+}
+
+#[test]
 fn array_element_lands_in_a_register() {
     // The element `a[i]` goes straight into a GP register (no store and
     // reload of its slot); an index past either end gives nil there.

@@ -3185,7 +3185,7 @@ impl<'a> JitContext<'a> {
         assert!(callsite.block_arg.is_none());
         if recv_class.id().is_always_frozen() {
             if dst.is_some() {
-                ir.lit2reg(Value::nil(), GP::R15);
+                ir.lit2reg(Value::nil(), GP::READER_RESULT);
             }
         } else {
             let ivarid = if let Some(id) = self.store[recv_class.id()].get_ivarid(ivar_name) {
@@ -3227,11 +3227,11 @@ impl<'a> JitContext<'a> {
                     let deopt = ir.new_deopt(state);
                     ir.push(AsmInst::LoadIVarInline {
                         ivarid,
-                        dst: GP::R15,
+                        dst: GP::READER_RESULT,
                         nil_if_unset: false,
                     });
                     ir.push(AsmInst::IvarUnset {
-                        reg: GP::R15,
+                        reg: GP::READER_RESULT,
                         ivarid,
                         self_obj: false,
                         deopt,
@@ -3258,12 +3258,12 @@ impl<'a> JitContext<'a> {
                 let unset_deopt = (non_nil && !proven).then(|| ir.new_deopt(state));
                 ir.push(AsmInst::LoadIVarInline {
                     ivarid,
-                    dst: GP::R15,
+                    dst: GP::READER_RESULT,
                     nil_if_unset: !non_nil,
                 });
                 if let Some(deopt) = unset_deopt {
                     ir.push(AsmInst::IvarUnset {
-                        reg: GP::R15,
+                        reg: GP::READER_RESULT,
                         ivarid,
                         self_obj: false,
                         deopt,
@@ -3274,7 +3274,7 @@ impl<'a> JitContext<'a> {
                     }
                 }
                 if let Some((g, _)) = typed {
-                    state.def_reg2acc_guarded(ir, GP::R15, dst, g);
+                    state.def_reg2acc_guarded(ir, GP::READER_RESULT, dst, g);
                     self.restore_unfrozen(dst);
                     return CompileResult::Continue;
                 }
@@ -3283,11 +3283,11 @@ impl<'a> JitContext<'a> {
                     ivarid,
                     is_object_ty,
                     self_: false,
-                    dst: GP::R15,
+                    dst: GP::READER_RESULT,
                 });
             }
         }
-        state.def_reg2acc(ir, GP::R15, dst);
+        state.def_reg2acc(ir, GP::READER_RESULT, dst);
         // ④-b: the inlined reader is pure loads — transparent.
         self.restore_unfrozen(dst);
         CompileResult::Continue
@@ -3779,7 +3779,7 @@ impl<'a> JitContext<'a> {
         } else {
             ir.push(AsmInst::LoadStructSlotHeap { slot_index });
         }
-        state.def_reg2acc(ir, GP::R15, dst);
+        state.def_reg2acc(ir, GP::READER_RESULT, dst);
         CompileResult::Continue
     }
 

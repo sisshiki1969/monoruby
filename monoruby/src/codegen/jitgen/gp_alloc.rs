@@ -53,13 +53,26 @@
 use crate::codegen::GP;
 use crate::jitgen::SlotId;
 
-/// The allocatable GP registers for the local allocator: the caller-saved
-/// scratch registers that are *not* part of the fixed VM convention
-/// (acc/lfp/pc/globals/executor) or the C-ABI / inline-builtin scratch
-/// (rdi/rax/rsi/rdx/rcx). These are the registers the abolished `GP_ALLOC_POOL`
-/// used; the allocator re-uses them, but driven by an explicit local pass
-/// rather than fused into the type fixpoint.
-pub(in crate::codegen::jitgen) const GP_ALLOC_SET: &[GP] = &[GP::R8, GP::R9, GP::R10, GP::R11];
+/// Keep the two loop pins last so `find_free` uses the other registers first.
+/// The extra registers are callee-saved by the native ABI, but a Ruby call
+/// may overwrite them during setup (e.g. r15 holds FuncData on x86-64).
+/// Like the caller-saved registers, they participate in every GP flush.
+pub(in crate::codegen::jitgen) const GP_ALLOC_SET: &[GP] = &[
+    GP::R8,
+    GP::R9,
+    #[cfg(target_arch = "x86_64")]
+    GP::R15,
+    #[cfg(target_arch = "aarch64")]
+    GP::X27,
+    #[cfg(target_arch = "aarch64")]
+    GP::X28,
+    #[cfg(all(target_arch = "aarch64", feature = "aarch64-gp8"))]
+    GP::X25,
+    #[cfg(all(target_arch = "aarch64", feature = "aarch64-gp8"))]
+    GP::X26,
+    GP::R10,
+    GP::R11,
+];
 
 const GP_ALLOC_LEN: usize = GP_ALLOC_SET.len();
 
@@ -130,12 +143,10 @@ pub(in crate::codegen::jitgen) struct GpRegFile {
 /// loop fixpoint and the memo compare abstract states, and the pin only
 /// changes which register a read finds the value in.
 ///
-/// A loop has up to [`MAX_PINS`] pins. With two, only two registers stay
-/// allocatable, fewer than an op with two loaded operands and a distinct
-/// result needs: an allocation that finds no register then *drops* the
-/// last pin for the rest of the block (`GpRegFile::drop_last_pin`), its
-/// register joining the allocatable set. The next block of the loop gets
-/// the pin back through the edge's reload (`AbstractFrame::bridge_pin`).
+/// With both pins in use, at least three registers remain for two loaded
+/// operands and a distinct result. An instruction that excludes every
+/// ordinary register can still drop the last pin for the rest of the block.
+/// The next block gets the pin back via `AbstractFrame::bridge_pin`.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::codegen::jitgen) struct LoopPin {
     pub reg: GP,
@@ -651,11 +662,8 @@ mod tests {
         assert!(rf.is_empty());
     }
 
-    /// With two loop pins only R8 and R9 are allocatable. An op whose two
-    /// operands hold them and that wants a distinct result register drops
-    /// the second pin (R10) for the rest of the block and gets its register;
-    /// the first pin stays. With both pin registers pinned as operands too,
-    /// the first pin goes as well.
+    /// A binary op can use a distinct destination with both pins intact.
+    /// Only an op excluding every ordinary register has to drop a pin.
     #[test]
     fn register_pressure_drops_the_last_pin() {
         let pin = |reg, slot| {
@@ -671,6 +679,14 @@ mod tests {
         rf.bind(R8, sl(3), true);
         rf.bind(R9, sl(4), false);
         let (reg, spills) = rf.alloc_reg(&[R8, R9]);
+        assert_eq!(reg, GP_ALLOC_SET[2]);
+        assert!(spills.is_empty());
+        assert!(rf.is_pin_reg(R10));
+        assert!(rf.is_pin_reg(GP::R11));
+        assert!(!GP_ALLOC_SET.contains(&GP::READER_RESULT));
+
+        let ordinary = &GP_ALLOC_SET[..GP_ALLOC_LEN - MAX_PINS];
+        let (reg, spills) = rf.alloc_reg(ordinary);
         assert_eq!(reg, R10);
         assert!(spills.is_empty());
         assert!(rf.pins()[1].is_none());
@@ -679,7 +695,7 @@ mod tests {
         assert!(!rf.is_pin_reg(R10));
         // The pin register is an ordinary one now.
         rf.bind(R10, sl(5), true);
-        let spills = rf.reserve(&[R8, R9, R10], sl(100), None);
+        let spills = rf.reserve(&GP_ALLOC_SET[..GP_ALLOC_LEN - 1], sl(100), None);
         assert!(rf.pins()[0].is_none());
         assert!(spills.is_empty());
         assert_eq!(rf.dirty_residents().len(), 2);
@@ -692,13 +708,13 @@ mod tests {
         let mut rf = GpRegFile::new();
         rf.bind(R8, sl(1), false);
         rf.bind(R8, sl(2), true);
-        rf.bind(R8, sl(9), true);
-        rf.bind(R9, sl(3), true);
-        rf.bind(R10, sl(4), true);
-        rf.bind(GP::R11, sl(5), true);
-        // %9 is a temporary popped by the stack pointer: no store owed.
-        rf.free_above_sp(sl(9));
-        assert_eq!(rf.reg_of(sl(9)), None);
+        rf.bind(R8, sl(100), true);
+        for (i, &reg) in GP_ALLOC_SET[1..].iter().enumerate() {
+            rf.bind(reg, sl(i as u16 + 3), true);
+        }
+        // %100 is a temporary popped by the stack pointer: no store owed.
+        rf.free_above_sp(sl(100));
+        assert_eq!(rf.reg_of(sl(100)), None);
         // The file is full; R8 (the oldest) is the victim, spilling %2 only.
         let (reg, spills) = rf.alloc_reg(&[]);
         assert_eq!(reg, R8);

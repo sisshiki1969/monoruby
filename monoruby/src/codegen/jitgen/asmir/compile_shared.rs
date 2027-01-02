@@ -1073,13 +1073,13 @@ impl Codegen {
                     });
                 }
             }
-            // Inline struct-member load: `r15 <- self.@slot` at a fixed field
+            // Inline struct-member load into GP::READER_RESULT at a fixed field
             // offset on the receiver (rdi). Lowered to a field load whose
             // (positive) displacement the encoder legalizes per arch.
             AsmInst::LoadStructSlotInline { slot_index } => {
                 let disp = slot_index as i32 * 8 + RVALUE_OFFSET_INLINE as i32;
                 self.encode_linst(LInst::Load {
-                    dst: GP::R15.into(),
+                    dst: GP::READER_RESULT.into(),
                     mem: LMem::Field {
                         base: GP::Rdi.into(),
                         disp,
@@ -1123,7 +1123,7 @@ impl Codegen {
                     },
                 });
                 self.encode_linst(LInst::Load {
-                    dst: GP::R15.into(),
+                    dst: GP::READER_RESULT.into(),
                     mem: LMem::Field {
                         base: GP::Rdi.into(),
                         disp: slot_index as i32 * 8,
