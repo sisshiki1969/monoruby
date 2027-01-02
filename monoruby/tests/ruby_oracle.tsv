@@ -3206,6 +3206,7 @@
 5bfec6f6bd4ee90fa6910a57c75d0654	[true, true, 1, 1, nil, [1, 2], :dflt]	__a = [];__a << ({a: 1}.to_proc.is_a?(Proc));__a << ({a: 1}.to_proc.lambda?);__a
 5c16d0b3014ac8f0fad144e5e1eec769	"[1, 2]3{b: 5}"	class C\n          def foo(*x, a:100, **y)\n            x.inspect + a.ins
 5c34dd38baaa6a3e378ec2dea3176199	"あabcあ"	"abc".center(5, "あ")
+5c36b29e57079a331d1117abecfbe9a8	[24960, 24960]	class FramelessSummaryV\n              def initialize(x, y); @x = x;
 5c42adab6ee8eea215560ee93a3919b0	[[true, false, 5, 4, 4, 21], [false, true, 5, 10, 10, 21], [false, true]]	def one(x) = yield x\n        def two(x, y) = yield x, y\n        def dis
 5c4eaaf68949431e9b9816a72e33d7c9	"ab20000cGquux"	class C; @@a = :Gquux; $res = %Q(ab#{100*200}c#@@a); end; $res
 5c54276df75bb39ec1d87961406e8d9a	"M:Base"	module M\n          def greet\n            "M:" + super\n          end\n   

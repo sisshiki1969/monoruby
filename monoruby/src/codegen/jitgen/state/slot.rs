@@ -1444,6 +1444,46 @@ impl SlotState {
         scan
     }
 
+    ///
+    /// The slots [`Self::scan_class_proofs`] and
+    /// [`Self::forget_heap_object_classes`] look at, whatever they then
+    /// make of them: a proof of a class that is not one of immediates, as
+    /// `class << 2 | nil-or`, and a constant that is a heap object, as its
+    /// bits (which have the low two clear) with the second lowest set.
+    ///
+    pub(in crate::codegen::jitgen) fn class_proofs_key(
+        &self,
+        level: u16,
+        key: &mut Vec<(u16, SlotId, u64)>,
+    ) {
+        let is_immediate_class = |class: ClassId| {
+            matches!(
+                class,
+                NIL_CLASS
+                    | TRUE_CLASS
+                    | FALSE_CLASS
+                    | BOOL_CLASS
+                    | INTEGER_CLASS
+                    | BIGNUM_CLASS
+                    | FLOAT_CLASS
+                    | SYMBOL_CLASS
+            )
+        };
+        for i in 1..self.slots.len() {
+            let proof = match self.slots[i].mode {
+                LinkMode::S(Guarded::Class(class)) if !is_immediate_class(class) => {
+                    (class.u32() as u64) << 2
+                }
+                LinkMode::S(Guarded::NilOr(NonNil::Class(class))) if !is_immediate_class(class) => {
+                    (class.u32() as u64) << 2 | 1
+                }
+                LinkMode::C(v) if !v.is_packed_value() => v.id() | 2,
+                _ => continue,
+            };
+            key.push((level, SlotId(i as u16), proof));
+        }
+    }
+
     /// Drop the class proofs `scan_class_proofs` found `latched`.
     pub(in crate::codegen::jitgen) fn forget_latched_class_proofs(&mut self, slots: &[SlotId]) {
         for slot in slots {

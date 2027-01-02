@@ -1385,6 +1385,11 @@ pub struct Codegen {
     /// another of its walks (`jitgen::context::UnitFailed`). The code is
     /// the same either way, so tests read this.
     pub(crate) frameless_replays: usize,
+    /// The frameless callees an analysis walk did not compile, because the
+    /// same compilation had compiled the same one under the same key and
+    /// kept what it left (`jitgen::compile::frameless_summary`). The code
+    /// is the same either way, so tests read this.
+    pub(crate) frameless_summary_replays: usize,
     /// Calls lowered in the unit being compiled that wait for their iseq
     /// callee's body for a proven receiver class: `(callee, class, x86: the
     /// address of the `call` through the wrapper / aarch64: the guard-free
@@ -2038,6 +2043,7 @@ impl Codegen {
             const_guard_misses: 0,
             class_version_recompiles: 0,
             frameless_replays: 0,
+            frameless_summary_replays: 0,
             late_direct_calls: Vec::new(),
             #[cfg(target_arch = "aarch64")]
             far_branch_mode: false,

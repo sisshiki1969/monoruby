@@ -1,4 +1,5 @@
 use super::*;
+use crate::codegen::jitgen::compile::frameless_summary::SummaryTable;
 
 ///
 /// The frameless-call decisions of one compilation
@@ -67,6 +68,15 @@ pub(in crate::codegen) struct FramelessPolicy {
     /// Every entry `rejected` was given, in order, so that an abandoned
     /// compile can tell which are its own (`UnitFailure::rejected`).
     pub(in crate::codegen::jitgen) rejected_log: Vec<(ISeqId, bool)>,
+    /// Every callee a frameless chain took in (`frameless_chain_enter`),
+    /// in order, whether or not its compile was then abandoned: the
+    /// callees a summarized compile inlined are its entries here
+    /// (`Summary::entered`).
+    pub(in crate::codegen::jitgen) entered_log: Vec<ISeqId>,
+    /// What the compiles of this compilation's frameless callees left
+    /// behind, for its analysis walks to take instead of compiling them
+    /// again (`compile/frameless_summary.rs`).
+    pub(in crate::codegen::jitgen) summaries: std::rc::Rc<SummaryTable>,
 }
 
 ///
@@ -126,7 +136,9 @@ impl FramelessPolicy {
     /// chain the walk may start inside, the pruning mode, the earlier
     /// compilations' failures, the cost estimates, and what this
     /// compilation's abandoned compiles left behind (`UnitFailed`), which
-    /// the walk replays where it would have abandoned them again.
+    /// the walk replays where it would have abandoned them again, and
+    /// the summaries of the callees it did compile frameless
+    /// (`SummaryTable`).
     ///
     pub(super) fn walk_clone(&self) -> Self {
         Self {
@@ -135,6 +147,7 @@ impl FramelessPolicy {
             failed: self.failed.clone(),
             costs: self.costs.clone(),
             unit_failed: self.unit_failed.clone(),
+            summaries: self.summaries.clone(),
             ..Default::default()
         }
     }
