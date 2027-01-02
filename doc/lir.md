@@ -146,11 +146,21 @@ LIR does not allocate GP registers itself. The fixed VM registers
 and the C-ABI / inline-builtin convention registers are pinned by the
 operations that use them. Fixnum values are kept in registers by the
 per-basic-block allocator in `jitgen/gp_alloc.rs`, which runs during the
-AsmIR walk over `GP_ALLOC_SET` (`r8`–`r11`): integer binops and compares,
-literal defs, call-result parking and slot copies read and write residents,
-every other operation flushes the dirty residents to their frame homes
-first, and the file is empty at every basic-block boundary. A pool
-register is never a GC root, so only Fixnums live there.
+AsmIR walk over `GP_ALLOC_SET`. It fills free registers in order and
+evicts the oldest eligible resident (FIFO). A loop can pin up to two
+locals in the last two registers, leaving at least three registers for
+two operands and a distinct result.
+
+| Target | Allocation order | Loop pins, in priority order |
+| --- | --- | --- |
+| x86-64 | `r8, r9, r15, r10, r11` | `r11, r10` |
+| AArch64 | `x5, x6, x27, x28, x25, x26, x7, x8` | `x8, x7` |
+
+The native ABI preserves the extra registers. Internal Ruby calls can
+reuse them for call setup, so the allocator still flushes the whole pool
+before calls. On x86-64 inline attribute and Struct readers use `rax`
+for their result and unset check, leaving live values in `r15` intact.
+On AArch64 the readers continue to use `x23` outside the pool.
 
 ---
 

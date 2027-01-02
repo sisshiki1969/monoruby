@@ -2818,11 +2818,10 @@ impl Codegen {
         error: &DestLabel,
         evict: AsmEvict,
     ) {
-        // Closely mirrors the proven VM `a64_op_yield`. x25/x26 are callee-saved
-        // and used by neither the JIT global set (x19-x23) nor JIT'd code, so
-        // they survive the C calls and hold the outer LFP / funcdata. The
-        // continuation frame is already reserved by the surrounding
-        // fpr_save_cont, so no extra push here.
+        // As in the VM's `a64_op_yield`, x25/x26 hold the outer LFP and
+        // FuncData across C calls. The caller has already flushed the GP
+        // pool before using these registers for argument setup. The surrounding
+        // fpr_save_cont already reserved the continuation frame.
         let lfp = GP::R14.a64().0; // x22
         let f_yield = runtime::get_yield_data as *const () as u64;
         let f_args = if simple.is_some() {

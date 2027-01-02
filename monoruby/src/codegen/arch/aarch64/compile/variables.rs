@@ -35,8 +35,8 @@ impl Codegen {
     }
 
     /// `StoreDynVarSpecialized`: outer-scope local <- src, symmetric to
-    /// `load_dyn_var_specialized`. `src` maps to x0..x8 / x20..x23, never
-    /// the x10 scratch, so there is no clobber.
+    /// `load_dyn_var_specialized`. `GP::a64` leaves x10 for address scratch,
+    /// so the address calculation preserves `src`.
     pub(in crate::codegen::jitgen::asmir) fn store_dyn_var_specialized(&mut self, offset: usize, dst: SlotId, src: GP) {
         let e: i64 =
             offset as i64 - (BP_CFP + CFP_LFP) as i64 - 8 - conv(dst) as i64 - fdisp() as i64;
@@ -86,10 +86,8 @@ impl Codegen {
         let lfp = GP::R14.a64().0;
         let off = dst.reg.0 as u32 * 8 + LFP_SELF as u32;
         let s = src.a64().0;
-        // Walk to the outer LFP in x9 and form the address in x10 — both pure
-        // lowering scratch (x9..x15 never alias a GP value register, which map
-        // only to x0..x8 / x20..x23), so `src` is never clobbered whatever
-        // register it is.
+        // Walk to the outer LFP in x9 and form the address in x10.
+        // Both are lowering scratch and cannot alias `src`.
         self.a64_get_outer(dst.outer, lfp, 9);
         self.a64_frame_store(s, 9, off);
     }

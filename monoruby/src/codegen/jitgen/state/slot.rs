@@ -2597,8 +2597,8 @@ impl AbstractFrame {
     /// lowerings save/restore around the C-ABI call) **and**, as a side effect,
     /// flush any live GP-pool residents to their stack homes.
     ///
-    /// §9 9d-B: GP-pool registers (`r8`–`r11`) are caller-saved, so a value
-    /// kept resident there must not survive a C call. Every runtime helper that
+    /// The pool includes caller-saved registers, and Ruby calls may also
+    /// clobber the callee-saved ones. Every runtime helper that
     /// can clobber them is preceded by a `get_using_fpr` snapshot (here, or
     /// inside the `ir.<helper>(state, …)` builders), so flushing the GP pool at
     /// this single chokepoint covers them all. Use

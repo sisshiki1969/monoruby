@@ -205,6 +205,7 @@ mod gem_prelude;
 mod gem_source_variant;
 mod given_block_escape;
 mod gp_float_reuse_repro;
+mod gp_registers;
 mod gsub_binary_replacement;
 mod gsub_block_walk;
 mod gsub_wide_replacement;

@@ -67,9 +67,9 @@ impl Codegen {
     /// A no-op when no heap ivar is accessed or self is always-frozen. Mirrors
     /// x86 `emit_preparation` (inline cold path instead of a page-1 split).
     ///
-    /// *keep_pool*: the GP pool registers (x5–x8) are live across the
-    /// check (a frameless block entered with parameters in them), so the
-    /// call that extends the table saves them.
+    /// *keep_pool*: a frameless block entered with parameters in the GP
+    /// pool. Save its caller-saved registers around `extend_ivar`. AAPCS64
+    /// already preserves x25–x28.
     pub(in crate::codegen::jitgen) fn emit_preparation(
         &mut self,
         heap_len: Option<usize>,
@@ -113,6 +113,7 @@ impl Codegen {
                 crate::codegen::jitgen::gp_alloc::GP_ALLOC_SET
                     .iter()
                     .map(|r| r.a64().0)
+                    .filter(|r| !(19..=28).contains(r))
                     .collect::<Vec<_>>(),
                 [5, 6, 7, 8]
             );

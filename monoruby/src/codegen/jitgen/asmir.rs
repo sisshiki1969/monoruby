@@ -4743,7 +4743,7 @@ pub(super) enum AsmInst {
     /// - rdi: receiver (a Value pointing at an `ObjTy::STRUCT` RValue)
     ///
     /// #### out
-    /// - r15: Value at slot `slot_index`
+    /// - GP::READER_RESULT: Value at slot `slot_index`
     ///
     LoadStructSlotInline {
         slot_index: u16,
@@ -4756,7 +4756,7 @@ pub(super) enum AsmInst {
     /// #### in
     /// - rdi: receiver
     /// #### out
-    /// - r15: Value
+    /// - GP::READER_RESULT: Value
     /// #### destroy
     /// - rdi
     ///

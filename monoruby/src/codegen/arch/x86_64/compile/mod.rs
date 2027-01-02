@@ -3232,9 +3232,9 @@ impl Codegen {
     /// for a frozen / inline-only self (no-op); the value is pre-resolved by the
     /// dispatcher.
     ///
-    /// *keep_pool*: the GP pool registers are live across the check (a
-    /// frameless block entered with parameters in them), so the call
-    /// that extends the table saves them.
+    /// *keep_pool*: a frameless block entered with parameters in the GP
+    /// pool. Save r8-r11 around the C call to extend the table. The callee
+    /// preserves r15.
     ///
     pub(in crate::codegen::jitgen) fn emit_preparation(
         &mut self,

@@ -212,6 +212,14 @@ pub(crate) enum GP {
     R13 = 13,
     R14 = 14,
     R15 = 15,
+    #[cfg(target_arch = "aarch64")]
+    X25 = 25,
+    #[cfg(target_arch = "aarch64")]
+    X26 = 26,
+    #[cfg(target_arch = "aarch64")]
+    X27 = 27,
+    #[cfg(target_arch = "aarch64")]
+    X28 = 28,
 }
 
 /// aarch64 mapping of the (x86-named) abstract JIT register enum to physical
@@ -223,8 +231,10 @@ pub(crate) enum GP {
 /// implicit, not in this enum). `R13`, the PC on x86-64, is only ever named
 /// as the JIT's `SELF_IVAR_BASE` and maps to x24 here: x21 is read as a PC
 /// by several aarch64 call sequences, while x24 is free in JIT code and
-/// saved by every invoker. The **scratch** set maps to distinct caller-saved `x0..=x8`; `x9..=x15`
-/// are left free for per-`AsmInst` lowering temps. `Rsp`→`sp`.
+/// saved by every invoker. The **scratch** set maps to caller-saved `x0..=x8`,
+/// leaving `x9..=x15` for per-`AsmInst` lowering temps. `Rsp`→`sp`.
+/// The local allocator also uses the callee-saved x25–x28. Ruby calls
+/// still flush the entire pool.
 ///
 /// Note: the x86 and aarch64 C-call ABIs differ (x86 passes args in
 /// rdi/rsi/rdx/rcx/r8/r9 and returns in rax; aarch64 uses x0..x7 / x0), so
@@ -247,10 +257,23 @@ impl GP {
             GP::R13 => 24,
             GP::R14 => 22,
             GP::R15 => 23,
+            GP::X25 => 25,
+            GP::X26 => 26,
+            GP::X27 => 27,
+            GP::X28 => 28,
             GP::Rsp => 31,
         };
         monoasm::GReg(n)
     }
+}
+
+impl GP {
+    /// Inline attribute and Struct readers can run with unrelated GP residents.
+    /// Their result and unset check must use a register outside the pool.
+    #[cfg(target_arch = "x86_64")]
+    const READER_RESULT: GP = GP::Rax;
+    #[cfg(target_arch = "aarch64")]
+    const READER_RESULT: GP = GP::R15;
 }
 
 /// `xmm{id+2}`; ids >= `PHYS_FPR_POOL` are spilled to a stack slot.
