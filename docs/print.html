@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-687ccb62.js";
+            window.path_to_searchindex_js = "searchindex-0b3c850e.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -2510,6 +2510,22 @@ variables. Subclass calls follow normal method dispatch.</p>
 string alive so that <code>frozen</code> measures repeated lookups of a distinct
 copy. Use <code>fstring</code> and <code>dedup</code> for direct returns, <code>mutable</code> for content
 lookups, <code>alternating</code> for both paths, and <code>mixed</code> for an Integer/String PIC.</p>
+<h2 id="string-concatenation"><a class="header" href="#string-concatenation">String concatenation</a></h2>
+<p><a href="monoruby/src/builtins/string.rs"><code>string_add_gen</code></a> uses the ordinary
+send’s receiver and method-version guards. It accepts a simple one-argument
+call on an exact String and guards the right operand before calling
+<code>string_add</code> via the two-value helper ABI. A guard miss returns to the VM.
+If the call profile also contains arguments requiring conversion, the
+generator declines so the builtin can run <code>to_str</code> before reading the
+left operand. Encoding errors take the JIT’s normal error exit.</p>
+<p>Both paths use <a href="monoruby/src/value/rvalue/string.rs"><code>RStringInner::concat</code></a>.
+A nonempty suffix uses the same encoding and code range rules as <code>&lt;&lt;</code>.
+The result buffer holds up to 32 bytes inline and otherwise allocates
+space for both inputs at once. An empty suffix keeps the clone path so
+a shared view can retain its root. The result is always a fresh String.</p>
+<p>Run <a href="benchmark/jit_string_add.rb">jit_string_add.rb</a> once per profile.
+The <code>spill</code> case crosses the inline limit by one byte, <code>heap</code> concatenates
+two long strings, and <code>coerce</code> exercises the ordinary method call.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="argument-forwarding-def-fa--g-end-の最適化"><a class="header" href="#argument-forwarding-def-fa--g-end-の最適化">Argument Forwarding (<code>def f(a, ...) g(...) end</code>) の最適化</a></h1>
 <p>本書は argument forwarding（<code>...</code>）の最適化について、設計方針と実装済みの
