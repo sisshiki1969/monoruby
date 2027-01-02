@@ -652,12 +652,34 @@ impl<'a> JitContext<'a> {
         true
     }
 
+    /// A numeric use can consume just the f64. Other uses may expose
+    /// the object, including unary plus and a block's return to map.
+    pub(super) fn needs_float_identity(&self, inst: &TraceIr) -> bool {
+        use crate::bytecodegen::BinOpK;
+        match inst {
+            TraceIr::BinOp {
+                kind:
+                    BinOpK::Add | BinOpK::Sub | BinOpK::Mul | BinOpK::Div | BinOpK::Rem | BinOpK::Exp,
+                ..
+            }
+            | TraceIr::BinCmp { .. }
+            | TraceIr::UnOp {
+                kind: UnOpK::Neg, ..
+            }
+            | TraceIr::CondBr(..)
+            | TraceIr::NilBr(..) => false,
+            TraceIr::Ret(_) => !self.current_yield_unused(),
+            _ => true,
+        }
+    }
+
     pub(super) fn store_dynvar(
         &mut self,
         state: &mut AbstractState,
         ir: &mut AsmIr,
         dst: DynVar,
         src: SlotId,
+        bc_pos: BcIndex,
     ) {
         let outer_spec = self.outer_specialized_ids(state, dst.outer);
         // Write-through keep (outer-F roadmap, stage 1'): when the outer
@@ -675,16 +697,24 @@ impl<'a> JitContext<'a> {
         let mut deferred = false;
         let keep = match &outer_spec {
             Some((ids, extra, true)) => {
-                let fsrc = match state.mode(src) {
-                    LinkMode::F(fpr) => Some(OuterFprSrc::Fpr(fpr)),
-                    LinkMode::Sf(fpr, crate::codegen::jitgen::state::SfGuarded::Float) => {
-                        Some(OuterFprSrc::Fpr(fpr))
+                // A store whose result is also observed (e.g. map) must
+                // share one box. The last expression of an each block
+                // normally goes straight into a discarded return.
+                let fsrc = state.float_transfer(src).filter(|_| {
+                    let LinkMode::F(x) = state.mode(src) else {
+                        return true;
+                    };
+                    if state.fpr_shared(x, src) {
+                        return false;
                     }
-                    // A const-folded Float store (`x = n * 0.5` with a
-                    // monomorphic `n`) has no fpr — write the bits.
-                    LinkMode::C(v) => v.try_float().map(|f| OuterFprSrc::Imm(f.to_bits())),
-                    _ => None,
-                };
+                    let next = bc_pos + 1usize;
+                    self.float_consumed(bc_pos, src)
+                        || (src >= state.temp_start()
+                            && self.current_yield_unused()
+                            && next.to_usize() < self.iseq().bytecode().len()
+                            && matches!(TraceIr::from_pc(self.iseq().get_pc(next), self.store),
+                                TraceIr::Ret(r) if r == src))
+                });
                 fsrc.and_then(|fsrc| {
                     if let Some(afpr) = state.outer_float_home(dst.outer, dst.reg) {
                         // Stage 1'' (deferred boxing): a *spill* home is

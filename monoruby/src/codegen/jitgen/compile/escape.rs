@@ -482,6 +482,34 @@ impl<'a> JitContext<'a> {
         }
     }
 
+    /// Can this instruction take the only copy of a computed Float?
+    /// Locals can be observed through a captured frame. For temporaries
+    /// the stack top is conservative: e.g. the source of the move into
+    /// the setter argument in `a[i] += x` may still be above the argument
+    /// until the next statement. Check for an actual read before the
+    /// slot dies, without looking beyond this basic block.
+    pub(super) fn float_consumed(&self, bc_pos: BcIndex, slot: SlotId) -> bool {
+        if self.dead_after(bc_pos, slot) {
+            return true;
+        }
+        if !self.is_temp(slot) {
+            return false;
+        }
+        let iseq = self.iseq();
+        let facts = self.slot_analysis(self.iseq_id());
+        let end = iseq.bb_info[iseq.bb_info.get_bb_id(bc_pos)].end;
+        for i in bc_pos.to_usize() + 1..=end.to_usize() {
+            let pos = BcIndex::from(i);
+            if facts.reads(pos).contains(&slot) {
+                return false;
+            }
+            if facts.def(pos) == Some(slot) || slot >= iseq.get_sp(pos) {
+                return true;
+            }
+        }
+        false
+    }
+
     ///
     /// Whether a specialized callee *fid* may receive elided objects in
     /// its parameters (`VirtualSrc::CallerSlots`, `doc/escape_analysis.md`):

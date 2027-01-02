@@ -5071,9 +5071,8 @@ impl<'a> JitContext<'a> {
     ///
     /// Three things have to hold, and each is load-bearing.
     ///
-    /// * Every return edge already holds the value in an fpr. A boxed
-    ///   `S(Float)` would have to be unboxed here to be re-boxed at the
-    ///   call site, which is the round trip this exists to remove.
+    /// * Every edge returns a computed float or an immediate flonum.
+    ///   An already boxed Float (even an `Sf`) must keep its identity.
     /// * No path returns out of this frame with a boxed `rax` of its own
     ///   (`has_boxed_return`): the convention is per frame, and the call
     ///   site cannot tell the two kinds of return apart.
@@ -5086,7 +5085,7 @@ impl<'a> JitContext<'a> {
             && !self.store[frame.iseq_id].has_exception_handler()
             && edges
                 .iter()
-                .all(|e| float_ret_src(e.inner.mode(e.ret_slot)).is_some())
+                .all(|e| e.inner.float_transfer(e.ret_slot).is_some())
     }
 
     ///
@@ -5140,6 +5139,11 @@ impl<'a> JitContext<'a> {
                 let cs = &self.store[callid];
                 cs.block_fid.is_none() && cs.block_arg.is_none() && cs.dst.is_none()
             })
+    }
+
+    pub(super) fn current_yield_unused(&self) -> bool {
+        self.caller_pos()
+            .is_some_and(|pos| self.yield_value_unused(self.current_frame(), pos))
     }
 
     fn build_return_segments(
@@ -5266,7 +5270,8 @@ impl<'a> JitContext<'a> {
             // writes above call, clobbers the same scratch registers the
             // value travels in.
             if frame.float_return {
-                let src = float_ret_src(inner.mode(ret_slot))
+                let src = inner
+                    .float_transfer(ret_slot)
                     .expect("float_return edge carries no raw f64");
                 ir.float_ret_store(src);
             } else if (discarded || unused) && callee_frameless {
@@ -5426,27 +5431,5 @@ impl<'a> JitContext<'a> {
         frame.kw_routed |= ir.kw_routed();
         frame.kw_vetoed |= ir.kw_vetoed();
         frame.outline_bridges.push((ir, dest, bbid));
-    }
-}
-
-///
-/// The raw f64 a return edge can hand to its call site, if it has one
-/// without emitting a guard.
-///
-/// `S` is deliberately absent even when its guard says Float: reading it
-/// back means an unbox, which is the very round trip the convention
-/// exists to remove, and the unbox is guarded, so it would put a deopt on
-/// a path that had none.
-///
-fn float_ret_src(mode: LinkMode) -> Option<crate::codegen::jitgen::asmir::OuterFprSrc> {
-    use crate::codegen::jitgen::asmir::OuterFprSrc;
-    use crate::codegen::jitgen::state::SfGuarded;
-    match mode {
-        // Not an `Sf` that is (or may be) an Integer: its register holds
-        // the float copy an arithmetic instruction made of the Integer,
-        // and the call site would resume with a Float.
-        LinkMode::F(fpr) | LinkMode::Sf(fpr, SfGuarded::Float) => Some(OuterFprSrc::Fpr(fpr)),
-        LinkMode::C(v) => v.try_float().map(|f| OuterFprSrc::Imm(f.to_bits())),
-        _ => None,
     }
 }

@@ -548,6 +548,29 @@ impl<'a> JitContext<'a> {
         let reads = trace_ir.read_slots(self.store);
         for &slot in &reads {
             state.note_read(slot);
+            if !matches!(state.mode(slot), LinkMode::F(_)) {
+                continue;
+            }
+            // A Float from an outer home borrows the owner's identity.
+            // Capture the original Value before a call or store can
+            // invalidate the link. If the owner deferred the box, ask
+            // the next walk to keep its slot current.
+            if let Some((outer, reg)) = state.dynvar_src(slot) {
+                if !self.needs_float_identity(&trace_ir) {
+                    continue;
+                }
+                if matches!(state.outer_mode(outer as usize, reg), Some(LinkMode::F(_))) {
+                    self.note_deferral_cut(outer as usize, reg);
+                }
+            } else if !matches!(trace_ir, TraceIr::Mov(..) | TraceIr::MethodCall { .. })
+                || self.float_consumed(bc_pos, slot)
+            {
+                continue;
+            }
+            // A live copy (including a folded SelfReturn / ArgReturn)
+            // must share one box with its source.
+            state.flush_gp(ir);
+            state.load(ir, slot, GP::Rax);
         }
         // Ruby code ran since the last instruction (a call, a yield, a
         // generic operator): re-examine what the state believes about the
@@ -989,8 +1012,8 @@ impl<'a> JitContext<'a> {
                 // Value use actually occurs, and a pure-float read pays a
                 // single load. The alias dies at anything that could
                 // rewrite the owner's slot (chain stores, call
-                // boundaries); after that a Value use falls back to the
-                // ordinary `F` re-box, which is always sound.
+                // boundaries). Capture the original box before handing
+                // the value across such a boundary.
                 if let Some((ids, extra, true)) = self.outer_specialized_ids(state, src.outer)
                     && let Some(afpr) = state.outer_float_home(src.outer, src.reg)
                 {
@@ -1011,6 +1034,9 @@ impl<'a> JitContext<'a> {
                             dst: dfpr,
                             home: Box::new(home),
                         });
+                        // Remember the owner even if it has no boxed twin yet.
+                        // A copy to another local can make its identity observable.
+                        state.set_dynvar_src(dst, src.outer, src.reg);
                         if let Some(alias) = alias {
                             state.set_dynvar_alias(dst, alias);
                         }
@@ -1041,7 +1067,7 @@ impl<'a> JitContext<'a> {
                 if !in_place {
                     state.flush_gp(ir);
                 }
-                self.store_dynvar(state, ir, dst, src);
+                self.store_dynvar(state, ir, dst, src, bc_pos);
                 // Stage-B home-aliased reads: the store may have rewritten
                 // any owner slot an alias points at. (`store_dynvar`'s own
                 // `load` of the stored value consulted the aliases first,
