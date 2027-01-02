@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-057df5b8.js";
+            window.path_to_searchindex_js = "../searchindex-913a10f4.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -287,6 +287,23 @@ if f(state, ir, self, &amp;self.store, callid, recv_class, arg_class) {
 <li>If only the following conditional branch reads the answer (<code>if x.nil?</code>), leave it in the condition flags.</li>
 <li>Otherwise compare at run time and define <code>dst</code> from <code>rax</code>.</li>
 </ul>
+<h2 id="array-concatenation"><a class="header" href="#array-concatenation">Array concatenation</a></h2>
+<p><a href="../monoruby/src/builtins/array.rs"><code>array_add_gen</code></a> inlines a simple
+<code>Array#+</code> send when both operands are exact Arrays. The normal send guards
+the receiver and method definition. An argument guard miss returns to the
+VM. Once the call site has also seen an argument requiring conversion,
+the generator declines. The builtin performs <code>to_ary</code> before borrowing
+the input slices because conversion can mutate the receiver or run GC.</p>
+<p>Both paths use <a href="../monoruby/src/value/rvalue/array.rs"><code>ArrayInner::concat_slices</code></a>.
+The result owns its storage even for overlapping views or an empty suffix.
+It copies the Value slots and preserves the identity of each element.
+Up to <code>ARRAY_INLINE_CAPA</code> elements (currently five) fit inline. Larger
+results reserve the combined length once and adopt the resulting vector.
+Allocation errors reach the ordinary JIT error exit.</p>
+<p>Run <a href="../benchmark/jit_array_add.rb">jit_array_add.rb</a> in separate processes
+for each profile. Use <code>inline</code> and <code>spill</code> for the five/six element boundary,
+<code>view</code> for overlapping slices, <code>prefix</code> and <code>suffix</code> for one empty operand, and
+<code>coerce</code> for implicit conversion.</p>
 <h2 id="a-conditional-helper-for-string"><a class="header" href="#a-conditional-helper-for-string">A conditional helper for <code>String#+@</code></a></h2>
 <p><a href="../monoruby/src/builtins/string.rs"><code>string_unary_gen</code></a> accepts a simple
 zero-argument call when the receiver class is exactly <code>String</code>. The normal
