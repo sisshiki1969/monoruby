@@ -1,6 +1,30 @@
-//! Values live in the local GP pool while a reader or call uses scratch registers.
+//! Values live in the local GP pool across readers, calls and side exits.
 
 use monoruby::tests::run_test_no_result_check;
+
+#[test]
+fn failed_range_assignment_preserves_destination_and_other_residents() {
+    // The helper may overwrite any of the dirty locals' registers. A failed
+    // assignment must also leave the previous value of a visible to rescue.
+    run_test_no_result_check(
+        r#"
+        def build_range(i, last)
+          a = i + 1
+          b = i + 2
+          c = i + 3
+          d = i + 4
+          e = i + 5
+          a = (1..last)
+          [a.end, b, c, d, e]
+        rescue ArgumentError
+          [a, b, c, d, e]
+        end
+        200.times { |i| build_range(i, i) }
+        got = build_range(166, "bad")
+        raise unless got == [167, 168, 169, 170, 171]
+        "#,
+    );
+}
 
 #[test]
 fn live_gp_results_across_inline_and_heap_readers() {

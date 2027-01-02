@@ -885,9 +885,11 @@ impl<'a> JitContext<'a> {
                     return Ok(CompileResult::Continue);
                 }
                 state.write_back_slots(ir, &[start, end]);
-                state.discard(dst);
-                let error = ir.new_error(state);
+                // Range construction can raise. Keep the old destination for
+                // rescue and snapshot the frame after flushing GP residents,
+                // since the helper can clobber their registers.
                 let using_fpr = state.get_using_fpr(ir);
+                let error = ir.new_error(state);
                 ir.new_range(start, end, exclude_end, using_fpr, error);
                 state.def_rax2acc(ir, dst);
                 self.check_bop_after_helper(state, ir);
