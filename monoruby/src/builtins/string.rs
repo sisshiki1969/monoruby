@@ -449,6 +449,9 @@ fn add(
     add_strings(lfp.self_val(), &other, &globals.store)
 }
 
+/// In line in both callers: as a function of its own it cost `string_add`
+/// a second frame (26 instructions of wrapper around every call).
+#[inline(always)]
 fn add_strings(lhs: Value, other: &RStringInner, store: &Store) -> Result<Value> {
     let result = lhs.as_rstring_inner().concat(other, store)?;
     Ok(Value::string_from_inner(result))
@@ -462,12 +465,24 @@ extern "C" fn string_add(
 ) -> Option<Value> {
     match add_strings(lhs, rhs.as_rstring_inner(), &globals.store) {
         Ok(value) => Some(value),
-        Err(mut err) => {
-            vm.trace_elided_frame(&mut err, globals.store.string_add_fid(), lhs);
-            vm.set_error(err);
-            None
-        }
+        Err(err) => string_add_error(vm, globals, err, lhs),
     }
+}
+
+/// The error arm of [`string_add`], out of line: with the backtrace entry
+/// built in `string_add` itself, every successful call paid for it in the
+/// function's prologue and epilogue (26 -> 34 instructions, #3393).
+#[cold]
+#[inline(never)]
+fn string_add_error(
+    vm: &mut Executor,
+    globals: &Globals,
+    mut err: MonorubyErr,
+    lhs: Value,
+) -> Option<Value> {
+    vm.trace_elided_frame(&mut err, globals.store.string_add_fid(), lhs);
+    vm.set_error(err);
+    None
 }
 
 /// Use the ordinary send's receiver and method-version guards. Only a
@@ -500,14 +515,35 @@ fn string_add_gen(
         .iter()
         .filter(|e| e.recv == CachedClass::STRING)
         .filter_map(|e| e.arg);
-    let mut args = known.into_iter().chain(observed).peekable();
-    if args.peek().is_none() || args.any(|c| store[c.id()].instance_ty() != Some(ObjTy::STRING)) {
+    // Whether every class there is evidence of is String itself.
+    let mut exact = true;
+    let mut seen = false;
+    for class in known.into_iter().chain(observed) {
+        seen = true;
+        if class != CachedClass::STRING {
+            if store[class.id()].instance_ty() != Some(ObjTy::STRING) {
+                return false;
+            }
+            exact = false;
+        }
+    }
+    if !seen {
         return false;
     }
     state.load(ir, site.args, GP::Rcx);
     state.load(ir, site.recv, GP::Rdx);
-    // A subclass also has String storage. Do not refine its Ruby class.
-    if !state.is_class(site.args, STRING_CLASS) {
+    if state.class(site.args).is_some() {
+        // Proven, and it passed the storage test above: nothing to guard.
+    } else if exact {
+        // Only String was seen here. The class guard tells the abstract
+        // state what it proved, so an argument that does not change in a
+        // loop is guarded once and not on every iteration (#3393). A
+        // subclass that shows up later misses it once; the recompile then
+        // finds the subclass in the PMC and takes the guard below.
+        let miss = ctx.arg_miss_deopt(state, ir);
+        state.guard_class(ir, site.args, GP::Rcx, CachedClass::STRING, miss);
+    } else {
+        // A subclass also has String storage. Do not refine its Ruby class.
         let miss = ctx.arg_miss_deopt(state, ir);
         ir.guard_obj_ty(GP::Rcx, ObjTy::STRING, miss);
     }

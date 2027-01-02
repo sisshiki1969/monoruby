@@ -1912,6 +1912,7 @@
 35c714eea12c68f03d756095b07c920e	[6, 12, 18]	(1..Float::INFINITY).lazy.map { |x| x * 2 }.select { |x| x % 3 == 0 }.first(3)
 35cdd459cc23192a2b62a34f8a531fbb	["Encoding::Converter", "Encoding::Converter", "Encoding::Converter"]	__a = [];__a << (Encoding::Converter.new("UTF-8", "UTF-32BE").class.name);__a <<
 35da2145d4a3f22ae0a06c1390a9d895	[2, 3, 4, NoMethodError, 9]	def f(n)\n          r = 0; [n + 1].each { |x| catch(:x) { x = n
+35dc249e15c872f74602b16a72761bc6	["ab", "ap", "ab", "ac", "ap", TypeError, [String, String, String, String, String, Class], Piece]	class Piece < String\n          def to_str = raise("unexpected conversio
 35e2e31cd314c80c548bf38c2e71d60e	[106, 103]	__a = [];__a << (\n            a = 100\n            p = Proc.new {|x, y|\n         
 35e3444eea305856488f6effac0a146c	[[4, 4, "#<Enumerator: #<Enumerator: [1, 2, 3, 4]:each>:with_index(1)>", "#<Enumerator: #<Enumerator: [1, 2, 3, 4]:each>:each_with_index>", 4, "#<Enumerator: #<Enumerator: [1, 2, 3, 4]:each>:with_object([])>", "#<Enumerator: #<Enumerator: [1, 2, 3, 4]:each>:each_with_object([])>", [[1, 0], [2, 1], [3, 2], [4, 3]], 2, 4], [5, 5, 3, 5, 5, 1], [nil, nil, nil, nil, 1, nil], [42, 42, 21, 42], [Infinity, Infinity, Infinity, [[1, 0], [2, 1]], [1, 2]], [nil, nil, [[1, 2], [3, 4]], 42, [], "#<Enumerator: [1, 2, 3, 4]:foo>", "#<Enumerator: [1, 2, 3, 4]:each_slice(2)>"]]	t = ->(&b) { begin; b.call; rescue Exception => e; "#{e.class}: #{e.message}"
 35fa2daa579a2355407dc66cbbd28f0b	[1000, 1000, 1000, 1000]	module LoopHealM; end\n            def scan(items)\n              r =

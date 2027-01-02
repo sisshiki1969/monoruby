@@ -7005,6 +7005,38 @@ fn string_add_hot_argument_types() {
 }
 
 #[test]
+fn string_add_hot_late_subclass() {
+    // The site is compiled having seen String arguments only (a class
+    // guard); a subclass then misses that guard, and the recompiled site
+    // has to take it and String alike, and still convert what is neither.
+    run_test_once(
+        r#"
+        class Piece < String
+          def to_str = raise("unexpected conversion")
+        end
+        class Convert
+          def to_str = "c"
+        end
+        def combine(a, b) = a + b
+        def drive(a, b, n)
+          i = 0
+          while i < n
+            x = combine(a, b)
+            i += 1
+          end
+          x
+        end
+        res = [drive("a", "b", 600)]
+        piece = Piece.new("p")
+        res << drive("a", piece, 600) << drive("a", "b", 600)
+        res << drive("a", Convert.new, 600) << drive("a", piece, 600)
+        res << (drive("a", :sym, 3) rescue $!.class)
+        res << res.map(&:class) << piece.class
+        "#,
+    );
+}
+
+#[test]
 fn string_add_hot_dispatch() {
     run_test_once(
         r#"
