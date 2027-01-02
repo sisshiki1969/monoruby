@@ -4123,6 +4123,7 @@ impl<'a> JitContext<'a> {
 /// (see the arming site in `compile_method_call`). Idempotent via `take`.
 ///
 
+#[derive(Clone)]
 pub(super) struct SpecializedCompileResult {
     pub entry: JitLabel,
     pub return_state: Option<ReturnState>,
@@ -4277,6 +4278,14 @@ impl<'a> JitContext<'a> {
         // replay has no notion of the frameless window (the chain budget,
         // the violation rollback, `InlineCtx`), and a frameless body is
         // small by construction.
+        //
+        // Small, but compiled again by every analysis walk that passes
+        // its call site. One that is handed no block reads little of the
+        // tower, so its walks are answered by a table of their own, keyed
+        // by what it does read (`frameless_summary.rs`).
+        if frameless && self.frameless_summarized(callid, outer, bmethod) {
+            return self.frameless_summary_call(state, iseq_id, self_class, args_info, callid);
+        }
         if self.codegen_mode() || frameless || !self.store[iseq_id].bb_info.has_loop() {
             return self.compile_specialized_func_uncached(
                 state, iseq_id, self_class, args_info, outer, callid, bmethod, frameless,
@@ -4433,7 +4442,7 @@ impl<'a> JitContext<'a> {
         plan
     }
 
-    fn compile_specialized_func_uncached(
+    pub(super) fn compile_specialized_func_uncached(
         &mut self,
         state: &mut AbstractState,
         iseq_id: ISeqId,

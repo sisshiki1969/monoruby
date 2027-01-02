@@ -3773,6 +3773,178 @@ impl<'a> JitContext<'a> {
         h.finish()
     }
 
+    /// The frames on the stack, as the key of a frameless callee's
+    /// summary has them (`compile/frameless_summary.rs`).
+    pub(super) fn summary_path(
+        &self,
+    ) -> Vec<(ISeqId, ClassId, Option<CallSiteId>, Option<usize>, bool)> {
+        self.stack_frame
+            .iter()
+            .map(|f| {
+                (
+                    f.iseq_id,
+                    f.self_class,
+                    f.callid,
+                    f.outer,
+                    f.asm_info.frameless,
+                )
+            })
+            .collect()
+    }
+
+    /// `in_dispatch_arm`, `in_set_guarded_arm`, `frameless_arm`.
+    pub(super) fn summary_arms(&self) -> [bool; 3] {
+        [
+            self.in_dispatch_arm,
+            self.in_set_guarded_arm,
+            self.frameless_arm,
+        ]
+    }
+
+    pub(super) fn summary_same_target_classes(&self) -> Option<Box<[CachedClass]>> {
+        self.same_target_classes.clone()
+    }
+
+    pub(super) fn summary_break_boxes(&self) -> usize {
+        self.break_boxes.len()
+    }
+
+    ///
+    /// A digest of the abstract frames of the tower, live and parked, and
+    /// of what the stack frames hold that a callee's compile can change:
+    /// [`spec_memo::tower_hash`] without the context's flags, which the
+    /// key of a summary has, and without the calling frame's sticky flags,
+    /// which a summary records.
+    ///
+    pub(super) fn summary_digest(&self, state: &AbstractState) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = fxhash::FxHasher64::default();
+        spec_memo::hash_chain(state, &mut h);
+        let last = self.stack_frame.len() - 1;
+        for (i, frame) in self.stack_frame.iter().enumerate() {
+            frame.jit_type.hash(&mut h);
+            frame.is_not_block.hash(&mut h);
+            frame.stack_offset.hash(&mut h);
+            frame.base_stack_offset.hash(&mut h);
+            spec_memo::hash_parked(&frame.abstract_state, &mut h);
+            frame.spill_home_watermark.hash(&mut h);
+            frame.spill_home_ids.len().hash(&mut h);
+            if i != last {
+                frame.had_deopt.hash(&mut h);
+                frame.generic_yield.hash(&mut h);
+                frame.ivar_heap_accessed.hash(&mut h);
+                frame.has_boxed_return.hash(&mut h);
+            }
+            frame.return_context.len().hash(&mut h);
+            frame.exit_chains.len().hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// The calling frame's flags a callee's compile sets: `had_deopt`,
+    /// `generic_yield`, `has_boxed_return`, `ivar_heap_accessed`.
+    pub(super) fn summary_frame_flags(&self) -> [bool; 4] {
+        let f = self.current_frame();
+        [
+            f.had_deopt,
+            f.generic_yield,
+            f.has_boxed_return,
+            f.ivar_heap_accessed,
+        ]
+    }
+
+    /// [`Self::summary_frame_flags`], lowering them.
+    pub(super) fn summary_take_frame_flags(&mut self) -> [bool; 4] {
+        let flags = self.summary_frame_flags();
+        let f = self.current_frame_mut();
+        f.had_deopt = false;
+        f.generic_yield = false;
+        f.has_boxed_return = false;
+        f.ivar_heap_accessed = false;
+        flags
+    }
+
+    pub(super) fn summary_set_frame_flags(&mut self, flags: [bool; 4]) {
+        let f = self.current_frame_mut();
+        f.had_deopt |= flags[0];
+        f.generic_yield |= flags[1];
+        f.has_boxed_return |= flags[2];
+        f.ivar_heap_accessed |= flags[3];
+    }
+
+    pub(super) fn summary_frame_sizes(&self, id: SpecializedId) -> (usize, usize) {
+        let sizes = self.frame_sizes_or_panic(id);
+        (sizes.total, sizes.base)
+    }
+
+    ///
+    /// A specialized instance for a call whose callee was not compiled
+    /// (its summary was taken): the frame sizes are what the call site
+    /// asks of one in an analysis walk.
+    ///
+    pub(super) fn summary_spec(&mut self, sizes: (usize, usize)) -> SpecializedId {
+        let id = SpecializedId(self.next_specialized_id);
+        self.next_specialized_id += 1;
+        self.specialized_frame_sizes.insert(
+            id,
+            FrameSizes {
+                total: sizes.0,
+                base: sizes.1,
+            },
+        );
+        id
+    }
+
+    /// What was logged for the outer frames since *marks*.
+    pub(super) fn summary_outer_since(
+        &self,
+        marks: &spec_memo::CallMarks,
+    ) -> (Vec<(usize, SlotId)>, Vec<(usize, SlotId)>, bool) {
+        (
+            self.widened_outer_log[marks.widened..].to_vec(),
+            self.kept_outer_views[marks.kept..].to_vec(),
+            self.outer_claim_barrier && !marks.claim_barrier,
+        )
+    }
+
+    ///
+    /// Log what a summarized compile logged for the outer frames. Every
+    /// entry is about a frame the compile pushed and popped (the summary
+    /// was not made otherwise), so there is no frame to apply it to.
+    ///
+    pub(super) fn summary_outer_replay(
+        &mut self,
+        widened: &[(usize, SlotId)],
+        kept: &[(usize, SlotId)],
+        claim_barrier: bool,
+    ) {
+        self.widened_outer_log.extend_from_slice(widened);
+        self.kept_outer_views.extend_from_slice(kept);
+        self.outer_claim_barrier |= claim_barrier;
+    }
+
+    ///
+    /// Add the unset checks and frameless `yield`s a callee's compile
+    /// noted to the walk's lists (`Self::unset_checks`,
+    /// `Self::frameless_yields`), as the compile itself does.
+    ///
+    pub(super) fn summary_note(
+        &mut self,
+        unset_checks: &[(usize, IvarId)],
+        frameless_yields: &[(usize, CallSiteId)],
+    ) {
+        for &check in unset_checks {
+            if !self.unset_checks.contains(&check) {
+                self.unset_checks.push(check);
+            }
+        }
+        for &site in frameless_yields {
+            if !self.frameless_yields.contains(&site) {
+                self.frameless_yields.push(site);
+            }
+        }
+    }
+
     pub(super) fn spec_memo_marks(&self) -> spec_memo::CallMarks {
         spec_memo::CallMarks {
             widened: self.widened_outer_log.len(),

@@ -946,6 +946,7 @@ impl<'a> JitContext<'a> {
             return None;
         }
         self.frameless.chain_bc = total;
+        self.frameless.entered_log.push(iseq);
         Some(save)
     }
 

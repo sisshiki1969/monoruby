@@ -1988,6 +1988,54 @@ mod tests {
             "no abandoned frameless compile was taken from the compilation's table"
         );
     }
+
+    ///
+    /// A frameless callee is compiled once for the analysis walks of a
+    /// compilation, not once per walk.
+    ///
+    /// The inner loop of `run` calls `dot` and `len2` frameless. Its body
+    /// is walked by its own back-edge analysis and again by each walk of
+    /// the outer loop, with the same callee, receiver class and arguments
+    /// every time, and the later walks take what the first compile left
+    /// (`jitgen::compile::frameless_summary`) instead of walking the
+    /// bodies again. The code is the same either way.
+    ///
+    #[test]
+    fn frameless_callee_is_not_compiled_again_by_the_next_walk() {
+        let replays = || CODEGEN.with(|codegen| codegen.borrow().frameless_summary_replays);
+        let before = replays();
+        run_test_once(
+            r#"
+            class FramelessSummaryV
+              def initialize(x, y); @x = x; @y = y; end
+              attr_reader :x, :y
+              def dot(o) = @x * o.x + @y * o.y
+              def len2 = dot(self)
+            end
+            def frameless_summary_run(n)
+              a = FramelessSummaryV.new(3, 4)
+              b = FramelessSummaryV.new(5, 6)
+              s = 0
+              i = 0
+              while i < n
+                j = 0
+                while j < 10
+                  s += a.len2 + a.dot(b) + j
+                  j += 1
+                end
+                s -= b.len2
+                i += 1
+              end
+              s
+            end
+            [frameless_summary_run(40), frameless_summary_run(40)]
+            "#,
+        );
+        assert!(
+            replays() > before,
+            "no frameless callee was taken from the compilation's summaries"
+        );
+    }
 }
 
 /// The loop a compilation unit starts at, for the profiler: its bytecode

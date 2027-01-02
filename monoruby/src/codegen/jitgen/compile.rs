@@ -14,6 +14,7 @@ mod dump_cfg;
 pub(in crate::codegen::jitgen) mod escape;
 mod forward;
 mod frameless_call;
+pub(in crate::codegen::jitgen) mod frameless_summary;
 mod index;
 mod loop_analysis;
 mod method_call;

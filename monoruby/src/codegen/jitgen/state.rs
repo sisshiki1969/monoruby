@@ -66,6 +66,23 @@ impl AbstractState {
 }
 
 impl AbstractState {
+    ///
+    /// The slots of the chain's frames that hold a class proof of a heap
+    /// object, with the class or the constant: what
+    /// [`Self::settle_class_proofs`] and
+    /// [`Self::forget_heap_object_classes_all_frames`] read of the frames
+    /// under the innermost one, as the frame, the slot and the proof.
+    ///
+    pub(in crate::codegen::jitgen) fn class_proofs_key(&self) -> Vec<(u16, SlotId, u64)> {
+        let mut key = vec![];
+        for (level, frame) in self.frames.iter().enumerate() {
+            frame.class_proofs_key(level as u16, &mut key);
+        }
+        key
+    }
+}
+
+impl AbstractState {
     /// The frame-walking half of `JitContext::settle_class_proofs`: drop,
     /// in every frame of the chain, the class proofs of heap objects whose
     /// class some instance has already left for a singleton class, and
@@ -1116,6 +1133,12 @@ impl AbstractFrame {
         self.invariants.const_version_guard = true;
     }
 
+    /// The invariants standing here, as a key
+    /// (`compile/frameless_summary.rs`).
+    pub(super) fn invariants_key(&self) -> InvariantsKey {
+        InvariantsKey(self.invariants.clone())
+    }
+
     /// The version guards standing here: class, ivar type, constant.
     pub(super) fn version_guards(&self) -> [bool; 3] {
         let inv = &self.invariants;
@@ -1857,6 +1880,11 @@ impl ReturnState {
         self.ret = ReturnValue::from_guarded(joined);
     }
 }
+
+/// A frame's [`Invariants`] at one point, to be compared with those at
+/// another.
+#[derive(PartialEq, Eq, Hash)]
+pub(in crate::codegen::jitgen) struct InvariantsKey(Invariants);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Invariants {
