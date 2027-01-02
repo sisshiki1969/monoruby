@@ -460,12 +460,12 @@ impl Codegen {
         }
     }
 
-    pub(super) fn guard_array_ty(&mut self, r: GP, deopt: &DestLabel) {
+    pub(super) fn guard_obj_ty(&mut self, r: GP, ty: ObjTy, deopt: &DestLabel) {
         let label = self.set_rdi_for_deopt(r, deopt);
         monoasm! { &mut self.jit,
             testq R(r as _), 0b111;
             jnz  label;
-            cmpb [R(r as _) + (RVALUE_OFFSET_TY)], (ObjTy::ARRAY.get());
+            cmpb [R(r as _) + (RVALUE_OFFSET_TY)], (ty.get());
             jne  label;
         }
     }

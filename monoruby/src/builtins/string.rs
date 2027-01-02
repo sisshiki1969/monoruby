@@ -33,10 +33,11 @@ pub(super) fn init(globals: &mut Globals) {
         STRING_CLASS,
         builtin_sig("try_convert", STRING_TRY_CONVERT_SIG).class_method(),
     );
-    globals.define_builtin(
+    let add_fid = globals.define_builtin(
         STRING_CLASS,
         builtin_sig("+", ADD_SIG).inline(inline_gen2!(string_add_gen)),
     );
+    globals.store.set_string_add_fid(add_fid);
     globals.define_builtin(
         STRING_CLASS,
         builtin("+@", uplus, 0).inline(string_unary_gen(|cg| {
@@ -461,7 +462,8 @@ extern "C" fn string_add(
 ) -> Option<Value> {
     match add_strings(lhs, rhs.as_rstring_inner(), &globals.store) {
         Ok(value) => Some(value),
-        Err(err) => {
+        Err(mut err) => {
+            vm.trace_elided_frame(&mut err, globals.store.string_add_fid(), lhs);
             vm.set_error(err);
             None
         }
@@ -480,32 +482,41 @@ fn string_add_gen(
     arg_class: Option<CachedClass>,
 ) -> bool {
     let site = &store[callid];
-    if recv_class != Some(CachedClass::STRING)
-        || !site.is_simple()
-        || site.pos_num != 1
-        || arg_class != Some(CachedClass::STRING)
-    {
+    if recv_class != Some(CachedClass::STRING) || !site.is_simple() || site.pos_num != 1 {
         return false;
     }
-    // Do not keep specializing a site that also needs implicit conversion.
-    if site.pmc.overflow() != 0
-        || site
-            .pmc
-            .entries()
-            .iter()
-            .any(|e| e.recv == CachedClass::STRING && e.arg != Some(CachedClass::STRING))
-    {
+    if site.pmc.overflow() != 0 {
+        return false;
+    }
+    // A polymorphic binary arm may supply only the PMC. Ordinary sends
+    // omit argument classes there and rely on the abstract state instead.
+    let known = state
+        .class(site.args)
+        .map(CachedClass::from_class)
+        .or(arg_class);
+    let observed = site
+        .pmc
+        .entries()
+        .iter()
+        .filter(|e| e.recv == CachedClass::STRING)
+        .filter_map(|e| e.arg);
+    let mut args = known.into_iter().chain(observed).peekable();
+    if args.peek().is_none() || args.any(|c| store[c.id()].instance_ty() != Some(ObjTy::STRING)) {
         return false;
     }
     state.load(ir, site.args, GP::Rcx);
     state.load(ir, site.recv, GP::Rdx);
-    let miss = ctx.arg_miss_deopt(state, ir);
-    state.guard_class(ir, site.args, GP::Rcx, CachedClass::STRING, miss);
+    // A subclass also has String storage. Do not refine its Ruby class.
+    if !state.is_class(site.args, STRING_CLASS) {
+        let miss = ctx.arg_miss_deopt(state, ir);
+        ir.guard_obj_ty(GP::Rcx, ObjTy::STRING, miss);
+    }
     let using_fpr = state.get_using_fpr(ir);
     ir.fpr_save(using_fpr);
     ir.inline_keeping_ivar_base(|cg, _, _, _| cg.emit_call_2args(string_add as *const () as u64));
     ir.fpr_restore(using_fpr);
-    let error = ir.new_error(state);
+    // The guarded helper cannot call Ruby, even on an encoding error.
+    let error = ir.new_error_pure(state);
     ir.handle_error(error);
     state.def_reg2acc_class(ir, GP::Rax, site.dst, STRING_CLASS);
     true

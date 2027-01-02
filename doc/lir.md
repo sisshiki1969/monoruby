@@ -70,7 +70,7 @@ move-only generator closure. An `LInst` is built, encoded once and dropped.
 | ALU / compare / branch | `Alu`, `Cmp`, `TestBit`, `Label`, `Br`, `CondBr`, `BranchTruthy`, `BranchIfNil`, `BranchIfNonzero` |
 | Small inline readers | `BoolFieldToReg`, `ArrayLenFixnum`, `StringLenFixnum`, `IsNilToBool`, `NotToBool`, `BoolBinOp`, `BlockGiven` |
 | GC / ivars | `WriteBarrier`, `IvarTyCheck`, `IvarUnset`, `NilIfZero` |
-| Guards (carry a side-exit label) | `GuardClass`, `GuardClassIn`, `BrClassNe`, `BrClassNotIn`, `KindOfConst`, `ClassInToBool`, `GuardArrayTy`, `GuardFrozen`, `GuardConstBaseClass`, `GuardConstVersion`, `GuardCapture`, `BrIfNotCaptured`, `CheckBOP` |
+| Guards (carry a side-exit label) | `GuardClass`, `GuardClassIn`, `BrClassNe`, `BrClassNotIn`, `KindOfConst`, `ClassInToBool`, `GuardObjTy`, `GuardFrozen`, `GuardConstBaseClass`, `GuardConstVersion`, `GuardCapture`, `BrIfNotCaptured`, `CheckBOP` |
 | Integer arithmetic | `IntegerBinOp`, `IntegerBinOpImm`, `IntegerDouble`, `IntegerSucc`, `FixnumNeg`, `FixnumBitNot` |
 | Floating point | `FprMove`, `F64ToFpr`, `FixnumToFpr`, `FprToStack`, `FprSwap`, `FloatToFpr`, `I64ToBoth`, `FloatBinOp`, `FloatBinOpImm`, `FloatUnOp`, `MathSqrt`, `FloatCmp`, `FloatCmp3`, `FloatCmpImm`, `FloatCmpFlags`, `FloatCmpFlagsImm`, `FloatCondBr`, `FprSave`, `FprRestore`, `CFunc_F_F`, `CFunc_FF_F`, `FloatRetStore`, `FloatRetLoad`, `FloatArgMove` |
 | Control | `HandleError`, `InlineRet`, `MethodRet`, `ChainExit`, `SideExit { kind }`, `DeoptTrampoline` (x86-64 `deopt` builds) |

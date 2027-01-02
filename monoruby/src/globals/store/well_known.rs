@@ -64,6 +64,7 @@ pub(super) struct WellKnown {
     /// The builtin `Kernel#binding`, which refuses a caller that is not a
     /// Ruby frame (#1665). See `method_call_inline_bails`.
     kernel_binding_fid: Option<FuncId>,
+    string_add_fid: Option<FuncId>,
     array_hash_fid: Option<FuncId>,
     /// The builtins of [`Walker`], recorded at registration.
     walkers: [Option<FuncId>; Walker::COUNT],
@@ -224,6 +225,7 @@ impl WellKnown {
             kernel_hash_fid: None,
             kernel_eql_fid: None,
             kernel_binding_fid: None,
+            string_add_fid: None,
             array_hash_fid: None,
             walkers: [None; Walker::COUNT],
             respond_to_fid: None,
@@ -624,6 +626,14 @@ impl Store {
 
     pub(crate) fn leaf_builtin(&self, fid: FuncId) -> Option<LeafCall> {
         self.well_known.leaf_builtins.get(&fid).copied()
+    }
+
+    pub(crate) fn set_string_add_fid(&mut self, fid: FuncId) {
+        self.well_known.string_add_fid = Some(fid);
+    }
+
+    pub(crate) fn string_add_fid(&self) -> Option<FuncId> {
+        self.well_known.string_add_fid
     }
 
     pub(crate) fn set_array_hash_fid(&mut self, fid: FuncId) {

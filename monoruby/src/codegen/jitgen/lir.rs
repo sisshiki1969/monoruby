@@ -628,9 +628,10 @@ pub(in crate::codegen) enum LInst {
         classes: Box<[CachedClass]>,
         deopt: DestLabel,
     },
-    /// Type guard: deopt unless `reg` holds an `Array`.
-    GuardArrayTy {
+    /// Check the storage tag independently of the Ruby class.
+    GuardObjTy {
         reg: GP,
+        ty: ObjTy,
         deopt: DestLabel,
     },
     /// `reg is_a? class`, in the condition flags or as a bool in rax; see

@@ -2444,16 +2444,15 @@ impl Codegen {
                 }
                 self.jit.bind_label(ok);
             }
-            // Type guard: deopt unless `reg` is an Array (immediate check, then
-            // the RValue.ty byte).
-            LInst::GuardArrayTy { reg, deopt } => {
+            // Reject immediates before reading the RValue.ty byte.
+            LInst::GuardObjTy { reg, ty, deopt } => {
                 let r = reg.a64().0;
                 monoasm_arm64!(&mut self.jit,
                     mov x9, (0b111);
                     and x9, x(r), x9;
                     cbnz x9, deopt;                              // immediate -> deopt
                     ldrb w9, [x(r), #(RVALUE_OFFSET_TY as u32)]; // RValue.ty (u8)
-                    cmp x9, #(ObjTy::ARRAY.get() as u32);
+                    cmp x9, #(ty.get() as u32);
                 );
                 self.jit.bcond_label(monoasm::Cond::Ne, &deopt);
             }

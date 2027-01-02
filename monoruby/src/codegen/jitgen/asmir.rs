@@ -1684,7 +1684,11 @@ impl AsmIr {
     }
 
     pub(super) fn guard_array_ty(&mut self, r: GP, deopt: AsmDeopt) {
-        self.push(AsmInst::GuardArrayTy(r, deopt));
+        self.guard_obj_ty(r, ObjTy::ARRAY, deopt);
+    }
+
+    pub(crate) fn guard_obj_ty(&mut self, r: GP, ty: ObjTy, deopt: AsmDeopt) {
+        self.push(AsmInst::GuardObjTy(r, ty, deopt));
     }
 
     pub(super) fn guard_capture(&mut self, deopt: AsmDeopt) {
@@ -3119,7 +3123,7 @@ pub(super) enum AsmInst {
     /// `FuncId` at compile time — the whole set shares a single target, so
     /// one membership guard replaces the per-class deopt.
     GuardClassIn(GP, Box<[CachedClass]>, AsmDeopt),
-    GuardArrayTy(GP, AsmDeopt),
+    GuardObjTy(GP, ObjTy, AsmDeopt),
     ///
     /// `R(reg).is_a?(class)`: the inline `Module#===` behind `case … when
     /// Klass` / `Klass === v` with a constant receiver. With *flags* the

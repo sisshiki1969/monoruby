@@ -964,11 +964,9 @@ impl Codegen {
                 self.encode_linst(LInst::FixnumNeg { reg, deopt });
             }
             AsmInst::FixnumBitNot { reg } => self.encode_linst(LInst::FixnumBitNot { reg }),
-            // Type guards: deopt unless `reg` is an Array / the receiver in rdi
-            // is unfrozen.
-            AsmInst::GuardArrayTy(reg, deopt) => {
+            AsmInst::GuardObjTy(reg, ty, deopt) => {
                 let deopt = self.deopt_label(labels, deopt, DeoptCause::Value(reg));
-                self.encode_linst(LInst::GuardArrayTy { reg, deopt });
+                self.encode_linst(LInst::GuardObjTy { reg, ty, deopt });
             }
             AsmInst::KindOfConst {
                 reg,
