@@ -335,16 +335,16 @@ impl AbstractState {
     /// `S(Value)`.
     ///
     pub(super) fn type_outer_slot(&mut self, outer: usize, slot: SlotId, src: SlotId) {
-        let guarded = match self.mode(src) {
-            LinkMode::S(_) | LinkMode::Sf(_, _) | LinkMode::F(_) | LinkMode::C(_) => {
-                self.guarded(src)
-            }
-            _ => return,
-        };
-        if !matches!(guarded, Guarded::Fixnum | Guarded::Float) {
-            return;
-        }
-        if let Some(level) = self.outer_level(outer) {
+        // A parameter that may not have been passed (`MaybeNone`) has no
+        // class to ask for.
+        let guarded = matches!(
+            self.mode(src),
+            LinkMode::S(_) | LinkMode::Sf(_, _) | LinkMode::F(_) | LinkMode::C(_)
+        )
+        .then(|| self.guarded(src));
+        if let Some(guarded @ (Guarded::Fixnum | Guarded::Float)) = guarded
+            && let Some(level) = self.outer_level(outer)
+        {
             let frame = FrameRef::make_mut(&mut self.frames[level]);
             debug_assert!(matches!(frame.mode(slot), LinkMode::S(Guarded::Value)));
             frame.set_mode(slot, LinkMode::S(guarded));
