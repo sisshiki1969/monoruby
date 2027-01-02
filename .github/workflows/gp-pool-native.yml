@@ -1,0 +1,27 @@
+name: Compare FIFO GP6 and GP8 on native ARM64
+on:
+  push:
+    branches: [codex/jit-fifo-gp-pool]
+    paths: ['.github/workflows/gp-pool-native.yml']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Build identical release configurations except for the two additional registers
+        run: |
+          uname -m
+          lscpu
+          rustup show active-toolchain
+          cargo build --locked --release -p monoruby --bin monoruby
+          cp target/release/monoruby target/release/gp6
+          cargo build --locked --release -p monoruby --bin monoruby --features aarch64-gp8
+          cp target/release/monoruby target/release/gp8
+      - name: Run matched GP6 and GP8 pairs
+        run: python3 .github/gp-native/native.py
